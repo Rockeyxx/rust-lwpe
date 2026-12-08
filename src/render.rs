@@ -1,0 +1,2328 @@
+//! Scene renderer: WE GLSL material & effect passes, offscreen ping-pong/FBOs,
+//! `_rt_FullFrameBuffer` snapshots, and instanced sprite/trail/refract particles.
+
+use crate::audio::AudioMonitor;
+use crate::mdl;
+use crate::particles::{Inst, Sim};
+use crate::scene::{self, Assets, Blend, Layer, Material, Scene, Xform};
+use crate::script::{ScriptPatch, ScriptRuntime};
+use crate::shader::{self, CompiledShader, UboField};
+use crate::tex::{self, Format};
+use crate::text;
+use crate::video::{self, VideoPlayer};
+use crate::vk::{self as gvk, Gpu, R, Texture};
+use ash::vk;
+use glam::{Mat4, Vec3, Vec4};
+use serde_json::Value;
+use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
+
+const VERT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/quad.vert.spv"));
+const FRAG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/quad.frag.spv"));
+const REFRACT_VERT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/refract.vert.spv"));
+const REFRACT_FRAG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/refract.frag.spv"));
+const VIDEO_VERT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/video.vert.spv"));
+const VIDEO_FRAG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/video.frag.spv"));
+const INST_BYTES: u64 = 64;
+const FX_SLOTS: usize = 10;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Push {
+    mvp: [f32; 16],
+    uv: [f32; 4],
+    color: [f32; 4],
+    size: [f32; 2],
+    extra: [f32; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PosTex {
+    pos: [f32; 3],
+    uv: [f32; 2],
+}
+
+struct GpuTex {
+    images: Vec<Texture>,
+    quad_views: Vec<vk::ImageView>,
+    sets: Vec<vk::DescriptorSet>,
+    uv: [f32; 4],
+    size: [f32; 2],
+    /// `[alloc_w, alloc_h, real_w, real_h]` matching WE's `g_TextureKResolution`.
+    res: [f32; 4],
+    /// WE `common_fragment.h` format code (0=RGBA8, 4=DXT5, 6=DXT3, 7=DXT1, 8=RG88, 9=R8).
+    fmt_code: i32,
+    frames: Vec<([f32; 4], f32, u32)>,
+    /// Index into Renderer::samplers: bit 0 nearest, bit 1 clamp.
+    sampler: usize,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum TexRef {
+    Asset(usize),
+    FullFb,
+    Scratch(u32, u32, usize),
+    Named(String, u32, u32),
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum PassDst {
+    Scene,
+    Scratch(u32, u32, usize),
+    Named(String, u32, u32),
+}
+
+struct DynUbo {
+    mvp: Option<UboField>,
+    mvp_inv: Option<UboField>,
+    eff_mvp: Option<UboField>,
+    vp: Option<UboField>,
+    time: Option<UboField>,
+    daytime: Option<UboField>,
+    texel: Option<UboField>,
+    texel_half: Option<UboField>,
+    screen: Option<UboField>,
+    tex0_rot: Option<UboField>,
+    tex0_trans: Option<UboField>,
+    alpha: Option<UboField>,
+    user_alpha: Option<UboField>,
+    color: Option<UboField>,
+    color4: Option<UboField>,
+    brightness: Option<UboField>,
+    audio16_l: Option<UboField>,
+    audio16_r: Option<UboField>,
+    audio32_l: Option<UboField>,
+    audio32_r: Option<UboField>,
+    audio64_l: Option<UboField>,
+    audio64_r: Option<UboField>,
+}
+
+impl DynUbo {
+    fn has_audio(&self) -> bool {
+        self.audio16_l.is_some()
+            || self.audio16_r.is_some()
+            || self.audio32_l.is_some()
+            || self.audio32_r.is_some()
+            || self.audio64_l.is_some()
+            || self.audio64_r.is_some()
+    }
+}
+
+struct VideoState {
+    player: VideoPlayer,
+    y_tex: Texture,
+    uv_tex: Texture,
+    stg_buf: vk::Buffer,
+    stg_mem: vk::DeviceMemory,
+    stg_ptr: *mut u8,
+    y_sz: usize,
+    uv_sz: usize,
+    last_seq: u64,
+    desc_set: vk::DescriptorSet,
+}
+
+struct PuppetRig {
+    mdl: mdl::Mdl,
+    layers: Vec<mdl::AnimLayer>,
+    vb: (vk::Buffer, vk::DeviceMemory),
+    ib: (vk::Buffer, vk::DeviceMemory),
+    index_count: u32,
+    mesh_size: [f32; 2],
+    f_bones: Option<UboField>,
+    f_bones_alpha: Option<UboField>,
+    bones_buf: Vec<f32>,
+    alpha_buf: Vec<f32>,
+}
+
+struct TextRender {
+    tex_idx: usize,
+    font: Option<fontdue::Font>,
+    spec: text::TextSpec,
+    current: String,
+}
+
+struct ShaderPass {
+    pipeline: vk::Pipeline,
+    dst: PassDst,
+    quad_ndc: bool,
+    passthrough_copy: bool,
+    custom_vb: Option<(vk::Buffer, vk::DeviceMemory)>,
+    rig: Option<PuppetRig>,
+    fx_id: Option<(usize, usize)>,
+    fx_fields: Vec<(String, UboField)>,
+    model: Mat4,
+    size: [f32; 2],
+    fullscreen_passthrough: bool,
+    slots: [Option<TexRef>; FX_SLOTS],
+    desc_set: vk::DescriptorSet,
+    desc_gen: u64,
+    ubo_off: usize,
+    ubo_init: Vec<u8>,
+    dyn_f: DynUbo,
+    res_fields: Vec<(usize, Option<UboField>)>,
+    tex0_anim: bool,
+}
+
+enum Draw {
+    ImageLayer {
+        parent: Option<i64>,
+        visible: bool,
+        world_visible: bool,
+        local_xform: Xform,
+        base_size: [f32; 2],
+        alignment: String,
+        fullscreen: bool,
+        alpha: f32,
+        brightness: f32,
+        overbright: f32,
+        color: [f32; 3],
+        manual_tex_frame: Option<usize>,
+        text_state: Option<TextRender>,
+        snapshot_before: bool,
+        passes: Vec<ShaderPass>,
+    },
+    Particles {
+        parent: Option<i64>,
+        visible: bool,
+        world_visible: bool,
+        local_xform: Xform,
+        tex: usize,
+        norm_tex: Option<(usize, vk::DescriptorSet, u64)>,
+        refract_amount: f32,
+        xform: Xform,
+        flags: u32,
+        overbright: f32,
+        sim: Sim,
+        buf: vk::Buffer,
+        mem: vk::DeviceMemory,
+        ptr: *mut u8,
+        blend: Blend,
+        count: u32,
+        follow_parent: Option<usize>,
+    },
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct PipeKey {
+    vert: Vec<u8>,
+    frag: Vec<u8>,
+    blend: u8,
+    offscreen: bool,
+    skinned: bool,
+}
+
+pub struct Renderer {
+    format: vk::Format,
+    layout: vk::PipelineLayout,
+    set_layout: vk::DescriptorSetLayout,
+    pipelines: [vk::Pipeline; 3],
+    refract_layout: vk::PipelineLayout,
+    refract_pipe: vk::Pipeline,
+    video_pipe: vk::Pipeline,
+    fx_set_layout: vk::DescriptorSetLayout,
+    fx_ubo_layout: vk::DescriptorSetLayout,
+    fx_layout: vk::PipelineLayout,
+    fx_pipelines: HashMap<PipeKey, vk::Pipeline>,
+    samplers: [vk::Sampler; 4],
+    pool: vk::DescriptorPool,
+    ubo_set: vk::DescriptorSet,
+    ubo_buf: vk::Buffer,
+    ubo_mem: vk::DeviceMemory,
+    ubo_ptr: *mut u8,
+    quad_ndc: (vk::Buffer, vk::DeviceMemory),
+    quad_unit: (vk::Buffer, vk::DeviceMemory),
+    dummy: Texture,
+    texs: Vec<GpuTex>,
+    draws: Vec<Draw>,
+    scene_fb: Option<Texture>,
+    full_fb: Option<Texture>,
+    pp_targets: HashMap<(u32, u32), [Texture; 2]>,
+    named_targets: HashMap<(String, u32, u32), Texture>,
+    target_extent: vk::Extent2D,
+    target_gen: u64,
+    needs_full_fb: bool,
+    clear: [f32; 3],
+    scene_size: [f32; 2],
+    fov: f32,
+    pub animated: bool,
+    scripts: Option<ScriptRuntime>,
+    audio: Option<AudioMonitor>,
+    video: Option<VideoState>,
+    last_time: f32,
+    meta_state: HashMap<i64, (Option<i64>, bool, Xform)>,
+    draws_by_id: HashMap<i64, Vec<usize>>,
+    scratch: Vec<Inst>,
+    pub notes: Vec<String>,
+}
+
+fn shader(d: &ash::Device, code: &[u8]) -> R<vk::ShaderModule> {
+    let words = ash::util::read_spv(&mut std::io::Cursor::new(code))?;
+    Ok(unsafe { d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None)? })
+}
+
+fn blend_att(blend: Blend, offscreen: bool) -> vk::PipelineColorBlendAttachmentState {
+    let base = match blend {
+        Blend::Opaque => vk::PipelineColorBlendAttachmentState::default(),
+        Blend::Translucent => vk::PipelineColorBlendAttachmentState::default()
+            .blend_enable(true)
+            .src_color_blend_factor(vk::BlendFactor::SRC_ALPHA)
+            .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+            .color_blend_op(vk::BlendOp::ADD)
+            .src_alpha_blend_factor(vk::BlendFactor::ONE)
+            .dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+            .alpha_blend_op(vk::BlendOp::ADD),
+        Blend::Additive => vk::PipelineColorBlendAttachmentState::default()
+            .blend_enable(true)
+            .src_color_blend_factor(vk::BlendFactor::SRC_ALPHA)
+            .dst_color_blend_factor(vk::BlendFactor::ONE)
+            .color_blend_op(vk::BlendOp::ADD)
+            .src_alpha_blend_factor(vk::BlendFactor::ZERO)
+            .dst_alpha_blend_factor(vk::BlendFactor::ONE)
+            .alpha_blend_op(vk::BlendOp::ADD),
+    };
+    let mask = if offscreen {
+        vk::ColorComponentFlags::RGBA
+    } else {
+        vk::ColorComponentFlags::R | vk::ColorComponentFlags::G | vk::ColorComponentFlags::B
+    };
+    base.color_write_mask(mask)
+}
+
+fn make_pos_tex_vb(gpu: &Gpu, x0: f32, y0: f32, x1: f32, y1: f32, u1: f32, v1: f32) -> R<(vk::Buffer, vk::DeviceMemory)> {
+    let verts = [
+        PosTex { pos: [x0, y0, 0.0], uv: [0.0, 0.0] },
+        PosTex { pos: [x1, y0, 0.0], uv: [u1, 0.0] },
+        PosTex { pos: [x0, y1, 0.0], uv: [0.0, v1] },
+        PosTex { pos: [x0, y1, 0.0], uv: [0.0, v1] },
+        PosTex { pos: [x1, y0, 0.0], uv: [u1, 0.0] },
+        PosTex { pos: [x1, y1, 0.0], uv: [u1, v1] },
+    ];
+    gpu.buffer(bytes(&verts), vk::BufferUsageFlags::VERTEX_BUFFER)
+}
+
+impl Renderer {
+    pub fn new(gpu: &Gpu, format: vk::Format) -> R<Self> {
+        let d = &gpu.device;
+        unsafe {
+            let binding = [vk::DescriptorSetLayoutBinding::default()
+                .binding(0)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT)];
+            let set_layout = d.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&binding), None)?;
+            let push = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::VERTEX).size(size_of::<Push>() as u32)];
+            let layout = d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&[set_layout]).push_constant_ranges(&push), None)?;
+
+            let fx_bindings: Vec<_> = (0..FX_SLOTS as u32)
+                .map(|b| {
+                    vk::DescriptorSetLayoutBinding::default()
+                        .binding(b)
+                        .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                        .descriptor_count(1)
+                        .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)
+                })
+                .collect();
+            let fx_set_layout = d.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&fx_bindings), None)?;
+            let ubo_bind = [vk::DescriptorSetLayoutBinding::default()
+                .binding(0)
+                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)];
+            let fx_ubo_layout = d.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&ubo_bind), None)?;
+            let fx_layout = d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&[fx_set_layout, fx_ubo_layout]), None)?;
+            let refract_layout = d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&[fx_set_layout]).push_constant_ranges(&push), None)?;
+
+            let pipelines = Self::build_quad_pipelines(d, format, layout, VERT, FRAG, false)?;
+            let refract_pipe = Self::build_quad_pipelines(d, format, refract_layout, REFRACT_VERT, REFRACT_FRAG, true)?[1];
+            let video_pipe = Self::build_video_pipeline(d, format, refract_layout)?;
+
+            let mut samplers = [vk::Sampler::null(); 4];
+            for (i, s) in samplers.iter_mut().enumerate() {
+                let filter = if i & 1 == 0 { vk::Filter::LINEAR } else { vk::Filter::NEAREST };
+                let mode = if i & 2 == 0 { vk::SamplerAddressMode::REPEAT } else { vk::SamplerAddressMode::CLAMP_TO_EDGE };
+                *s = d.create_sampler(
+                    &vk::SamplerCreateInfo::default()
+                        .mag_filter(filter)
+                        .min_filter(filter)
+                        .mipmap_mode(if i & 1 == 0 { vk::SamplerMipmapMode::LINEAR } else { vk::SamplerMipmapMode::NEAREST })
+                        .address_mode_u(mode)
+                        .address_mode_v(mode)
+                        .max_lod(vk::LOD_CLAMP_NONE),
+                    None,
+                )?;
+            }
+            let quad_ndc = make_pos_tex_vb(gpu, -1.0, -1.0, 1.0, 1.0, 1.0, 1.0)?;
+            let quad_unit = make_pos_tex_vb(gpu, -0.5, 0.5, 0.5, -0.5, 1.0, 1.0)?;
+            let dummy = Texture::upload(gpu, vk::Format::R8G8B8A8_UNORM, 1, 1, &[&[255, 255, 255, 255]])?;
+
+            Ok(Renderer {
+                format,
+                layout,
+                set_layout,
+                pipelines,
+                refract_layout,
+                refract_pipe,
+                video_pipe,
+                fx_set_layout,
+                fx_ubo_layout,
+                fx_layout,
+                fx_pipelines: HashMap::new(),
+                samplers,
+                pool: vk::DescriptorPool::null(),
+                ubo_set: vk::DescriptorSet::null(),
+                ubo_buf: vk::Buffer::null(),
+                ubo_mem: vk::DeviceMemory::null(),
+                ubo_ptr: std::ptr::null_mut(),
+                quad_ndc,
+                quad_unit,
+                dummy,
+                texs: vec![],
+                draws: vec![],
+                scene_fb: None,
+                full_fb: None,
+                pp_targets: HashMap::new(),
+                named_targets: HashMap::new(),
+                target_extent: vk::Extent2D::default(),
+                target_gen: 0,
+                needs_full_fb: false,
+                clear: [0.0; 3],
+                scene_size: [1920.0, 1080.0],
+                fov: 50.0,
+                animated: false,
+                scripts: None,
+                audio: None,
+                video: None,
+                last_time: 0.0,
+                meta_state: HashMap::new(),
+                draws_by_id: HashMap::new(),
+                scratch: vec![],
+                notes: vec![],
+            })
+        }
+    }
+
+    unsafe fn build_quad_pipelines(
+        d: &ash::Device,
+        format: vk::Format,
+        layout: vk::PipelineLayout,
+        vspv: &[u8],
+        fspv: &[u8],
+        refract_only: bool,
+    ) -> R<[vk::Pipeline; 3]> {
+        unsafe {
+            let (vs, fs) = (shader(d, vspv)?, shader(d, fspv)?);
+            let stages = [
+                vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(vs).name(c"main"),
+                vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).module(fs).name(c"main"),
+            ];
+            let vb = [vk::VertexInputBindingDescription::default().stride(INST_BYTES as u32).input_rate(vk::VertexInputRate::INSTANCE)];
+            let va: Vec<_> = (0..4)
+                .map(|i| vk::VertexInputAttributeDescription::default().location(i).format(vk::Format::R32G32B32A32_SFLOAT).offset(i * 16))
+                .collect();
+            let vi = vk::PipelineVertexInputStateCreateInfo::default().vertex_binding_descriptions(&vb).vertex_attribute_descriptions(&va);
+            let ia = vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+            let vp = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
+            let rs = vk::PipelineRasterizationStateCreateInfo::default().cull_mode(vk::CullModeFlags::NONE).line_width(1.0);
+            let ms = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
+            let dyns = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+            let ds = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyns);
+            let formats = [format];
+            let mut out = [vk::Pipeline::null(); 3];
+            for (i, &blend) in [Blend::Opaque, Blend::Translucent, Blend::Additive].iter().enumerate() {
+                if refract_only && i != 1 {
+                    continue;
+                }
+                let atts = [blend_att(blend, false)];
+                let cb = vk::PipelineColorBlendStateCreateInfo::default().attachments(&atts);
+                let mut rendering = vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&formats);
+                let info = vk::GraphicsPipelineCreateInfo::default()
+                    .stages(&stages)
+                    .vertex_input_state(&vi)
+                    .input_assembly_state(&ia)
+                    .viewport_state(&vp)
+                    .rasterization_state(&rs)
+                    .multisample_state(&ms)
+                    .color_blend_state(&cb)
+                    .dynamic_state(&ds)
+                    .layout(layout)
+                    .push_next(&mut rendering);
+                out[i] = d.create_graphics_pipelines(vk::PipelineCache::null(), &[info], None).map_err(|(_, e)| e)?[0];
+            }
+            d.destroy_shader_module(vs, None);
+            d.destroy_shader_module(fs, None);
+            Ok(out)
+        }
+    }
+
+    unsafe fn build_video_pipeline(d: &ash::Device, format: vk::Format, layout: vk::PipelineLayout) -> R<vk::Pipeline> {
+        unsafe {
+            let (vs, fs) = (shader(d, VIDEO_VERT)?, shader(d, VIDEO_FRAG)?);
+            let stages = [
+                vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(vs).name(c"main"),
+                vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).module(fs).name(c"main"),
+            ];
+            let vb = [vk::VertexInputBindingDescription::default().stride(size_of::<PosTex>() as u32).input_rate(vk::VertexInputRate::VERTEX)];
+            let va = [
+                vk::VertexInputAttributeDescription::default().location(0).format(vk::Format::R32G32B32_SFLOAT).offset(0),
+                vk::VertexInputAttributeDescription::default().location(1).format(vk::Format::R32G32_SFLOAT).offset(12),
+            ];
+            let vi = vk::PipelineVertexInputStateCreateInfo::default().vertex_binding_descriptions(&vb).vertex_attribute_descriptions(&va);
+            let ia = vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+            let vp = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
+            let rs = vk::PipelineRasterizationStateCreateInfo::default().cull_mode(vk::CullModeFlags::NONE).line_width(1.0);
+            let ms = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
+            let dyns = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+            let ds = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyns);
+            let formats = [format];
+            let atts = [blend_att(Blend::Opaque, false)];
+            let cb = vk::PipelineColorBlendStateCreateInfo::default().attachments(&atts);
+            let mut rendering = vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&formats);
+            let info = vk::GraphicsPipelineCreateInfo::default()
+                .stages(&stages)
+                .vertex_input_state(&vi)
+                .input_assembly_state(&ia)
+                .viewport_state(&vp)
+                .rasterization_state(&rs)
+                .multisample_state(&ms)
+                .color_blend_state(&cb)
+                .dynamic_state(&ds)
+                .layout(layout)
+                .push_next(&mut rendering);
+            let p = d.create_graphics_pipelines(vk::PipelineCache::null(), &[info], None).map_err(|(_, e)| e)?[0];
+            d.destroy_shader_module(vs, None);
+            d.destroy_shader_module(fs, None);
+            Ok(p)
+        }
+    }
+
+    fn fx_pipeline(&mut self, gpu: &Gpu, vspv: &[u8], fspv: &[u8], blend: Blend, offscreen: bool, skinned: bool) -> R<vk::Pipeline> {
+        let key = PipeKey {
+            vert: vspv.to_vec(),
+            frag: fspv.to_vec(),
+            blend: match blend { Blend::Opaque => 0, Blend::Translucent => 1, Blend::Additive => 2 },
+            offscreen,
+            skinned,
+        };
+        if let Some(&p) = self.fx_pipelines.get(&key) {
+            return Ok(p);
+        }
+        let d = &gpu.device;
+        unsafe {
+            let (vs, fs) = (shader(d, vspv)?, shader(d, fspv)?);
+            let stages = [
+                vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(vs).name(c"main"),
+                vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).module(fs).name(c"main"),
+            ];
+            let vb_quad = [vk::VertexInputBindingDescription::default().stride(size_of::<PosTex>() as u32).input_rate(vk::VertexInputRate::VERTEX)];
+            let va_quad = [
+                vk::VertexInputAttributeDescription::default().location(0).format(vk::Format::R32G32B32_SFLOAT).offset(0),
+                vk::VertexInputAttributeDescription::default().location(1).format(vk::Format::R32G32_SFLOAT).offset(12),
+            ];
+            let vb_skin = [vk::VertexInputBindingDescription::default().stride(size_of::<mdl::Vertex>() as u32).input_rate(vk::VertexInputRate::VERTEX)];
+            let va_skin = [
+                vk::VertexInputAttributeDescription::default().location(0).format(vk::Format::R32G32B32_SFLOAT).offset(0),
+                vk::VertexInputAttributeDescription::default().location(1).format(vk::Format::R32G32_SFLOAT).offset(72),
+                vk::VertexInputAttributeDescription::default().location(2).format(vk::Format::R32G32B32_SFLOAT).offset(12),
+                vk::VertexInputAttributeDescription::default().location(3).format(vk::Format::R32G32B32A32_SFLOAT).offset(24),
+                vk::VertexInputAttributeDescription::default().location(4).format(vk::Format::R32G32B32A32_UINT).offset(40),
+                vk::VertexInputAttributeDescription::default().location(5).format(vk::Format::R32G32B32A32_SFLOAT).offset(56),
+            ];
+            let vi = if skinned {
+                vk::PipelineVertexInputStateCreateInfo::default().vertex_binding_descriptions(&vb_skin).vertex_attribute_descriptions(&va_skin)
+            } else {
+                vk::PipelineVertexInputStateCreateInfo::default().vertex_binding_descriptions(&vb_quad).vertex_attribute_descriptions(&va_quad)
+            };
+            let ia = vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+            let vp = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
+            let rs = vk::PipelineRasterizationStateCreateInfo::default().cull_mode(vk::CullModeFlags::NONE).line_width(1.0);
+            let ms = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
+            let dyns = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+            let ds = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyns);
+            let formats = [self.format];
+            let atts = [blend_att(blend, offscreen)];
+            let cb = vk::PipelineColorBlendStateCreateInfo::default().attachments(&atts);
+            let mut rendering = vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&formats);
+            let info = vk::GraphicsPipelineCreateInfo::default()
+                .stages(&stages)
+                .vertex_input_state(&vi)
+                .input_assembly_state(&ia)
+                .viewport_state(&vp)
+                .rasterization_state(&rs)
+                .multisample_state(&ms)
+                .color_blend_state(&cb)
+                .dynamic_state(&ds)
+                .layout(self.fx_layout)
+                .push_next(&mut rendering);
+            let pipe = d.create_graphics_pipelines(vk::PipelineCache::null(), &[info], None).map_err(|(_, e)| e)?[0];
+            d.destroy_shader_module(vs, None);
+            d.destroy_shader_module(fs, None);
+            self.fx_pipelines.insert(key, pipe);
+            Ok(pipe)
+        }
+    }
+
+    pub fn load(&mut self, gpu: &Gpu, sc: &Scene, assets: &Assets) -> R<()> {
+        self.unload(gpu);
+        let d = &gpu.device;
+        let pass_est: usize = sc.layers.iter().map(|l| match l {
+            Layer::Image(im) => 2 + im.effects.iter().map(|e| e.passes.len()).sum::<usize>(),
+            Layer::Text(tx) => 2 + tx.effects.iter().map(|e| e.passes.len()).sum::<usize>(),
+            Layer::Particles(p) => 2 + p.children.len(),
+        }).sum::<usize>() + 16;
+        let tex_est = sc.layers.len() * 4 + 32;
+        unsafe {
+            let sizes = [
+                vk::DescriptorPoolSize { ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER, descriptor_count: (pass_est * FX_SLOTS + tex_est * 4) as u32 },
+                vk::DescriptorPoolSize { ty: vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC, descriptor_count: 4 },
+            ];
+            self.pool = d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets((pass_est + tex_est * 2 + 8) as u32).pool_sizes(&sizes), None)?;
+        }
+        self.clear = sc.clear;
+        self.scene_size = [sc.width, sc.height];
+        self.fov = sc.fov;
+        self.animated = false;
+        self.needs_full_fb = false;
+        self.last_time = 0.0;
+        self.scripts = if sc.scripts.is_empty() { None } else { self.animated = true; ScriptRuntime::new(sc, assets).ok() };
+        let init_patch = self.scripts.as_mut().map(|rt| rt.tick(0.0, 0.0));
+        self.meta_state.clear();
+        for m in &sc.all_layers {
+            self.meta_state.insert(m.id, (m.parent, m.visible, m.xform));
+        }
+        self.draws_by_id.clear();
+
+        let mut cache: HashMap<String, usize> = HashMap::new();
+        let mut font_cache: HashMap<String, Option<fontdue::Font>> = HashMap::new();
+        let mut ubo_bytes: Vec<u8> = vec![];
+        for (kind, name) in &sc.skipped {
+            self.notes.push(format!("not drawn yet: {kind} '{name}'"));
+        }
+
+        for layer in &sc.layers {
+            match layer {
+                Layer::Image(img) => {
+                    if let Err(e) = self.build_image_layer(gpu, sc, assets, &mut cache, &mut ubo_bytes, img, None) {
+                        self.notes.push(format!("image '{}': {e}", img.name));
+                    }
+                }
+                Layer::Text(tx) => {
+                    let init_txt = init_patch
+                        .as_ref()
+                        .and_then(|p| p.layers.iter().find(|l| l.id == tx.id).and_then(|l| l.text.as_ref()))
+                        .cloned()
+                        .unwrap_or_else(|| tx.text.clone());
+                    let font = font_cache
+                        .entry(tx.spec.font_path.clone())
+                        .or_insert_with(|| text::load_font(assets, &tx.spec.font_path))
+                        .clone();
+                    let (tw, th, rgba) = text::rasterize(font.as_ref(), &tx.spec, &init_txt);
+                    match self.upload_rgba_tex(gpu, tw, th, &rgba) {
+                        Ok(ti) => {
+                            let img = scene::Image {
+                                id: tx.id,
+                                parent: tx.parent,
+                                name: tx.name.clone(),
+                                visible: tx.visible,
+                                xform: tx.xform,
+                                local_xform: tx.local_xform,
+                                size: [tw as f32, th as f32],
+                                fullscreen: false,
+                                passthrough: false,
+                                solidlayer: false,
+                                copy_background: false,
+                                alignment: tx.alignment.clone(),
+                                alpha: tx.alpha,
+                                brightness: tx.brightness,
+                                color: tx.color,
+                                color_blend: tx.color_blend,
+                                material: tx.material.clone(),
+                                effects: tx.effects.clone(),
+                                puppet: None,
+                                anim_layers: vec![],
+                            };
+                            let tr = TextRender { tex_idx: ti, font, spec: tx.spec.clone(), current: init_txt };
+                            if let Err(e) = self.build_image_layer(gpu, sc, assets, &mut cache, &mut ubo_bytes, &img, Some(tr)) {
+                                self.notes.push(format!("text '{}': {e}", tx.name));
+                            }
+                        }
+                        Err(e) => self.notes.push(format!("text '{}': {e}", tx.name)),
+                    }
+                }
+                Layer::Particles(p) => {
+                    let root_idx = self.draws.len();
+                    let child_iter = p.children.iter().map(|ch| {
+                        let xf = if ch.kind == "eventfollow" { p.xform } else { scene::fold_xform(p.xform, ch.xform) };
+                        (&ch.system, &ch.material, xf, (ch.kind == "eventfollow").then_some(root_idx), ch.maxcount)
+                    });
+                    let systems = std::iter::once((&p.system, &p.material, p.xform, None, None)).chain(child_iter);
+                    for (i, (sys, mat, xf, follow_parent, cap_over)) in systems.enumerate() {
+                        let Some(mat) = mat else { continue };
+                        let name = mat.textures.first().cloned().unwrap_or_else(|| "util/white".into());
+                        let Some(tex) = self.texture(gpu, assets, &mut cache, &name) else {
+                            self.notes.push(format!("particles '{}': texture {name} not loadable", p.name));
+                            continue;
+                        };
+                        let norm_tex = if mat.refract {
+                            self.needs_full_fb = true;
+                            let nname = mat.textures.get(1).filter(|s| !s.is_empty()).map(String::as_str).unwrap_or("util/flatnormal");
+                            let ni = self.texture(gpu, assets, &mut cache, nname).unwrap_or(tex);
+                            let set = unsafe { d.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(self.pool).set_layouts(&[self.fx_set_layout]))?[0] };
+                            Some((ni, set, u64::MAX))
+                        } else {
+                            None
+                        };
+                        let mut sim = Sim::new(sys, &p.over, (p.id as u64) << 8 | i as u64);
+                        if let Some(m) = cap_over {
+                            sim.set_max_override(m);
+                        }
+                        for u in &sim.unknown {
+                            self.notes.push(format!("particles '{}': block '{u}' not simulated yet", p.name));
+                        }
+                        let flags = sim.flags;
+                        let cap = sim.capacity().max(1) as u64 * INST_BYTES;
+                        let (buf, mem) = gpu.buffer(&vec![0; cap as usize], vk::BufferUsageFlags::VERTEX_BUFFER)?;
+                        let ptr = unsafe { d.map_memory(mem, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())? as *mut u8 };
+                        self.animated = true;
+                        let di = self.draws.len();
+                        self.draws_by_id.entry(p.id).or_default().push(di);
+                        self.draws.push(Draw::Particles {
+                            parent: p.parent,
+                            visible: p.visible,
+                            world_visible: p.visible,
+                            local_xform: p.local_xform,
+                            tex,
+                            norm_tex,
+                            refract_amount: mat.refract_amount,
+                            xform: xf,
+                            flags,
+                            overbright: mat.overbright,
+                            sim,
+                            buf,
+                            mem,
+                            ptr,
+                            blend: mat.blend,
+                            count: 0,
+                            follow_parent,
+                        });
+                    }
+                }
+            }
+        }
+
+        let ubo_total = ubo_bytes.len().max(256);
+        if ubo_bytes.len() < ubo_total {
+            ubo_bytes.resize(ubo_total, 0);
+        }
+        let (ubuf, umem) = gpu.buffer(&ubo_bytes, vk::BufferUsageFlags::UNIFORM_BUFFER)?;
+        let uptr = unsafe { d.map_memory(umem, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())? as *mut u8 };
+        let uset = unsafe { d.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(self.pool).set_layouts(&[self.fx_ubo_layout]))?[0] };
+        let binfo = [vk::DescriptorBufferInfo::default().buffer(ubuf).offset(0).range(vk::WHOLE_SIZE)];
+        let uw = [vk::WriteDescriptorSet::default().dst_set(uset).descriptor_type(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC).buffer_info(&binfo)];
+        unsafe { d.update_descriptor_sets(&uw, &[]) };
+        self.ubo_buf = ubuf;
+        self.ubo_mem = umem;
+        self.ubo_ptr = uptr;
+        self.ubo_set = uset;
+        if let Some(ref p) = init_patch {
+            self.apply_patch(gpu, p);
+        }
+        let uses_audio = self.draws.iter().any(|d| matches!(d, Draw::ImageLayer { passes, .. } if passes.iter().any(|p| p.dyn_f.has_audio())))
+            || self.scripts.as_ref().is_some_and(ScriptRuntime::has_audio_buffers);
+        if uses_audio {
+            self.animated = true;
+            self.audio = Some(AudioMonitor::start());
+        }
+        Ok(())
+    }
+
+    pub fn load_video(&mut self, gpu: &Gpu, path: &Path, fps: f32) -> R<()> {
+        self.unload(gpu);
+        let player = VideoPlayer::open(path, fps)?;
+        let (w, h) = (player.width, player.height);
+        let (y_sz, uv_sz) = video::nv12_plane_sizes(w, h);
+        let y_tex = Texture::upload(gpu, vk::Format::R8_UNORM, w, h, &[&vec![0u8; y_sz]])?;
+        let uv_tex = Texture::upload(gpu, vk::Format::R8G8_UNORM, w / 2, h / 2, &[&vec![128u8; uv_sz]])?;
+
+        let d = &gpu.device;
+        let sizes = [vk::DescriptorPoolSize { ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER, descriptor_count: FX_SLOTS as u32 }];
+        let pool = unsafe { d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(2).pool_sizes(&sizes), None)? };
+        self.pool = pool;
+        let desc_set = unsafe { d.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&[self.fx_set_layout]))?[0] };
+
+        let mut infos = [vk::DescriptorImageInfo::default(); FX_SLOTS];
+        infos[0] = vk::DescriptorImageInfo::default().sampler(self.samplers[2]).image_view(y_tex.view).image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        infos[1] = vk::DescriptorImageInfo::default().sampler(self.samplers[2]).image_view(uv_tex.view).image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        for item in &mut infos[2..] {
+            *item = vk::DescriptorImageInfo::default().sampler(self.samplers[2]).image_view(self.dummy.view).image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        }
+        let writes: Vec<_> = infos
+            .iter()
+            .enumerate()
+            .map(|(i, inf)| {
+                vk::WriteDescriptorSet::default()
+                    .dst_set(desc_set)
+                    .dst_binding(i as u32)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .image_info(std::slice::from_ref(inf))
+            })
+            .collect();
+        unsafe { d.update_descriptor_sets(&writes, &[]) };
+
+        let total = (y_sz + uv_sz).max(4) as u64;
+        let (stg_buf, stg_mem, stg_ptr) = unsafe {
+            let b = d.create_buffer(&vk::BufferCreateInfo::default().size(total).usage(vk::BufferUsageFlags::TRANSFER_SRC), None)?;
+            let m = gpu.alloc(d.get_buffer_memory_requirements(b), vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT)?;
+            d.bind_buffer_memory(b, m, 0)?;
+            let p = d.map_memory(m, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())? as *mut u8;
+            (b, m, p)
+        };
+        self.video = Some(VideoState { player, y_tex, uv_tex, stg_buf, stg_mem, stg_ptr, y_sz, uv_sz, last_seq: 0, desc_set });
+        self.animated = true;
+        Ok(())
+    }
+
+    fn build_image_layer(
+        &mut self,
+        gpu: &Gpu,
+        sc: &Scene,
+        assets: &Assets,
+        cache: &mut HashMap<String, usize>,
+        ubo_bytes: &mut Vec<u8>,
+        img: &scene::Image,
+        text_state: Option<TextRender>,
+    ) -> R<()> {
+        if img.passthrough && img.effects.is_empty() {
+            return Ok(());
+        }
+        let puppet_data = img.puppet.as_deref().and_then(|mp| {
+            let bytes = assets.read(mp)?;
+            let parsed = mdl::parse(&bytes).ok()?;
+            let mut verts = Vec::new();
+            let mut indices = Vec::new();
+            for m in &parsed.meshes {
+                let Ok(base) = u16::try_from(verts.len()) else { break };
+                verts.extend_from_slice(&m.verts);
+                indices.extend(m.indices.iter().filter_map(|&i| base.checked_add(i)));
+            }
+            (!verts.is_empty() && !indices.is_empty()).then_some((parsed, verts, indices))
+        });
+
+        let tex0 = if let Some(ref tr) = text_state {
+            Some(tr.tex_idx)
+        } else {
+            let tex0_name = img.material.textures.first().filter(|t| !t.is_empty() && !t.starts_with("_rt_"));
+            if let Some(n) = tex0_name {
+                match self.texture(gpu, assets, cache, n) {
+                    Some(i) => Some(i),
+                    None => return Err(format!("texture {n} not loadable").into()),
+                }
+            } else if img.material.textures.first().map(String::as_str) == Some("_rt_FullFrameBuffer") || img.passthrough || img.solidlayer {
+                None
+            } else {
+                return Err(format!("has no texture (shader {})", img.material.shader).into());
+            }
+        };
+
+        if let Some(t0) = tex0 {
+            self.animated |= self.texs[t0].frames.len() > 1;
+        }
+        let t0_size = tex0.map(|i| self.texs[i].size).unwrap_or([100.0, 100.0]);
+        let mut size = if img.size[0] > 0.0 && img.size[1] > 0.0 { img.size } else { t0_size };
+        let base_size = size;
+        let x = img.xform;
+        let mut origin = Vec3::from(x.origin);
+        if img.fullscreen {
+            size = [sc.width, sc.height];
+            origin = Vec3::new(sc.width / 2.0, sc.height / 2.0, 0.0);
+        }
+        let (w, h) = (size[0] * x.scale[0], size[1] * x.scale[1]);
+        let a = &img.alignment;
+        let dx = if a.contains("left") { w / 2.0 } else if a.contains("right") { -w / 2.0 } else { 0.0 };
+        let dy = if a.contains("top") { -h / 2.0 } else if a.contains("bottom") { h / 2.0 } else { 0.0 };
+        let model = Mat4::from_translation(origin + Vec3::new(dx, dy, 0.0)) * Mat4::from_rotation_z(x.angle);
+
+        let dim = if img.fullscreen && img.passthrough {
+            [0u32, 0u32]
+        } else {
+            [(size[0].round().max(1.0) as u32), (size[1].round().max(1.0) as u32)]
+        };
+
+        struct Spec {
+            dir: Option<String>,
+            mat: Material,
+            target: Option<String>,
+            binds: Vec<(usize, String)>,
+            combos: Vec<(String, i32)>,
+            constants: Vec<(String, Value)>,
+            textures: Vec<(usize, String)>,
+            fx_id: Option<(usize, usize)>,
+        }
+
+        let mut specs = vec![Spec {
+            dir: None,
+            mat: img.material.clone(),
+            target: None,
+            binds: vec![],
+            combos: vec![],
+            constants: vec![],
+            textures: vec![],
+            fx_id: None,
+        }];
+        let mut fbo_scales: HashMap<String, u32> = HashMap::new();
+        for (fx_idx, fx) in img.effects.iter().enumerate() {
+            for fb in &fx.fbos {
+                fbo_scales.insert(fb.name.clone(), fb.scale);
+            }
+            for (pass_idx, ep) in fx.passes.iter().enumerate() {
+                specs.push(Spec {
+                    dir: (!fx.effect_dir.is_empty()).then(|| fx.effect_dir.clone()),
+                    mat: ep.material.clone(),
+                    target: ep.target.clone(),
+                    binds: ep.binds.clone(),
+                    combos: ep.combos.clone(),
+                    constants: ep.constants.clone(),
+                    textures: ep.textures.clone(),
+                    fx_id: Some((fx_idx, pass_idx)),
+                });
+            }
+        }
+        if img.color_blend > 0 {
+            if let Some(pm) = scene::material(assets, "materials/util/effectpassthrough.json") {
+                specs.push(Spec {
+                    dir: None,
+                    mat: pm,
+                    target: None,
+                    binds: vec![],
+                    combos: vec![("BLENDMODE".into(), img.color_blend)],
+                    constants: vec![],
+                    textures: vec![],
+                    fx_id: None,
+                });
+            }
+        }
+        let m = specs.len();
+        if m > 1 {
+            specs[m - 1].mat.blend = specs[0].mat.blend;
+            specs[0].mat.blend = Blend::Opaque;
+        }
+
+        let mut pp_write = 0usize;
+        let mut as_input: Option<TexRef> = if let Some(t0) = tex0 {
+            Some(TexRef::Asset(t0))
+        } else if img.material.textures.first().map(String::as_str) == Some("_rt_FullFrameBuffer") {
+            self.needs_full_fb = true;
+            Some(TexRef::FullFb)
+        } else {
+            None
+        };
+        let mut in_target_seq = false;
+        let mut effect_input: Option<TexRef> = None;
+        let mut snapshot_before = img.copy_background;
+        if snapshot_before {
+            self.needs_full_fb = true;
+        }
+
+        let self_comp_a = format!("_rt_imageLayerComposite_{}_a", img.id);
+        let self_comp_b = format!("_rt_imageLayerComposite_{}_b", img.id);
+
+        let mut compiled_passes = Vec::with_capacity(m);
+        for (k, sp) in specs.iter().enumerate() {
+            let mut dst = if m == 1 {
+                PassDst::Scene
+            } else if k == 0 {
+                PassDst::Scratch(dim[0], dim[1], pp_write)
+            } else if let Some(tname) = &sp.target {
+                if !in_target_seq {
+                    effect_input = as_input.clone();
+                    in_target_seq = true;
+                }
+                let s = fbo_scales.get(tname).copied().unwrap_or(1).max(1);
+                PassDst::Named(tname.clone(), dim[0] / s, dim[1] / s)
+            } else if k == m - 1 {
+                PassDst::Scene
+            } else {
+                PassDst::Scratch(dim[0], dim[1], pp_write)
+            };
+
+            // Determine texture bindings cleanly: binds > ov.textures > mat.textures > defaults
+            let mut slot_names: BTreeMap<usize, String> = BTreeMap::new();
+            for (i, t) in sp.mat.textures.iter().enumerate() {
+                if !t.is_empty() {
+                    slot_names.insert(i, t.clone());
+                }
+            }
+            for (i, t) in &sp.textures {
+                slot_names.insert(*i, t.clone());
+            }
+            for (i, t) in &sp.binds {
+                slot_names.insert(*i, t.clone());
+            }
+
+            let bound_slots: Vec<usize> = {
+                let mut v: Vec<usize> = slot_names.keys().copied().collect();
+                if k > 0 || as_input.is_some() {
+                    if !v.contains(&0) {
+                        v.push(0);
+                    }
+                }
+                v.sort_unstable();
+                v
+            };
+
+            let slot0_ref = slot_names.get(&0).and_then(|n| {
+                self.resolve_tex_ref(gpu, assets, cache, n, &self_comp_a, &self_comp_b, &fbo_scales, dim, &effect_input, &as_input)
+            }).or_else(|| as_input.clone());
+            let slot1_ref = slot_names.get(&1).and_then(|n| {
+                self.resolve_tex_ref(gpu, assets, cache, n, &self_comp_a, &self_comp_b, &fbo_scales, dim, &effect_input, &as_input)
+            });
+            let fmt0 = match slot0_ref { Some(TexRef::Asset(i)) => self.texs[i].fmt_code, _ => 0 };
+            let fmt1 = match slot1_ref { Some(TexRef::Asset(i)) => self.texs[i].fmt_code, _ => 0 };
+
+            let mut combos: BTreeMap<String, i32> = BTreeMap::new();
+            for (ck, cv) in &sp.mat.combos {
+                combos.insert(ck.to_ascii_uppercase(), *cv);
+            }
+            for (ck, cv) in &sp.combos {
+                combos.insert(ck.to_ascii_uppercase(), *cv);
+            }
+            if k == 0 && tex0.is_some_and(|i| self.texs[i].frames.len() > 1) {
+                combos.insert("SPRITESHEET".into(), 1);
+            }
+            let skinned = k == 0 && puppet_data.is_some();
+            if skinned {
+                if let Some((ref m_mdl, _, _)) = puppet_data {
+                    if !m_mdl.bones.is_empty() {
+                        combos.insert("SKINNING".into(), 1);
+                        combos.insert("BONECOUNT".into(), m_mdl.bones.len() as i32);
+                        if m_mdl.has_alpha_tracks {
+                            combos.insert("SKINNING_ALPHA".into(), 1);
+                        }
+                    }
+                }
+            }
+            let quad_ndc = match dst {
+                PassDst::Scene => img.fullscreen && img.passthrough,
+                PassDst::Scratch(..) if k == 0 => img.fullscreen && img.passthrough,
+                _ => true,
+            };
+            if sp.mat.shader == "passthrough" && !quad_ndc {
+                combos.insert("TRANSFORM".into(), 1);
+            }
+            let combo_vec: Vec<_> = combos.into_iter().collect();
+
+            let sh = shader::compile_shader(assets, sp.dir.as_deref(), &sp.mat.shader, &combo_vec, &bound_slots, fmt0, fmt1)?;
+
+            // Populate default textures when slot is not explicitly set
+            for (di, dn) in &sh.default_textures {
+                slot_names.entry(*di).or_insert_with(|| dn.clone());
+            }
+
+            let mut slots: [Option<TexRef>; FX_SLOTS] = std::array::from_fn(|_| None);
+            slots[0] = slot0_ref.clone();
+            for (idx, name) in &slot_names {
+                if *idx < FX_SLOTS {
+                    if *idx == 0 && slots[0].is_some() && !sp.binds.iter().any(|(bi, _)| *bi == 0) && sp.textures.iter().all(|(ti, _)| *ti != 0) && sp.mat.textures.first().is_none_or(String::is_empty) {
+                        continue;
+                    }
+                    if let Some(tr) = self.resolve_tex_ref(gpu, assets, cache, name, &self_comp_a, &self_comp_b, &fbo_scales, dim, &effect_input, &as_input) {
+                        slots[*idx] = Some(tr);
+                    }
+                }
+            }
+            for s in slots.iter().flatten() {
+                if matches!(s, TexRef::FullFb) {
+                    self.needs_full_fb = true;
+                    if k == 0 {
+                        snapshot_before = true;
+                    }
+                }
+            }
+
+            let offscreen = !matches!(dst, PassDst::Scene);
+            let pipe = self.fx_pipeline(gpu, &sh.vert_spv, &sh.frag_spv, sp.mat.blend, offscreen, skinned)?;
+
+            let align = gpu.ubo_align as usize;
+            let aligned = sh.ubo_size.next_multiple_of(align);
+            let ubo_off = ubo_bytes.len();
+            ubo_bytes.resize(ubo_off + aligned, 0);
+            let mut ubo_init = vec![0u8; sh.ubo_size];
+
+            write_static_uniforms(&sh, &mut ubo_init, img, &sp.mat.constants, &sp.constants);
+            for (idx, tr) in slots.iter().enumerate() {
+                if let Some(TexRef::Asset(ti)) = tr {
+                    sh.write_f32(&mut ubo_init, &format!("g_Texture{idx}Resolution"), &self.texs[*ti].res);
+                }
+            }
+            if let Some(TexRef::Asset(t0)) = slots[0] {
+                let u = self.texs[t0].uv;
+                sh.write_f32(&mut ubo_init, "g_Texture0Rotation", &[u[2], 0.0, 0.0, u[3]]);
+                sh.write_f32(&mut ubo_init, "g_Texture0Translation", &[u[0], u[1]]);
+            } else {
+                sh.write_f32(&mut ubo_init, "g_Texture0Rotation", &[1.0, 0.0, 0.0, 1.0]);
+                sh.write_f32(&mut ubo_init, "g_Texture0Translation", &[0.0, 0.0]);
+            }
+
+            let rig = if skinned {
+                if let Some((m_mdl, mut verts, indices)) = puppet_data.as_ref().map(|(m, v, i)| (m.clone(), v.clone(), i.clone())) {
+                    if let Some(TexRef::Asset(t0)) = slots[0] {
+                        let u = self.texs[t0].uv;
+                        if (u[2] - 1.0).abs() > 1e-4 || (u[3] - 1.0).abs() > 1e-4 {
+                            for v in &mut verts {
+                                v.uv[0] *= u[2];
+                                v.uv[1] *= u[3];
+                            }
+                        }
+                    }
+                    let nb = m_mdl.bones.len();
+                    let mut bones_buf = vec![0.0f32; nb * 12];
+                    let mut alpha_buf = vec![1.0f32; nb];
+                    if nb > 0 {
+                        m_mdl.evaluate(&img.anim_layers, 0.0, &mut bones_buf, &mut alpha_buf);
+                        sh.write_f32(&mut ubo_init, "g_Bones", &bones_buf);
+                        sh.write_f32(&mut ubo_init, "g_BonesAlpha", &alpha_buf);
+                    }
+                    if !img.anim_layers.is_empty() && !m_mdl.anims.is_empty() {
+                        self.animated = true;
+                    }
+                    let vb = gpu.buffer(bytes(&verts), vk::BufferUsageFlags::VERTEX_BUFFER)?;
+                    let ib = gpu.buffer(bytes(&indices), vk::BufferUsageFlags::INDEX_BUFFER)?;
+                    let f_bones = sh.ubo_fields.iter().find(|f| f.name == "g_Bones").cloned();
+                    let f_bones_alpha = sh.ubo_fields.iter().find(|f| f.name == "g_BonesAlpha").cloned();
+                    Some(PuppetRig {
+                        mdl: m_mdl,
+                        layers: img.anim_layers.clone(),
+                        vb,
+                        ib,
+                        index_count: indices.len() as u32,
+                        mesh_size: size,
+                        f_bones,
+                        f_bones_alpha,
+                        bones_buf,
+                        alpha_buf,
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            ubo_bytes[ubo_off..ubo_off + sh.ubo_size].copy_from_slice(&ubo_init);
+
+            let find_f = |n: &str| sh.ubo_fields.iter().find(|f| f.name == n).cloned();
+            let dyn_f = DynUbo {
+                mvp: find_f("g_ModelViewProjectionMatrix"),
+                mvp_inv: find_f("g_ModelViewProjectionMatrixInverse"),
+                eff_mvp: find_f("g_EffectModelViewProjectionMatrix"),
+                vp: find_f("g_ViewProjectionMatrix"),
+                time: find_f("g_Time"),
+                daytime: find_f("g_Daytime"),
+                texel: find_f("g_TexelSize"),
+                texel_half: find_f("g_TexelSizeHalf"),
+                screen: find_f("g_Screen"),
+                tex0_rot: find_f("g_Texture0Rotation"),
+                tex0_trans: find_f("g_Texture0Translation"),
+                alpha: find_f("g_Alpha"),
+                user_alpha: find_f("g_UserAlpha"),
+                color: find_f("g_Color"),
+                color4: find_f("g_Color4"),
+                brightness: find_f("g_Brightness"),
+                audio16_l: find_f("g_AudioSpectrum16Left"),
+                audio16_r: find_f("g_AudioSpectrum16Right"),
+                audio32_l: find_f("g_AudioSpectrum32Left"),
+                audio32_r: find_f("g_AudioSpectrum32Right"),
+                audio64_l: find_f("g_AudioSpectrum64Left"),
+                audio64_r: find_f("g_AudioSpectrum64Right"),
+            };
+            if dyn_f.time.is_some() {
+                self.animated = true;
+            }
+            let res_fields: Vec<_> = (0..FX_SLOTS).filter_map(|i| find_f(&format!("g_Texture{i}Resolution")).map(|f| (i, Some(f)))).collect();
+            let fx_fields: Vec<_> = sh
+                .params
+                .iter()
+                .filter_map(|par| find_f(&par.glsl_name).map(|f| (par.material_key.trim().to_string(), f)))
+                .collect();
+
+            let custom_vb = if !quad_ndc && rig.is_none() {
+                if let Some(TexRef::Asset(t0)) = slots[0] {
+                    let u = self.texs[t0].uv;
+                    if (u[2] - 1.0).abs() > 1e-4 || (u[3] - 1.0).abs() > 1e-4 {
+                        Some(make_pos_tex_vb(gpu, -0.5, 0.5, 0.5, -0.5, u[2], u[3])?)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            let desc_set = unsafe { gpu.device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(self.pool).set_layouts(&[self.fx_set_layout]))?[0] };
+            let tex0_anim = matches!(slots[0], Some(TexRef::Asset(ti)) if self.texs[ti].frames.len() > 1);
+            let pass_size = if rig.is_some() { [x.scale[0], x.scale[1]] } else { [w, h] };
+
+            compiled_passes.push(ShaderPass {
+                pipeline: pipe,
+                dst: std::mem::replace(&mut dst, PassDst::Scene), // moved into Pass
+                quad_ndc,
+                passthrough_copy: img.passthrough && k == 0,
+                custom_vb,
+                rig,
+                fx_id: sp.fx_id,
+                fx_fields,
+                model,
+                size: pass_size,
+                fullscreen_passthrough: img.fullscreen && img.passthrough,
+                slots,
+                desc_set,
+                desc_gen: u64::MAX,
+                ubo_off,
+                ubo_init,
+                dyn_f,
+                res_fields,
+                tex0_anim,
+            });
+
+            // Advance ping-pong / target state for subsequent pass
+            match &compiled_passes.last().unwrap().dst {
+                PassDst::Named(n, nw, nh) => {
+                    as_input = Some(TexRef::Named(n.clone(), *nw, *nh));
+                }
+                PassDst::Scratch(sw, sh, pw) => {
+                    as_input = Some(TexRef::Scratch(*sw, *sh, *pw));
+                    pp_write = 1 - *pw;
+                    in_target_seq = false;
+                    effect_input = None;
+                }
+                PassDst::Scene => {}
+            }
+        }
+
+        let di = self.draws.len();
+        self.draws_by_id.entry(img.id).or_default().push(di);
+        self.draws.push(Draw::ImageLayer {
+            parent: img.parent,
+            visible: img.visible,
+            world_visible: img.visible,
+            local_xform: img.local_xform,
+            base_size,
+            alignment: img.alignment.clone(),
+            fullscreen: img.fullscreen,
+            alpha: img.alpha,
+            brightness: img.brightness,
+            overbright: img.material.overbright,
+            color: img.color,
+            manual_tex_frame: None,
+            text_state,
+            snapshot_before,
+            passes: compiled_passes,
+        });
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_tex_ref(
+        &mut self,
+        gpu: &Gpu,
+        assets: &Assets,
+        cache: &mut HashMap<String, usize>,
+        name: &str,
+        self_a: &str,
+        self_b: &str,
+        fbo_scales: &HashMap<String, u32>,
+        dim: [u32; 2],
+        effect_input: &Option<TexRef>,
+        as_input: &Option<TexRef>,
+    ) -> Option<TexRef> {
+        if name == "previous" || name == self_a || name == self_b {
+            return effect_input.clone().or_else(|| as_input.clone());
+        }
+        if name == "_rt_FullFrameBuffer" || name == "_rt_MipMappedFrameBuffer" {
+            return Some(TexRef::FullFb);
+        }
+        if name.starts_with("_alias_") {
+            return None;
+        }
+        if name.starts_with("_rt_") {
+            let s = fbo_scales.get(name).copied().unwrap_or(1).max(1);
+            return Some(TexRef::Named(name.to_string(), dim[0] / s, dim[1] / s));
+        }
+        self.texture(gpu, assets, cache, name).map(TexRef::Asset)
+    }
+
+    fn upload_rgba_tex(&mut self, gpu: &Gpu, w: u32, h: u32, rgba: &[u8]) -> R<usize> {
+        let img = Texture::upload(gpu, vk::Format::R8G8B8A8_UNORM, w, h, &[rgba])?;
+        let d = &gpu.device;
+        let sl = [self.set_layout];
+        let set = unsafe { d.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(self.pool).set_layouts(&sl))?[0] };
+        let info = [vk::DescriptorImageInfo::default()
+            .sampler(self.samplers[2])
+            .image_view(img.view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+        let wr = [vk::WriteDescriptorSet::default().dst_set(set).descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(&info)];
+        unsafe { d.update_descriptor_sets(&wr, &[]) };
+        self.texs.push(GpuTex {
+            images: vec![img],
+            quad_views: vec![],
+            sets: vec![set],
+            uv: [0.0, 0.0, 1.0, 1.0],
+            size: [w as f32, h as f32],
+            res: [w as f32, h as f32, w as f32, h as f32],
+            fmt_code: 0,
+            frames: vec![([0.0, 0.0, 1.0, 1.0], 1.0, 0)],
+            sampler: 2,
+        });
+        Ok(self.texs.len() - 1)
+    }
+
+    fn texture(&mut self, gpu: &Gpu, assets: &Assets, cache: &mut HashMap<String, usize>, name: &str) -> Option<usize> {
+        if let Some(&i) = cache.get(name) {
+            return Some(i);
+        }
+        let t = match load_tex(gpu, assets, name) {
+            Ok(t) => t,
+            Err(e) => {
+                self.notes.push(format!("texture {name}: {e}"));
+                return None;
+            }
+        };
+        let d = &gpu.device;
+        let mut t = t;
+        let sl = [self.set_layout];
+        for _ in &t.images {
+            let set = unsafe { d.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(self.pool).set_layouts(&sl)).ok()?[0] };
+            t.sets.push(set);
+        }
+        for (i, (img, &set)) in t.images.iter().zip(&t.sets).enumerate() {
+            let view = t.quad_views.get(i).copied().unwrap_or(img.view);
+            let info = [vk::DescriptorImageInfo::default()
+                .sampler(self.samplers[t.sampler])
+                .image_view(view)
+                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+            let w = [vk::WriteDescriptorSet::default().dst_set(set).descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(&info)];
+            unsafe { d.update_descriptor_sets(&w, &[]) };
+        }
+        self.texs.push(t);
+        cache.insert(name.into(), self.texs.len() - 1);
+        Some(self.texs.len() - 1)
+    }
+
+    pub fn unload(&mut self, gpu: &Gpu) {
+        let d = &gpu.device;
+        unsafe {
+            let _ = d.device_wait_idle();
+            for dr in self.draws.drain(..) {
+                match dr {
+                    Draw::ImageLayer { passes, .. } => {
+                        for p in passes {
+                            if let Some((b, m)) = p.custom_vb {
+                                d.destroy_buffer(b, None);
+                                d.free_memory(m, None);
+                            }
+                            if let Some(rig) = p.rig {
+                                d.destroy_buffer(rig.vb.0, None);
+                                d.free_memory(rig.vb.1, None);
+                                d.destroy_buffer(rig.ib.0, None);
+                                d.free_memory(rig.ib.1, None);
+                            }
+                        }
+                    }
+                    Draw::Particles { buf, mem, .. } => {
+                        d.destroy_buffer(buf, None);
+                        d.free_memory(mem, None);
+                    }
+                }
+            }
+            for (_, pipe) in self.fx_pipelines.drain() {
+                d.destroy_pipeline(pipe, None);
+            }
+            if self.ubo_buf != vk::Buffer::null() {
+                d.destroy_buffer(self.ubo_buf, None);
+                d.free_memory(self.ubo_mem, None);
+                self.ubo_buf = vk::Buffer::null();
+                self.ubo_mem = vk::DeviceMemory::null();
+                self.ubo_ptr = std::ptr::null_mut();
+            }
+            self.destroy_targets(gpu);
+            for t in self.texs.drain(..) {
+                for v in t.quad_views {
+                    d.destroy_image_view(v, None);
+                }
+                for i in t.images {
+                    destroy_tex(gpu, i);
+                }
+            }
+            if self.pool != vk::DescriptorPool::null() {
+                d.destroy_descriptor_pool(self.pool, None);
+                self.pool = vk::DescriptorPool::null();
+            }
+            if let Some(v) = self.video.take() {
+                d.unmap_memory(v.stg_mem);
+                d.destroy_buffer(v.stg_buf, None);
+                d.free_memory(v.stg_mem, None);
+                destroy_tex(gpu, v.y_tex);
+                destroy_tex(gpu, v.uv_tex);
+            }
+        }
+        self.audio = None;
+        self.scripts = None;
+        self.meta_state.clear();
+        self.draws_by_id.clear();
+        self.last_time = 0.0;
+        self.notes.clear();
+    }
+
+    fn resolve_meta(&self, parent: Option<i64>, local_vis: bool, local_xf: Xform) -> (bool, Xform) {
+        let mut chain = Vec::with_capacity(8);
+        let mut cur = parent;
+        let mut vis = local_vis;
+        while let Some(pid) = cur {
+            if chain.len() >= 32 {
+                break;
+            }
+            let Some(&(next_p, pv, pxf)) = self.meta_state.get(&pid) else {
+                break;
+            };
+            vis &= pv;
+            chain.push(pxf);
+            cur = next_p;
+        }
+        let mut acc = match chain.pop() {
+            Some(root) => root,
+            None => return (vis, local_xf),
+        };
+        while let Some(mid) = chain.pop() {
+            acc = scene::fold_xform(acc, mid);
+        }
+        (vis, scene::fold_xform(acc, local_xf))
+    }
+
+    fn apply_patch(&mut self, gpu: &Gpu, patch: &ScriptPatch) {
+        let mut dirty_ids: Vec<i64> = Vec::with_capacity(patch.layers.len());
+        for lp in &patch.layers {
+            dirty_ids.push(lp.id);
+            if let Some(meta) = self.meta_state.get_mut(&lp.id) {
+                meta.1 = lp.visible;
+                meta.2 = Xform {
+                    origin: lp.origin,
+                    scale: lp.scale,
+                    angle: lp.angles[2],
+                    angles: lp.angles,
+                };
+            }
+            let Some(idxs) = self.draws_by_id.get(&lp.id) else {
+                continue;
+            };
+            for &di in idxs {
+                match &mut self.draws[di] {
+                    Draw::ImageLayer {
+                        visible,
+                        local_xform,
+                        base_size,
+                        alpha,
+                        brightness,
+                        overbright,
+                        color,
+                        manual_tex_frame,
+                        text_state,
+                        passes,
+                        ..
+                    } => {
+                        *visible = lp.visible;
+                        *alpha = lp.alpha;
+                        *color = lp.color;
+                        local_xform.origin = lp.origin;
+                        local_xform.scale = lp.scale;
+                        local_xform.angles = lp.angles;
+                        local_xform.angle = lp.angles[2];
+                        *manual_tex_frame = lp.tex_frame;
+
+                        if let Some(ref new_txt) = lp.text {
+                            if let Some(tr) = text_state.as_mut() {
+                                if tr.current != *new_txt {
+                                    tr.current = new_txt.clone();
+                                    let (nw, nh, rgba) = text::rasterize(tr.font.as_ref(), &tr.spec, &tr.current);
+                                    if let Ok(new_img) = Texture::upload(gpu, vk::Format::R8G8B8A8_UNORM, nw, nh, &[&rgba]) {
+                                        let gt = &mut self.texs[tr.tex_idx];
+                                        if let Some(old_img) = gt.images.first_mut() {
+                                            let prev = std::mem::replace(old_img, new_img);
+                                            destroy_tex(gpu, prev);
+                                        }
+                                        gt.size = [nw as f32, nh as f32];
+                                        gt.res = [nw as f32, nh as f32, nw as f32, nh as f32];
+                                        *base_size = [nw as f32, nh as f32];
+                                        if let Some(p0) = passes.first_mut() {
+                                            p0.desc_gen = u64::MAX;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if !self.ubo_ptr.is_null() {
+                            let c = [color[0] * *overbright, color[1] * *overbright, color[2] * *overbright];
+                            let c4 = [c[0] * *brightness, c[1] * *brightness, c[2] * *brightness, *alpha];
+                            for p in passes.iter() {
+                                unsafe {
+                                    let dst_slice = std::slice::from_raw_parts_mut(self.ubo_ptr.add(p.ubo_off), p.ubo_init.len());
+                                    if let Some(ref f) = p.dyn_f.alpha { write_field_slice(dst_slice, f, &[*alpha]); }
+                                    if let Some(ref f) = p.dyn_f.user_alpha { write_field_slice(dst_slice, f, &[*alpha]); }
+                                    if let Some(ref f) = p.dyn_f.color { write_field_slice(dst_slice, f, &c); }
+                                    if let Some(ref f) = p.dyn_f.color4 { write_field_slice(dst_slice, f, &c4); }
+                                    if let Some(ref f) = p.dyn_f.brightness { write_field_slice(dst_slice, f, &[*brightness]); }
+                                }
+                            }
+                        }
+                    }
+                    Draw::Particles { visible, local_xform, .. } => {
+                        *visible = lp.visible;
+                        local_xform.origin = lp.origin;
+                        local_xform.scale = lp.scale;
+                        local_xform.angles = lp.angles;
+                        local_xform.angle = lp.angles[2];
+                    }
+                }
+            }
+        }
+
+        if !dirty_ids.is_empty() {
+            for idx in 0..self.draws.len() {
+                let (parent, lvis, lxf) = match &self.draws[idx] {
+                    Draw::ImageLayer { parent, visible, local_xform, .. } => (*parent, *visible, *local_xform),
+                    Draw::Particles { parent, visible, local_xform, .. } => (*parent, *visible, *local_xform),
+                };
+                let (wvis, wxf) = self.resolve_meta(parent, lvis, lxf);
+                match &mut self.draws[idx] {
+                    Draw::ImageLayer { world_visible, base_size, alignment, fullscreen, passes, .. } => {
+                        *world_visible = wvis;
+                        if !*fullscreen {
+                            let (w, h) = (base_size[0] * wxf.scale[0], base_size[1] * wxf.scale[1]);
+                            let dx = if alignment.contains("left") { w / 2.0 } else if alignment.contains("right") { -w / 2.0 } else { 0.0 };
+                            let dy = if alignment.contains("top") { -h / 2.0 } else if alignment.contains("bottom") { h / 2.0 } else { 0.0 };
+                            let model = Mat4::from_translation(Vec3::from(wxf.origin) + Vec3::new(dx, dy, 0.0)) * Mat4::from_rotation_z(wxf.angle);
+                            for p in passes.iter_mut() {
+                                p.model = model;
+                                p.size = if p.rig.is_some() { [wxf.scale[0], wxf.scale[1]] } else { [w, h] };
+                            }
+                        }
+                    }
+                    Draw::Particles { world_visible, xform, .. } => {
+                        *world_visible = wvis;
+                        *xform = wxf;
+                    }
+                }
+            }
+        }
+
+        if !self.ubo_ptr.is_null() {
+            for fp in &patch.fx {
+                if let Some(idxs) = self.draws_by_id.get(&fp.obj_id) {
+                    for &di in idxs {
+                        if let Draw::ImageLayer { passes, .. } = &self.draws[di] {
+                            for p in passes {
+                                if p.fx_id == Some((fp.fx_idx, fp.pass_idx)) {
+                                    if let Some((_, fld)) = p.fx_fields.iter().find(|(k, _)| k.eq_ignore_ascii_case(&fp.name)) {
+                                        unsafe {
+                                            let dst_slice = std::slice::from_raw_parts_mut(self.ubo_ptr.add(p.ubo_off), p.ubo_init.len());
+                                            write_field_slice(dst_slice, fld, &fp.vals[..fp.len]);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        for ap in &patch.anims {
+            if let Some(idxs) = self.draws_by_id.get(&ap.obj_id) {
+                for &di in idxs {
+                    if let Draw::ImageLayer { passes, .. } = &mut self.draws[di] {
+                        for p in passes.iter_mut() {
+                            if let Some(rig) = &mut p.rig {
+                                if let Some(al) = rig.layers.get_mut(ap.anim_idx) {
+                                    if let Some(r) = ap.rate { al.rate = r; }
+                                    if let Some(b) = ap.blend { al.blend = b; }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn destroy_targets(&mut self, gpu: &Gpu) {
+        if let Some(t) = self.scene_fb.take() {
+            destroy_tex(gpu, t);
+        }
+        if let Some(t) = self.full_fb.take() {
+            destroy_tex(gpu, t);
+        }
+        for (_, pair) in self.pp_targets.drain() {
+            for t in pair {
+                destroy_tex(gpu, t);
+            }
+        }
+        for (_, t) in self.named_targets.drain() {
+            destroy_tex(gpu, t);
+        }
+        self.target_extent = vk::Extent2D::default();
+    }
+
+    fn ensure_targets(&mut self, gpu: &Gpu, extent: vk::Extent2D) -> R<()> {
+        if self.target_extent == extent && (!self.needs_full_fb || self.full_fb.is_some()) {
+            // Also verify scratch / named dimensions used by current draws are allocated
+            let mut missing = false;
+            for dr in &self.draws {
+                if let Draw::ImageLayer { passes, .. } = dr {
+                    for p in passes {
+                        let res = |w: u32, h: u32| ((if w == 0 { extent.width } else { w }).max(1), (if h == 0 { extent.height } else { h }).max(1));
+                        match &p.dst {
+                            PassDst::Scratch(w, h, _) if !self.pp_targets.contains_key(&res(*w, *h)) => missing = true,
+                            PassDst::Named(n, w, h) => {
+                                let (rw, rh) = res(*w, *h);
+                                if !self.named_targets.contains_key(&(n.clone(), rw, rh)) {
+                                    missing = true;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            if !missing {
+                return Ok(());
+            }
+        }
+        if self.target_extent != extent {
+            unsafe { gpu.device.device_wait_idle()? };
+            self.destroy_targets(gpu);
+            self.target_extent = extent;
+        }
+        if self.needs_full_fb && self.scene_fb.is_none() {
+            self.scene_fb = Some(Texture::target(gpu, self.format, extent.width, extent.height)?);
+            self.full_fb = Some(Texture::target(gpu, self.format, extent.width, extent.height)?);
+        }
+        let mut need_pp = vec![];
+        let mut need_named = vec![];
+        let res_dim = |w: u32, h: u32| ((if w == 0 { extent.width } else { w }).max(1), (if h == 0 { extent.height } else { h }).max(1));
+        for dr in &self.draws {
+            if let Draw::ImageLayer { passes, .. } = dr {
+                for p in passes {
+                    match &p.dst {
+                        PassDst::Scratch(w, h, _) => need_pp.push(res_dim(*w, *h)),
+                        PassDst::Named(n, w, h) => need_named.push((n.clone(), res_dim(*w, *h))),
+                        PassDst::Scene => {}
+                    }
+                    for s in p.slots.iter().flatten() {
+                        match s {
+                            TexRef::Scratch(w, h, _) => need_pp.push(res_dim(*w, *h)),
+                            TexRef::Named(n, w, h) => need_named.push((n.clone(), res_dim(*w, *h))),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        for (rw, rh) in need_pp {
+            if !self.pp_targets.contains_key(&(rw, rh)) {
+                let a = Texture::target(gpu, self.format, rw, rh)?;
+                let b = Texture::target(gpu, self.format, rw, rh)?;
+                self.pp_targets.insert((rw, rh), [a, b]);
+            }
+        }
+        for (n, (rw, rh)) in need_named {
+            let k = (n, rw, rh);
+            if !self.named_targets.contains_key(&k) {
+                self.named_targets.insert(k, Texture::target(gpu, self.format, rw, rh)?);
+            }
+        }
+        self.target_gen = self.target_gen.wrapping_add(1);
+        Ok(())
+    }
+
+    pub fn update(&mut self, dt: f32) {
+        let (scratch, texs) = (&mut self.scratch, &self.texs);
+        let len = self.draws.len();
+        for idx in 0..len {
+            let follow_pts = match &self.draws[idx] {
+                Draw::Particles { follow_parent: Some(pi), .. } => match &self.draws[*pi] {
+                    Draw::Particles { sim, .. } => Some(sim.positions()),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Draw::Particles { tex, sim, ptr, count, .. } = &mut self.draws[idx] {
+                sim.step_with_anchors(dt, follow_pts.as_deref());
+                let t = &texs[*tex];
+                let ratio = if t.size[0] > 0.0 { t.size[1] / t.size[0] } else { 1.0 };
+                let frames = &t.frames;
+                sim.draw_instances(ratio, frames.len(), scratch);
+                let n = scratch.len().min(sim.capacity());
+                let dst = unsafe { std::slice::from_raw_parts_mut(*ptr as *mut f32, n * 16) };
+                for (i, inst) in scratch[..n].iter().enumerate() {
+                    let base = if frames.len() > 1 {
+                        let k = if inst.frame < 0.0 {
+                            ((-inst.frame - 1.0).round() as usize) % frames.len()
+                        } else {
+                            ((inst.frame * frames.len() as f32).floor() as usize).min(frames.len() - 1)
+                        };
+                        frames[k].0
+                    } else {
+                        [0.0, 0.0, 1.0, 1.0]
+                    };
+                    let uv = [base[0], base[1] + inst.v_span[0] * base[3], base[2], base[3] * inst.v_span[1]];
+                    let o = i * 16;
+                    dst[o..o + 4].copy_from_slice(&[inst.pos[0], inst.pos[1], inst.pos[2], inst.rot]);
+                    dst[o + 4..o + 8].copy_from_slice(&[inst.size[0], inst.size[1], 0.0, 0.0]);
+                    dst[o + 8..o + 12].copy_from_slice(&inst.color);
+                    dst[o + 12..o + 16].copy_from_slice(&uv);
+                }
+                *count = n as u32;
+            }
+        }
+    }
+
+    pub fn record(&mut self, gpu: &Gpu, cb: vk::CommandBuffer, swap_image: vk::Image, swap_view: vk::ImageView, extent: vk::Extent2D, time: f32) {
+        let dt = (time - self.last_time).clamp(0.0, 0.25);
+        self.last_time = time;
+        if let Some(ref mut v) = self.video {
+            let d = &gpu.device;
+            unsafe {
+                let dst = std::slice::from_raw_parts_mut(v.stg_ptr, v.y_sz + v.uv_sz);
+                if v.player.try_copy_if_newer(&mut v.last_seq, dst) {
+                    let (w, h) = (v.player.width, v.player.height);
+                    let sub = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
+                    for (tex, ext, off) in [
+                        (&v.y_tex, vk::Extent3D { width: w, height: h, depth: 1 }, 0u64),
+                        (&v.uv_tex, vk::Extent3D { width: w / 2, height: h / 2, depth: 1 }, v.y_sz as u64),
+                    ] {
+                        gvk::barrier(d, cb, tex.image, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, vk::ImageLayout::TRANSFER_DST_OPTIMAL, 1);
+                        let copy = [vk::BufferImageCopy::default().buffer_offset(off).image_subresource(sub).image_extent(ext)];
+                        d.cmd_copy_buffer_to_image(cb, v.stg_buf, tex.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &copy);
+                        gvk::barrier(d, cb, tex.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, 1);
+                    }
+                }
+                gvk::barrier(d, cb, swap_image, vk::ImageLayout::UNDEFINED, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, 1);
+                let att = [vk::RenderingAttachmentInfo::default()
+                    .image_view(swap_view)
+                    .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                    .load_op(vk::AttachmentLoadOp::CLEAR)
+                    .store_op(vk::AttachmentStoreOp::STORE)
+                    .clear_value(vk::ClearValue { color: vk::ClearColorValue { float32: [0.0, 0.0, 0.0, 1.0] } })];
+                let area = vk::Rect2D { offset: vk::Offset2D::default(), extent };
+                d.cmd_begin_rendering(cb, &vk::RenderingInfo::default().render_area(area).layer_count(1).color_attachments(&att));
+                d.cmd_set_viewport(cb, 0, &[vk::Viewport { x: 0.0, y: 0.0, width: extent.width as f32, height: extent.height as f32, min_depth: 0.0, max_depth: 1.0 }]);
+                d.cmd_set_scissor(cb, 0, &[area]);
+                let sc = video::cover_ndc_scale([v.player.width as f32, v.player.height as f32], [extent.width as f32, extent.height as f32]);
+                let push = Push { mvp: Mat4::from_scale(Vec3::new(sc[0], sc[1], 1.0)).to_cols_array(), uv: [0.0, 0.0, 1.0, 1.0], color: [1.0; 4], size: [1.0, 1.0], extra: [0.0; 2] };
+                d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, self.video_pipe);
+                d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::GRAPHICS, self.refract_layout, 0, &[v.desc_set], &[]);
+                d.cmd_push_constants(cb, self.refract_layout, vk::ShaderStageFlags::VERTEX, 0, bytes(std::slice::from_ref(&push)));
+                d.cmd_bind_vertex_buffers(cb, 0, &[self.quad_ndc.0], &[0]);
+                d.cmd_draw(cb, 6, 1, 0, 0);
+                d.cmd_end_rendering(cb);
+                gvk::barrier(d, cb, swap_image, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, vk::ImageLayout::PRESENT_SRC_KHR, 1);
+            }
+            return;
+        }
+        let audio_sp = self.audio.as_mut().map(|a| a.update(dt).clone());
+        if let Some(mut rt) = self.scripts.take() {
+            if let Some(ref sp) = audio_sp {
+                rt.set_audio(sp);
+            }
+            let patch = rt.tick(time, dt);
+            self.apply_patch(gpu, &patch);
+            self.scripts = Some(rt);
+        }
+        let _ = self.ensure_targets(gpu, extent);
+        let d = &gpu.device;
+        let out_sz = [extent.width as f32, extent.height as f32];
+        let view_proj = cover(self.scene_size, out_sz);
+        let (scene_img, scene_view) = self.scene_fb.as_ref().map_or((swap_image, swap_view), |t| (t.image, t.view));
+        let res_dim = |w: u32, h: u32| ((if w == 0 { extent.width } else { w }).max(1), (if h == 0 { extent.height } else { h }).max(1));
+
+        unsafe {
+            gvk::barrier(d, cb, scene_img, vk::ImageLayout::UNDEFINED, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, 1);
+            let mut scene_cleared = false;
+            let mut in_scene_rp = false;
+
+            let begin_scene = |d: &ash::Device, cleared: &mut bool, in_rp: &mut bool| {
+                if *in_rp {
+                    return;
+                }
+                let load = if *cleared { vk::AttachmentLoadOp::LOAD } else { *cleared = true; vk::AttachmentLoadOp::CLEAR };
+                let c = self.clear;
+                let att = [vk::RenderingAttachmentInfo::default()
+                    .image_view(scene_view)
+                    .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                    .load_op(load)
+                    .store_op(vk::AttachmentStoreOp::STORE)
+                    .clear_value(vk::ClearValue { color: vk::ClearColorValue { float32: [c[0], c[1], c[2], 1.0] } })];
+                let area = vk::Rect2D { offset: vk::Offset2D::default(), extent };
+                d.cmd_begin_rendering(cb, &vk::RenderingInfo::default().render_area(area).layer_count(1).color_attachments(&att));
+                d.cmd_set_viewport(cb, 0, &[vk::Viewport { x: 0.0, y: 0.0, width: out_sz[0], height: out_sz[1], min_depth: 0.0, max_depth: 1.0 }]);
+                d.cmd_set_scissor(cb, 0, &[area]);
+                *in_rp = true;
+            };
+
+            let end_scene = |d: &ash::Device, in_rp: &mut bool| {
+                if *in_rp {
+                    d.cmd_end_rendering(cb);
+                    *in_rp = false;
+                }
+            };
+
+            begin_scene(d, &mut scene_cleared, &mut in_scene_rp);
+
+            for dr in &mut self.draws {
+                match dr {
+                    Draw::ImageLayer { world_visible, manual_tex_frame, snapshot_before, passes, .. } => {
+                        if !*world_visible {
+                            continue;
+                        }
+                        if *snapshot_before {
+                            if let Some(full) = &self.full_fb {
+                                end_scene(d, &mut in_scene_rp);
+                                gvk::copy_image(d, cb, scene_img, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, full.image, vk::ImageLayout::UNDEFINED, extent.width, extent.height);
+                            }
+                        }
+                        for p in passes.iter_mut() {
+                            let anim_frame = if p.tex0_anim {
+                                if let Some(TexRef::Asset(ti)) = p.slots[0] {
+                                    let t = &self.texs[ti];
+                                    if let Some(fi) = *manual_tex_frame {
+                                        Some(t.frames[fi % t.frames.len()])
+                                    } else {
+                                        let total: f32 = t.frames.iter().map(|f| f.1).sum::<f32>().max(1e-3);
+                                        let mut at = time % total;
+                                        let fr = t.frames.iter().find(|f| { at -= f.1; at < 0.0 }).unwrap_or(&t.frames[0]);
+                                        Some(*fr)
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            };
+
+                            if p.desc_gen != self.target_gen || anim_frame.is_some() {
+                                let mut writes = [vk::DescriptorImageInfo::default(); FX_SLOTS];
+                                for s in 0..FX_SLOTS {
+                                    let (view, sampler) = match &p.slots[s] {
+                                        Some(TexRef::Asset(ti)) => {
+                                            let t = &self.texs[*ti];
+                                            let img_i = if s == 0 { anim_frame.map_or(0, |fr| (fr.2 as usize).min(t.images.len() - 1)) } else { 0 };
+                                            (t.images[img_i].view, self.samplers[t.sampler])
+                                        }
+                                        Some(TexRef::FullFb) => (self.full_fb.as_ref().map_or(self.dummy.view, |t| t.view), self.samplers[2]),
+                                        Some(TexRef::Scratch(w, h, idx)) => {
+                                            let (rw, rh) = res_dim(*w, *h);
+                                            (self.pp_targets[&(rw, rh)][*idx].view, self.samplers[2])
+                                        }
+                                        Some(TexRef::Named(n, w, h)) => {
+                                            let (rw, rh) = res_dim(*w, *h);
+                                            (self.named_targets[&(n.clone(), rw, rh)].view, self.samplers[2])
+                                        }
+                                        None => (self.dummy.view, self.samplers[2]),
+                                    };
+                                    writes[s] = vk::DescriptorImageInfo::default().sampler(sampler).image_view(view).image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+                                }
+                                let wd: Vec<_> = (0..FX_SLOTS).map(|s| vk::WriteDescriptorSet::default().dst_set(p.desc_set).dst_binding(s as u32).descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(std::slice::from_ref(&writes[s]))).collect();
+                                d.update_descriptor_sets(&wd, &[]);
+                                p.desc_gen = self.target_gen;
+                            }
+
+                            let dst_ext = match &p.dst {
+                                PassDst::Scene => extent,
+                                PassDst::Scratch(w, h, _) | PassDst::Named(_, w, h) => {
+                                    let (rw, rh) = res_dim(*w, *h);
+                                    vk::Extent2D { width: rw, height: rh }
+                                }
+                            };
+                            let scene_mvp = if p.fullscreen_passthrough {
+                                Mat4::IDENTITY
+                            } else {
+                                view_proj * p.model * Mat4::from_scale(Vec3::new(p.size[0], p.size[1], 1.0))
+                            };
+                            let mvp = match &p.dst {
+                                PassDst::Scene => scene_mvp,
+                                _ if p.passthrough_copy => scene_mvp,
+                                _ if p.rig.is_some() => {
+                                    let ms = p.rig.as_ref().unwrap().mesh_size;
+                                    Mat4::from_scale(Vec3::new(2.0 / ms[0], -2.0 / ms[1], 1.0))
+                                }
+                                _ if !p.quad_ndc && !p.fullscreen_passthrough => Mat4::from_scale(Vec3::new(2.0, -2.0, 1.0)),
+                                _ => Mat4::IDENTITY,
+                            };
+
+                            // Update dynamic UBO slice cleanly in place
+                            if !self.ubo_ptr.is_null() {
+                                let dst_slice = std::slice::from_raw_parts_mut(self.ubo_ptr.add(p.ubo_off), p.ubo_init.len());
+                                let wr = |buf: &mut [u8], f: &Option<UboField>, vals: &[f32]| {
+                                    if let Some(fld) = f {
+                                        write_field_slice(buf, fld, vals);
+                                    }
+                                };
+                                wr(dst_slice, &p.dyn_f.mvp, &mvp.to_cols_array());
+                                wr(dst_slice, &p.dyn_f.mvp_inv, &mvp.inverse().to_cols_array());
+                                wr(dst_slice, &p.dyn_f.eff_mvp, &scene_mvp.to_cols_array());
+                                wr(dst_slice, &p.dyn_f.vp, &view_proj.to_cols_array());
+                                wr(dst_slice, &p.dyn_f.time, &[time]);
+                                wr(dst_slice, &p.dyn_f.daytime, &[0.5]);
+                                if let Some(ref sp) = audio_sp {
+                                    wr(dst_slice, &p.dyn_f.audio16_l, &sp.l16);
+                                    wr(dst_slice, &p.dyn_f.audio16_r, &sp.r16);
+                                    wr(dst_slice, &p.dyn_f.audio32_l, &sp.l32);
+                                    wr(dst_slice, &p.dyn_f.audio32_r, &sp.r32);
+                                    wr(dst_slice, &p.dyn_f.audio64_l, &sp.l64);
+                                    wr(dst_slice, &p.dyn_f.audio64_r, &sp.r64);
+                                }
+                                wr(dst_slice, &p.dyn_f.texel, &[1.0 / dst_ext.width as f32, 1.0 / dst_ext.height as f32]);
+                                wr(dst_slice, &p.dyn_f.texel_half, &[0.5 / dst_ext.width as f32, 0.5 / dst_ext.height as f32]);
+                                wr(dst_slice, &p.dyn_f.screen, &[out_sz[0], out_sz[1], out_sz[0] / out_sz[1]]);
+                                for (si, fld) in &p.res_fields {
+                                    if let Some(fld) = fld {
+                                        let r = match &p.slots[*si] {
+                                            Some(TexRef::FullFb) => [out_sz[0], out_sz[1], out_sz[0], out_sz[1]],
+                                            Some(TexRef::Scratch(w, h, _)) | Some(TexRef::Named(_, w, h)) => {
+                                                let (rw, rh) = res_dim(*w, *h);
+                                                [rw as f32, rh as f32, rw as f32, rh as f32]
+                                            }
+                                            _ => continue,
+                                        };
+                                        write_field_slice(dst_slice, fld, &r);
+                                    }
+                                }
+                                if let Some(fr) = anim_frame {
+                                    wr(dst_slice, &p.dyn_f.tex0_trans, &[fr.0[0], fr.0[1]]);
+                                    wr(dst_slice, &p.dyn_f.tex0_rot, &[fr.0[2], 0.0, 0.0, fr.0[3]]);
+                                }
+                                if let Some(rig) = &mut p.rig {
+                                    if !rig.mdl.bones.is_empty() && !rig.layers.is_empty() && !rig.mdl.anims.is_empty() {
+                                        rig.mdl.evaluate(&rig.layers, time, &mut rig.bones_buf, &mut rig.alpha_buf);
+                                        if let Some(ref fld) = rig.f_bones {
+                                            write_field_slice(dst_slice, fld, &rig.bones_buf);
+                                        }
+                                        if let Some(ref fld) = rig.f_bones_alpha {
+                                            write_field_slice(dst_slice, fld, &rig.alpha_buf);
+                                        }
+                                    }
+                                }
+                            }
+
+                            let vb = p.custom_vb.as_ref().map(|x| x.0).unwrap_or_else(|| if p.quad_ndc { self.quad_ndc.0 } else { self.quad_unit.0 });
+                            match &p.dst {
+                                PassDst::Scene => begin_scene(d, &mut scene_cleared, &mut in_scene_rp),
+                                PassDst::Scratch(w, h, idx) => {
+                                    end_scene(d, &mut in_scene_rp);
+                                    let (rw, rh) = res_dim(*w, *h);
+                                    let tgt = &self.pp_targets[&(rw, rh)][*idx];
+                                    begin_offscreen(d, cb, tgt, dst_ext);
+                                }
+                                PassDst::Named(n, w, h) => {
+                                    end_scene(d, &mut in_scene_rp);
+                                    let (rw, rh) = res_dim(*w, *h);
+                                    let tgt = &self.named_targets[&(n.clone(), rw, rh)];
+                                    begin_offscreen(d, cb, tgt, dst_ext);
+                                }
+                            }
+
+                            d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, p.pipeline);
+                            d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::GRAPHICS, self.fx_layout, 0, &[p.desc_set, self.ubo_set], &[p.ubo_off as u32]);
+                            if let Some(rig) = &p.rig {
+                                d.cmd_bind_vertex_buffers(cb, 0, &[rig.vb.0], &[0]);
+                                d.cmd_bind_index_buffer(cb, rig.ib.0, 0, vk::IndexType::UINT16);
+                                d.cmd_draw_indexed(cb, rig.index_count, 1, 0, 0, 0);
+                            } else {
+                                d.cmd_bind_vertex_buffers(cb, 0, &[vb], &[0]);
+                                d.cmd_draw(cb, 6, 1, 0, 0);
+                            }
+
+                            match &p.dst {
+                                PassDst::Scene => {}
+                                PassDst::Scratch(w, h, idx) => {
+                                    let (rw, rh) = res_dim(*w, *h);
+                                    end_offscreen(d, cb, self.pp_targets[&(rw, rh)][*idx].image);
+                                }
+                                PassDst::Named(n, w, h) => {
+                                    let (rw, rh) = res_dim(*w, *h);
+                                    end_offscreen(d, cb, self.named_targets[&(n.clone(), rw, rh)].image);
+                                }
+                            }
+                        }
+                    }
+                    Draw::Particles { world_visible, tex, norm_tex, refract_amount, xform, flags, overbright, blend, buf, count, .. } => {
+                        if !*world_visible || *count == 0 {
+                            continue;
+                        }
+                        if let Some((ni, rset, tgen)) = norm_tex {
+                            if let Some(full) = &self.full_fb {
+                                end_scene(d, &mut in_scene_rp);
+                                gvk::copy_image(d, cb, scene_img, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, full.image, vk::ImageLayout::UNDEFINED, extent.width, extent.height);
+                                if *tgen != self.target_gen {
+                                    let t0 = &self.texs[*tex];
+                                    let tn = &self.texs[*ni];
+                                    let v0 = t0.quad_views.first().copied().unwrap_or(t0.images[0].view);
+                                    let mut infos = [vk::DescriptorImageInfo::default(); FX_SLOTS];
+                                    infos[0] = vk::DescriptorImageInfo::default().sampler(self.samplers[t0.sampler]).image_view(v0).image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+                                    infos[1] = vk::DescriptorImageInfo::default().sampler(self.samplers[tn.sampler]).image_view(tn.images[0].view).image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+                                    infos[2] = vk::DescriptorImageInfo::default().sampler(self.samplers[2]).image_view(full.view).image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+                                    for i in 3..FX_SLOTS {
+                                        infos[i] = vk::DescriptorImageInfo::default().sampler(self.samplers[2]).image_view(self.dummy.view).image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+                                    }
+                                    let wd: Vec<_> = (0..FX_SLOTS).map(|s| vk::WriteDescriptorSet::default().dst_set(*rset).dst_binding(s as u32).descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(std::slice::from_ref(&infos[s]))).collect();
+                                    d.update_descriptor_sets(&wd, &[]);
+                                    *tgen = self.target_gen;
+                                }
+                            }
+                            begin_scene(d, &mut scene_cleared, &mut in_scene_rp);
+                            let m = particle_mvp(self.scene_size, out_sz, view_proj, self.fov, *flags, *xform);
+                            let t0 = &self.texs[*tex];
+                            let tn = &self.texs[*ni];
+                            let push = Push { mvp: m.to_cols_array(), uv: t0.uv, color: [*overbright, *overbright, *overbright, 1.0], size: [1.0, 1.0], extra: [*refract_amount, tn.fmt_code as f32] };
+                            d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, self.refract_pipe);
+                            d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::GRAPHICS, self.refract_layout, 0, &[*rset], &[]);
+                            d.cmd_push_constants(cb, self.refract_layout, vk::ShaderStageFlags::VERTEX, 0, bytes(std::slice::from_ref(&push)));
+                            d.cmd_bind_vertex_buffers(cb, 0, &[*buf], &[0]);
+                            d.cmd_draw(cb, 6, *count, 0, 0);
+                        } else {
+                            begin_scene(d, &mut scene_cleared, &mut in_scene_rp);
+                            let m = particle_mvp(self.scene_size, out_sz, view_proj, self.fov, *flags, *xform);
+                            let t = &self.texs[*tex];
+                            let push = Push { mvp: m.to_cols_array(), uv: t.uv, color: [*overbright, *overbright, *overbright, 1.0], size: [1.0, 1.0], extra: [0.0; 2] };
+                            let bi = match blend { Blend::Opaque => 0, Blend::Translucent => 1, Blend::Additive => 2 };
+                            d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, self.pipelines[bi]);
+                            d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::GRAPHICS, self.layout, 0, &[t.sets[0]], &[]);
+                            d.cmd_push_constants(cb, self.layout, vk::ShaderStageFlags::VERTEX, 0, bytes(std::slice::from_ref(&push)));
+                            d.cmd_bind_vertex_buffers(cb, 0, &[*buf], &[0]);
+                            d.cmd_draw(cb, 6, *count, 0, 0);
+                        }
+                    }
+                }
+            }
+
+            end_scene(d, &mut in_scene_rp);
+            if self.needs_full_fb && scene_img != swap_image {
+                gvk::barrier(d, cb, scene_img, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, 1);
+                gvk::barrier(d, cb, swap_image, vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL, 1);
+                let sub = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
+                let region = [vk::ImageCopy::default().src_subresource(sub).dst_subresource(sub).extent(vk::Extent3D { width: extent.width, height: extent.height, depth: 1 })];
+                d.cmd_copy_image(cb, scene_img, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, swap_image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &region);
+                gvk::barrier(d, cb, swap_image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::PRESENT_SRC_KHR, 1);
+            } else {
+                gvk::barrier(d, cb, swap_image, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, vk::ImageLayout::PRESENT_SRC_KHR, 1);
+            }
+        }
+    }
+}
+
+unsafe fn begin_offscreen(d: &ash::Device, cb: vk::CommandBuffer, tgt: &Texture, ext: vk::Extent2D) {
+    gvk::barrier(d, cb, tgt.image, vk::ImageLayout::UNDEFINED, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, 1);
+    let att = [vk::RenderingAttachmentInfo::default()
+        .image_view(tgt.view)
+        .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+        .load_op(vk::AttachmentLoadOp::CLEAR)
+        .store_op(vk::AttachmentStoreOp::STORE)
+        .clear_value(vk::ClearValue { color: vk::ClearColorValue { float32: [0.0, 0.0, 0.0, 0.0] } })];
+    let area = vk::Rect2D { offset: vk::Offset2D::default(), extent: ext };
+    unsafe {
+        d.cmd_begin_rendering(cb, &vk::RenderingInfo::default().render_area(area).layer_count(1).color_attachments(&att));
+        d.cmd_set_viewport(cb, 0, &[vk::Viewport { x: 0.0, y: 0.0, width: ext.width as f32, height: ext.height as f32, min_depth: 0.0, max_depth: 1.0 }]);
+        d.cmd_set_scissor(cb, 0, &[area]);
+    }
+}
+
+unsafe fn end_offscreen(d: &ash::Device, cb: vk::CommandBuffer, img: vk::Image) {
+    unsafe { d.cmd_end_rendering(cb) };
+    gvk::barrier(d, cb, img, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, 1);
+}
+
+fn write_field_slice(buf: &mut [u8], f: &UboField, vals: &[f32]) {
+    if f.offset + f.size > buf.len() {
+        return;
+    }
+    let tmp = CompiledShader {
+        vert_spv: vec![],
+        frag_spv: vec![],
+        ubo_fields: std::slice::from_ref(f).to_vec(),
+        ubo_size: buf.len(),
+        params: vec![],
+        default_textures: vec![],
+        attrs: vec![],
+    };
+    tmp.write_f32(buf, &f.name, vals);
+}
+
+fn write_static_uniforms(
+    sh: &CompiledShader,
+    buf: &mut [u8],
+    img: &scene::Image,
+    mat_c: &[(String, Value)],
+    ov_c: &[(String, Value)],
+) {
+    let ob = img.material.overbright;
+    let c = [img.color[0] * ob, img.color[1] * ob, img.color[2] * ob];
+    let c4 = [c[0] * img.brightness, c[1] * img.brightness, c[2] * img.brightness, img.alpha];
+    sh.write_f32(buf, "g_Brightness", &[img.brightness]);
+    sh.write_f32(buf, "g_UserAlpha", &[img.alpha]);
+    sh.write_f32(buf, "g_Alpha", &[img.alpha]);
+    sh.write_f32(buf, "g_Color", &c);
+    sh.write_f32(buf, "g_Color4", &c4);
+    sh.write_f32(buf, "g_CompositeColor", &[1.0, 1.0, 1.0]);
+    sh.write_f32(buf, "g_LightAmbientColor", &[0.3, 0.3, 0.3]);
+    sh.write_f32(buf, "g_LightSkylightColor", &[0.3, 0.3, 0.3]);
+    sh.write_f32(buf, "g_EyePosition", &[0.0, 0.0, 1000.0]);
+    sh.write_f32(buf, "g_TextureReductionScale", &[1.0]);
+    sh.write_f32(buf, "g_PointerPosition", &[0.5, 0.5]);
+    sh.write_f32(buf, "g_PointerPositionLast", &[0.5, 0.5]);
+    let ident3 = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+    let ident4 = Mat4::IDENTITY.to_cols_array();
+    sh.write_f32(buf, "g_NormalModelMatrix", &ident3);
+    sh.write_f32(buf, "g_ModelMatrix", &ident4);
+    sh.write_f32(buf, "g_EffectModelMatrix", &ident4);
+    sh.write_f32(buf, "g_EffectTextureProjectionMatrix", &ident4);
+    sh.write_f32(buf, "g_EffectTextureProjectionMatrixInverse", &ident4);
+
+    for p in &sh.params {
+        if !p.default.is_empty() {
+            sh.write_f32(buf, &p.glsl_name, &p.default);
+        }
+    }
+    let apply_consts = |pairs: &[(String, Value)], buf: &mut [u8]| {
+        for (k, v) in pairs {
+            let kt = k.trim();
+            if let Some(p) = sh.params.iter().find(|p| p.material_key.trim() == kt)
+                .or_else(|| sh.params.iter().find(|p| p.material_key.trim().eq_ignore_ascii_case(kt)))
+            {
+                let vals = shader::parse_vec(v);
+                if !vals.is_empty() {
+                    sh.write_f32(buf, &p.glsl_name, &vals);
+                }
+            }
+        }
+    };
+    apply_consts(mat_c, buf);
+    apply_consts(ov_c, buf);
+}
+
+fn particle_mvp(scene: [f32; 2], out: [f32; 2], view_proj: Mat4, fov: f32, flags: u32, x: Xform) -> Mat4 {
+    if flags & 4 != 0 {
+        persp_mvp(scene, out, fov, x)
+    } else {
+        let model = Mat4::from_translation(Vec3::from(x.origin)) * Mat4::from_rotation_z(x.angle) * Mat4::from_scale(Vec3::from(x.scale));
+        view_proj * Mat4::from_scale(Vec3::new(1.0, 1.0, 0.0)) * model
+    }
+}
+
+/// Scene space (pixels, y up, origin bottom-left) to clip space.
+pub fn cover(scene: [f32; 2], out: [f32; 2]) -> Mat4 {
+    let (sx, sy) = (out[0] / scene[0], out[1] / scene[1]);
+    let same = (scene[0] >= scene[1]) == (out[0] >= out[1]);
+    let s = if same { sx.max(sy) } else { sx.min(sy) };
+    let (vw, vh) = (out[0] / s, out[1] / s);
+    let (cx, cy) = (scene[0] / 2.0, scene[1] / 2.0);
+    Mat4::from_scale(Vec3::new(2.0 / vw, -2.0 / vh, 1.0)) * Mat4::from_translation(Vec3::new(-cx, -cy, 0.0))
+}
+
+/// Perspective projection (`flags & 4`) matching CParticle's `eye = (0,0,1000)` camera.
+pub fn persp_mvp(scene: [f32; 2], out: [f32; 2], fov_deg: f32, x: Xform) -> Mat4 {
+    let (sx, sy) = (out[0] / scene[0], out[1] / scene[1]);
+    let same = (scene[0] >= scene[1]) == (out[0] >= out[1]);
+    let s = if same { sx.max(sy) } else { sx.min(sy) };
+    let (vw, vh) = (out[0] / s, out[1] / s);
+    let clip = Mat4::from_scale(Vec3::new(scene[0] / vw, -scene[1] / vh, 1.0));
+    let (g, aspect, n, f) = (1.0 / (fov_deg.to_radians() * 0.5).tan(), scene[0] / scene[1], 0.01f32, 10000.0f32);
+    let proj = Mat4::from_cols(
+        Vec4::new(g / aspect, 0.0, 0.0, 0.0),
+        Vec4::new(0.0, g, 0.0, 0.0),
+        Vec4::new(0.0, 0.0, f / (n - f), -1.0),
+        Vec4::new(0.0, 0.0, (n * f) / (n - f), 0.0),
+    );
+    let view = Mat4::from_translation(Vec3::new(0.0, 0.0, -1000.0));
+    let centered = Mat4::from_translation(Vec3::new(x.origin[0] - scene[0] * 0.5, x.origin[1] - scene[1] * 0.5, x.origin[2]))
+        * Mat4::from_rotation_z(x.angle)
+        * Mat4::from_rotation_y(x.angles[1])
+        * Mat4::from_rotation_x(-x.angles[0])
+        * Mat4::from_scale(Vec3::from(x.scale));
+    clip * proj * view * centered
+}
+
+fn bytes<T: Copy>(v: &[T]) -> &[u8] {
+    unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) }
+}
+
+fn fmt_code(f: Format, fif: i32) -> i32 {
+    if fif >= 0 {
+        return 0;
+    }
+    match f {
+        Format::Rgba8 => 0,
+        Format::Dxt5 => 4,
+        Format::Dxt3 => 6,
+        Format::Dxt1 => 7,
+        Format::Rg8 => 8,
+        Format::R8 => 9,
+        Format::Other(n) => n as i32,
+    }
+}
+
+fn load_tex(gpu: &Gpu, assets: &Assets, name: &str) -> R<GpuTex> {
+    let raw = assets.read(&scene::tex_path(name)).ok_or("file not found")?;
+    let mut images: Vec<Texture> = vec![];
+    let mut quad_views: Vec<vk::ImageView> = vec![];
+    let mut fmt_out = vk::Format::R8G8B8A8_UNORM;
+    let mut swz_out = None;
+    let res = tex::parse_each(&raw, |t, mips| {
+        let (tx, fmt, swz, qv) = upload_image(gpu, t, &mips).map_err(|e| std::io::Error::other(e.to_string()))?;
+        fmt_out = fmt;
+        swz_out = swz;
+        if let Some(v) = qv {
+            quad_views.push(v);
+        }
+        images.push(tx);
+        Ok(())
+    });
+    drop(raw);
+    let _ = (fmt_out, swz_out);
+    let t = match res {
+        Ok(t) if !images.is_empty() => t,
+        other => {
+            for v in quad_views {
+                unsafe { gpu.device.destroy_image_view(v, None) };
+            }
+            for i in images {
+                destroy_tex(gpu, i);
+            }
+            return Err(other.err().map_or_else(|| "texture has no images".into(), |e| e.to_string().into()));
+        }
+    };
+    let (mw, mh) = (images[0].width, images[0].height);
+    let (w, h) = (t.width.max(1) as f32, t.height.max(1) as f32);
+    let uv = [0.0, 0.0, w / mw as f32, h / mh as f32];
+    let frames = t
+        .frames
+        .iter()
+        .map(|f| ([f.x / mw as f32, f.y / mh as f32, f.w / mw as f32, f.h / mh as f32], f.time, f.image))
+        .collect();
+    let size = if t.frames.is_empty() { [w, h] } else { [t.frames[0].w, t.frames[0].h] };
+    let sampler = (t.flags & tex::FLAG_NO_INTERP != 0) as usize | ((t.flags & tex::FLAG_CLAMP != 0) as usize) << 1;
+    let fmt_code = fmt_code(t.format, t.fif);
+    Ok(GpuTex {
+        images,
+        quad_views,
+        sets: vec![],
+        uv: if t.frames.is_empty() { uv } else { [0.0, 0.0, 1.0, 1.0] },
+        size,
+        res: [mw as f32, mh as f32, w, h],
+        fmt_code,
+        frames,
+        sampler,
+    })
+}
+
+fn destroy_tex(gpu: &Gpu, t: Texture) {
+    unsafe {
+        gpu.device.destroy_image_view(t.view, None);
+        gpu.device.destroy_image(t.image, None);
+        gpu.device.free_memory(t.mem, None);
+    }
+}
+
+fn upload_image(gpu: &Gpu, t: &tex::Tex, mips: &[tex::Mip]) -> R<(Texture, vk::Format, Option<[vk::ComponentSwizzle; 4]>, Option<vk::ImageView>)> {
+    if t.flags & tex::FLAG_VIDEO != 0 {
+        return Err("video textures not supported yet".into());
+    }
+    let (fmt, swz) = match t.format {
+        _ if t.fif >= 0 => (vk::Format::R8G8B8A8_UNORM, None),
+        Format::Rgba8 => (vk::Format::R8G8B8A8_UNORM, None),
+        Format::Dxt1 => (vk::Format::BC1_RGBA_UNORM_BLOCK, None),
+        Format::Dxt3 => (vk::Format::BC2_UNORM_BLOCK, None),
+        Format::Dxt5 => (vk::Format::BC3_UNORM_BLOCK, None),
+        Format::Rg8 => (vk::Format::R8G8_UNORM, Some([vk::ComponentSwizzle::R, vk::ComponentSwizzle::R, vk::ComponentSwizzle::R, vk::ComponentSwizzle::G])),
+        Format::R8 => (vk::Format::R8_UNORM, Some([vk::ComponentSwizzle::ONE, vk::ComponentSwizzle::ONE, vk::ComponentSwizzle::ONE, vk::ComponentSwizzle::R])),
+        Format::Other(n) => return Err(format!("texture format {n} not supported yet").into()),
+    };
+    let first = mips.first().ok_or("image without mips")?;
+    let tx = if t.fif >= 0 {
+        let img = image::load_from_memory(&first.data)?.into_rgba8();
+        let (w, h) = img.dimensions();
+        let bytes = img.into_raw();
+        Texture::upload(gpu, fmt, w, h, &[&bytes])?
+    } else {
+        check_mip_sizes(fmt, mips)?;
+        let levels: Vec<&[u8]> = mips.iter().map(|m| m.data.as_slice()).collect();
+        Texture::upload(gpu, fmt, first.width, first.height, &levels)?
+    };
+    let Some(s) = swz else { return Ok((tx, fmt, None, None)) };
+    let levels = if t.fif >= 0 { 1 } else { mips.len() as u32 };
+    let qv = unsafe {
+        gpu.device.create_image_view(
+            &vk::ImageViewCreateInfo::default()
+                .image(tx.image)
+                .view_type(vk::ImageViewType::TYPE_2D)
+                .format(fmt)
+                .components(vk::ComponentMapping { r: s[0], g: s[1], b: s[2], a: s[3] })
+                .subresource_range(gvk::color_range(levels)),
+            None,
+        )?
+    };
+    Ok((tx, fmt, swz, Some(qv)))
+}
+
+fn check_mip_sizes(fmt: vk::Format, mips: &[tex::Mip]) -> R<()> {
+    for m in mips {
+        let (bw, bh) = ((m.width as usize).div_ceil(4), (m.height as usize).div_ceil(4));
+        let want = match fmt {
+            vk::Format::BC1_RGBA_UNORM_BLOCK => bw * bh * 8,
+            vk::Format::BC2_UNORM_BLOCK | vk::Format::BC3_UNORM_BLOCK => bw * bh * 16,
+            vk::Format::R8G8_UNORM => (m.width * m.height * 2) as usize,
+            vk::Format::R8_UNORM => (m.width * m.height) as usize,
+            _ => (m.width * m.height * 4) as usize,
+        };
+        if m.data.len() < want {
+            return Err(format!("mip {}x{} has {} bytes, needs {want}", m.width, m.height, m.data.len()).into());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{cover, persp_mvp, write_field_slice};
+    use crate::scene::Xform;
+    use crate::shader::{UboField, UniformTy};
+    use glam::Vec4;
+
+    #[test]
+    fn scene_corners_map_to_clip() {
+        let m = cover([1920.0, 1080.0], [1920.0, 1080.0]);
+        assert_eq!(m * Vec4::new(0.0, 0.0, 0.0, 1.0), Vec4::new(-1.0, 1.0, 0.0, 1.0));
+        assert_eq!(m * Vec4::new(1920.0, 1080.0, 0.0, 1.0), Vec4::new(1.0, -1.0, 0.0, 1.0));
+        let p = cover([1080.0, 1920.0], [1920.0, 1080.0]) * Vec4::new(540.0, 1920.0, 0.0, 1.0);
+        assert!((p.y + 1.0).abs() < 1e-5 && p.x.abs() < 1e-5);
+    }
+
+    #[test]
+    fn perspective_maps_center_and_top_edge() {
+        let x = Xform { origin: [960.0, 540.0, 0.0], scale: [1.0; 3], angle: 0.0, angles: [0.0; 3] };
+        let m = persp_mvp([1920.0, 1080.0], [1920.0, 1080.0], 50.0, x);
+        let c = m * Vec4::new(0.0, 0.0, 0.0, 1.0);
+        assert!(c.x.abs() < 1e-5 && c.y.abs() < 1e-5 && c.z > 0.0 && c.z < c.w);
+        let half_h = 1000.0 * (25.0f32.to_radians()).tan();
+        let top = m * Vec4::new(0.0, half_h, 0.0, 1.0);
+        assert!((top.y / top.w + 1.0).abs() < 1e-4, "top ndc y={}", top.y / top.w);
+    }
+
+    #[test]
+    fn ubo_field_slice_packs_std140() {
+        let mut buf = [0u8; 32];
+        let fld = UboField { name: "g_Time".into(), ty: UniformTy::Float, offset: 8, size: 4, stride: 4 };
+        write_field_slice(&mut buf, &fld, &[3.5]);
+        assert_eq!(f32::from_ne_bytes(buf[8..12].try_into().unwrap()), 3.5);
+    }
+}
