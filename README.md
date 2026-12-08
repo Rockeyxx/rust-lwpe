@@ -88,6 +88,10 @@ A video larger than the screen plays straight away while a smaller copy is made 
 
 Like Wallpaper Engine, a video stops decoding when its layer has not been drawn for 30 frames, and its own sound stays silent.
 
+## Pause under fullscreen apps
+
+**Pause while a fullscreen app is focused** is on by default. While a fullscreen window has focus, the wallpaper stops completely: no frames are drawn, and its video, sound, audio capture and web helper processes are frozen. When the window loses focus or leaves fullscreen, everything continues from where it stopped, including a sound track mid-way through. Like the fullscreen mute, this needs `wlr-foreign-toplevel-management`, so it does nothing on Plasma.
+
 ## KDE Plasma
 
 Plasma 6 supports `wlr-layer-shell`, but its own desktop can cover the background layer and hide the wallpaper. This setup has not yet been tested on a Plasma machine. Turn on **Fix for KDE** in the app's settings, or pass `--layer bottom`, to draw on the bottom layer instead. Desktop icons are then covered. GNOME does not support `wlr-layer-shell`, so rust-lwpe does not run there.
@@ -100,7 +104,7 @@ Plasma 6 supports `wlr-layer-shell`, but its own desktop can cover the backgroun
 | `RUST_LWPE_ASSETS` | `steamapps/common/wallpaper_engine/assets` in the same library |
 | `RUST_LWPE_GPU=discrete` | use the discrete GPU instead of the integrated one |
 
-Saved settings live in `~/.config/rust-lwpe/settings.json` (`fix_for_kde`, `fps`, `output`, `discrete_gpu`, `wallpaper_engine`, `muted`, `volume`, `auto_mute`, `mute_fullscreen`); command-line flags override them. A wallpaper's changed options live in `~/.config/rust-lwpe/wallpapers/<id>.json` and apply the next time it plays.
+Saved settings live in `~/.config/rust-lwpe/settings.json` (`fix_for_kde`, `fps`, `output`, `discrete_gpu`, `wallpaper_engine`, `muted`, `volume`, `auto_mute`, `mute_fullscreen`, `pause_fullscreen`); command-line flags override them. A wallpaper's changed options live in `~/.config/rust-lwpe/wallpapers/<id>.json` and apply the next time it plays.
 
 By default only the boot GPU's Vulkan driver is loaded and implicit Vulkan layers are off. Setting `VK_LOADER_DRIVERS_SELECT` or `VK_LOADER_LAYERS_DISABLE` yourself overrides that.
 

@@ -20,6 +20,7 @@ pub struct VideoFrameSlot {
 pub struct VideoPlayer {
     pub width: u32,
     pub height: u32,
+    pub drawn: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
     child: Arc<Mutex<Option<Child>>>,
     slot: Arc<Mutex<VideoFrameSlot>>,
@@ -80,6 +81,13 @@ pub fn texture_args(input: &str, size: [u32; 2], fps: f32, seek: f32, hw: bool) 
     a.extend(["-stream_loop".into(), "-1".into(), "-ss".into(), seek.to_string(), "-i".into(), input.into()]);
     a.extend(["-an".into(), "-vf".into(), format!("scale={}:{},fps={fps}", size[0], size[1])]);
     a.extend(["-pix_fmt", "nv12", "-f", "rawvideo", "pipe:1"].map(String::from));
+    a
+}
+
+pub fn wallpaper_args(path: &Path, vf: &str) -> Vec<String> {
+    let mut a: Vec<String> = ["-nostdin", "-loglevel", "error", "-threads", "1", "-filter_threads", "1", "-stream_loop", "-1", "-i"].map(String::from).into();
+    a.push(path.display().to_string());
+    a.extend(["-an", "-vf", vf, "-pix_fmt", "nv12", "-f", "rawvideo", "pipe:1"].map(String::from));
     a
 }
 
@@ -154,20 +162,16 @@ impl VideoPlayer {
             format!("fps={fps_cap},pad={even_w}:{even_h}")
         };
 
-        let mut cmd = Command::new("ffmpeg");
-        cmd.args(["-nostdin", "-loglevel", "error", "-threads", "1", "-filter_threads", "1", "-stream_loop", "-1", "-re", "-i"])
-            .arg(path)
-            .args(["-an", "-vf", &vf, "-pix_fmt", "nv12", "-f", "rawvideo", "pipe:1"]);
-        Self::start(cmd, even_w, even_h, None)
+        Self::start(&wallpaper_args(path, &vf), even_w, even_h, fps_cap)
     }
 
-    pub fn open_texture(args: &[String], size: [u32; 2], fps: f32, drawn: Arc<AtomicU64>) -> R<Self> {
+    pub fn open_texture(args: &[String], size: [u32; 2], fps: f32) -> R<Self> {
+        Self::start(args, size[0], size[1], fps)
+    }
+
+    fn start(args: &[String], w: u32, h: u32, fps: f32) -> R<Self> {
         let mut cmd = Command::new("ffmpeg");
         cmd.args(args);
-        Self::start(cmd, size[0], size[1], Some((fps, drawn)))
-    }
-
-    fn start(mut cmd: Command, w: u32, h: u32, pace: Option<(f32, Arc<AtomicU64>)>) -> R<Self> {
         let (y_sz, uv_sz) = nv12_plane_sizes(w, h);
         let frame_sz = y_sz + uv_sz;
         let mut proc = crate::sound::die_with_parent(&mut cmd)
@@ -187,6 +191,8 @@ impl VideoPlayer {
         let child = Arc::new(Mutex::new(Some(proc)));
         let slot = Arc::new(Mutex::new(VideoFrameSlot { seq: 0, bytes: vec![0u8; frame_sz] }));
 
+        let drawn = Arc::new(AtomicU64::new(now_ms()));
+        let drawn_t = Arc::clone(&drawn);
         let stop_t = Arc::clone(&stop);
         let child_t = Arc::clone(&child);
         let slot_t = Arc::clone(&slot);
@@ -196,15 +202,13 @@ impl VideoPlayer {
             let mut seq = 1u64;
             let mut next = Instant::now();
             while !stop_t.load(Ordering::Relaxed) {
-                if let Some((fps, drawn)) = &pace {
-                    if now_ms().saturating_sub(drawn.load(Ordering::Relaxed)) as f32 > 30_000.0 / fps {
-                        thread::sleep(Duration::from_millis(50));
-                        continue;
-                    }
-                    next = next.max(Instant::now());
-                    thread::sleep(next - Instant::now().min(next));
-                    next += Duration::from_secs_f32(1.0 / fps);
+                if now_ms().saturating_sub(drawn_t.load(Ordering::Relaxed)) as f32 > 30_000.0 / fps {
+                    thread::sleep(Duration::from_millis(50));
+                    continue;
                 }
+                next = next.max(Instant::now());
+                thread::sleep(next - Instant::now().min(next));
+                next += Duration::from_secs_f32(1.0 / fps);
                 if out.read_exact(&mut local).is_err() {
                     break;
                 }
@@ -222,7 +226,7 @@ impl VideoPlayer {
             }
         });
 
-        Ok(Self { width: w, height: h, stop, child, slot, thread: Some(thread) })
+        Ok(Self { width: w, height: h, drawn, stop, child, slot, thread: Some(thread) })
     }
 
     pub fn try_copy_if_newer(&self, last_seq: &mut u64, dst: &mut [u8]) -> bool {
@@ -276,6 +280,13 @@ mod tests {
         assert_eq!(screen_size([7680, 2160], 1.0), [4096, 1152]);
         assert_eq!(screen_size([580, 326], 2.0), [580, 326]);
         assert_eq!(screen_size([581, 327], 1.0), [582, 328]);
+    }
+
+    #[test]
+    fn video_wallpapers_are_paced_by_drawing_not_by_the_wall_clock() {
+        let a = wallpaper_args(Path::new("/w/v.mp4"), "fps=30");
+        assert!(!a.contains(&"-re".to_string()));
+        assert!(a.windows(2).any(|w| w == ["-i", "/w/v.mp4"]) && a.windows(2).any(|w| w == ["-vf", "fps=30"]));
     }
 
     #[test]

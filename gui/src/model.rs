@@ -61,11 +61,12 @@ pub struct Settings {
     pub volume: f32,
     pub auto_mute: bool,
     pub mute_fullscreen: bool,
+    pub pause_fullscreen: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { fix_for_kde: false, fps: 30.0, output: String::new(), discrete_gpu: false, wallpaper_engine: String::new(), muted: true, volume: 0.5, auto_mute: true, mute_fullscreen: true }
+        Self { fix_for_kde: false, fps: 30.0, output: String::new(), discrete_gpu: false, wallpaper_engine: String::new(), muted: true, volume: 0.5, auto_mute: true, mute_fullscreen: true, pause_fullscreen: true }
     }
 }
 
@@ -82,6 +83,7 @@ impl Settings {
             volume: v.get("volume").and_then(Value::as_f64).map(|x| (x as f32).clamp(0.0, 1.0)).unwrap_or(d.volume),
             auto_mute: v.get("auto_mute").and_then(Value::as_bool).unwrap_or(d.auto_mute),
             mute_fullscreen: v.get("mute_fullscreen").and_then(Value::as_bool).unwrap_or(d.mute_fullscreen),
+            pause_fullscreen: v.get("pause_fullscreen").and_then(Value::as_bool).unwrap_or(d.pause_fullscreen),
         }
     }
 
@@ -98,6 +100,7 @@ impl Settings {
             "volume": self.volume,
             "auto_mute": self.auto_mute,
             "mute_fullscreen": self.mute_fullscreen,
+            "pause_fullscreen": self.pause_fullscreen,
         })
     }
 }
@@ -434,18 +437,19 @@ mod tests {
     #[test]
     fn settings_round_trip_matches_cli_schema() {
         let we = "/drive2/SteamLibrary/steamapps/common/wallpaper_engine";
-        let s = Settings { fix_for_kde: true, fps: 60.0, output: " DP-1 ".into(), discrete_gpu: true, wallpaper_engine: we.into(), muted: false, volume: 0.8, auto_mute: false, mute_fullscreen: false };
+        let s = Settings { fix_for_kde: true, fps: 60.0, output: " DP-1 ".into(), discrete_gpu: true, wallpaper_engine: we.into(), muted: false, volume: 0.8, auto_mute: false, mute_fullscreen: false, pause_fullscreen: false };
         let j = s.to_json();
         assert_eq!(j["output"], "DP-1");
         assert_eq!(j["fix_for_kde"], true);
         assert_eq!(j["wallpaper_engine"], we);
+        assert_eq!(j["pause_fullscreen"], false);
         assert_eq!(Settings::from_json(&j).fps, 60.0);
         assert_eq!(Settings::from_json(&j).wallpaper_engine, we);
         assert_eq!(Settings::default().to_json()["output"], Value::Null);
         assert_eq!(Settings::default().to_json()["wallpaper_engine"], Value::Null);
         assert_eq!(Settings::from_json(&j), Settings { output: "DP-1".into(), ..s });
         let d = Settings::default();
-        assert!(d.muted && d.auto_mute && d.mute_fullscreen && d.volume == 0.5);
+        assert!(d.muted && d.auto_mute && d.mute_fullscreen && d.pause_fullscreen && d.volume == 0.5);
         assert_eq!(Settings::from_json(&Value::Null), d);
     }
 

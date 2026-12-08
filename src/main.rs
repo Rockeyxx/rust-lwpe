@@ -84,6 +84,7 @@ fn run(id: &str, output: Option<&str>, fps: f32, layer: wl::LayerLevel, sound: &
     let mut eng = engine::Engine::new(output, layer)?;
     eng.set_fps(fps);
     eng.set_sound(sound.sound_volume(), sound.auto_mute, sound.mute_fullscreen);
+    eng.set_pause(sound.pause_fullscreen);
     eng.load(&dir, ctl::assets().as_deref())?;
     while let Some(sleep) = eng.tick(fps)? {
         std::thread::sleep(sleep);
