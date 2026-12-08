@@ -44,9 +44,7 @@ pub fn build_args(html: &Path, output: Option<&str>, layer: LayerLevel, props: O
 
 pub fn spawn(html: &Path, output: Option<&str>, layer: LayerLevel, props: Option<&Path>) -> R<Child> {
     let bin = helper_path().ok_or("rust-lwpe-web helper not built or found in PATH")?;
-    Command::new(bin)
-        .args(build_args(html, output, layer, props))
-        .stdin(Stdio::null())
+    crate::sound::die_with_parent(Command::new(bin).args(build_args(html, output, layer, props)).stdin(Stdio::null()))
         .spawn()
         .map_err(|e| format!("web helper spawn: {e}").into())
 }
