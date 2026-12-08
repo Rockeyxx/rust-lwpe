@@ -487,3 +487,62 @@ fn main() -> eframe::Result {
     eframe::run_native("rust-lwpe", options, Box::new(|cc| Ok(Box::new(App::new(&cc.egui_ctx)))))
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    const FAKE: &str = r#"#!/bin/sh
+d=$(dirname "$0")
+echo "$*" >> "$d/log"
+case "$1" in
+status) [ -f "$d/up" ] || { echo "rust-lwpe: daemon not reachable" >&2; exit 1; }
+        echo "{\"playing\":$(cat "$d/playing" 2>/dev/null || echo null),\"rss_kb\":2048,\"layer\":\"background\"}" ;;
+daemon) touch "$d/up"; while [ -f "$d/up" ]; do sleep 0.05; done ;;
+quit) rm -f "$d/up" ;;
+play) [ -f "$d/up" ] || exit 1; echo "\"$2\"" > "$d/playing" ;;
+esac
+"#;
+
+    fn fake_cli(name: &str) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("rust_lwpe_gui_{name}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cli = dir.join("rust-lwpe");
+        std::fs::write(&cli, FAKE).unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        (dir, cli)
+    }
+
+    #[test]
+    fn toggle_starts_daemon_plays_selection_and_stops_it() {
+        let (dir, cli) = fake_cli("toggle");
+        let mut app = App::with_cli(cli);
+        app.items = vec![Item { id: "42".into(), kind: "scene".into(), title: "T".into(), supported: true, path: dir.clone() }];
+        app.selected = Some("42".into());
+        assert_eq!(app.toggle(), Ok(()));
+        assert!(app.status.running);
+        assert_eq!(app.status.playing.as_deref(), Some("42"));
+        assert_eq!(app.toggle(), Ok(()));
+        assert!(!app.status.running);
+        let log = std::fs::read_to_string(dir.join("log")).unwrap();
+        assert!(log.lines().any(|l| l == "daemon"));
+        assert!(log.lines().any(|l| l == "play 42"));
+        assert!(log.lines().any(|l| l == "quit"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn play_reuses_running_daemon_and_reports_cli_errors() {
+        let (dir, cli) = fake_cli("play");
+        let mut app = App::with_cli(cli);
+        assert_eq!(app.play("7"), Ok(()));
+        assert_eq!(app.play("8"), Ok(()));
+        let log = std::fs::read_to_string(dir.join("log")).unwrap();
+        assert_eq!(log.lines().filter(|l| *l == "daemon").count(), 1);
+        assert_eq!(app.status.playing.as_deref(), Some("8"));
+        app.stop().unwrap();
+        assert!(App::with_cli(dir.join("missing")).cli(&["status"]).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
