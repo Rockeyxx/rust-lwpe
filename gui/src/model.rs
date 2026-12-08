@@ -57,11 +57,15 @@ pub struct Settings {
     pub output: String,
     pub discrete_gpu: bool,
     pub wallpaper_engine: String,
+    pub muted: bool,
+    pub volume: f32,
+    pub auto_mute: bool,
+    pub mute_fullscreen: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { fix_for_kde: false, fps: 30.0, output: String::new(), discrete_gpu: false, wallpaper_engine: String::new() }
+        Self { fix_for_kde: false, fps: 30.0, output: String::new(), discrete_gpu: false, wallpaper_engine: String::new(), muted: true, volume: 0.5, auto_mute: true, mute_fullscreen: true }
     }
 }
 
@@ -74,6 +78,10 @@ impl Settings {
             output: v.get("output").and_then(Value::as_str).unwrap_or("").to_string(),
             discrete_gpu: v.get("discrete_gpu").and_then(Value::as_bool).unwrap_or(d.discrete_gpu),
             wallpaper_engine: v.get("wallpaper_engine").and_then(Value::as_str).unwrap_or("").to_string(),
+            muted: v.get("muted").and_then(Value::as_bool).unwrap_or(d.muted),
+            volume: v.get("volume").and_then(Value::as_f64).map(|x| (x as f32).clamp(0.0, 1.0)).unwrap_or(d.volume),
+            auto_mute: v.get("auto_mute").and_then(Value::as_bool).unwrap_or(d.auto_mute),
+            mute_fullscreen: v.get("mute_fullscreen").and_then(Value::as_bool).unwrap_or(d.mute_fullscreen),
         }
     }
 
@@ -86,6 +94,10 @@ impl Settings {
             "output": if out.is_empty() { Value::Null } else { Value::from(out) },
             "discrete_gpu": self.discrete_gpu,
             "wallpaper_engine": if we.is_empty() { Value::Null } else { Value::from(we) },
+            "muted": self.muted,
+            "volume": self.volume,
+            "auto_mute": self.auto_mute,
+            "mute_fullscreen": self.mute_fullscreen,
         })
     }
 }
@@ -292,7 +304,7 @@ mod tests {
     #[test]
     fn settings_round_trip_matches_cli_schema() {
         let we = "/drive2/SteamLibrary/steamapps/common/wallpaper_engine";
-        let s = Settings { fix_for_kde: true, fps: 60.0, output: " DP-1 ".into(), discrete_gpu: true, wallpaper_engine: we.into() };
+        let s = Settings { fix_for_kde: true, fps: 60.0, output: " DP-1 ".into(), discrete_gpu: true, wallpaper_engine: we.into(), muted: false, volume: 0.8, auto_mute: false, mute_fullscreen: false };
         let j = s.to_json();
         assert_eq!(j["output"], "DP-1");
         assert_eq!(j["fix_for_kde"], true);
@@ -301,7 +313,10 @@ mod tests {
         assert_eq!(Settings::from_json(&j).wallpaper_engine, we);
         assert_eq!(Settings::default().to_json()["output"], Value::Null);
         assert_eq!(Settings::default().to_json()["wallpaper_engine"], Value::Null);
-        assert_eq!(Settings::from_json(&Value::Null), Settings::default());
+        assert_eq!(Settings::from_json(&j), Settings { output: "DP-1".into(), ..s });
+        let d = Settings::default();
+        assert!(d.muted && d.auto_mute && d.mute_fullscreen && d.volume == 0.5);
+        assert_eq!(Settings::from_json(&Value::Null), d);
     }
 
     #[test]
