@@ -1,0 +1,813 @@
+//! Lazy QuickJS SceneScript runtime (`rquickjs`) for dynamic WE properties, time-of-day, and text.
+
+use crate::audio::Spectrum;
+use crate::scene::{Assets, Scene, ScriptTarget, ScriptVal};
+use rquickjs::{Array, Context, Object, Runtime, Value};
+use std::collections::HashSet;
+
+#[derive(Clone, Debug)]
+pub struct LayerPatch {
+    pub id: i64,
+    pub visible: bool,
+    pub alpha: f32,
+    pub color: [f32; 3],
+    pub origin: [f32; 3],
+    pub scale: [f32; 3],
+    pub angles: [f32; 3],
+    pub text: Option<String>,
+    pub tex_frame: Option<usize>,
+}
+
+#[derive(Clone, Debug)]
+pub struct FxPatch {
+    pub obj_id: i64,
+    pub fx_idx: usize,
+    pub pass_idx: usize,
+    pub name: String,
+    pub vals: [f32; 4],
+    pub len: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct AnimPatch {
+    pub obj_id: i64,
+    pub anim_idx: usize,
+    pub rate: Option<f32>,
+    pub blend: Option<f32>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ScriptPatch {
+    pub layers: Vec<LayerPatch>,
+    pub fx: Vec<FxPatch>,
+    pub anims: Vec<AnimPatch>,
+}
+
+pub struct ScriptRuntime {
+    _rt: Runtime,
+    ctx: Context,
+    has_audio: bool,
+}
+
+const PRELUDE_JS: &str = r#"
+if (typeof Vec3 !== 'undefined') {
+  for (const [alias, target] of [['r','x'],['g','y'],['b','z']]) {
+    Object.defineProperty(Vec3.prototype, alias, {
+      get() { return this[target]; },
+      set(v) { this[target] = v; },
+      configurable: true
+    });
+  }
+}
+if (typeof Vec4 !== 'undefined') {
+  for (const [alias, target] of [['r','x'],['g','y'],['b','z'],['a','w']]) {
+    Object.defineProperty(Vec4.prototype, alias, {
+      get() { return this[target]; },
+      set(v) { this[target] = v; },
+      configurable: true
+    });
+  }
+}
+globalThis.localStorage = globalThis.localstorage = {
+  __d: Object.create(null),
+  get(k) {
+    k = String(k);
+    return Object.prototype.hasOwnProperty.call(this.__d, k) ? this.__d[k] : null;
+  },
+  set(k, v) { this.__d[String(k)] = (v === null || v === undefined) ? '' : (typeof v === 'object' && v.toConfigString ? v.toConfigString() : String(v)); },
+  remove(k) { delete this.__d[String(k)]; },
+  clear() { this.__d = Object.create(null); }
+};
+globalThis.MediaPlaybackEvent = globalThis.MediaPlaybackEvent || { PLAYBACK_STOPPED: 0, PLAYBACK_PLAYING: 1, PLAYBACK_PAUSED: 2 };
+globalThis.shared = globalThis.shared || Object.create(null);
+globalThis.__modules = Object.create(null);
+globalThis.__layers = Object.create(null);
+globalThis.__layersByName = Object.create(null);
+globalThis.__watchedSet = new Set();
+globalThis.__watchedIds = [];
+globalThis.__watchId = function(id) {
+  if (!globalThis.__watchedSet.has(id)) {
+    globalThis.__watchedSet.add(id);
+    globalThis.__watchedIds.push(id);
+  }
+};
+globalThis.__fxSlots = Object.create(null);
+globalThis.__fxList = [];
+globalThis.__animSlots = Object.create(null);
+globalThis.__animList = [];
+globalThis.__scripts = [];
+globalThis.__timers = [];
+globalThis.__nextTimerId = 1;
+globalThis.__audioCache = Object.create(null);
+globalThis.engine = {
+  runtime: 0,
+  frametime: 0.016,
+  canvasSize: new Vec2(1920, 1080),
+  userProperties: Object.create(null),
+  AUDIO_RESOLUTION_16: 16,
+  AUDIO_RESOLUTION_32: 32,
+  AUDIO_RESOLUTION_64: 64,
+  isScreensaver() { return false; },
+  openUserShortcut() {},
+  registerAudioBuffers(res) {
+    res = Number(res) || 16;
+    if (!globalThis.__audioCache[res]) {
+      globalThis.__audioCache[res] = {
+        left: new Float32Array(res),
+        right: new Float32Array(res),
+        average: new Float32Array(res)
+      };
+    }
+    return globalThis.__audioCache[res];
+  },
+  setInterval(fn, ms) {
+    if (typeof fn !== 'function') return 0;
+    const id = globalThis.__nextTimerId++;
+    const period = Math.max(1, Number(ms) || 16) / 1000;
+    globalThis.__timers.push({ id, fn, interval: true, period, next: globalThis.engine.runtime + period });
+    return id;
+  },
+  setTimeout(fn, ms) {
+    if (typeof fn !== 'function') return 0;
+    const id = globalThis.__nextTimerId++;
+    const period = Math.max(0, Number(ms) || 0) / 1000;
+    globalThis.__timers.push({ id, fn, interval: false, period, next: globalThis.engine.runtime + period });
+    return id;
+  },
+  clearInterval(id) { globalThis.__timers = globalThis.__timers.filter(t => t.id !== id); },
+  clearTimeout(id) { globalThis.__timers = globalThis.__timers.filter(t => t.id !== id); }
+};
+Object.defineProperty(globalThis.engine, 'timeOfDay', {
+  get() {
+    const d = new Date();
+    return (d.getHours() * 3600 + d.getMinutes() * 60 + d.getSeconds() + d.getMilliseconds() / 1000) / 86400;
+  },
+  configurable: true
+});
+globalThis.thisScene = {
+  getLayer(name) {
+    const l = globalThis.__layersByName[name];
+    if (l) { globalThis.__watchId(l.id); return l; }
+    return null;
+  },
+  enumerateLayers() {
+    return Object.values(globalThis.__layers);
+  },
+  getInitialLayerConfig(name) {
+    return globalThis.__layersByName[name] || null;
+  },
+  createLayer() {
+    return {
+      visible: true, alpha: 1, color: new Vec3(1,1,1), origin: new Vec3(0,0,0),
+      scale: new Vec3(1,1,1), angles: new Vec3(0,0,0), size: new Vec2(1,1), text: '',
+      getEffect() { return null; },
+      getTextureAnimation() { return { pause(){}, play(){}, stop(){}, setFrame(){}, getFrame(){ return 0; } }; },
+      play(){}, stop(){}, isPlaying(){ return false; }
+    };
+  },
+  clearcolor: new Vec3(0,0,0),
+  ambientcolor: new Vec3(0.3,0.3,0.3),
+  skylightcolor: new Vec3(0.3,0.3,0.3),
+  fov: 50
+};
+globalThis.createScriptProperties = function() {
+  const vars = {};
+  const seed = globalThis.__seedProps || null;
+  function mergeSeed(name, defVal) {
+    if (seed && Object.prototype.hasOwnProperty.call(seed, name)) {
+      const sv = seed[name];
+      if (defVal instanceof Vec3 && typeof sv === 'string') return new Vec3(sv);
+      if (defVal instanceof Vec2 && typeof sv === 'string') return new Vec2(sv);
+      return sv;
+    }
+    return defVal;
+  }
+  const b = {
+    addSlider(o) { vars[o.name] = mergeSeed(o.name, o.value); return b; },
+    addCheckbox(o) { vars[o.name] = mergeSeed(o.name, o.value); return b; },
+    addText(o) { vars[o.name] = mergeSeed(o.name, o.value); return b; },
+    addCombo(o) { vars[o.name] = mergeSeed(o.name, (o.options && o.options[0]) ? o.options[0].value : ''); return b; },
+    addColor(o) { vars[o.name] = mergeSeed(o.name, o.value); return b; },
+    addFile(o) { vars[o.name] = mergeSeed(o.name, o.value || ''); return b; },
+    addDirectory(o) { vars[o.name] = mergeSeed(o.name, o.value || ''); return b; },
+    finish() { return vars; }
+  };
+  return b;
+};
+globalThis.__makeLayer = function(id, name, visible, alpha, c, o, s, a, sz, text) {
+  const l = {
+    id, name, visible, alpha,
+    color: new Vec3(c[0], c[1], c[2]),
+    origin: new Vec3(o[0], o[1], o[2]),
+    scale: new Vec3(s[0], s[1], s[2]),
+    angles: new Vec3(a[0], a[1], a[2]),
+    size: new Vec2(sz[0], sz[1]),
+    text: text,
+    __lastText: text,
+    __texFrame: -1,
+    __texPaused: false,
+    getEffect() { return { visible: true, setShaderConstantValue(){}, getShaderConstantValue(){ return 0; } }; },
+    getTextureAnimation() {
+      return {
+        pause() { l.__texPaused = true; globalThis.__watchId(l.id); },
+        play() { l.__texPaused = false; },
+        stop() { l.__texPaused = true; l.__texFrame = 0; globalThis.__watchId(l.id); },
+        setFrame(f) { l.__texFrame = Math.max(0, Number(f) | 0); globalThis.__watchId(l.id); },
+        getFrame() { return Math.max(0, l.__texFrame); }
+      };
+    },
+    play(){}, stop(){}, isPlaying(){ return false; }
+  };
+  globalThis.__layers[id] = l;
+  if (name && !globalThis.__layersByName[name]) globalThis.__layersByName[name] = l;
+  return l;
+};
+function __toBool(v) {
+  if (typeof v === 'boolean') return v;
+  if (typeof v === 'number') return Number.isFinite(v) && Math.abs(v) > 1e-6;
+  return Boolean(v);
+}
+function __toVec3(v, cur) {
+  if (typeof v === 'number') return Number.isFinite(v) ? new Vec3(v, v, v) : cur;
+  if (typeof v === 'string') return new Vec3(v);
+  if (v && typeof v === 'object') {
+    const x = Number(v.x ?? v.r ?? 0);
+    const y = Number(v.y ?? v.g ?? x);
+    const z = Number(v.z ?? v.b ?? y);
+    if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z)) return new Vec3(x, y, z);
+  }
+  return cur;
+}
+function __readSlot(s) {
+  if (s.kind === 0) return s.layer[s.prop];
+  if (s.kind === 1) return s.fx.val;
+  if (s.kind === 2) return s.anim[s.prop];
+  return undefined;
+}
+function __writeSlot(s, v) {
+  if (v === undefined || v === null) return;
+  if (s.kind === 0) {
+    const p = s.prop;
+    if (p === 'visible') s.layer.visible = __toBool(v);
+    else if (p === 'alpha') { const n = Number(v); if (Number.isFinite(n)) s.layer.alpha = n; }
+    else if (p === 'text') s.layer.text = String(v);
+    else s.layer[p] = __toVec3(v, s.layer[p]);
+  } else if (s.kind === 1) {
+    if (s.fx.isVec || (typeof v === 'object')) s.fx.val = __toVec3(v, s.fx.val);
+    else { const n = Number(v); if (Number.isFinite(n)) s.fx.val = n; }
+    s.fx.dirty = true;
+  } else if (s.kind === 2) {
+    const n = Number(v);
+    if (Number.isFinite(n)) { s.anim[s.prop] = n; s.anim.dirty = true; }
+  }
+}
+globalThis.__startupScripts = function() {
+  for (const s of globalThis.__scripts) {
+    if (s.mod._applyUser) {
+      try { s.mod._applyUser(Object.assign({}, globalThis.engine.userProperties || {}, s.mod._sp || {})); } catch(_) {}
+    }
+  }
+  for (const s of globalThis.__scripts) {
+    if (s.mod._init) {
+      try {
+        const r = s.mod._init(__readSlot(s));
+        if (r !== undefined && r !== null) __writeSlot(s, r);
+      } catch(_) {}
+    }
+  }
+};
+globalThis.__tickAll = function(time, dt) {
+  globalThis.engine.runtime = time;
+  globalThis.engine.frametime = dt;
+  const keep = [];
+  for (const t of globalThis.__timers) {
+    if (time >= t.next) {
+      try { t.fn(); } catch(_) {}
+      if (t.interval) {
+        t.next = time + t.period;
+        keep.push(t);
+      }
+    } else {
+      keep.push(t);
+    }
+  }
+  globalThis.__timers = keep;
+  for (const s of globalThis.__scripts) {
+    if (s.mod._update) {
+      try {
+        const r = s.mod._update(__readSlot(s));
+        if (r !== undefined && r !== null) __writeSlot(s, r);
+      } catch(_) {}
+    }
+  }
+};
+"#;
+
+const FALLBACK_WEMATH: &str = r#"
+export let deg2rad = Math.PI / 180;
+export let rad2deg = 180 / Math.PI;
+export function smoothStep(min, max, v) {
+  let x = Math.max(0, Math.min(1, (v - min) / (max - min)));
+  return x * x * (3 - 2 * x);
+}
+export function mix(a, b, v) { return a + (b - a) * v; }
+"#;
+
+const FALLBACK_WECOLOR: &str = r#"
+export function normalizeColor(c) { return new Vec3(c.x / 255, c.y / 255, c.z / 255); }
+export function expandColor(c) { return new Vec3(c.x * 255, c.y * 255, c.z * 255); }
+export function rgb2hsv(r) {
+  var g = r.y, b = r.z; r = r.x;
+  var max = Math.max(r,g,b), min = Math.min(r,g,b), d = max - min, h = 0, s = max === 0 ? 0 : d / max, v = max;
+  if (max !== min) {
+    if (max === r) h = ((g - b) + d * (g < b ? 6 : 0)) / (6 * d);
+    else if (max === g) h = ((b - r) + d * 2) / (6 * d);
+    else h = ((r - g) + d * 4) / (6 * d);
+  }
+  return new Vec3(h, s, v);
+}
+export function hsv2rgb(h) {
+  var r = 0, g = 0, b = 0, s = h.y, v = h.z; h = h.x;
+  var i = Math.floor(h * 6), f = h * 6 - i, p = v * (1 - s), q = v * (1 - f * s), t = v * (1 - (1 - f) * s);
+  switch (i % 6) {
+    case 0: r=v; g=t; b=p; break; case 1: r=q; g=v; b=p; break; case 2: r=p; g=v; b=t; break;
+    case 3: r=p; g=q; b=v; break; case 4: r=t; g=p; b=v; break; case 5: r=v; g=p; b=q; break;
+  }
+  return new Vec3(r, g, b);
+}
+"#;
+
+const FALLBACK_WEVECTOR: &str = r#"
+import * as WEMath from 'WEMath';
+export function angleVector2(a) { a *= WEMath.deg2rad; return new Vec2(Math.cos(a), Math.sin(a)); }
+export function vectorAngle2(d) { return Math.atan2(d.y, d.x) * WEMath.rad2deg; }
+"#;
+
+const FALLBACK_BASECLASSES: &str = r#"
+class Vec2 {
+  constructor(x, y) { this.x = Number(x) || 0; this.y = Number(y ?? x) || 0; }
+  add(f) { return typeof f === 'number' ? new Vec2(this.x+f, this.y+f) : new Vec2(this.x+f.x, this.y+f.y); }
+  subtract(f) { return typeof f === 'number' ? new Vec2(this.x-f, this.y-f) : new Vec2(this.x-f.x, this.y-f.y); }
+  multiply(f) { return typeof f === 'number' ? new Vec2(this.x*f, this.y*f) : new Vec2(this.x*f.x, this.y*f.y); }
+  divide(f) { return typeof f === 'number' ? new Vec2(this.x/f, this.y/f) : new Vec2(this.x/f.x, this.y/f.y); }
+  copy() { return new Vec2(this.x, this.y); }
+}
+class Vec3 {
+  constructor(x, y, z) {
+    if (typeof x === 'string') { const p = x.trim().split(/\s+/); this.x = parseFloat(p[0])||0; this.y = parseFloat(p[1])||0; this.z = parseFloat(p[2])||0; }
+    else if (x && typeof x === 'object') { this.x = Number(x.x)||0; this.y = Number(x.y)||0; this.z = Number(x.z)||0; }
+    else { this.x = Number(x)||0; this.y = Number(y ?? x)||0; this.z = Number(z ?? (y !== undefined ? 0 : x))||0; }
+  }
+  add(f) { return typeof f === 'number' ? new Vec3(this.x+f, this.y+f, this.z+f) : new Vec3(this.x+f.x, this.y+f.y, this.z+f.z); }
+  subtract(f) { return typeof f === 'number' ? new Vec3(this.x-f, this.y-f, this.z-f) : new Vec3(this.x-f.x, this.y-f.y, this.z-f.z); }
+  multiply(f) { return typeof f === 'number' ? new Vec3(this.x*f, this.y*f, this.z*f) : new Vec3(this.x*f.x, this.y*f.y, this.z*f.z); }
+  divide(f) { return typeof f === 'number' ? new Vec3(this.x/f, this.y/f, this.z/f) : new Vec3(this.x/f.x, this.y/f.y, this.z/f.z); }
+  copy() { return new Vec3(this.x, this.y, this.z); }
+}
+class Vec4 {
+  constructor(x, y, z, w) { this.x = Number(x)||0; this.y = Number(y)||0; this.z = Number(z)||0; this.w = Number(w)||0; }
+}
+"#;
+
+fn strip_es_module(src: &str, mod_exports: Option<&mut Vec<String>>) -> String {
+    let mut out = String::with_capacity(src.len() + 64);
+    let mut exports = Vec::new();
+    let s = src.strip_prefix('\u{feff}').unwrap_or(src);
+    for line in s.lines() {
+        let trimmed = line.trim_start();
+        let indent = &line[..line.len() - trimmed.len()];
+        if let Some(rest) = trimmed.strip_prefix("import ") {
+            if let Some(after_star) = rest.strip_prefix("* as ") {
+                if let Some((alias, from_part)) = after_star.split_once(" from ") {
+                    let mod_name = from_part.trim().trim_end_matches(';').trim().trim_matches(|c| c == '\'' || c == '"');
+                    out.push_str(&format!("{indent}const {} = globalThis.__modules['{mod_name}'] || {{}};\n", alias.trim()));
+                    continue;
+                }
+            } else if let Some(after_brace) = rest.strip_prefix('{') {
+                if let Some((names, from_part)) = after_brace.split_once("} from ") {
+                    let mod_name = from_part.trim().trim_end_matches(';').trim().trim_matches(|c| c == '\'' || c == '"');
+                    let bindings = names.replace(" as ", ": ");
+                    out.push_str(&format!("{indent}const {{ {bindings} }} = globalThis.__modules['{mod_name}'] || {{}};\n"));
+                    continue;
+                }
+            }
+            out.push_str("// ");
+            out.push_str(line);
+            out.push('\n');
+        } else if let Some(after_exp) = trimmed.strip_prefix("export ") {
+            let body = after_exp.strip_prefix("default ").unwrap_or(after_exp);
+            for kw in ["function ", "let ", "var ", "const "] {
+                if let Some(decl) = body.strip_prefix(kw) {
+                    let name: String = decl.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '$').collect();
+                    if !name.is_empty() {
+                        exports.push(name);
+                    }
+                    break;
+                }
+            }
+            out.push_str(indent);
+            out.push_str(body);
+            out.push('\n');
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    if let Some(dst) = mod_exports {
+        *dst = exports;
+    }
+    out
+}
+
+fn load_module_js(assets: &Assets, asset_path: &str, fallback: &str, mod_name: &str) -> String {
+    let raw = assets
+        .read(asset_path)
+        .and_then(|b| String::from_utf8(b).ok())
+        .unwrap_or_else(|| fallback.to_string());
+    let mut exports = Vec::new();
+    let body = strip_es_module(&raw, Some(&mut exports));
+    let fields: Vec<String> = exports.iter().map(|e| format!("{e}")).collect();
+    format!("globalThis.__modules['{mod_name}'] = (function() {{\n{body}\nreturn {{ {} }};\n}})();", fields.join(", "))
+}
+
+fn prop_str<'a>(obj: &Object<'a>, k: &str) -> Option<String> {
+    obj.get::<_, Value>(k).ok()?.into_string().and_then(|s| s.to_string().ok())
+}
+
+fn prop_f32<'a>(obj: &Object<'a>, k: &str, def: f32) -> f32 {
+    obj.get::<_, f64>(k).map(|v| if v.is_finite() { v as f32 } else { def }).unwrap_or(def)
+}
+
+fn prop_vec3<'a>(obj: &Object<'a>, k: &str, def: [f32; 3]) -> [f32; 3] {
+    let Ok(v) = obj.get::<_, Object>(k) else { return def };
+    [prop_f32(&v, "x", def[0]), prop_f32(&v, "y", def[1]), prop_f32(&v, "z", def[2])]
+}
+
+impl ScriptRuntime {
+    pub fn new(sc: &Scene, assets: &Assets) -> Result<Self, String> {
+        let rt = Runtime::new().map_err(|e| format!("quickjs runtime: {e}"))?;
+        let ctx = Context::full(&rt).map_err(|e| format!("quickjs context: {e}"))?;
+
+        let base_js = assets
+            .read("scripts/jsclasses/baseclasses.js")
+            .and_then(|b| String::from_utf8(b).ok())
+            .unwrap_or_else(|| FALLBACK_BASECLASSES.to_string());
+        let mod_math = load_module_js(assets, "scripts/jsmodules/wemath.js", FALLBACK_WEMATH, "WEMath");
+        let mod_color = load_module_js(assets, "scripts/jsmodules/wecolor.js", FALLBACK_WECOLOR, "WEColor");
+        let mod_vec = load_module_js(assets, "scripts/jsmodules/wevector.js", FALLBACK_WEVECTOR, "WEVector");
+
+        let mut has_audio = false;
+        ctx.with(|ctx| -> Result<(), String> {
+            let eval_str = |code: &str, tag: &str| -> Result<(), String> {
+                ctx.eval::<Value, _>(code).map(|_| ()).map_err(|e| format!("{tag}: {e}"))
+            };
+            eval_str(&base_js, "baseclasses.js")?;
+            eval_str(PRELUDE_JS, "prelude")?;
+            eval_str(&mod_math, "WEMath")?;
+            eval_str(&mod_color, "WEColor")?;
+            eval_str(&mod_vec, "WEVector")?;
+            let uprops_json = serde_json::to_string(&sc.user_props).unwrap_or_else(|_| "{}".into());
+            eval_str(
+                &format!(
+                    "engine.userProperties = Object.assign(Object.create(null), {uprops_json}); engine.canvasSize = new Vec2({}, {}); thisScene.fov = {}; thisScene.clearcolor = new Vec3({}, {}, {});",
+                    sc.width, sc.height, sc.fov, sc.clear[0], sc.clear[1], sc.clear[2]
+                ),
+                "scene init",
+            )?;
+
+            for m in &sc.all_layers {
+                let nj = serde_json::to_string(&m.name).unwrap_or_else(|_| "\"\"".into());
+                let tj = serde_json::to_string(m.text.as_deref().unwrap_or("")).unwrap_or_else(|_| "\"\"".into());
+                let call = format!(
+                    "__makeLayer({}, {nj}, {}, {}, [{},{},{}], [{},{},{}], [{},{},{}], [{},{},{}], [{},{}], {tj});",
+                    m.id,
+                    m.visible,
+                    m.alpha,
+                    m.color[0], m.color[1], m.color[2],
+                    m.xform.origin[0], m.xform.origin[1], m.xform.origin[2],
+                    m.xform.scale[0], m.xform.scale[1], m.xform.scale[2],
+                    m.xform.angles[0], m.xform.angles[1], m.xform.angles[2],
+                    m.size[0], m.size[1]
+                );
+                let _ = eval_str(&call, "layer reg");
+            }
+
+            let mut watched = HashSet::new();
+            for b in &sc.scripts {
+                let body = strip_es_module(&b.source, None);
+                let seed_json = if b.props.is_object() { b.props.to_string() } else { "null".into() };
+                let (kind, layer_id, prop_setup) = match &b.target {
+                    ScriptTarget::Visible(id) => {
+                        watched.insert(*id);
+                        (0, *id, "prop: 'visible'".to_string())
+                    }
+                    ScriptTarget::Alpha(id) => {
+                        watched.insert(*id);
+                        (0, *id, "prop: 'alpha'".to_string())
+                    }
+                    ScriptTarget::Color(id) => {
+                        watched.insert(*id);
+                        (0, *id, "prop: 'color'".to_string())
+                    }
+                    ScriptTarget::Origin(id) => {
+                        watched.insert(*id);
+                        (0, *id, "prop: 'origin'".to_string())
+                    }
+                    ScriptTarget::Scale(id) => {
+                        watched.insert(*id);
+                        (0, *id, "prop: 'scale'".to_string())
+                    }
+                    ScriptTarget::Angles(id) => {
+                        watched.insert(*id);
+                        (0, *id, "prop: 'angles'".to_string())
+                    }
+                    ScriptTarget::Text(id) => {
+                        watched.insert(*id);
+                        (0, *id, "prop: 'text'".to_string())
+                    }
+                    ScriptTarget::FxConst { obj_id, fx_idx, pass_idx, name } => {
+                        let nj = serde_json::to_string(name).unwrap_or_else(|_| "\"\"".into());
+                        let (is_vec, init_expr) = match b.initial {
+                            ScriptVal::Num(n) => ("false", format!("{n}")),
+                            ScriptVal::Vec3(v) => ("true", format!("new Vec3({}, {}, {})", v[0], v[1], v[2])),
+                            _ => ("false", "0".into()),
+                        };
+                        let key = format!("{obj_id}:{fx_idx}:{pass_idx}:{name}");
+                        let kj = serde_json::to_string(&key).unwrap();
+                        (
+                            1,
+                            *obj_id,
+                            format!(
+                                "fx: (__fxSlots[{kj}] || (__fxSlots[{kj}] = globalThis.__fxList[globalThis.__fxList.push({{ objId: {obj_id}, fxIdx: {fx_idx}, passIdx: {pass_idx}, name: {nj}, isVec: {is_vec}, val: {init_expr}, dirty: false }}) - 1]))"
+                            ),
+                        )
+                    }
+                    ScriptTarget::AnimRate { obj_id, anim_idx } => {
+                        let iv = match b.initial { ScriptVal::Num(n) => n, _ => 1.0 };
+                        let kj = format!("'{obj_id}:{anim_idx}'");
+                        (
+                            2,
+                            *obj_id,
+                            format!(
+                                "prop: 'rate', anim: (__animSlots[{kj}] || (__animSlots[{kj}] = globalThis.__animList[globalThis.__animList.push({{ objId: {obj_id}, animIdx: {anim_idx}, rate: {iv}, blend: 1.0, dirty: false }}) - 1]))"
+                            ),
+                        )
+                    }
+                    ScriptTarget::AnimBlend { obj_id, anim_idx } => {
+                        let iv = match b.initial { ScriptVal::Num(n) => n, _ => 1.0 };
+                        let kj = format!("'{obj_id}:{anim_idx}'");
+                        (
+                            2,
+                            *obj_id,
+                            format!(
+                                "prop: 'blend', anim: (__animSlots[{kj}] || (__animSlots[{kj}] = globalThis.__animList[globalThis.__animList.push({{ objId: {obj_id}, animIdx: {anim_idx}, rate: 1.0, blend: {iv}, dirty: false }}) - 1]))"
+                            ),
+                        )
+                    }
+                };
+
+                if kind == 0 {
+                    let _ = eval_str(&format!("__watchId({layer_id});"), "watch");
+                }
+                let reg = format!(
+                    "try {{
+  globalThis.__seedProps = {seed_json};
+  const __layer = __layers[{layer_id}] || thisScene.createLayer();
+  const __mod = (function(thisLayer, thisObject, __sp) {{
+{body}
+    return {{
+      _init: (typeof init === 'function') ? init : null,
+      _update: (typeof update === 'function') ? update : null,
+      _applyUser: (typeof applyUserProperties === 'function') ? applyUserProperties : null,
+      _sp: (typeof scriptProperties !== 'undefined') ? scriptProperties : (__sp || {{}})
+    }};
+  }})(__layer, __layer, globalThis.__seedProps);
+  globalThis.__seedProps = null;
+  globalThis.__scripts.push({{ kind: {kind}, layer: __layer, {prop_setup}, mod: __mod }});
+}} catch(_) {{ globalThis.__seedProps = null; }}"
+                );
+                let _ = ctx.eval::<Value, _>(reg);
+            }
+            eval_str("__startupScripts();", "startup")?;
+            has_audio = ctx.eval::<bool, _>("Object.keys(globalThis.__audioCache).length > 0").unwrap_or(false);
+            Ok(())
+        })?;
+
+        Ok(ScriptRuntime { _rt: rt, ctx, has_audio })
+    }
+
+    pub fn has_audio_buffers(&self) -> bool {
+        self.has_audio
+    }
+
+    pub fn set_audio(&mut self, sp: &Spectrum) {
+        if !self.has_audio {
+            return;
+        }
+        let _ = self.ctx.with(|ctx| -> rquickjs::Result<()> {
+            let Ok(cache) = ctx.globals().get::<_, Object>("__audioCache") else { return Ok(()) };
+            for (res, ls, rs) in [
+                ("16", &sp.l16[..], &sp.r16[..]),
+                ("32", &sp.l32[..], &sp.r32[..]),
+                ("64", &sp.l64[..], &sp.r64[..]),
+            ] {
+                if let Ok(buf) = cache.get::<_, Object>(res)
+                    && let (Ok(la), Ok(ra), Ok(aa)) =
+                        (buf.get::<_, Object>("left"), buf.get::<_, Object>("right"), buf.get::<_, Object>("average"))
+                {
+                    for i in 0..ls.len() {
+                        let k = i as u32;
+                        let _ = la.set(k, ls[i]);
+                        let _ = ra.set(k, rs[i]);
+                        let _ = aa.set(k, 0.5 * (ls[i] + rs[i]));
+                    }
+                }
+            }
+            Ok(())
+        });
+    }
+
+    pub fn tick(&mut self, time: f32, dt: f32) -> ScriptPatch {
+        let mut out = ScriptPatch::default();
+        let _ = self.ctx.with(|ctx| -> rquickjs::Result<()> {
+            let code = format!("__tickAll({}, {});", time as f64, dt as f64);
+            let _ = ctx.eval::<Value, _>(code);
+
+            let g = ctx.globals();
+            if let Ok(wids) = g.get::<_, Array>("__watchedIds") {
+                if let Ok(layers) = g.get::<_, Object>("__layers") {
+                    for i in 0..wids.len() {
+                        if let Ok(id) = wids.get::<i64>(i) {
+                            let id_key = id.to_string();
+                            if let Ok(l) = layers.get::<_, Object>(&id_key) {
+                                let visible = l.get::<_, bool>("visible").unwrap_or(true);
+                                let alpha = prop_f32(&l, "alpha", 1.0);
+                                let color = prop_vec3(&l, "color", [1.0; 3]);
+                                let origin = prop_vec3(&l, "origin", [0.0; 3]);
+                                let scale = prop_vec3(&l, "scale", [1.0; 3]);
+                                let angles = prop_vec3(&l, "angles", [0.0; 3]);
+                                let cur_text = prop_str(&l, "text");
+                                let last_text = prop_str(&l, "__lastText");
+                                let text = match (cur_text, last_text) {
+                                    (Some(c), Some(prev)) if c != prev => {
+                                        let _ = l.set("__lastText", c.as_str());
+                                        Some(c)
+                                    }
+                                    (Some(c), None) => {
+                                        let _ = l.set("__lastText", c.as_str());
+                                        Some(c)
+                                    }
+                                    _ => None,
+                                };
+                                let tf_raw = l.get::<_, i32>("__texFrame").unwrap_or(-1);
+                                let tex_frame = (tf_raw >= 0).then_some(tf_raw as usize);
+                                out.layers.push(LayerPatch {
+                                    id,
+                                    visible,
+                                    alpha,
+                                    color,
+                                    origin,
+                                    scale,
+                                    angles,
+                                    text,
+                                    tex_frame,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Ok(fx_list) = g.get::<_, Array>("__fxList") {
+                for i in 0..fx_list.len() {
+                    if let Ok(fx) = fx_list.get::<Object>(i) {
+                        if !fx.get::<_, bool>("dirty").unwrap_or(false) {
+                            continue;
+                        }
+                        let _ = fx.set("dirty", false);
+                        let is_vec = fx.get::<_, bool>("isVec").unwrap_or(false);
+                        let mut vals = [0.0f32; 4];
+                        let len = if is_vec {
+                            let v = prop_vec3(&fx, "val", [0.0; 3]);
+                            vals[0] = v[0];
+                            vals[1] = v[1];
+                            vals[2] = v[2];
+                            3
+                        } else {
+                            vals[0] = prop_f32(&fx, "val", 0.0);
+                            1
+                        };
+                        out.fx.push(FxPatch {
+                            obj_id: fx.get::<_, i64>("objId").unwrap_or(-1),
+                            fx_idx: fx.get::<_, usize>("fxIdx").unwrap_or(0),
+                            pass_idx: fx.get::<_, usize>("passIdx").unwrap_or(0),
+                            name: prop_str(&fx, "name").unwrap_or_default(),
+                            vals,
+                            len,
+                        });
+                    }
+                }
+            }
+
+            if let Ok(anim_list) = g.get::<_, Array>("__animList") {
+                for i in 0..anim_list.len() {
+                    if let Ok(an) = anim_list.get::<Object>(i) {
+                        if !an.get::<_, bool>("dirty").unwrap_or(false) {
+                            continue;
+                        }
+                        let _ = an.set("dirty", false);
+                        out.anims.push(AnimPatch {
+                            obj_id: an.get::<_, i64>("objId").unwrap_or(-1),
+                            anim_idx: an.get::<_, usize>("animIdx").unwrap_or(0),
+                            rate: Some(prop_f32(&an, "rate", 1.0)),
+                            blend: Some(prop_f32(&an, "blend", 1.0)),
+                        });
+                    }
+                }
+            }
+
+            Ok(())
+        });
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scene::{self, Layer};
+
+    fn load_ws(wid: &str) -> Option<(Scene, Assets)> {
+        let dir = crate::ctl::workshop().unwrap_or_default().join(wid);
+        let we = crate::ctl::assets().unwrap_or_default();
+        if !dir.exists() {
+            return None;
+        }
+        let a = Assets::open(&dir, we.exists().then_some(we)).ok()?;
+        let sc = scene::load(&a).ok()?;
+        Some((sc, a))
+    }
+
+    #[test]
+    fn clock_and_date_scripts_evaluate_live() {
+        for wid in ["2818536820", "3701356561", "3740847613", "3451208575"] {
+            let Some((sc, a)) = load_ws(wid) else { continue };
+            assert!(!sc.scripts.is_empty(), "{wid} should collect scripts");
+            let mut rt = ScriptRuntime::new(&sc, &a).unwrap_or_else(|e| panic!("{wid}: {e}"));
+            let patch = rt.tick(0.1, 0.016);
+            let texts: Vec<&str> = patch.layers.iter().filter_map(|l| l.text.as_deref()).collect();
+            assert!(!texts.is_empty(), "{wid} produced no script text updates");
+            assert!(!texts.iter().any(|t| *t == "<Date>"), "{wid} left <Date> placeholder: {texts:?}");
+        }
+        // 3803482159 disables its clock/date texts via user setting dateandclock=false
+        if let Some((sc, _)) = load_ws("3803482159") {
+            assert!(sc.scripts.is_empty());
+        }
+    }
+
+    #[test]
+    fn persona5_all_scripts_init_and_tick() {
+        let Some((sc, a)) = load_ws("2955378002") else { return };
+        assert!(sc.scripts.len() > 1000);
+        let mut rt = ScriptRuntime::new(&sc, &a).expect("2955378002 scripts");
+        let patch = rt.tick(1.0, 0.016);
+        assert!(!patch.layers.is_empty());
+        assert!(!patch.fx.is_empty() || patch.layers.iter().any(|l| l.text.is_some()));
+        let text_count = sc.layers.iter().filter(|l| matches!(l, Layer::Text(_))).count();
+        assert!(text_count >= 5);
+    }
+
+    #[test]
+    fn unused_script_val_helper() {
+        assert!(matches!(ScriptVal::Str, ScriptVal::Str));
+    }
+
+    #[test]
+    fn set_audio_updates_registered_buffers() {
+        let Some((sc, a)) = load_ws("2955378002") else { return };
+        let mut rt = ScriptRuntime::new(&sc, &a).expect("2955378002");
+        assert!(rt.has_audio_buffers());
+        let mut sp = Spectrum::default();
+        sp.l16[0] = 0.8;
+        sp.r16[0] = 0.4;
+        rt.set_audio(&sp);
+        let avg0: f32 = rt.ctx.with(|ctx| ctx.eval("globalThis.__audioCache['16'].average[0]")).unwrap();
+        assert!((avg0 - 0.6).abs() < 1e-4, "expected 0.6, got {avg0}");
+    }
+
+    #[test]
+    fn user_props_populate_engine_user_properties() {
+        let dir = crate::ctl::workshop().unwrap_or_default().join("2818536820");
+        let global = crate::ctl::assets().unwrap_or_default();
+        if !dir.join("scene.pkg").exists() || !global.exists() {
+            return;
+        }
+        let a = Assets::open(&dir, Some(global)).unwrap();
+        let mut ov = std::collections::HashMap::new();
+        ov.insert("use24hclock".into(), serde_json::json!(true));
+        let sc = crate::scene::load_with_props(&a, &ov).unwrap();
+        let rt = ScriptRuntime::new(&sc, &a).unwrap();
+        let val: bool = rt.ctx.with(|ctx| ctx.eval("Boolean(engine.userProperties.use24hclock)")).unwrap();
+        assert!(val);
+    }
+}
