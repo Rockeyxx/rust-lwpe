@@ -1024,7 +1024,7 @@ fn merge_params(v: &[ParamMeta], f: &[ParamMeta]) -> Vec<ParamMeta> {
     out
 }
 
-fn fnv128(parts: &[&[u8]]) -> String {
+pub(crate) fn fnv128(parts: &[&[u8]]) -> String {
     let (mut h1, mut h2) = (0xcbf29ce484222325u64, 0x100000001b3u64);
     for p in parts {
         for &b in *p {
@@ -1049,11 +1049,11 @@ fn cache_hash(v: &str, f: &str, combos: &BTreeMap<String, i32>) -> String {
     fnv128(&[&cbytes, v.as_bytes(), f.as_bytes()])
 }
 
-fn cache_dir() -> Option<PathBuf> {
+pub(crate) fn cache_dir(sub: &str) -> Option<PathBuf> {
     let base = std::env::var_os("XDG_CACHE_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))?;
-    Some(base.join("rust-lwpe/shaders"))
+    Some(base.join("rust-lwpe").join(sub))
 }
 
 fn ty_to_json(ty: &UniformTy) -> (&'static str, usize) {
@@ -1061,7 +1061,7 @@ fn ty_to_json(ty: &UniformTy) -> (&'static str, usize) {
 }
 
 fn load_cache(key: &str) -> Option<CompiledShader> {
-    let dir = cache_dir()?;
+    let dir = cache_dir("shaders")?;
     let vert_spv = std::fs::read(dir.join(format!("{key}.vert.spv"))).ok()?;
     let frag_spv = std::fs::read(dir.join(format!("{key}.frag.spv"))).ok()?;
     let meta: Value = serde_json::from_slice(&std::fs::read(dir.join(format!("{key}.json"))).ok()?).ok()?;
@@ -1112,7 +1112,7 @@ fn load_cache(key: &str) -> Option<CompiledShader> {
 }
 
 fn save_cache(key: &str, c: &CompiledShader) {
-    let Some(dir) = cache_dir() else { return };
+    let Some(dir) = cache_dir("shaders") else { return };
     if std::fs::create_dir_all(&dir).is_err() {
         return;
     }

@@ -483,6 +483,29 @@ pub struct LayerMeta {
     pub text: Option<String>,
 }
 
+#[derive(Clone, Debug)]
+pub struct Sound {
+    pub files: Vec<String>,
+    pub volume: f32,
+    pub mode: String,
+    pub mintime: f32,
+    pub maxtime: f32,
+}
+
+pub fn parse_sound(o: &Value) -> Option<Sound> {
+    let files: Vec<String> = o.get("sound")?.as_array()?.iter().filter_map(Value::as_str).map(str::to_string).collect();
+    if files.is_empty() || b(o.get("startsilent"), false) {
+        return None;
+    }
+    Some(Sound {
+        files,
+        volume: f(o.get("volume"), 1.0),
+        mode: o.get("playbackmode").and_then(Value::as_str).unwrap_or("loop").to_string(),
+        mintime: f(o.get("mintime"), 1.0),
+        maxtime: f(o.get("maxtime"), 5.0),
+    })
+}
+
 pub struct Scene {
     pub width: f32,
     pub height: f32,
@@ -494,6 +517,7 @@ pub struct Scene {
     pub user_props: HashMap<String, Value>,
     /// Object kinds rust-lwpe does not draw yet, for the log: (kind, name).
     pub skipped: Vec<(&'static str, String)>,
+    pub sounds: Vec<Sound>,
 }
 
 fn prop_matches(val: &Value, cond: &Value) -> bool {
@@ -674,6 +698,7 @@ pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>) -> Result
     let mut all_layers = vec![];
     let mut scripts = vec![];
     let mut skipped = vec![];
+    let mut sounds = vec![];
     for o in objs {
         let name = o.get("name").and_then(Value::as_str).unwrap_or("").to_string();
         let id = o.get("id").and_then(Value::as_i64).unwrap_or(-1);
@@ -840,20 +865,32 @@ pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>) -> Result
                 over: o.get("instanceoverride").cloned().unwrap_or(Value::Null),
             }));
         } else if o.get("sound").is_some() {
-            skipped.push(("sound", name));
+            match parse_sound(o) {
+                Some(s) => sounds.push(s),
+                None => skipped.push(("silent sound", name)),
+            }
         } else if o.get("light").is_some() {
             skipped.push(("light", name));
         } else if o.get("model").and_then(Value::as_str).is_some() {
             skipped.push(("model", name));
         }
     }
-    Ok(Scene { width, height, fov, clear, layers, all_layers, scripts, user_props, skipped })
+    Ok(Scene { width, height, fov, clear, layers, all_layers, scripts, user_props, skipped, sounds })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn sound_objects_parse_and_silent_ones_are_left_out() {
+        let s = parse_sound(&json!({"sound": ["sounds/a.mp3", "sounds/b.mp3"], "volume": {"user": "v", "value": 0.4}, "playbackmode": "random", "mintime": 2.0, "maxtime": 6.0, "startsilent": false})).unwrap();
+        assert_eq!(s.files, ["sounds/a.mp3", "sounds/b.mp3"]);
+        assert_eq!((s.volume, s.mode.as_str(), s.mintime, s.maxtime), (0.4, "random", 2.0, 6.0));
+        assert!(parse_sound(&json!({"sound": ["x.mp3"], "startsilent": true})).is_none());
+        assert!(parse_sound(&json!({"sound": []})).is_none());
+    }
 
     #[test]
     fn user_bound_values_unwrap() {
