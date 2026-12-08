@@ -602,7 +602,17 @@ impl Renderer {
         for layer in &sc.layers {
             match layer {
                 Layer::Image(img) => {
-                    if let Err(e) = self.build_image_layer(gpu, sc, assets, &mut cache, &mut ubo_bytes, img, None) {
+                    let (r, skipped) = retry_without_failing_effects(&img.effects, |fx| {
+                        let img = scene::Image { effects: fx.to_vec(), ..img.clone() };
+                        let before = ubo_bytes.len();
+                        let r = self.build_image_layer(gpu, sc, assets, &mut cache, &mut ubo_bytes, &img, None);
+                        if r.is_err() {
+                            ubo_bytes.truncate(before);
+                        }
+                        r
+                    });
+                    self.notes.extend(skipped.into_iter().map(|m| format!("image '{}': skipped {m}", img.name)));
+                    if let Err(e) = r {
                         self.notes.push(format!("image '{}': {e}", img.name));
                     }
                 }
@@ -1011,7 +1021,16 @@ impl Renderer {
             }
             let combo_vec: Vec<_> = combos.into_iter().collect();
 
-            let sh = shader::compile_shader(assets, sp.dir.as_deref(), &sp.mat.shader, &combo_vec, &bound_slots, fmt0, fmt1)?;
+            let sh = match shader::compile_shader(assets, sp.dir.as_deref(), &sp.mat.shader, &combo_vec, &bound_slots, fmt0, fmt1) {
+                Ok(sh) => sh,
+                Err(e) => {
+                    unsafe { free_passes(&gpu.device, std::mem::take(&mut compiled_passes)) };
+                    return Err(match sp.fx_id {
+                        Some((fx, _)) => Box::new(EffectFailed { fx, msg: e.split("--- source ---").next().unwrap_or(&e).trim().to_string() }),
+                        None => e.into(),
+                    });
+                }
+            };
 
             // Populate default textures when slot is not explicitly set
             for (di, dn) in &sh.default_textures {
@@ -1245,7 +1264,7 @@ impl Renderer {
         if name.starts_with("_alias_") {
             return None;
         }
-        if name.starts_with("_rt_") {
+        if is_render_target(name, fbo_scales) {
             let s = fbo_scales.get(name).copied().unwrap_or(1).max(1);
             return Some(TexRef::Named(name.to_string(), dim[0] / s, dim[1] / s));
         }
@@ -1315,20 +1334,7 @@ impl Renderer {
             let _ = d.device_wait_idle();
             for dr in self.draws.drain(..) {
                 match dr {
-                    Draw::ImageLayer { passes, .. } => {
-                        for p in passes {
-                            if let Some((b, m)) = p.custom_vb {
-                                d.destroy_buffer(b, None);
-                                d.free_memory(m, None);
-                            }
-                            if let Some(rig) = p.rig {
-                                d.destroy_buffer(rig.vb.0, None);
-                                d.free_memory(rig.vb.1, None);
-                                d.destroy_buffer(rig.ib.0, None);
-                                d.free_memory(rig.ib.1, None);
-                            }
-                        }
-                    }
+                    Draw::ImageLayer { passes, .. } => free_passes(d, passes),
                     Draw::Particles { buf, mem, .. } => {
                         d.destroy_buffer(buf, None);
                         d.free_memory(mem, None);
@@ -2204,11 +2210,8 @@ fn load_tex(gpu: &Gpu, assets: &Assets, name: &str) -> R<GpuTex> {
     let (mw, mh) = (images[0].width, images[0].height);
     let (w, h) = (t.width.max(1) as f32, t.height.max(1) as f32);
     let uv = [0.0, 0.0, w / mw as f32, h / mh as f32];
-    let frames = t
-        .frames
-        .iter()
-        .map(|f| ([f.x / mw as f32, f.y / mh as f32, f.w / mw as f32, f.h / mh as f32], f.time, f.image))
-        .collect();
+    let atlases: Vec<_> = images.iter().map(|i| (i.width, i.height)).collect();
+    let frames = t.frames.iter().map(|f| (frame_uv(f, &atlases), f.time, f.image)).collect();
     let size = if t.frames.is_empty() { [w, h] } else { [t.frames[0].w, t.frames[0].h] };
     let sampler = (t.flags & tex::FLAG_NO_INTERP != 0) as usize | ((t.flags & tex::FLAG_CLAMP != 0) as usize) << 1;
     let fmt_code = fmt_code(t.format, t.fif);
@@ -2223,6 +2226,62 @@ fn load_tex(gpu: &Gpu, assets: &Assets, name: &str) -> R<GpuTex> {
         frames,
         sampler,
     })
+}
+
+fn frame_uv(f: &tex::Frame, atlases: &[(u32, u32)]) -> [f32; 4] {
+    let (w, h) = atlases.get(f.image as usize).or(atlases.first()).map_or((1.0, 1.0), |&(w, h)| (w.max(1) as f32, h.max(1) as f32));
+    [f.x / w, f.y / h, f.w / w, f.h / h]
+}
+
+fn is_render_target(name: &str, fbos: &HashMap<String, u32>) -> bool {
+    name.starts_with("_rt_") || fbos.contains_key(name)
+}
+
+#[derive(Debug)]
+struct EffectFailed {
+    fx: usize,
+    msg: String,
+}
+
+impl std::fmt::Display for EffectFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "effect {}: {}", self.fx, self.msg)
+    }
+}
+
+impl std::error::Error for EffectFailed {}
+
+fn retry_without_failing_effects<T: Clone>(effects: &[T], mut build: impl FnMut(&[T]) -> R<()>) -> (R<()>, Vec<String>) {
+    let mut fx = effects.to_vec();
+    let mut skipped = vec![];
+    loop {
+        match build(&fx).map_err(|e| e.downcast::<EffectFailed>()) {
+            Err(Ok(f)) if f.fx < fx.len() => {
+                skipped.push(f.to_string());
+                fx.remove(f.fx);
+            }
+            Err(Ok(f)) => return (Err(f), skipped),
+            Err(Err(e)) => return (Err(e), skipped),
+            Ok(()) => return (Ok(()), skipped),
+        }
+    }
+}
+
+unsafe fn free_passes(d: &ash::Device, passes: Vec<ShaderPass>) {
+    for p in passes {
+        unsafe {
+            if let Some((b, m)) = p.custom_vb {
+                d.destroy_buffer(b, None);
+                d.free_memory(m, None);
+            }
+            if let Some(rig) = p.rig {
+                d.destroy_buffer(rig.vb.0, None);
+                d.free_memory(rig.vb.1, None);
+                d.destroy_buffer(rig.ib.0, None);
+                d.free_memory(rig.ib.1, None);
+            }
+        }
+    }
 }
 
 fn destroy_tex(gpu: &Gpu, t: Texture) {
@@ -2293,7 +2352,7 @@ fn check_mip_sizes(fmt: vk::Format, mips: &[tex::Mip]) -> R<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{cover, persp_mvp, write_field_slice};
+    use super::{EffectFailed, cover, frame_uv, is_render_target, persp_mvp, retry_without_failing_effects, write_field_slice};
     use crate::scene::Xform;
     use crate::shader::{UboField, UniformTy};
     use glam::Vec4;
@@ -2324,5 +2383,37 @@ mod tests {
         let fld = UboField { name: "g_Time".into(), ty: UniformTy::Float, offset: 8, size: 4, stride: 4 };
         write_field_slice(&mut buf, &fld, &[3.5]);
         assert_eq!(f32::from_ne_bytes(buf[8..12].try_into().unwrap()), 3.5);
+    }
+
+    #[test]
+    fn broken_effect_is_dropped_and_layer_still_builds() {
+        let mut built = vec![];
+        let (r, skipped) = retry_without_failing_effects(&["blur", "sharpen", "tint"], |fx| {
+            built.push(fx.to_vec());
+            match fx.iter().position(|f| *f == "sharpen") {
+                Some(i) => Err(Box::new(EffectFailed { fx: i, msg: "glslc failed".into() })),
+                None => Ok(()),
+            }
+        });
+        assert!(r.is_ok());
+        assert_eq!(built.last().unwrap(), &["blur", "tint"]);
+        assert_eq!(skipped.len(), 1);
+        let (r, _) = retry_without_failing_effects(&["blur"], |_| Err("texture missing".into()));
+        assert!(r.is_err());
+    }
+
+    #[test]
+    fn effect_declared_fbos_are_render_targets() {
+        let fbos = std::collections::HashMap::from([("_downscaled1".to_string(), 4u32)]);
+        assert!(is_render_target("_downscaled1", &fbos));
+        assert!(is_render_target("_rt_HalfCompoBuffer1", &fbos));
+        assert!(!is_render_target("materials/noise.png", &fbos));
+    }
+
+    #[test]
+    fn sprite_frames_use_their_own_atlas_size() {
+        let atlases = [(8192, 8192), (8192, 4096)];
+        let f = crate::tex::Frame { image: 1, time: 0.05, x: 1920.0, y: 1080.0, w: 1920.0, h: 1080.0 };
+        assert_eq!(frame_uv(&f, &atlases), [1920.0 / 8192.0, 1080.0 / 4096.0, 1920.0 / 8192.0, 1080.0 / 4096.0]);
     }
 }

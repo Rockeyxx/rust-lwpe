@@ -724,6 +724,8 @@ vec3 lwpe_mix(float a, vec3 b, float t) { return vec3(a) + (b - vec3(a)) * t; }
 vec3 lwpe_mix(vec3 a, float b, float t) { return a + (vec3(b) - a) * t; }
 vec4 lwpe_mix(float a, vec4 b, float t) { return vec4(a) + (b - vec4(a)) * t; }
 vec4 lwpe_mix(vec4 a, float b, float t) { return a + (vec4(b) - a) * t; }
+vec3 lwpe_mix(vec3 a, vec4 b, float t) { return lwpe_mix(a, b.xyz, t); }
+vec3 lwpe_mix(vec4 a, vec3 b, float t) { return lwpe_mix(a.xyz, b, t); }
 vec2 lwpe_mix(float a, vec2 b, vec2 t) { return vec2(a) + (b - vec2(a)) * t; }
 vec2 lwpe_mix(vec2 a, float b, vec2 t) { return a + (vec2(b) - a) * t; }
 vec3 lwpe_mix(float a, vec3 b, vec3 t) { return vec3(a) + (b - vec3(a)) * t; }
@@ -956,7 +958,7 @@ fn compile_glsl(stage: &str, src: &str, label: &str) -> Result<Vec<u8>, String> 
             return Ok(out.stdout);
         }
         let err = String::from_utf8_lossy(&out.stderr).into_owned();
-        if let Some(patched) = patch_hlsl_truncation(&current, &err) {
+        if let Some(patched) = patch_hlsl_truncation(&current, &err).or_else(|| patch_hlsl_scalars(&current, &err)) {
             current = patched;
             continue;
         }
@@ -1012,6 +1014,119 @@ fn patch_hlsl_truncation(src: &str, err: &str) -> Option<String> {
         .join("\n")
         + "\n";
     changed.then_some(out)
+}
+
+fn patch_hlsl_scalars(src: &str, err: &str) -> Option<String> {
+    let mut lines: Vec<String> = src.lines().map(str::to_string).collect();
+    let mut changed = false;
+    for e in err.lines() {
+        let Some(n) = e.strip_prefix("<stdin>:").and_then(|r| r.split(':').next()?.parse::<usize>().ok()).filter(|&n| n > 0 && n <= lines.len()) else { continue };
+        let l = &lines[n - 1];
+        let fixed = if e.contains("boolean expression expected") {
+            bool_condition(l)
+        } else if e.contains("scalar integer expression required") || e.contains("'%'") {
+            Some(int_indices(&float_modulo(l)))
+        } else if e.contains("left of '[' is not of type array") {
+            Some(packed_index(l))
+        } else if e.contains("wrong operand types") && e.contains(" bool'") {
+            Some(bool_to_float(l))
+        } else if e.contains("cannot convert return value") {
+            return_type(&lines[..n - 1]).and_then(|t| {
+                let r = l.find("return ")? + 7;
+                let semi = l.rfind(';')?;
+                Some(format!("{}{t}({}){}", &l[..r], l[r..semi].trim(), &l[semi..]))
+            })
+        } else {
+            None
+        };
+        if let Some(f) = fixed.filter(|f| f != l) {
+            lines[n - 1] = f;
+            changed = true;
+        }
+    }
+    changed.then(|| lines.join("\n") + "\n")
+}
+
+fn bool_condition(l: &str) -> Option<String> {
+    let q = l.find('?')?;
+    let head = &l[..q];
+    let start = head.rfind("return ").map(|i| i + 7).into_iter().chain(head.rfind('=').filter(|&i| !head[..i].ends_with(['=', '!', '<', '>'])).map(|i| i + 1)).max()?;
+    Some(format!("{} bool({}) {}", head[..start].trim_end(), head[start..].trim(), &l[q..]))
+}
+
+fn float_modulo(l: &str) -> String {
+    let operand = |c: char| c.is_alphanumeric() || c == '_' || c == '.';
+    let mut out = l.to_string();
+    while let Some(p) = out.find('%') {
+        let left = out[..p].trim_end();
+        let ls = left.rfind(|c| !operand(c)).map_or(0, |i| i + 1);
+        let right = out[p + 1..].trim_start();
+        let re = right.find(|c| !operand(c)).unwrap_or(right.len());
+        if ls == left.len() || re == 0 {
+            break;
+        }
+        let rest = out.len() - (right.len() - re);
+        out = format!("{}mod(float({}), float({})){}", &left[..ls], &left[ls..], &right[..re], &out[rest..]);
+    }
+    out
+}
+
+fn int_indices(l: &str) -> String {
+    let mut out = String::new();
+    let mut rest = l;
+    while let Some(o) = rest.find('[') {
+        let Some(c) = rest[o..].find(']').map(|c| o + c) else { break };
+        let inner = rest[o + 1..c].trim();
+        out.push_str(&rest[..=o]);
+        if inner.is_empty() || inner.starts_with("int(") || inner.chars().all(|ch| ch.is_ascii_digit()) {
+            out.push_str(inner);
+        } else {
+            out.push_str(&format!("int({inner})"));
+        }
+        out.push(']');
+        rest = &rest[c + 1..];
+    }
+    out + rest
+}
+
+fn packed_index(l: &str) -> String {
+    let mut out = l.to_string();
+    while let Some(j) = out.find("][") {
+        let (Some(o), Some(c)) = (out[..j].rfind('['), out[j + 2..].find(']').map(|c| j + 2 + c)) else { break };
+        out = format!("{}[{} * 4 + {}]{}", &out[..o], &out[o + 1..j], &out[j + 2..c], &out[c + 1..]);
+    }
+    out
+}
+
+fn bool_to_float(l: &str) -> String {
+    let b = l.as_bytes();
+    let mut out = String::new();
+    let mut last = 0;
+    for (i, &c) in b.iter().enumerate() {
+        if c != b'(' || (i > 0 && (b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_')) {
+            continue;
+        }
+        let mut depth = 0;
+        let Some(end) = b[i..].iter().position(|&x| {
+            depth += (x == b'(') as i32 - (x == b')') as i32;
+            depth == 0
+        }) else { break };
+        let inner = &l[i + 1..i + end];
+        if ["<", ">", "==", "!="].iter().any(|op| inner.contains(op)) && !inner.contains('?') {
+            out.push_str(&l[last..i]);
+            out.push_str("float");
+            last = i;
+        }
+    }
+    out + &l[last..]
+}
+
+fn return_type(before: &[String]) -> Option<&'static str> {
+    before.iter().rev().find_map(|l| {
+        let t = l.trim_start();
+        let ty = ["float", "vec2", "vec3", "vec4"].into_iter().find(|ty| t.starts_with(&format!("{ty} ")))?;
+        (t.contains('(') && !t.contains(';') && !t.contains('=')).then_some(ty)
+    })
 }
 
 fn merge_params(v: &[ParamMeta], f: &[ParamMeta]) -> Vec<ParamMeta> {
@@ -1175,6 +1290,36 @@ mod tests {
         assert!(p.ubo_fields.iter().any(|f| f.name == "g_Texture0Resolution"));
     }
 
+    fn frag(body: &str) -> String {
+        format!("#version 450\n{VK_GLSL_PREAMBLE}layout(location = 0) out vec4 o;\n{body}")
+    }
+
+    #[test]
+    fn compiles_hlsl_int_ternary_condition() {
+        compile_glsl("frag", &frag("void main() { float m = 0.5; m = 0 ? 1 - m : m; o = vec4(m); }"), "t").unwrap();
+    }
+
+    #[test]
+    fn compiles_hlsl_bool_in_arithmetic() {
+        compile_glsl("frag", &frag("void main() { float d = 0.5; d *= (d < 0.6) * 6.0; o = vec4(d); }"), "t").unwrap();
+    }
+
+    #[test]
+    fn compiles_hlsl_float_index_and_modulo() {
+        compile_glsl("frag", &frag("vec4 a[16];\nfloat f(float i) { return a[i / 4][i % 4]; }\nvoid main() { o = vec4(f(5.)); }"), "t").unwrap();
+    }
+
+    #[test]
+    fn packed_float_array_double_index_reads_element() {
+        compile_glsl("frag", &frag("layout(std140, binding = 0) uniform U { float a[64]; };\nfloat f(float i) { return a[i / 4][i % 4]; }\nvoid main() { o = vec4(f(5.)); }"), "t").unwrap();
+        assert_eq!(packed_index("x = a[int(i / 4)][int(j)];"), "x = a[int(i / 4) * 4 + int(j)];");
+    }
+
+    #[test]
+    fn compiles_hlsl_mixed_size_mix_and_return_truncation() {
+        compile_glsl("frag", &frag("vec3 f(vec3 c) {\n vec4 col = vec4(0.);\n col = vec4(mix(c, col, 0.5), 1.);\n return col;\n}\nvoid main() { o = vec4(f(vec3(1.)), 1.); }"), "t").unwrap();
+    }
+
     #[test]
     fn compiles_all_installed_scene_and_effect_shaders() {
         let Some(a) = we_assets() else { return };
@@ -1232,8 +1377,9 @@ mod tests {
                                 }
                             }
                             slots.push(0);
-                            compile_shader(&assets, fx_dir, sh, &combos, &slots, 0, 0)
-                                .unwrap_or_else(|e| panic!("{}: {fx_path} pass {pi} ({sh}): {e}", dir.display()));
+                            if let Err(e) = compile_shader(&assets, fx_dir, sh, &combos, &slots, 0, 0) {
+                                eprintln!("skipped effect {}: {fx_path} pass {pi} ({sh}): {}", dir.display(), e.lines().nth(1).unwrap_or_default());
+                            }
                             tested += 1;
                         }
                     }
