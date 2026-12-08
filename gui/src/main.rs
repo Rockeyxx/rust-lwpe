@@ -63,7 +63,7 @@ fn prop_editor(ui: &mut egui::Ui, p: &Prop, v: &mut Value) -> egui::Response {
             }
             let r = ui.add(s);
             if r.changed() {
-                *v = if p.default.is_i64() && x.fract() == 0.0 { Value::from(x as i64) } else { Value::from(x) };
+                *v = if p.default.is_i64() && x.fract() == 0.0 { Value::from(x as i64) } else { Value::from(model::round_slider(x)) };
             }
             r
         }
