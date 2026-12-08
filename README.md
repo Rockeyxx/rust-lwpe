@@ -48,7 +48,16 @@ cargo install --path gui
 rust-lwpe-gui
 ```
 
-It runs the `rust-lwpe` next to its own binary, or the one on `PATH`. `contrib/build-appimage.sh` builds the CLI, the app and the web helper into `target/AppDir`, and into an AppImage when `appimagetool` is installed. Started with arguments, the AppImage acts as the CLI.
+It runs the `rust-lwpe` next to its own binary, or the one on `PATH`.
+
+The AppImage on the [releases page](https://github.com/Rockeyxx/rust-lwpe/releases) holds the CLI, the app and the web helper. Started with arguments, it acts as the CLI. It needs glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36 and later) and a Vulkan 1.3 driver. Video wallpapers need `ffmpeg`, audio reactivity needs `parec`, and web wallpapers need WebKitGTK 4.1 and gtk-layer-shell, all from your distro.
+
+`contrib/build-appimage.sh` builds it into `target/rust-lwpe-x86_64.AppImage` when `appimagetool` is installed, or into `target/AppDir` otherwise. To build it on Debian 12 so it runs on older distros:
+
+```sh
+podman build -t rust-lwpe-appimage -f contrib/appimage.Containerfile contrib
+podman run --rm -v "$PWD":/src -w /src rust-lwpe-appimage sh contrib/build-appimage.sh
+```
 
 ## Wallpaper Engine folder
 
