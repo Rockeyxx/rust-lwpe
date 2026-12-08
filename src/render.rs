@@ -2210,11 +2210,8 @@ fn load_tex(gpu: &Gpu, assets: &Assets, name: &str) -> R<GpuTex> {
     let (mw, mh) = (images[0].width, images[0].height);
     let (w, h) = (t.width.max(1) as f32, t.height.max(1) as f32);
     let uv = [0.0, 0.0, w / mw as f32, h / mh as f32];
-    let frames = t
-        .frames
-        .iter()
-        .map(|f| ([f.x / mw as f32, f.y / mh as f32, f.w / mw as f32, f.h / mh as f32], f.time, f.image))
-        .collect();
+    let atlases: Vec<_> = images.iter().map(|i| (i.width, i.height)).collect();
+    let frames = t.frames.iter().map(|f| (frame_uv(f, &atlases), f.time, f.image)).collect();
     let size = if t.frames.is_empty() { [w, h] } else { [t.frames[0].w, t.frames[0].h] };
     let sampler = (t.flags & tex::FLAG_NO_INTERP != 0) as usize | ((t.flags & tex::FLAG_CLAMP != 0) as usize) << 1;
     let fmt_code = fmt_code(t.format, t.fif);
@@ -2229,6 +2226,11 @@ fn load_tex(gpu: &Gpu, assets: &Assets, name: &str) -> R<GpuTex> {
         frames,
         sampler,
     })
+}
+
+fn frame_uv(f: &tex::Frame, atlases: &[(u32, u32)]) -> [f32; 4] {
+    let (w, h) = atlases.get(f.image as usize).or(atlases.first()).map_or((1.0, 1.0), |&(w, h)| (w.max(1) as f32, h.max(1) as f32));
+    [f.x / w, f.y / h, f.w / w, f.h / h]
 }
 
 fn is_render_target(name: &str, fbos: &HashMap<String, u32>) -> bool {
@@ -2350,7 +2352,7 @@ fn check_mip_sizes(fmt: vk::Format, mips: &[tex::Mip]) -> R<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{EffectFailed, cover, is_render_target, persp_mvp, retry_without_failing_effects, write_field_slice};
+    use super::{EffectFailed, cover, frame_uv, is_render_target, persp_mvp, retry_without_failing_effects, write_field_slice};
     use crate::scene::Xform;
     use crate::shader::{UboField, UniformTy};
     use glam::Vec4;
@@ -2406,5 +2408,12 @@ mod tests {
         assert!(is_render_target("_downscaled1", &fbos));
         assert!(is_render_target("_rt_HalfCompoBuffer1", &fbos));
         assert!(!is_render_target("materials/noise.png", &fbos));
+    }
+
+    #[test]
+    fn sprite_frames_use_their_own_atlas_size() {
+        let atlases = [(8192, 8192), (8192, 4096)];
+        let f = crate::tex::Frame { image: 1, time: 0.05, x: 1920.0, y: 1080.0, w: 1920.0, h: 1080.0 };
+        assert_eq!(frame_uv(&f, &atlases), [1920.0 / 8192.0, 1080.0 / 4096.0, 1920.0 / 8192.0, 1080.0 / 4096.0]);
     }
 }
