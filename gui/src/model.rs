@@ -216,6 +216,37 @@ pub fn overrides(props: &[Prop], values: &HashMap<String, Value>) -> Value {
     Value::Object(m)
 }
 
+pub fn rare_chars<'a>(titles: impl Iterator<Item = &'a str>) -> Vec<char> {
+    let mut blocks = std::collections::BTreeMap::new();
+    for c in titles.flat_map(str::chars) {
+        let u = c as u32;
+        let key = match u {
+            0x1100..=0x11ff | 0x3130..=0x318f | 0xac00..=0xd7af => 0xac,
+            0x2e80..=0x9fff | 0xf900..=0xfaff | 0xff00..=0xffef => 0x4e,
+            0x2000..=0x2bff | 0..=0x24f => continue,
+            _ => u >> 8,
+        };
+        blocks.entry(key).or_insert(c);
+    }
+    blocks.into_values().collect()
+}
+
+pub fn pick_font(fc_list: &str) -> Option<(String, u32)> {
+    let score = |f: &str| {
+        let name = f.rsplit('/').next().unwrap_or(f);
+        name.contains("Sans") as i32 * 4 + name.contains("Regular") as i32 * 2
+            - ["Italic", "Bold", "Condensed", "Light", "Black", "Thin", "Mono"].iter().any(|w| name.contains(w)) as i32 * 3
+    };
+    fc_list
+        .lines()
+        .filter_map(|l| {
+            let (file, index) = l.split_once('|').unwrap_or((l, "0"));
+            let index = index.split(',').next().and_then(|i| i.trim().parse().ok()).unwrap_or(0);
+            (!file.is_empty()).then(|| (file.to_string(), index))
+        })
+        .max_by_key(|(f, _)| (score(f), -(f.len() as i64)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -316,5 +347,19 @@ mod tests {
         write_json(&p, &json!({"k": 1})).unwrap();
         assert_eq!(read_json(&p), json!({"k": 1}));
         let _ = std::fs::remove_dir_all(p.parent().unwrap().parent().unwrap());
+    }
+
+    #[test]
+    fn rare_chars_sample_one_char_per_block_and_skip_latin_and_symbols() {
+        let titles = ["DS", "May The 4ᵗʰ Be", "산나비(Sanabi)", "音频可视化", "Elden Ring — Moon", "Café"];
+        assert_eq!(rare_chars(titles.into_iter()), vec!['ʰ', 'ᵗ', '音', '산']);
+        assert!(rare_chars(["Plain title"].into_iter()).is_empty());
+    }
+
+    #[test]
+    fn pick_font_prefers_regular_sans_and_reads_index() {
+        let list = "/f/NotoSerif-CondensedBoldItalic.ttf|0\n/f/NotoSansCJK-Bold.ttc|2\n/f/NotoSansCJK-Regular.ttc|1,0\n/f/DejaVuSans.ttf|0\n";
+        assert_eq!(pick_font(list), Some(("/f/NotoSansCJK-Regular.ttc".into(), 1)));
+        assert_eq!(pick_font(""), None);
     }
 }

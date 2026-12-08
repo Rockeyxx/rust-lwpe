@@ -99,6 +99,31 @@ fn prop_editor(ui: &mut egui::Ui, p: &Prop, v: &mut Value) -> egui::Response {
     }
 }
 
+fn load_fallback_fonts(ctx: &egui::Context, items: &[Item]) {
+    let mut files: Vec<(String, u32)> = vec![];
+    for c in model::rare_chars(items.iter().map(|i| i.title.as_str())) {
+        let Ok(out) = Command::new("fc-list").args(["-f", "%{file}|%{index}\n", &format!(":charset={:x}", c as u32)]).output() else { return };
+        if let Some(f) = model::pick_font(&String::from_utf8_lossy(&out.stdout)).filter(|f| !files.contains(f)) {
+            files.push(f);
+        }
+    }
+    if files.is_empty() {
+        return;
+    }
+    let mut fonts = egui::FontDefinitions::default();
+    for (i, (file, index)) in files.into_iter().enumerate() {
+        let Ok(bytes) = std::fs::read(&file) else { continue };
+        let name = format!("fallback{i}");
+        let mut data = egui::FontData::from_owned(bytes);
+        data.index = index;
+        fonts.font_data.insert(name.clone(), std::sync::Arc::new(data));
+        for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+            fonts.families.entry(family).or_default().push(name.clone());
+        }
+    }
+    ctx.set_fonts(fonts);
+}
+
 struct App {
     cli: PathBuf,
     items: Vec<Item>,
@@ -171,6 +196,7 @@ impl App {
         }
         let todo = self.items.iter().filter(|i| !self.thumbs.contains_key(&i.id)).map(|i| (i.id.clone(), i.path.clone())).collect();
         self.rx = spawn_thumbs(todo, ctx.clone());
+        load_fallback_fonts(ctx, &self.items);
         self.refresh_status();
     }
 
