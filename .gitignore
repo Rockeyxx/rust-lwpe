@@ -1,0 +1,15 @@
+# Local only: handoff notes (machine paths, log history), EGM design files
+.handoff/
+.egm/
+CLAUDE.md
+.claude/
+
+# Rust build output
+/target
+
+
+# Added by cargo
+#
+# already existing elements were commented out
+
+#/target

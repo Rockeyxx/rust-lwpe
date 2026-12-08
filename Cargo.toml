@@ -1,0 +1,19 @@
+[package]
+name = "rust-lwpe"
+version = "0.1.0"
+edition = "2024"
+description = "Low-memory Vulkan renderer for Wallpaper Engine scenes on Wayland"
+license = "GPL-3.0-or-later"
+
+[dependencies]
+ash = "0.38"
+fontdue = "0.9"
+glam = "0.34.3"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
+lz4_flex = { version = "0.14.2", default-features = false, features = ["std", "safe-decode", "safe-encode"] }
+rquickjs = "0.15"
+serde_json = "1.0.157"
+wayland-backend = { version = "0.3", features = ["client_system"] }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
