@@ -1,0 +1,489 @@
+mod model;
+
+use eframe::egui;
+use model::{Item, Kind, Prop, Settings, Status};
+use serde_json::Value;
+use std::collections::HashMap;
+use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{Receiver, channel};
+use std::time::{Duration, Instant};
+
+const FILTERS: [&str; 4] = ["All", "Scene", "Video", "Web"];
+
+fn cli_path() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|e| e.parent().map(|d| d.join("rust-lwpe")))
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| PathBuf::from("rust-lwpe"))
+}
+
+fn log_path() -> PathBuf {
+    std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/state"))
+        .join("rust-lwpe/daemon.log")
+}
+
+fn spawn_thumbs(items: Vec<(String, PathBuf)>, ctx: egui::Context) -> Receiver<(String, egui::ColorImage)> {
+    let (tx, rx) = channel();
+    std::thread::spawn(move || {
+        for (id, dir) in items {
+            let project = model::read_json(&dir.join("project.json"));
+            let file = project.get("preview").and_then(Value::as_str).unwrap_or("preview.jpg");
+            let Ok(img) = image::open(dir.join(file)) else { continue };
+            let t = img.thumbnail(360, 360).to_rgba8();
+            let ci = egui::ColorImage::from_rgba_unmultiplied([t.width() as usize, t.height() as usize], t.as_raw());
+            if tx.send((id, ci)).is_err() {
+                break;
+            }
+            ctx.request_repaint();
+        }
+    });
+    rx
+}
+
+fn prop_editor(ui: &mut egui::Ui, p: &Prop, v: &mut Value) -> egui::Response {
+    match &p.kind {
+        Kind::Bool => {
+            let mut b = v.as_bool().unwrap_or(false);
+            let r = ui.checkbox(&mut b, "");
+            if r.changed() {
+                *v = b.into();
+            }
+            r
+        }
+        Kind::Slider { min, max, step } => {
+            let mut x = v.as_f64().unwrap_or(*min);
+            let mut s = egui::Slider::new(&mut x, *min..=*max);
+            if *step > 0.0 {
+                s = s.step_by(*step);
+            }
+            let r = ui.add(s);
+            if r.changed() {
+                *v = if p.default.is_i64() && x.fract() == 0.0 { Value::from(x as i64) } else { Value::from(x) };
+            }
+            r
+        }
+        Kind::Color => {
+            let mut c = model::parse_color(v);
+            let r = ui.color_edit_button_rgb(&mut c);
+            if r.changed() {
+                *v = model::format_color(c);
+            }
+            r
+        }
+        Kind::Combo(opts) => {
+            let current = opts.iter().find(|(_, val)| val == v).map(|(l, _)| l.as_str()).unwrap_or("-");
+            egui::ComboBox::from_id_salt(&p.key)
+                .selected_text(current)
+                .show_ui(ui, |ui| {
+                    for (label, val) in opts {
+                        if ui.selectable_label(val == v, label).clicked() {
+                            *v = val.clone();
+                        }
+                    }
+                })
+                .response
+        }
+        Kind::Text => {
+            let mut s = v.as_str().unwrap_or("").to_string();
+            let r = ui.text_edit_singleline(&mut s);
+            if r.changed() {
+                *v = s.into();
+            }
+            r
+        }
+    }
+}
+
+struct App {
+    cli: PathBuf,
+    items: Vec<Item>,
+    status: Status,
+    settings: Settings,
+    show_settings: bool,
+    search: String,
+    filter: &'static str,
+    selected: Option<String>,
+    props: Vec<Prop>,
+    values: HashMap<String, Value>,
+    thumbs: HashMap<String, egui::TextureHandle>,
+    rx: Receiver<(String, egui::ColorImage)>,
+    children: Vec<Child>,
+    message: String,
+    polled: Instant,
+}
+
+impl App {
+    fn new(ctx: &egui::Context) -> Self {
+        let mut app = Self::with_cli(cli_path());
+        app.reload(ctx);
+        app
+    }
+
+    fn with_cli(cli: PathBuf) -> Self {
+        Self {
+            cli,
+            items: vec![],
+            status: Status::default(),
+            settings: Settings::from_json(&model::read_json(&model::config_dir().join("settings.json"))),
+            show_settings: false,
+            search: String::new(),
+            filter: FILTERS[0],
+            selected: None,
+            props: vec![],
+            values: HashMap::new(),
+            thumbs: HashMap::new(),
+            rx: channel().1,
+            children: vec![],
+            message: String::new(),
+            polled: Instant::now(),
+        }
+    }
+
+    fn cli(&self, args: &[&str]) -> Result<String, String> {
+        let out = Command::new(&self.cli).args(args).output().map_err(|e| format!("cannot run {}: {e}", self.cli.display()))?;
+        if out.status.success() {
+            Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        } else {
+            Err(String::from_utf8_lossy(&out.stderr).trim().trim_start_matches("rust-lwpe: ").to_string())
+        }
+    }
+
+    fn report(&mut self, r: Result<(), String>) {
+        self.message = r.err().unwrap_or_default();
+    }
+
+    fn refresh_status(&mut self) {
+        self.status = model::parse_status(self.cli(&["status", "--json"]).ok().as_deref());
+    }
+
+    fn reload(&mut self, ctx: &egui::Context) {
+        match self.cli(&["list", "--json"]) {
+            Ok(out) => {
+                self.items = model::parse_items(&out);
+                self.message.clear();
+            }
+            Err(e) => self.message = e,
+        }
+        let todo = self.items.iter().filter(|i| !self.thumbs.contains_key(&i.id)).map(|i| (i.id.clone(), i.path.clone())).collect();
+        self.rx = spawn_thumbs(todo, ctx.clone());
+        self.refresh_status();
+    }
+
+    fn start(&mut self) -> Result<(), String> {
+        self.refresh_status();
+        if self.status.running {
+            return Ok(());
+        }
+        let log = log_path();
+        let _ = std::fs::create_dir_all(log.parent().unwrap());
+        let err = std::fs::OpenOptions::new().create(true).append(true).open(&log).map(Stdio::from).unwrap_or(Stdio::null());
+        let mut cmd = match std::env::var_os("APPIMAGE") {
+            Some(a) => Command::new(a),
+            None => Command::new(&self.cli),
+        };
+        let mut child = cmd
+            .arg("daemon")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(err)
+            .process_group(0)
+            .spawn()
+            .map_err(|e| format!("cannot start daemon: {e}"))?;
+        for _ in 0..50 {
+            std::thread::sleep(Duration::from_millis(100));
+            if let Ok(Some(st)) = child.try_wait() {
+                return Err(format!("daemon exited ({st}); see {}", log.display()));
+            }
+            self.refresh_status();
+            if self.status.running {
+                self.children.push(child);
+                return Ok(());
+            }
+        }
+        self.children.push(child);
+        Err(format!("daemon did not answer within 5 s; see {}", log.display()))
+    }
+
+    fn stop(&mut self) -> Result<(), String> {
+        self.cli(&["quit"])?;
+        for _ in 0..30 {
+            std::thread::sleep(Duration::from_millis(100));
+            self.refresh_status();
+            if !self.status.running {
+                return Ok(());
+            }
+        }
+        Err("daemon did not stop".into())
+    }
+
+    fn play(&mut self, id: &str) -> Result<(), String> {
+        self.start()?;
+        self.cli(&["play", id])?;
+        self.refresh_status();
+        Ok(())
+    }
+
+    fn toggle(&mut self) -> Result<(), String> {
+        if self.status.running {
+            return self.stop();
+        }
+        self.start()?;
+        match self.selected.clone() {
+            Some(id) if self.status.playing.is_none() => self.play(&id),
+            _ => Ok(()),
+        }
+    }
+
+    fn select(&mut self, id: &str) {
+        let Some(item) = self.items.iter().find(|i| i.id == id) else { return };
+        self.props = model::parse_props(&model::read_json(&item.path.join("project.json")));
+        self.values = model::merged_values(&self.props, &model::read_json(&model::props_path(id)));
+        self.selected = Some(id.to_string());
+    }
+
+    fn save_props(&mut self, reset: bool) -> Result<(), String> {
+        let Some(id) = self.selected.clone() else { return Ok(()) };
+        let path = model::props_path(&id);
+        let ov = if reset { Value::Null } else { model::overrides(&self.props, &self.values) };
+        if ov.as_object().is_none_or(|m| m.is_empty()) {
+            let _ = std::fs::remove_file(&path);
+        } else {
+            model::write_json(&path, &ov).map_err(|e| format!("cannot save {}: {e}", path.display()))?;
+        }
+        self.select(&id);
+        if self.status.playing.as_deref() == Some(id.as_str()) {
+            self.cli(&["play", &id])?;
+        }
+        Ok(())
+    }
+
+    fn save_settings(&mut self) -> Result<(), String> {
+        let path = model::config_dir().join("settings.json");
+        model::write_json(&path, &self.settings.to_json()).map_err(|e| format!("cannot save {}: {e}", path.display()))?;
+        if self.status.running {
+            self.stop()?;
+            self.start()?;
+        }
+        Ok(())
+    }
+
+    fn title_of(&self, id: &str) -> String {
+        self.items.iter().find(|i| i.id == id).map(|i| i.title.clone()).unwrap_or_else(|| id.to_string())
+    }
+
+    fn top_bar(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::top("top").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                let label = if self.status.running { "Stop wallpaper" } else { "Start wallpaper" };
+                if ui.button(label).clicked() {
+                    let r = self.toggle();
+                    self.report(r);
+                }
+                ui.separator();
+                ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("Search").desired_width(220.0));
+                for f in FILTERS {
+                    ui.selectable_value(&mut self.filter, f, f);
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.selectable_label(self.show_settings, "Settings").clicked() {
+                        self.show_settings = !self.show_settings;
+                    }
+                    if ui.button("Refresh").clicked() {
+                        self.reload(ctx);
+                    }
+                });
+            });
+        });
+    }
+
+    fn status_bar(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                let s = &self.status;
+                let text = match (&s.running, &s.playing) {
+                    (false, _) => "Stopped".to_string(),
+                    (true, None) => format!("Running, nothing playing  ·  {} MB  ·  {} layer", s.rss_kb / 1024, s.layer),
+                    (true, Some(id)) => format!("Playing {}  ·  {} MB  ·  {} layer", self.title_of(id), s.rss_kb / 1024, s.layer),
+                };
+                ui.label(text);
+                if !self.message.is_empty() {
+                    ui.separator();
+                    ui.colored_label(ui.visuals().warn_fg_color, &self.message);
+                }
+            });
+        });
+    }
+
+    fn settings_window(&mut self, ctx: &egui::Context) {
+        if !self.show_settings {
+            return;
+        }
+        let mut open = true;
+        let mut save = false;
+        egui::Window::new("Settings").open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
+            ui.checkbox(&mut self.settings.fix_for_kde, "Fix for KDE");
+            ui.label(egui::RichText::new("Draws on the bottom layer so Plasma's desktop does not hide the wallpaper. Covers desktop icons.").small().weak());
+            ui.add(egui::Slider::new(&mut self.settings.fps, 1.0..=144.0).step_by(1.0).text("FPS"));
+            ui.horizontal(|ui| {
+                let l = ui.label("Output");
+                ui.add(egui::TextEdit::singleline(&mut self.settings.output).hint_text("auto")).labelled_by(l.id);
+            });
+            ui.checkbox(&mut self.settings.discrete_gpu, "Use discrete GPU");
+            ui.label(egui::RichText::new("Saving restarts the wallpaper if it is running.").small().weak());
+            save = ui.button("Save").clicked();
+        });
+        if save {
+            let r = self.save_settings();
+            self.report(r);
+        } else if !open {
+            self.settings = Settings::from_json(&model::read_json(&model::config_dir().join("settings.json")));
+        }
+        self.show_settings = open && !save;
+    }
+
+    fn details(&mut self, ctx: &egui::Context) {
+        let Some(item) = self.selected.as_ref().and_then(|id| self.items.iter().find(|i| &i.id == id)).cloned() else { return };
+        let mut action: Option<Result<(), String>> = None;
+        egui::SidePanel::right("details").default_width(340.0).show(ctx, |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                if let Some(t) = self.thumbs.get(&item.id) {
+                    let w = ui.available_width();
+                    let sz = t.size_vec2();
+                    ui.add(egui::Image::new(t).fit_to_exact_size(egui::vec2(w, w * sz.y / sz.x.max(1.0))));
+                }
+                ui.heading(&item.title);
+                ui.label(format!("{}  ·  {}", item.kind, item.id));
+                let playing = self.status.playing.as_deref() == Some(item.id.as_str());
+                let label = if playing { "Current wallpaper" } else { "Set as wallpaper" };
+                if ui.add_enabled(item.supported && !playing, egui::Button::new(label)).clicked() {
+                    action = Some(self.play(&item.id));
+                }
+                if !item.supported {
+                    ui.label("Not supported: missing file or helper.");
+                }
+                ui.separator();
+                ui.heading("Options");
+                if self.props.is_empty() {
+                    ui.label("This wallpaper has no options.");
+                    return;
+                }
+                egui::Grid::new("props").num_columns(2).striped(true).show(ui, |ui| {
+                    for p in &self.props {
+                        let l = ui.label(&p.label);
+                        let v = self.values.entry(p.key.clone()).or_insert_with(|| p.default.clone());
+                        prop_editor(ui, p, v).labelled_by(l.id);
+                        ui.end_row();
+                    }
+                });
+                ui.horizontal(|ui| {
+                    if ui.button("Apply").clicked() {
+                        action = Some(self.save_props(false));
+                    }
+                    if ui.button("Reset to defaults").clicked() {
+                        action = Some(self.save_props(true));
+                    }
+                });
+            });
+        });
+        if let Some(r) = action {
+            self.report(r);
+        }
+    }
+
+    fn grid(&mut self, ctx: &egui::Context) {
+        let mut clicked = None;
+        egui::CentralPanel::default().show(ctx, |ui| {
+            if self.items.is_empty() {
+                ui.label("No Wallpaper Engine items found. Subscribe to wallpapers in Steam, or set RUST_LWPE_WORKSHOP.");
+                return;
+            }
+            let q = self.search.to_lowercase();
+            let shown: Vec<&Item> = self
+                .items
+                .iter()
+                .filter(|i| (self.filter == "All" || i.kind.eq_ignore_ascii_case(self.filter)) && (q.is_empty() || i.title.to_lowercase().contains(&q) || i.id.contains(&q)))
+                .collect();
+            let cols = ((ui.available_width() + 8.0) / 206.0).floor().max(1.0) as usize;
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                for row in shown.chunks(cols) {
+                    ui.horizontal(|ui| {
+                        for it in row {
+                            let sel = self.selected.as_deref() == Some(it.id.as_str());
+                            let playing = self.status.playing.as_deref() == Some(it.id.as_str());
+                            let fill = if sel { ui.visuals().selection.bg_fill } else { ui.visuals().faint_bg_color };
+                            let r = egui::Frame::group(ui.style())
+                                .fill(fill)
+                                .show(ui, |ui| {
+                                    ui.set_width(180.0);
+                                    ui.vertical(|ui| {
+                                        ui.vertical_centered(|ui| {
+                                            match self.thumbs.get(&it.id) {
+                                                Some(t) => ui.add(egui::Image::new(t).fit_to_exact_size(egui::vec2(180.0, 135.0))),
+                                                None => ui.add_sized([180.0, 135.0], egui::Label::new("No preview")),
+                                            };
+                                        });
+                                        let mut title = egui::RichText::new(&it.title);
+                                        if !it.supported {
+                                            title = title.weak();
+                                        }
+                                        ui.add(egui::Label::new(title).truncate());
+                                        let sub = if playing { format!("{}  ·  playing", it.kind) } else { it.kind.clone() };
+                                        ui.label(egui::RichText::new(sub).small());
+                                    });
+                                })
+                                .response
+                                .interact(egui::Sense::click());
+                            if r.clicked() {
+                                clicked = Some((it.id.clone(), false));
+                            }
+                            if r.double_clicked() && it.supported {
+                                clicked = Some((it.id.clone(), true));
+                            }
+                        }
+                    });
+                }
+            });
+        });
+        if let Some((id, play)) = clicked {
+            self.select(&id);
+            if play {
+                let r = self.play(&id);
+                self.report(r);
+            }
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        while let Ok((id, img)) = self.rx.try_recv() {
+            let t = ctx.load_texture(&id, img, egui::TextureOptions::LINEAR);
+            self.thumbs.insert(id, t);
+        }
+        if self.polled.elapsed() >= Duration::from_secs(2) {
+            self.children.retain_mut(|c| matches!(c.try_wait(), Ok(None)));
+            self.refresh_status();
+            self.polled = Instant::now();
+        }
+        ctx.request_repaint_after(Duration::from_secs(2));
+        self.top_bar(ctx);
+        self.status_bar(ctx);
+        self.settings_window(ctx);
+        self.details(ctx);
+        self.grid(ctx);
+    }
+}
+
+fn main() -> eframe::Result {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default().with_inner_size([1060.0, 680.0]).with_app_id("rust-lwpe-gui").with_title("rust-lwpe"),
+        ..Default::default()
+    };
+    eframe::run_native("rust-lwpe", options, Box::new(|cc| Ok(Box::new(App::new(&cc.egui_ctx)))))
+}
+

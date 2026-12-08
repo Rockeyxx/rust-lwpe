@@ -1,0 +1,320 @@
+use serde_json::{Map, Value, json};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Item {
+    pub id: String,
+    pub kind: String,
+    pub title: String,
+    pub supported: bool,
+    pub path: PathBuf,
+}
+
+pub fn parse_items(json: &str) -> Vec<Item> {
+    let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(json) else {
+        return vec![];
+    };
+    arr.iter()
+        .filter_map(|v| {
+            let s = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+            let id = s("id");
+            (!id.is_empty()).then(|| Item {
+                title: if s("title").is_empty() { id.clone() } else { s("title") },
+                id,
+                kind: s("type"),
+                supported: v.get("supported").and_then(Value::as_bool).unwrap_or(false),
+                path: PathBuf::from(s("path")),
+            })
+        })
+        .collect()
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Status {
+    pub running: bool,
+    pub playing: Option<String>,
+    pub rss_kb: u64,
+    pub layer: String,
+}
+
+pub fn parse_status(json: Option<&str>) -> Status {
+    let Some(v) = json.and_then(|j| serde_json::from_str::<Value>(j).ok()).filter(|v| v.get("error").is_none()) else {
+        return Status::default();
+    };
+    Status {
+        running: true,
+        playing: v.get("playing").and_then(Value::as_str).map(str::to_string),
+        rss_kb: v.get("rss_kb").and_then(Value::as_u64).unwrap_or(0),
+        layer: v.get("layer").and_then(Value::as_str).unwrap_or("").to_string(),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Settings {
+    pub fix_for_kde: bool,
+    pub fps: f32,
+    pub output: String,
+    pub discrete_gpu: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self { fix_for_kde: false, fps: 30.0, output: String::new(), discrete_gpu: false }
+    }
+}
+
+impl Settings {
+    pub fn from_json(v: &Value) -> Self {
+        let d = Self::default();
+        Self {
+            fix_for_kde: v.get("fix_for_kde").and_then(Value::as_bool).unwrap_or(d.fix_for_kde),
+            fps: v.get("fps").and_then(Value::as_f64).map(|x| x as f32).unwrap_or(d.fps),
+            output: v.get("output").and_then(Value::as_str).unwrap_or("").to_string(),
+            discrete_gpu: v.get("discrete_gpu").and_then(Value::as_bool).unwrap_or(d.discrete_gpu),
+        }
+    }
+
+    pub fn to_json(&self) -> Value {
+        let out = self.output.trim();
+        json!({
+            "fix_for_kde": self.fix_for_kde,
+            "fps": self.fps,
+            "output": if out.is_empty() { Value::Null } else { Value::from(out) },
+            "discrete_gpu": self.discrete_gpu,
+        })
+    }
+}
+
+pub fn config_dir() -> PathBuf {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config"))
+        .join("rust-lwpe")
+}
+
+pub fn read_json(path: &Path) -> Value {
+    std::fs::read(path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(b.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&b)).ok())
+        .unwrap_or(Value::Null)
+}
+
+pub fn write_json(path: &Path, v: &Value) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_vec_pretty(v)?)?;
+    std::fs::rename(tmp, path)
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Kind {
+    Bool,
+    Slider { min: f64, max: f64, step: f64 },
+    Color,
+    Combo(Vec<(String, Value)>),
+    Text,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Prop {
+    pub key: String,
+    pub label: String,
+    pub kind: Kind,
+    pub default: Value,
+}
+
+pub fn clean_label(text: &str, key: &str) -> String {
+    let mut out = String::new();
+    let mut in_tag = false;
+    for c in text.chars() {
+        match c {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(c),
+            _ => {}
+        }
+    }
+    let out = out.trim();
+    let base = if out.is_empty() || out.chars().count() > 60 { key } else { out };
+    let base = base.strip_prefix("ui_browse_properties_").or_else(|| base.strip_prefix("ui_")).unwrap_or(base);
+    if base.contains(' ') || !base.contains('_') {
+        return base.to_string();
+    }
+    let spaced = base.replace('_', " ");
+    let mut cs = spaced.chars();
+    cs.next().map(|c| c.to_uppercase().chain(cs).collect()).unwrap_or_default()
+}
+
+pub fn parse_props(project: &Value) -> Vec<Prop> {
+    let Some(map) = project.get("general").and_then(|g| g.get("properties")).and_then(Value::as_object) else {
+        return vec![];
+    };
+    let mut props: Vec<(i64, Prop)> = map
+        .iter()
+        .filter_map(|(key, p)| {
+            let default = p.get("value")?.clone();
+            let num = |k: &str, d: f64| p.get(k).and_then(Value::as_f64).unwrap_or(d);
+            let kind = match p.get("type").and_then(Value::as_str)? {
+                "bool" => Kind::Bool,
+                "color" => Kind::Color,
+                "textinput" => Kind::Text,
+                "slider" => {
+                    let fraction = p.get("fraction").and_then(Value::as_bool).unwrap_or(false);
+                    let step = num("step", 0.0);
+                    Kind::Slider { min: num("min", 0.0), max: num("max", 100.0), step: if fraction { step } else { step.max(1.0) } }
+                }
+                "combo" => Kind::Combo(
+                    p.get("options")?
+                        .as_array()?
+                        .iter()
+                        .filter_map(|o| Some((o.get("label")?.as_str()?.to_string(), o.get("value")?.clone())))
+                        .collect(),
+                ),
+                _ => return None,
+            };
+            let label = clean_label(p.get("text").and_then(Value::as_str).unwrap_or(""), key);
+            Some((p.get("order").and_then(Value::as_i64).unwrap_or(0), Prop { key: key.clone(), label, kind, default }))
+        })
+        .collect();
+    props.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.key.cmp(&b.1.key)));
+    props.into_iter().map(|(_, p)| p).collect()
+}
+
+pub fn parse_color(v: &Value) -> [f32; 3] {
+    let mut c = [1.0; 3];
+    if let Some(s) = v.as_str() {
+        for (dst, part) in c.iter_mut().zip(s.split_whitespace()) {
+            *dst = part.parse::<f32>().unwrap_or(1.0).clamp(0.0, 1.0);
+        }
+    }
+    c
+}
+
+pub fn format_color(c: [f32; 3]) -> Value {
+    Value::from(format!("{:.5} {:.5} {:.5}", c[0], c[1], c[2]))
+}
+
+pub fn props_path(id: &str) -> PathBuf {
+    config_dir().join("wallpapers").join(format!("{id}.json"))
+}
+
+pub fn merged_values(props: &[Prop], saved: &Value) -> HashMap<String, Value> {
+    props
+        .iter()
+        .map(|p| (p.key.clone(), saved.get(&p.key).cloned().unwrap_or_else(|| p.default.clone())))
+        .collect()
+}
+
+pub fn overrides(props: &[Prop], values: &HashMap<String, Value>) -> Value {
+    let m: Map<String, Value> = props
+        .iter()
+        .filter_map(|p| values.get(&p.key).filter(|v| **v != p.default).map(|v| (p.key.clone(), v.clone())))
+        .collect();
+    Value::Object(m)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn items_parse_cli_list_json_and_skip_rows_without_id() {
+        let items = parse_items(
+            r#"[{"id":"1","type":"scene","title":"Rain","supported":true,"path":"/w/1"},
+                {"id":"2","type":"video","title":"","supported":false,"path":"/w/2"},
+                {"type":"web"}]"#,
+        );
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0], Item { id: "1".into(), kind: "scene".into(), title: "Rain".into(), supported: true, path: "/w/1".into() });
+        assert_eq!(items[1].title, "2");
+        assert!(!items[1].supported);
+        assert!(parse_items("not json").is_empty());
+    }
+
+    #[test]
+    fn status_is_stopped_when_daemon_unreachable_or_errors() {
+        assert_eq!(parse_status(None), Status::default());
+        assert!(!parse_status(Some(r#"{"error":"x"}"#)).running);
+        let s = parse_status(Some(r#"{"playing":"42","rss_kb":5000,"layer":"bottom"}"#));
+        assert!(s.running);
+        assert_eq!(s.playing.as_deref(), Some("42"));
+        assert_eq!(s.rss_kb, 5000);
+        assert_eq!(s.layer, "bottom");
+        assert_eq!(parse_status(Some(r#"{"playing":null}"#)).playing, None);
+    }
+
+    #[test]
+    fn settings_round_trip_matches_cli_schema() {
+        let s = Settings { fix_for_kde: true, fps: 60.0, output: " DP-1 ".into(), discrete_gpu: true };
+        let j = s.to_json();
+        assert_eq!(j["output"], "DP-1");
+        assert_eq!(j["fix_for_kde"], true);
+        assert_eq!(Settings::from_json(&j).fps, 60.0);
+        assert_eq!(Settings::default().to_json()["output"], Value::Null);
+        assert_eq!(Settings::from_json(&Value::Null), Settings::default());
+    }
+
+    #[test]
+    fn labels_strip_html_and_localization_keys() {
+        assert_eq!(clean_label("<b>Blur</b>", "blur"), "Blur");
+        assert_eq!(clean_label("ui_browse_properties_scheme_color", "schemecolor"), "Scheme color");
+        assert_eq!(clean_label("<img src='x'>", "audio_bars"), "Audio bars");
+        assert_eq!(clean_label(&"x".repeat(80), "clock"), "clock");
+    }
+
+    #[test]
+    fn props_parse_supported_types_in_order_and_skip_the_rest() {
+        let project: Value = serde_json::from_str(
+            r#"{"general":{"properties":{
+                "schemecolor":{"order":0,"text":"ui_browse_properties_scheme_color","type":"color","value":"0.1 0.2 0.3"},
+                "music":{"order":107,"text":"Music","type":"slider","fraction":true,"min":0,"max":1,"step":0.1,"value":0.6},
+                "count":{"order":108,"text":"Count","type":"slider","min":1,"max":10,"value":3},
+                "bar":{"order":106,"text":"Bar","type":"combo","value":"1","options":[{"label":"H","value":"0"},{"label":"V","value":"1"}]},
+                "blur":{"order":102,"text":"Blur","type":"bool","value":true},
+                "url":{"order":110,"text":"Url","type":"textinput","value":"a"},
+                "pub":{"order":100,"text":"<p>About</p>","type":"text"},
+                "logo":{"order":5,"text":"ui_logo","type":"file"}
+            }}}"#,
+        )
+        .unwrap();
+        let props = parse_props(&project);
+        let keys: Vec<&str> = props.iter().map(|p| p.key.as_str()).collect();
+        assert_eq!(keys, ["schemecolor", "blur", "bar", "music", "count", "url"]);
+        assert_eq!(props[3].kind, Kind::Slider { min: 0.0, max: 1.0, step: 0.1 });
+        assert_eq!(props[4].kind, Kind::Slider { min: 1.0, max: 10.0, step: 1.0 });
+        assert_eq!(props[2].kind, Kind::Combo(vec![("H".into(), json!("0")), ("V".into(), json!("1"))]));
+        assert!(parse_props(&Value::Null).is_empty());
+    }
+
+    #[test]
+    fn colors_parse_clamp_and_format_like_wallpaper_engine() {
+        assert_eq!(parse_color(&json!("0.5 2 -1")), [0.5, 1.0, 0.0]);
+        assert_eq!(parse_color(&json!(3)), [1.0, 1.0, 1.0]);
+        assert_eq!(format_color([1.0, 0.0, 0.5]), json!("1.00000 0.00000 0.50000"));
+    }
+
+    #[test]
+    fn overrides_keep_only_changed_values_and_saved_values_win() {
+        let props = vec![
+            Prop { key: "a".into(), label: "A".into(), kind: Kind::Bool, default: json!(true) },
+            Prop { key: "b".into(), label: "B".into(), kind: Kind::Text, default: json!("x") },
+        ];
+        let mut vals = merged_values(&props, &json!({"b": "saved", "gone": 1}));
+        assert_eq!(vals["a"], json!(true));
+        assert_eq!(vals["b"], json!("saved"));
+        vals.insert("a".into(), json!(false));
+        assert_eq!(overrides(&props, &vals), json!({"a": false, "b": "saved"}));
+        assert_eq!(overrides(&props, &merged_values(&props, &Value::Null)), json!({}));
+    }
+
+    #[test]
+    fn write_json_creates_dirs_and_reads_back() {
+        let p = std::env::temp_dir().join(format!("rust_lwpe_gui_{}/w/1.json", std::process::id()));
+        write_json(&p, &json!({"k": 1})).unwrap();
+        assert_eq!(read_json(&p), json!({"k": 1}));
+        let _ = std::fs::remove_dir_all(p.parent().unwrap().parent().unwrap());
+    }
+}
