@@ -50,7 +50,7 @@ rust-lwpe-gui
 
 It runs the `rust-lwpe` next to its own binary, or the one on `PATH`.
 
-The AppImage on the [releases page](https://github.com/Rockeyxx/rust-lwpe/releases) holds the CLI, the app and the web helper. Started with arguments, it acts as the CLI. It needs glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36 and later) and a Vulkan 1.3 driver. Video wallpapers need `ffmpeg`, audio reactivity needs `parec`, and web wallpapers need WebKitGTK 4.1 and gtk-layer-shell, all from your distro.
+The AppImage on the [releases page](https://github.com/Rockeyxx/rust-lwpe/releases) holds the CLI, the app and the web helper. Started with arguments, it acts as the CLI. It needs glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36 and later) and a Vulkan 1.3 driver. Video wallpapers need `ffmpeg`, wallpaper sound needs `ffmpeg` and `pacat`, audio reactivity needs `parec`, and web wallpapers need WebKitGTK 4.1 and gtk-layer-shell, all from your distro.
 
 `contrib/build-appimage.sh` builds it into `target/rust-lwpe-x86_64.AppImage` when `appimagetool` is installed, or into `target/AppDir` otherwise. To build it on Debian 12 so it runs on older distros:
 
@@ -71,6 +71,15 @@ It looks for them in this order:
 
 A Steam library on another drive is not found automatically. In the app, open **Settings**, press **Browse…** and pick the Wallpaper Engine folder, the one Steam opens from Wallpaper Engine's **Manage → Browse local files**. Its path ends in `steamapps/common/wallpaper_engine`, for example `~/.local/share/Steam/steamapps/common/wallpaper_engine`. **Clear** goes back to automatic detection. Without the app, put the same path in `wallpaper_engine` in `settings.json`.
 
+## Sound
+
+Scene wallpapers with sound start muted. Turn off **Mute** in the app's settings and pick a **Volume**. While muted, no audio process runs.
+
+Two options, both on by default, mute the wallpaper for a while:
+
+- **Mute automatically while other apps play sound.** Every 2 seconds rust-lwpe listens to the other apps' audio streams for a moment and mutes while one of them is audible. Sound comes back 5 seconds after they go quiet. A stream that is open but silent, such as an idle voice chat, does not mute it.
+- **Mute while a fullscreen app is focused.** This needs a compositor with `wlr-foreign-toplevel-management`, such as Hyprland or Sway. Plasma does not offer it, so there the option does nothing.
+
 ## KDE Plasma
 
 Plasma 6 supports `wlr-layer-shell`, but its own desktop can cover the background layer and hide the wallpaper. This setup has not yet been tested on a Plasma machine. Turn on **Fix for KDE** in the app's settings, or pass `--layer bottom`, to draw on the bottom layer instead. Desktop icons are then covered. GNOME does not support `wlr-layer-shell`, so rust-lwpe does not run there.
@@ -83,7 +92,7 @@ Plasma 6 supports `wlr-layer-shell`, but its own desktop can cover the backgroun
 | `RUST_LWPE_ASSETS` | `steamapps/common/wallpaper_engine/assets` in the same library |
 | `RUST_LWPE_GPU=discrete` | use the discrete GPU instead of the integrated one |
 
-Saved settings live in `~/.config/rust-lwpe/settings.json` (`fix_for_kde`, `fps`, `output`, `discrete_gpu`, `wallpaper_engine`); command-line flags override them. A wallpaper's changed options live in `~/.config/rust-lwpe/wallpapers/<id>.json` and apply the next time it plays.
+Saved settings live in `~/.config/rust-lwpe/settings.json` (`fix_for_kde`, `fps`, `output`, `discrete_gpu`, `wallpaper_engine`, `muted`, `volume`, `auto_mute`, `mute_fullscreen`); command-line flags override them. A wallpaper's changed options live in `~/.config/rust-lwpe/wallpapers/<id>.json` and apply the next time it plays.
 
 By default only the boot GPU's Vulkan driver is loaded and implicit Vulkan layers are off. Setting `VK_LOADER_DRIVERS_SELECT` or `VK_LOADER_LAYERS_DISABLE` yourself overrides that.
 

@@ -254,7 +254,7 @@ pub fn send(cmd: &str, as_json: bool) -> R<()> {
     Ok(())
 }
 
-pub fn daemon(output: Option<&str>, fps: f32, layer: LayerLevel, volume: Option<f32>, auto_mute: bool) -> R<()> {
+pub fn daemon(output: Option<&str>, fps: f32, layer: LayerLevel, sound: &Settings) -> R<()> {
     let path = socket_path();
     if UnixStream::connect(&path).is_ok() {
         return Err(format!("another daemon is already listening on {}", path.display()).into());
@@ -265,7 +265,7 @@ pub fn daemon(output: Option<&str>, fps: f32, layer: LayerLevel, volume: Option<
     let assets = assets();
     let mut eng = Engine::new(output, layer)?;
     eng.set_fps(fps);
-    eng.set_sound(volume, auto_mute);
+    eng.set_sound(sound.sound_volume(), sound.auto_mute, sound.mute_fullscreen);
     if let Ok(id) = std::fs::read_to_string(state_file())
         && let Err(e) = resolve(id.trim()).and_then(|d| eng.load(&d, assets.as_deref())) {
             eprintln!("rust-lwpe: could not restore {}: {e}", id.trim());

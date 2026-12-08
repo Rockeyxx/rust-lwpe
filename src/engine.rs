@@ -26,6 +26,7 @@ pub struct Engine {
     web_child: Option<std::process::Child>,
     volume: Option<f32>,
     auto_mute: bool,
+    mute_fullscreen: bool,
     tracks: Vec<crate::sound::Track>,
     sound: Option<crate::sound::Player>,
     listener: Option<crate::sound::Listener>,
@@ -64,6 +65,7 @@ impl Engine {
                 web_child: None,
                 volume: None,
                 auto_mute: false,
+                mute_fullscreen: false,
                 tracks: Vec::new(),
                 sound: None,
                 listener: None,
@@ -76,9 +78,10 @@ impl Engine {
         self.fps = fps;
     }
 
-    pub fn set_sound(&mut self, volume: Option<f32>, auto_mute: bool) {
+    pub fn set_sound(&mut self, volume: Option<f32>, auto_mute: bool, mute_fullscreen: bool) {
         self.volume = volume;
         self.auto_mute = auto_mute;
+        self.mute_fullscreen = mute_fullscreen;
     }
 
     fn drop_sound(&mut self) {
@@ -89,7 +92,7 @@ impl Engine {
 
     fn update_sound(&mut self) {
         let Some(v) = self.volume else { return };
-        if self.listener.as_ref().is_some_and(|l| l.loud()) {
+        if self.listener.as_ref().is_some_and(|l| l.loud()) || (self.mute_fullscreen && self.layer.state.fullscreen_focused()) {
             self.sound = None;
         } else if self.sound.is_none() {
             self.sound = crate::sound::Player::start(&self.tracks, v);

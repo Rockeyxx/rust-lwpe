@@ -394,6 +394,7 @@ impl App {
                 ui.add_enabled(!self.settings.muted, egui::Slider::new(&mut self.settings.volume, 0.0..=1.0).text("Volume"));
             });
             ui.add_enabled(!self.settings.muted, egui::Checkbox::new(&mut self.settings.auto_mute, "Mute automatically while other apps play sound"));
+            ui.add_enabled(!self.settings.muted, egui::Checkbox::new(&mut self.settings.mute_fullscreen, "Mute while a fullscreen app is focused"));
             ui.horizontal(|ui| {
                 ui.label("Wallpaper Engine folder");
                 if ui.add_enabled(self.pick.is_none(), egui::Button::new("Browse…")).clicked() {
