@@ -1,0 +1,227 @@
+//! One output, one wallpaper: Wayland layer + Vulkan swapchain + renderer + frame pacing.
+
+use crate::render::Renderer;
+use crate::scene::{self, Assets};
+use crate::vk::{Gpu, R, Swapchain};
+use crate::wl::{Layer, LayerLevel};
+use ash::vk;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+pub struct Engine {
+    layer: Layer,
+    gpu: Gpu,
+    sc: Swapchain,
+    renderer: Renderer,
+    cb: vk::CommandBuffer,
+    fence: vk::Fence,
+    acquired: vk::Semaphore,
+    rendered: Vec<vk::Semaphore>,
+    start: Instant,
+    last: Instant,
+    dirty: bool,
+    output: Option<String>,
+    layer_level: LayerLevel,
+    fps: f32,
+    web_child: Option<std::process::Child>,
+    pub current: Option<String>,
+}
+
+impl Engine {
+    pub fn new(output: Option<&str>, layer_level: LayerLevel) -> R<Self> {
+        let layer = Layer::new(output, layer_level)?;
+        let (w, h) = layer.state.configured.unwrap();
+        let gpu = Gpu::new(layer.display_ptr(), layer.surface_ptr())?;
+        eprintln!("rust-lwpe: gpu {} ({}) surface {w}x{h}", gpu.name, layer_level.as_str());
+        let sc = Swapchain::new(&gpu, w, h)?;
+        let renderer = Renderer::new(&gpu, sc.format)?;
+        let d = &gpu.device;
+        unsafe {
+            let cb = d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(gpu.pool).command_buffer_count(1))?[0];
+            let fence = d.create_fence(&vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED), None)?;
+            let acquired = d.create_semaphore(&vk::SemaphoreCreateInfo::default(), None)?;
+            let rendered = sc.images.iter().map(|_| d.create_semaphore(&vk::SemaphoreCreateInfo::default(), None)).collect::<Result<_, _>>()?;
+            Ok(Engine {
+                layer,
+                gpu,
+                sc,
+                renderer,
+                cb,
+                fence,
+                acquired,
+                rendered,
+                start: Instant::now(),
+                last: Instant::now(),
+                dirty: true,
+                output: output.map(str::to_string),
+                layer_level,
+                fps: 30.0,
+                web_child: None,
+                current: None,
+            })
+        }
+    }
+
+    pub fn set_fps(&mut self, fps: f32) {
+        self.fps = fps;
+    }
+
+    fn kill_web(&mut self) {
+        if let Some(mut child) = self.web_child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = self.layer.show();
+        }
+    }
+
+    /// Load a wallpaper folder (Workshop item). Textures go to the GPU; CPU copies are dropped.
+    pub fn load(&mut self, dir: &Path, global_assets: Option<&Path>) -> R<()> {
+        let t0 = Instant::now();
+        self.kill_web();
+        let (kind, file, _) = crate::ctl::project_meta(dir);
+        match kind.as_str() {
+            "video" => {
+                let path = dir.join(&file);
+                if !path.is_file() {
+                    return Err(format!("video file missing: {}", path.display()).into());
+                }
+                self.renderer.load_video(&self.gpu, &path, self.fps)?;
+                eprintln!("rust-lwpe: loaded video {} ({file}) in {:?}", dir.display(), t0.elapsed());
+                self.dirty = true;
+            }
+            "web" => {
+                let path = dir.join(&file);
+                if !path.is_file() {
+                    return Err(format!("web file missing: {}", path.display()).into());
+                }
+                self.renderer.unload(&self.gpu);
+                self.layer.hide();
+                let props_file = crate::ctl::wallpaper_props_file(dir);
+                self.web_child = Some(crate::web::spawn(&path, self.output.as_deref(), self.layer_level, props_file.as_deref())?);
+                eprintln!("rust-lwpe: loaded web {} ({file}) in {:?}", dir.display(), t0.elapsed());
+                self.dirty = false;
+            }
+            _ => {
+                let assets = Assets::open(dir, global_assets.map(Path::to_owned))?;
+                let overrides = crate::ctl::load_wallpaper_props(dir);
+                let sc = scene::load_with_props(&assets, &overrides)?;
+                self.renderer.load(&self.gpu, &sc, &assets)?;
+                for n in &self.renderer.notes {
+                    eprintln!("rust-lwpe: {n}");
+                }
+                eprintln!("rust-lwpe: loaded {} ({} layers) in {:?}", dir.display(), sc.layers.len(), t0.elapsed());
+                self.dirty = true;
+            }
+        }
+        self.start = Instant::now();
+        self.last = self.start;
+        self.current = Some(dir.file_name().unwrap_or_default().to_string_lossy().into_owned());
+        Ok(())
+    }
+
+    pub fn unload(&mut self) {
+        self.kill_web();
+        self.renderer.unload(&self.gpu);
+        self.current = None;
+        self.dirty = true;
+    }
+
+    /// Handle Wayland events and draw if needed. Returns how long the caller may sleep,
+    /// or None when the compositor closed the surface.
+    pub fn tick(&mut self, fps: f32) -> R<Option<Duration>> {
+        self.layer.conn.flush()?;
+        if let Some(guard) = self.layer.queue.prepare_read() {
+            match guard.read() {
+                Ok(_) => {}
+                Err(wayland_client::backend::WaylandError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        self.layer.queue.dispatch_pending(&mut self.layer.state)?;
+        if self.layer.state.closed {
+            return Ok(None);
+        }
+        if let Some((w, h)) = self.layer.state.configured
+            && (w, h) != (self.sc.extent.width, self.sc.extent.height)
+            && w > 0
+        {
+            self.recreate()?;
+        }
+        let frame = Duration::from_secs_f32(1.0 / fps.max(1.0));
+        if let Some(ref mut ch) = self.web_child {
+            if let Ok(Some(st)) = ch.try_wait() {
+                eprintln!("rust-lwpe: web helper exited unexpectedly ({st})");
+                self.web_child = None;
+            }
+            return Ok(Some(Duration::from_millis(250)));
+        }
+        let animated = self.renderer.animated;
+        if (animated || self.dirty) && self.layer.state.frame_done {
+            let now = Instant::now();
+            let dt = (now - self.last).as_secs_f32().min(0.25);
+            self.last = now;
+            if animated {
+                self.renderer.update(dt);
+            }
+            self.draw()?;
+            self.dirty = false;
+        }
+        Ok(Some(if animated { frame } else { Duration::from_millis(250) }))
+    }
+
+    fn recreate(&mut self) -> R<()> {
+        let d = &self.gpu.device;
+        unsafe {
+            d.device_wait_idle()?;
+            for &v in &self.sc.views {
+                d.destroy_image_view(v, None);
+            }
+            self.gpu.swap_fn.destroy_swapchain(self.sc.swapchain, None);
+        }
+        let (w, h) = self.layer.state.configured.unwrap();
+        self.sc = Swapchain::new(&self.gpu, w, h)?;
+        self.dirty = true;
+        Ok(())
+    }
+
+    fn draw(&mut self) -> R<()> {
+        let d = &self.gpu.device;
+        unsafe {
+            d.wait_for_fences(&[self.fence], true, u64::MAX)?;
+            let idx = match self.gpu.swap_fn.acquire_next_image(self.sc.swapchain, u64::MAX, self.acquired, vk::Fence::null()) {
+                Ok((i, _)) => i,
+                Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => return self.recreate(),
+                Err(e) => return Err(e.into()),
+            };
+            d.reset_fences(&[self.fence])?;
+            d.reset_command_buffer(self.cb, vk::CommandBufferResetFlags::empty())?;
+            d.begin_command_buffer(self.cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))?;
+            let i = idx as usize;
+            self.renderer.record(&self.gpu, self.cb, self.sc.images[i], self.sc.views[i], self.sc.extent, self.start.elapsed().as_secs_f32());
+            d.end_command_buffer(self.cb)?;
+            let (waits, stages, cbs, sigs) = ([self.acquired], [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT], [self.cb], [self.rendered[i]]);
+            d.queue_submit(
+                self.gpu.queue,
+                &[vk::SubmitInfo::default().wait_semaphores(&waits).wait_dst_stage_mask(&stages).command_buffers(&cbs).signal_semaphores(&sigs)],
+                self.fence,
+            )?;
+            self.layer.request_frame();
+            let (scs, idxs) = ([self.sc.swapchain], [idx]);
+            match self.gpu.swap_fn.queue_present(self.gpu.queue, &vk::PresentInfoKHR::default().wait_semaphores(&sigs).swapchains(&scs).image_indices(&idxs)) {
+                Ok(_) | Err(vk::Result::ERROR_OUT_OF_DATE_KHR) | Err(vk::Result::SUBOPTIMAL_KHR) => {}
+                Err(e) => return Err(e.into()),
+            }
+            // A swapchain image the compositor hasn't released yet stays ours; wait here so the
+            // single command buffer and acquire semaphore are free for the next frame.
+            d.wait_for_fences(&[self.fence], true, u64::MAX)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.kill_web();
+        self.renderer.unload(&self.gpu);
+    }
+}
