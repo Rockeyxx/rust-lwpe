@@ -5,6 +5,9 @@ edition = "2024"
 description = "Low-memory Vulkan renderer for Wallpaper Engine scenes on Wayland"
 license = "GPL-3.0-or-later"
 
+[workspace]
+members = [".", "gui"]
+
 [dependencies]
 ash = "0.38"
 fontdue = "0.9"
