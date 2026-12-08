@@ -24,6 +24,8 @@ pub struct Engine {
     layer_level: LayerLevel,
     fps: f32,
     web_child: Option<std::process::Child>,
+    volume: Option<f32>,
+    sound: Option<crate::sound::Player>,
     pub current: Option<String>,
 }
 
@@ -57,6 +59,8 @@ impl Engine {
                 layer_level,
                 fps: 30.0,
                 web_child: None,
+                volume: None,
+                sound: None,
                 current: None,
             })
         }
@@ -64,6 +68,10 @@ impl Engine {
 
     pub fn set_fps(&mut self, fps: f32) {
         self.fps = fps;
+    }
+
+    pub fn set_volume(&mut self, volume: Option<f32>) {
+        self.volume = volume;
     }
 
     fn kill_web(&mut self) {
@@ -78,6 +86,7 @@ impl Engine {
     pub fn load(&mut self, dir: &Path, global_assets: Option<&Path>) -> R<()> {
         let t0 = Instant::now();
         self.kill_web();
+        self.sound = None;
         let (kind, file, _) = crate::ctl::project_meta(dir);
         match kind.as_str() {
             "video" => {
@@ -106,6 +115,7 @@ impl Engine {
                 let overrides = crate::ctl::load_wallpaper_props(dir);
                 let sc = scene::load_with_props(&assets, &overrides)?;
                 self.renderer.load(&self.gpu, &sc, &assets)?;
+                self.sound = self.volume.and_then(|v| crate::sound::Player::start(&sc.sounds, &assets, v));
                 for n in &self.renderer.notes {
                     eprintln!("rust-lwpe: {n}");
                 }
@@ -121,6 +131,7 @@ impl Engine {
 
     pub fn unload(&mut self) {
         self.kill_web();
+        self.sound = None;
         self.renderer.unload(&self.gpu);
         self.current = None;
         self.dirty = true;

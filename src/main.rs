@@ -8,6 +8,7 @@ mod render;
 mod scene;
 mod script;
 mod shader;
+mod sound;
 mod tex;
 mod text;
 mod video;
@@ -59,8 +60,8 @@ fn main() {
         }
         (Some("play"), Some(id)) => ctl::send(&format!("play {id}"), json),
         (Some(c @ ("stop" | "status" | "quit")), _) => ctl::send(c, json),
-        (Some("daemon"), _) => ctl::daemon(output.as_deref(), fps, layer),
-        (Some("run"), Some(id)) => run(id, output.as_deref(), fps, layer),
+        (Some("daemon"), _) => ctl::daemon(output.as_deref(), fps, layer, settings.sound_volume()),
+        (Some("run"), Some(id)) => run(id, output.as_deref(), fps, layer, settings.sound_volume()),
         (Some("inspect"), Some(p)) => inspect(std::path::Path::new(p)),
         (Some("spike"), _) => spike(output.as_deref(), layer),
         _ => {
@@ -78,10 +79,11 @@ fn opt(args: &[String], name: &str) -> Option<String> {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1).cloned())
 }
 
-fn run(id: &str, output: Option<&str>, fps: f32, layer: wl::LayerLevel) -> R<()> {
+fn run(id: &str, output: Option<&str>, fps: f32, layer: wl::LayerLevel, volume: Option<f32>) -> R<()> {
     let dir = ctl::resolve(id)?;
     let mut eng = engine::Engine::new(output, layer)?;
     eng.set_fps(fps);
+    eng.set_volume(volume);
     eng.load(&dir, ctl::assets().as_deref())?;
     while let Some(sleep) = eng.tick(fps)? {
         std::thread::sleep(sleep);

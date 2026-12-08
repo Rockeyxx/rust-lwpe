@@ -28,7 +28,7 @@ pub fn available() -> bool {
     find_bin("ffmpeg") && find_bin("ffprobe")
 }
 
-fn find_bin(name: &str) -> bool {
+pub(crate) fn find_bin(name: &str) -> bool {
     std::env::var_os("PATH")
         .into_iter()
         .flat_map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
