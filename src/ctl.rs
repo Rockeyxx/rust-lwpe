@@ -1,0 +1,335 @@
+//! Controller and daemon: library discovery, the control socket, and the commands
+//! the CLI sends. The CLI process exits after each command.
+
+use crate::engine::Engine;
+use crate::vk::R;
+use crate::wl::LayerLevel;
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+fn home() -> PathBuf {
+    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default()
+}
+
+/// Steam Workshop folder for Wallpaper Engine (app 431960).
+pub fn workshop() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("RUST_LWPE_WORKSHOP") {
+        return Some(p.into());
+    }
+    let h = home();
+    [".local/share/Steam", ".var/app/com.valvesoftware.Steam/.local/share/Steam", ".steam/steam"]
+        .iter()
+        .map(|r| h.join(r).join("steamapps/workshop/content/431960"))
+        .find(|p| p.is_dir())
+}
+
+/// Wallpaper Engine's own `assets/` folder (shared textures, materials, particles).
+pub fn assets() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("RUST_LWPE_ASSETS") {
+        return Some(p.into());
+    }
+    let p = workshop()?.join("../../../common/wallpaper_engine/assets");
+    p.is_dir().then_some(p)
+}
+
+fn socket_path() -> PathBuf {
+    std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("rust-lwpe.sock")
+}
+
+fn state_file() -> PathBuf {
+    std::env::var_os("XDG_STATE_HOME").map(PathBuf::from).unwrap_or_else(|| home().join(".local/state")).join("rust-lwpe/current")
+}
+
+pub fn config_dir() -> PathBuf {
+    std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| home().join(".config")).join("rust-lwpe")
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Settings {
+    pub fix_for_kde: bool,
+    pub fps: f32,
+    pub output: Option<String>,
+    pub discrete_gpu: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self { fix_for_kde: false, fps: 30.0, output: None, discrete_gpu: false }
+    }
+}
+
+impl Settings {
+    pub fn layer_level(&self) -> LayerLevel {
+        if self.fix_for_kde { LayerLevel::Bottom } else { LayerLevel::Background }
+    }
+}
+
+pub fn load_settings_from(path: &Path) -> Settings {
+    let Ok(bytes) = std::fs::read(path) else {
+        return Settings::default();
+    };
+    let Ok(v) = serde_json::from_slice::<Value>(&bytes) else {
+        return Settings::default();
+    };
+    Settings {
+        fix_for_kde: v.get("fix_for_kde").and_then(Value::as_bool).unwrap_or(false),
+        fps: v.get("fps").and_then(Value::as_f64).map(|x| (x as f32).clamp(1.0, 240.0)).unwrap_or(30.0),
+        output: v.get("output").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
+        discrete_gpu: v.get("discrete_gpu").and_then(Value::as_bool).unwrap_or(false),
+    }
+}
+
+pub fn load_settings() -> Settings {
+    load_settings_from(&config_dir().join("settings.json"))
+}
+
+pub fn wallpaper_props_path(id: &str) -> PathBuf {
+    config_dir().join("wallpapers").join(format!("{id}.json"))
+}
+
+pub fn wallpaper_props_file(dir: &Path) -> Option<PathBuf> {
+    let id = dir.file_name()?.to_str()?;
+    let p = wallpaper_props_path(id);
+    p.is_file().then_some(p)
+}
+
+pub fn load_wallpaper_props(dir: &Path) -> HashMap<String, Value> {
+    let Some(p) = wallpaper_props_file(dir) else {
+        return HashMap::new();
+    };
+    let Ok(bytes) = std::fs::read(p) else {
+        return HashMap::new();
+    };
+    let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(&bytes) else {
+        return HashMap::new();
+    };
+    map.into_iter().collect()
+}
+
+pub struct Item {
+    pub id: String,
+    pub kind: String,
+    pub file: String,
+    pub title: String,
+    pub dir: PathBuf,
+}
+
+pub fn project_meta(dir: &Path) -> (String, String, String) {
+    let proj: Value = std::fs::read(dir.join("project.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice(b.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&b)).ok())
+        .unwrap_or(Value::Null);
+    let s = |k: &str| proj.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+    (s("type").to_lowercase(), s("file"), s("title"))
+}
+
+impl Item {
+    pub fn supported(&self) -> bool {
+        match self.kind.as_str() {
+            "scene" => {
+                let f = crate::scene::scene_file(&self.dir);
+                self.dir.join(&f).exists() || self.dir.join(Path::new(&f).with_extension("pkg")).exists()
+            }
+            "video" => !self.file.is_empty() && self.dir.join(&self.file).is_file() && crate::video::available(),
+            "web" => !self.file.is_empty() && self.dir.join(&self.file).is_file() && crate::web::helper_path().is_some(),
+            _ => false,
+        }
+    }
+}
+
+pub fn items() -> Vec<Item> {
+    let Some(ws) = workshop() else { return vec![] };
+    let mut out: Vec<Item> = std::fs::read_dir(ws)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .map(|e| {
+            let dir = e.path();
+            let (kind, file, title) = project_meta(&dir);
+            Item { id: e.file_name().to_string_lossy().into_owned(), kind, file, title, dir }
+        })
+        .collect();
+    out.sort_by(|a, b| a.id.cmp(&b.id));
+    out
+}
+
+/// Resolve `play` arguments: a Workshop id or a folder path.
+pub fn resolve(arg: &str) -> R<PathBuf> {
+    let p = Path::new(arg);
+    if p.is_dir() {
+        return Ok(p.to_owned());
+    }
+    if !arg.chars().all(|c| c.is_ascii_digit()) {
+        return Err(format!("{arg}: not a Workshop id or folder").into());
+    }
+    let it = items().into_iter().find(|i| i.id == arg).ok_or_else(|| format!("{arg}: not in the Workshop folder"))?;
+    if !it.supported() {
+        return Err(format!("{arg}: type '{}' not supported (missing file or helper)", it.kind).into());
+    }
+    Ok(it.dir)
+}
+
+pub fn list(as_json: bool) {
+    let items = items();
+    if as_json {
+        let v: Vec<Value> = items
+            .iter()
+            .map(|i| json!({"id": i.id, "type": i.kind, "title": i.title, "supported": i.supported(), "path": i.dir}))
+            .collect();
+        println!("{}", Value::Array(v));
+        return;
+    }
+    for i in &items {
+        println!("{:<12} {:<8} {} {}", i.id, i.kind, if i.supported() { " " } else { "-" }, i.title);
+    }
+}
+
+fn mem_kb(key: &str, file: &str) -> u64 {
+    std::fs::read_to_string(format!("/proc/self/{file}"))
+        .ok()
+        .and_then(|s| s.lines().find(|l| l.starts_with(key)).and_then(|l| l.split_whitespace().nth(1)?.parse().ok()))
+        .unwrap_or(0)
+}
+
+/// Client side: send one command line, print the reply. Exit code 1 on error replies.
+pub fn send(cmd: &str, as_json: bool) -> R<()> {
+    let mut s = UnixStream::connect(socket_path())
+        .map_err(|e| format!("daemon not reachable ({e}); start it with `systemctl --user start rust-lwpe` or `rust-lwpe daemon`"))?;
+    s.set_read_timeout(Some(Duration::from_secs(60)))?;
+    writeln!(s, "{cmd}")?;
+    let mut line = String::new();
+    BufReader::new(s).read_line(&mut line)?;
+    let v: Value = serde_json::from_str(&line).map_err(|_| format!("bad reply: {line}"))?;
+    if as_json {
+        println!("{v}");
+    } else if let Some(e) = v.get("error") {
+        return Err(e.as_str().unwrap_or("error").into());
+    } else if cmd == "status" {
+        match v.get("playing").and_then(Value::as_str) {
+            Some(id) => println!("playing {id} on {} ({})  rss {} kB  private_dirty {} kB", v["output"], v["layer"], v["rss_kb"], v["private_dirty_kb"]),
+            None => println!("idle ({})  rss {} kB  private_dirty {} kB", v["layer"], v["rss_kb"], v["private_dirty_kb"]),
+        }
+    }
+    if v.get("error").is_some() {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+pub fn daemon(output: Option<&str>, fps: f32, layer: LayerLevel) -> R<()> {
+    let path = socket_path();
+    if UnixStream::connect(&path).is_ok() {
+        return Err(format!("another daemon is already listening on {}", path.display()).into());
+    }
+    let _ = std::fs::remove_file(&path);
+    let listener = UnixListener::bind(&path)?;
+    listener.set_nonblocking(true)?;
+    let assets = assets();
+    let mut eng = Engine::new(output, layer)?;
+    eng.set_fps(fps);
+    if let Ok(id) = std::fs::read_to_string(state_file())
+        && let Err(e) = resolve(id.trim()).and_then(|d| eng.load(&d, assets.as_deref())) {
+            eprintln!("rust-lwpe: could not restore {}: {e}", id.trim());
+        }
+    let mut quit = false;
+    while !quit {
+        let Some(sleep) = eng.tick(fps)? else {
+            eprintln!("rust-lwpe: compositor closed the surface");
+            break;
+        };
+        while let Ok((s, _)) = listener.accept() {
+            let reply = handle(&mut eng, s.try_clone()?, assets.as_deref(), output, fps, layer, &mut quit);
+            let mut s = s;
+            let _ = writeln!(s, "{reply}");
+        }
+        std::thread::sleep(sleep);
+    }
+    let _ = std::fs::remove_file(&path);
+    Ok(())
+}
+
+fn handle(eng: &mut Engine, s: UnixStream, assets: Option<&Path>, output: Option<&str>, fps: f32, layer: LayerLevel, quit: &mut bool) -> Value {
+    let _ = s.set_nonblocking(false);
+    let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+    let mut line = String::new();
+    if BufReader::new(s).read_line(&mut line).is_err() {
+        return json!({"error": "could not read command"});
+    }
+    let mut it = line.split_whitespace();
+    match (it.next(), it.next()) {
+        (Some("play"), Some(arg)) => match resolve(arg).and_then(|d| eng.load(&d, assets)) {
+            Ok(()) => {
+                let f = state_file();
+                let _ = std::fs::create_dir_all(f.parent().unwrap());
+                let _ = std::fs::write(f, arg);
+                json!({"ok": true, "playing": arg})
+            }
+            Err(e) => json!({"error": e.to_string()}),
+        },
+        (Some("stop"), None) => {
+            eng.unload();
+            let _ = std::fs::remove_file(state_file());
+            json!({"ok": true})
+        }
+        (Some("status"), None) => json!({
+            "playing": eng.current,
+            "output": output,
+            "fps": fps,
+            "layer": layer.as_str(),
+            "pid": std::process::id(),
+            "rss_kb": mem_kb("VmRSS:", "status"),
+            "private_dirty_kb": mem_kb("Private_Dirty:", "smaps_rollup"),
+        }),
+        (Some("quit"), None) => {
+            *quit = true;
+            json!({"ok": true})
+        }
+        _ => json!({"error": format!("unknown command: {}", line.trim())}),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workshop_items_classify_scene_video_web_and_broken() {
+        let all = items();
+        if all.is_empty() {
+            return;
+        }
+        for it in &all {
+            match it.id.as_str() {
+                "1704451349" => assert!(!it.supported(), "broken preset should remain unsupported"),
+                "1729449664" | "2946502656" | "3172783821" | "3653696043" => {
+                    assert_eq!(it.kind, "video");
+                    assert_eq!(it.supported(), crate::video::available());
+                }
+                "921617616" => {
+                    assert_eq!(it.kind, "web");
+                    assert_eq!(it.supported(), crate::web::helper_path().is_some());
+                }
+                _ if it.kind == "scene" => assert!(it.supported(), "{} scene should be supported", it.id),
+            _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn settings_load_parses_fix_for_kde_and_clamps_fps() {
+        let p = std::env::temp_dir().join("rust_lwpe_settings_test.json");
+        std::fs::write(&p, r#"{"fix_for_kde":true,"fps":999,"output":"  DP-1  ","discrete_gpu":true}"#).unwrap();
+        let s = load_settings_from(&p);
+        let _ = std::fs::remove_file(&p);
+        assert!(s.fix_for_kde);
+        assert_eq!(s.layer_level(), LayerLevel::Bottom);
+        assert_eq!(s.fps, 240.0);
+        assert_eq!(s.output.as_deref(), Some("DP-1"));
+        assert!(s.discrete_gpu);
+    }
+}
