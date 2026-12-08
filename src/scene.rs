@@ -1,0 +1,933 @@
+//! Scene description: `scene.json` plus the model/material/particle JSON it points to
+//! (see docs/formats/scene.md). Pure data; the renderer turns it into GPU work.
+
+use crate::pkg::Pkg;
+use crate::text::{HAlign, TextSpec, VAlign};
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+/// Where wallpaper files come from: the package, then the wallpaper folder,
+/// then Wallpaper Engine's own `assets/` folder.
+pub struct Assets {
+    pub pkg: Option<Pkg>,
+    /// Scene description file named by project.json "file" (usually scene.json).
+    pub scene_file: String,
+    pub dir: PathBuf,
+    pub global: Option<PathBuf>,
+}
+
+impl Assets {
+    pub fn open(dir: &Path, global: Option<PathBuf>) -> std::io::Result<Self> {
+        let scene_file = scene_file(dir);
+        // gifscene.json lives in gifscene.pkg, scene.json in scene.pkg
+        let p = dir.join(Path::new(&scene_file).with_extension("pkg"));
+        let pkg = if p.exists() { Some(Pkg::open(&p)?) } else { None };
+        Ok(Assets { pkg, scene_file, dir: dir.to_owned(), global })
+    }
+
+    pub fn read(&self, path: &str) -> Option<Vec<u8>> {
+        if path.contains("..") {
+            return None; // stay inside the wallpaper and assets folders
+        }
+        if let Some(b) = self.pkg.as_ref().and_then(|p| p.read(path).ok()) {
+            return Some(b);
+        }
+        std::fs::read(self.dir.join(path))
+            .ok()
+            .or_else(|| self.global.as_ref().and_then(|g| std::fs::read(g.join(path)).ok()))
+    }
+
+    pub fn read_in(&self, subdir: Option<&str>, path: &str) -> Option<Vec<u8>> {
+        if path.contains("..") {
+            return None;
+        }
+        if let Some(b) = self.read(path) {
+            return Some(b);
+        }
+        let g = self.global.as_ref()?;
+        if let Some(sub) = subdir {
+            if let Ok(b) = std::fs::read(g.join(sub).join(path)) {
+                return Some(b);
+            }
+        }
+        std::fs::read_dir(g.join("effects")).ok()?.flatten().find_map(|e| std::fs::read(e.path().join(path)).ok())
+    }
+
+    pub fn json(&self, path: &str) -> Option<Value> {
+        let b = self.read(path)?;
+        serde_json::from_slice(b.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&b)).ok()
+    }
+
+    pub fn json_in(&self, subdir: Option<&str>, path: &str) -> Option<Value> {
+        let b = self.read_in(subdir, path)?;
+        serde_json::from_slice(b.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&b)).ok()
+    }
+}
+
+/// The scene file a project names (`"file"` in project.json), default scene.json.
+pub fn scene_file(dir: &Path) -> String {
+    std::fs::read(dir.join("project.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(b.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&b)).ok())
+        .and_then(|j| j.get("file")?.as_str().map(String::from))
+        .filter(|f| f.ends_with(".json") && !f.contains('/') && !f.contains(".."))
+        .unwrap_or_else(|| "scene.json".into())
+}
+
+/// Unwrap user-bound properties (`{"user": "...", "value": X}`) to X.
+pub fn val(v: &Value) -> &Value {
+    match v {
+        Value::Object(m) if m.contains_key("value") => &m["value"],
+        _ => v,
+    }
+}
+
+pub fn f(v: Option<&Value>, d: f32) -> f32 {
+    match v.map(val) {
+        Some(Value::Number(n)) => n.as_f64().unwrap_or(d as f64) as f32,
+        Some(Value::String(s)) => s.trim().parse().unwrap_or(d),
+        Some(Value::Bool(b)) => *b as u8 as f32,
+        _ => d,
+    }
+}
+
+pub fn b(v: Option<&Value>, d: bool) -> bool {
+    match v.map(val) {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => n.as_f64() != Some(0.0),
+        _ => d,
+    }
+}
+
+/// "x y z" or "x, y" strings or plain numbers (broadcast) to a vector.
+pub fn vec<const N: usize>(v: Option<&Value>, d: [f32; N]) -> [f32; N] {
+    match v.map(val) {
+        Some(Value::String(s)) => {
+            let mut out = d;
+            for (i, p) in s.split(|c: char| c.is_whitespace() || c == ',').filter(|p| !p.is_empty()).take(N).enumerate() {
+                out[i] = p.parse().unwrap_or(d[i]);
+            }
+            out
+        }
+        Some(Value::Number(n)) => [n.as_f64().unwrap_or(0.0) as f32; N],
+        _ => d,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Blend {
+    Opaque,
+    Translucent,
+    Additive,
+}
+
+impl Blend {
+    fn parse(s: Option<&str>) -> Blend {
+        match s {
+            Some("additive") => Blend::Additive,
+            Some("normal") | Some("disabled") => Blend::Opaque,
+            _ => Blend::Translucent,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Material {
+    pub shader: String,
+    pub refract: bool,
+    pub refract_amount: f32,
+    pub blend: Blend,
+    pub overbright: f32,
+    pub textures: Vec<String>,
+    pub combos: Vec<(String, i32)>,
+    pub constants: Vec<(String, Value)>,
+}
+
+fn parse_combos(v: Option<&Value>) -> Vec<(String, i32)> {
+    v.and_then(Value::as_object)
+        .map(|o| o.iter().filter_map(|(k, x)| val(x).as_i64().map(|n| (k.clone(), n as i32))).collect())
+        .unwrap_or_default()
+}
+
+fn parse_constants(v: Option<&Value>) -> Vec<(String, Value)> {
+    v.and_then(Value::as_object)
+        .map(|o| o.iter().map(|(k, x)| (k.clone(), val(x).clone())).collect())
+        .unwrap_or_default()
+}
+
+pub fn material_in(a: &Assets, subdir: Option<&str>, path: &str) -> Option<Material> {
+    let j = a.json_in(subdir, path)?;
+    let pass = j.get("passes")?.get(0)?;
+    let combos = parse_combos(pass.get("combos"));
+    let constants = parse_constants(pass.get("constantshadervalues"));
+    Some(Material {
+        shader: pass.get("shader").and_then(Value::as_str).unwrap_or("").into(),
+        refract: combos.iter().any(|(k, v)| k == "REFRACT" && *v != 0),
+        refract_amount: f(pass.get("constantshadervalues").and_then(|c| c.get("ui_editor_properties_refract_amount")), 0.05),
+        blend: Blend::parse(pass.get("blending").and_then(Value::as_str)),
+        overbright: f(pass.get("constantshadervalues").and_then(|c| c.get("ui_editor_properties_overbright")), 1.0),
+        textures: pass
+            .get("textures")
+            .and_then(Value::as_array)
+            .map(|t| t.iter().map(|x| x.as_str().unwrap_or("").to_string()).collect())
+            .unwrap_or_default(),
+        combos,
+        constants,
+    })
+}
+
+pub fn material(a: &Assets, path: &str) -> Option<Material> {
+    material_in(a, None, path)
+}
+
+#[derive(Clone, Debug)]
+pub struct EffectFbo {
+    pub name: String,
+    pub scale: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct EffectPassSpec {
+    pub material: Material,
+    pub target: Option<String>,
+    pub binds: Vec<(usize, String)>,
+    pub combos: Vec<(String, i32)>,
+    pub constants: Vec<(String, Value)>,
+    pub textures: Vec<(usize, String)>,
+}
+
+#[derive(Clone, Debug)]
+pub struct EffectSpec {
+    pub effect_dir: String,
+    pub fbos: Vec<EffectFbo>,
+    pub passes: Vec<EffectPassSpec>,
+}
+
+fn script_of(v: Option<&Value>) -> Option<(&str, Option<&Value>)> {
+    let o = v?.as_object()?;
+    let s = o.get("script").and_then(Value::as_str)?;
+    Some((s, o.get("scriptproperties")))
+}
+
+fn collect_script(scripts: &mut Vec<ScriptBinding>, target: ScriptTarget, v: Option<&Value>, initial: ScriptVal) {
+    if let Some((src, props)) = script_of(v) {
+        scripts.push(ScriptBinding {
+            target,
+            initial,
+            source: src.to_string(),
+            props: props.cloned().unwrap_or(Value::Null),
+        });
+    }
+}
+
+fn parse_anim_layers(obj: &Value, obj_id: i64, scripts: &mut Vec<ScriptBinding>) -> Vec<crate::mdl::AnimLayer> {
+    let Some(arr) = obj.get("animationlayers").and_then(Value::as_array) else {
+        return vec![];
+    };
+    arr.iter()
+        .enumerate()
+        .filter_map(|(ai, al)| {
+            let av = val(al.get("animation")?);
+            let anim_id = av.as_u64().or_else(|| av.as_i64().map(|x| x as u64))?;
+            let rate = f(al.get("rate"), 1.0);
+            let blend = f(al.get("blend"), 1.0);
+            collect_script(scripts, ScriptTarget::AnimRate { obj_id, anim_idx: ai }, al.get("rate"), ScriptVal::Num(rate));
+            collect_script(scripts, ScriptTarget::AnimBlend { obj_id, anim_idx: ai }, al.get("blend"), ScriptVal::Num(blend));
+            Some(crate::mdl::AnimLayer {
+                anim_id,
+                blend,
+                rate,
+                additive: b(al.get("additive"), false),
+                visible: b(al.get("visible"), true),
+            })
+        })
+        .collect()
+}
+
+fn parse_effects_scripts(a: &Assets, obj: &Value, obj_id: i64, mut scripts: Option<&mut Vec<ScriptBinding>>) -> Vec<EffectSpec> {
+    let mut out = vec![];
+    for fx in obj.get("effects").and_then(Value::as_array).into_iter().flatten() {
+        if !b(fx.get("visible"), true) {
+            continue;
+        }
+        let fx_idx = out.len();
+        let Some(fx_path) = fx.get("file").and_then(Value::as_str) else { continue };
+        let effect_dir = Path::new(fx_path).parent().and_then(|p| p.to_str()).unwrap_or("").to_string();
+        let Some(fx_json) = a.json_in((!effect_dir.is_empty()).then_some(effect_dir.as_str()), fx_path) else {
+            continue;
+        };
+        let fbos = fx_json
+            .get("fbos")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(|fb| {
+                        Some(EffectFbo {
+                            name: fb.get("name").and_then(Value::as_str)?.to_string(),
+                            scale: (f(fb.get("scale"), 1.0).round() as u32).max(1),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let pass_ovs = fx.get("passes").and_then(Value::as_array);
+        let mut ov_idx = 0usize;
+        let mut passes = vec![];
+        for ep in fx_json.get("passes").and_then(Value::as_array).into_iter().flatten() {
+            if let Some(mp) = ep.get("material").and_then(Value::as_str) {
+                let ov = pass_ovs.and_then(|v| v.get(ov_idx));
+                ov_idx += 1;
+                let Some(mat) = material_in(a, (!effect_dir.is_empty()).then_some(effect_dir.as_str()), mp) else {
+                    continue;
+                };
+                let binds = ep
+                    .get("bind")
+                    .and_then(Value::as_array)
+                    .map(|b| {
+                        b.iter()
+                            .filter_map(|item| {
+                                Some((item.get("index")?.as_u64()? as usize, item.get("name")?.as_str()?.to_string()))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let textures = ov
+                    .and_then(|o| o.get("textures"))
+                    .and_then(Value::as_array)
+                    .map(|t| {
+                        t.iter()
+                            .enumerate()
+                            .filter_map(|(i, x)| x.as_str().filter(|s| !s.is_empty()).map(|s| (i, s.to_string())))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let pass_idx = passes.len();
+                let constants = ov.map(|o| parse_constants(o.get("constantshadervalues"))).unwrap_or_default();
+                if let Some(sc_vec) = scripts.as_deref_mut() {
+                    if let Some(csv) = ov.and_then(|o| o.get("constantshadervalues")).and_then(Value::as_object) {
+                        for (ck, cv) in csv {
+                            let v = val(cv);
+                            let init_val = if let Some(num) = v.as_f64() {
+                                ScriptVal::Num(num as f32)
+                            } else {
+                                ScriptVal::Vec3(vec(Some(v), [0.0; 3]))
+                            };
+                            collect_script(
+                                sc_vec,
+                                ScriptTarget::FxConst { obj_id, fx_idx, pass_idx, name: ck.clone() },
+                                Some(cv),
+                                init_val,
+                            );
+                        }
+                    }
+                }
+                passes.push(EffectPassSpec {
+                    material: mat,
+                    target: ep.get("target").and_then(Value::as_str).map(str::to_string),
+                    binds,
+                    combos: ov.map(|o| parse_combos(o.get("combos"))).unwrap_or_default(),
+                    constants,
+                    textures,
+                });
+            } else if ep.get("command").and_then(Value::as_str) == Some("copy") {
+                if let (Some(src), Some(dst)) = (ep.get("source").and_then(Value::as_str), ep.get("target").and_then(Value::as_str)) {
+                    passes.push(EffectPassSpec {
+                        material: Material {
+                            shader: "passthrough".into(),
+                            refract: false,
+                            refract_amount: 0.0,
+                            blend: Blend::Opaque,
+                            overbright: 1.0,
+                            textures: vec![],
+                            combos: vec![],
+                            constants: vec![],
+                        },
+                        target: Some(dst.to_string()),
+                        binds: vec![(0, src.to_string())],
+                        combos: vec![],
+                        constants: vec![],
+                        textures: vec![],
+                    });
+                }
+            }
+        }
+        out.push(EffectSpec { effect_dir, fbos, passes });
+    }
+    out
+}
+
+/// `.tex` path for a material texture name.
+pub fn tex_path(name: &str) -> String {
+    format!("materials/{name}.tex")
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Xform {
+    pub origin: [f32; 3],
+    pub scale: [f32; 3],
+    pub angle: f32,
+    pub angles: [f32; 3],
+}
+
+#[derive(Clone, Debug)]
+pub struct Image {
+    pub id: i64,
+    pub parent: Option<i64>,
+    pub name: String,
+    pub visible: bool,
+    pub xform: Xform,
+    pub local_xform: Xform,
+    pub size: [f32; 2],
+    pub fullscreen: bool,
+    pub passthrough: bool,
+    pub solidlayer: bool,
+    pub copy_background: bool,
+    pub alignment: String,
+    pub alpha: f32,
+    pub brightness: f32,
+    pub color: [f32; 3],
+    pub color_blend: i32,
+    pub material: Material,
+    pub effects: Vec<EffectSpec>,
+    pub puppet: Option<String>,
+    pub anim_layers: Vec<crate::mdl::AnimLayer>,
+}
+
+#[derive(Clone, Debug)]
+pub struct TextLayer {
+    pub id: i64,
+    pub parent: Option<i64>,
+    pub name: String,
+    pub visible: bool,
+    pub xform: Xform,
+    pub local_xform: Xform,
+    pub alignment: String,
+    pub alpha: f32,
+    pub brightness: f32,
+    pub color: [f32; 3],
+    pub color_blend: i32,
+    pub material: Material,
+    pub effects: Vec<EffectSpec>,
+    pub spec: TextSpec,
+    pub text: String,
+}
+
+pub struct ParticleChild {
+    pub system: Value,
+    pub material: Option<Material>,
+    pub kind: String,
+    pub xform: Xform,
+    pub maxcount: Option<u32>,
+}
+
+pub struct Particles {
+    pub id: i64,
+    pub parent: Option<i64>,
+    pub name: String,
+    pub visible: bool,
+    pub xform: Xform,
+    pub local_xform: Xform,
+    pub system: Value,
+    pub material: Option<Material>,
+    pub children: Vec<ParticleChild>,
+    pub over: Value,
+}
+
+pub enum Layer {
+    Image(Image),
+    Text(TextLayer),
+    Particles(Particles),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ScriptTarget {
+    Visible(i64),
+    Alpha(i64),
+    Color(i64),
+    Origin(i64),
+    Scale(i64),
+    Angles(i64),
+    Text(i64),
+    FxConst { obj_id: i64, fx_idx: usize, pass_idx: usize, name: String },
+    AnimRate { obj_id: i64, anim_idx: usize },
+    AnimBlend { obj_id: i64, anim_idx: usize },
+}
+
+#[derive(Clone, Debug)]
+pub enum ScriptVal {
+    Bool,
+    Num(f32),
+    Vec3([f32; 3]),
+    Str,
+}
+
+#[derive(Clone, Debug)]
+pub struct ScriptBinding {
+    pub target: ScriptTarget,
+    pub initial: ScriptVal,
+    pub source: String,
+    pub props: Value,
+}
+
+#[derive(Clone, Debug)]
+pub struct LayerMeta {
+    pub id: i64,
+    pub parent: Option<i64>,
+    pub name: String,
+    pub visible: bool,
+    pub alpha: f32,
+    pub color: [f32; 3],
+    pub xform: Xform,
+    pub size: [f32; 2],
+    pub text: Option<String>,
+}
+
+pub struct Scene {
+    pub width: f32,
+    pub height: f32,
+    pub fov: f32,
+    pub clear: [f32; 3],
+    pub layers: Vec<Layer>,
+    pub all_layers: Vec<LayerMeta>,
+    pub scripts: Vec<ScriptBinding>,
+    pub user_props: HashMap<String, Value>,
+    /// Object kinds rust-lwpe does not draw yet, for the log: (kind, name).
+    pub skipped: Vec<(&'static str, String)>,
+}
+
+fn prop_matches(val: &Value, cond: &Value) -> bool {
+    let as_str = |x: &Value| -> Option<String> {
+        match x {
+            Value::String(s) => Some(s.clone()),
+            Value::Number(n) => Some(n.to_string()),
+            Value::Bool(b) => Some(b.to_string()),
+            _ => None,
+        }
+    };
+    if val == cond {
+        return true;
+    }
+    match (as_str(val), as_str(cond)) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
+
+pub fn apply_user_props(v: &mut Value, user_props: &HashMap<String, Value>) {
+    match v {
+        Value::Object(m) => {
+            for child in m.values_mut() {
+                apply_user_props(child, user_props);
+            }
+            if m.contains_key("value") {
+                match m.get("user").cloned() {
+                    Some(Value::String(key)) => {
+                        if let Some(ov) = user_props.get(&key) {
+                            m.insert("value".into(), ov.clone());
+                        }
+                    }
+                    Some(Value::Object(cond)) => {
+                        if let (Some(Value::String(key)), Some(expected)) = (cond.get("name"), cond.get("condition"))
+                            && let Some(ov) = user_props.get(key)
+                        {
+                            m.insert("value".into(), Value::Bool(prop_matches(ov, expected)));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for child in arr {
+                apply_user_props(child, user_props);
+            }
+        }
+        _ => {}
+    }
+}
+
+pub fn project_default_props(dir: &Path) -> HashMap<String, Value> {
+    let Ok(bytes) = std::fs::read(dir.join("project.json")) else {
+        return HashMap::new();
+    };
+    let clean = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
+    let Ok(j) = serde_json::from_slice::<Value>(clean) else {
+        return HashMap::new();
+    };
+    let Some(props) = j.get("general").and_then(|g| g.get("properties")).and_then(Value::as_object) else {
+        return HashMap::new();
+    };
+    props
+        .iter()
+        .filter_map(|(k, v)| v.get("value").map(|val| (k.clone(), val.clone())))
+        .collect()
+}
+
+fn local(o: &Value) -> Xform {
+    let angles = vec(o.get("angles"), [0.0; 3]);
+    Xform {
+        origin: vec(o.get("origin"), [0.0; 3]),
+        scale: vec(o.get("scale"), [1.0; 3]),
+        angle: angles[2],
+        angles,
+    }
+}
+
+/// Fold parent transforms (same rule as the reference renderer's resolveTransform).
+fn resolve(objs: &[Value], o: &Value) -> Xform {
+    let mut chain = vec![o];
+    let mut cur = o;
+    while let Some(pid) = cur.get("parent").and_then(Value::as_i64) {
+        if chain.len() > 32 {
+            break;
+        }
+        match objs.iter().find(|x| x.get("id").and_then(Value::as_i64) == Some(pid)) {
+            Some(p) => {
+                chain.push(p);
+                cur = p;
+            }
+            None => break,
+        }
+    }
+    let mut r = local(chain.pop().unwrap());
+    while let Some(c) = chain.pop() {
+        let l = local(c);
+        let (s, co) = r.angle.sin_cos();
+        let (ox, oy) = (l.origin[0] * r.scale[0], l.origin[1] * r.scale[1]);
+        r = Xform {
+            origin: [r.origin[0] + ox * co - oy * s, r.origin[1] + ox * s + oy * co, r.origin[2] + l.origin[2] * r.scale[2]],
+            scale: [l.scale[0] * r.scale[0], l.scale[1] * r.scale[1], l.scale[2] * r.scale[2]],
+            angle: l.angle + r.angle,
+            angles: [r.angles[0] + l.angles[0], r.angles[1] + l.angles[1], l.angle + r.angle],
+        };
+    }
+    r
+}
+
+pub fn fold_xform(parent: Xform, child: Xform) -> Xform {
+    let (s, co) = parent.angle.sin_cos();
+    let (ox, oy) = (child.origin[0] * parent.scale[0], child.origin[1] * parent.scale[1]);
+    Xform {
+        origin: [parent.origin[0] + ox * co - oy * s, parent.origin[1] + ox * s + oy * co, parent.origin[2] + child.origin[2] * parent.scale[2]],
+        scale: [child.scale[0] * parent.scale[0], child.scale[1] * parent.scale[1], child.scale[2] * parent.scale[2]],
+        angle: parent.angle + child.angle,
+        angles: [parent.angles[0] + child.angles[0], parent.angles[1] + child.angles[1], parent.angle + child.angle],
+    }
+}
+
+fn referenced_layer_names(v: &Value, out: &mut HashSet<String>) {
+    match v {
+        Value::Object(m) => {
+            if let Some(s) = m.get("script").and_then(Value::as_str) {
+                for pat in ["getLayer(\"", "getLayer('"] {
+                    let mut rest = s;
+                    while let Some(i) = rest.find(pat) {
+                        rest = &rest[i + pat.len()..];
+                        let q = pat.chars().last().unwrap();
+                        if let Some(end) = rest.find(q) {
+                            out.insert(rest[..end].to_string());
+                        }
+                    }
+                }
+            }
+            for x in m.values() {
+                referenced_layer_names(x, out);
+            }
+        }
+        Value::Array(a) => {
+            for x in a {
+                referenced_layer_names(x, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+pub fn load(a: &Assets) -> Result<Scene, String> {
+    load_with_props(a, &HashMap::new())
+}
+
+pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>) -> Result<Scene, String> {
+    let mut j = a.json(&a.scene_file).ok_or_else(|| format!("{} missing or not JSON", a.scene_file))?;
+    if !overrides.is_empty() {
+        apply_user_props(&mut j, overrides);
+    }
+    let mut user_props = project_default_props(&a.dir);
+    for (k, v) in overrides {
+        user_props.insert(k.clone(), v.clone());
+    }
+    let g = j.get("general").cloned().unwrap_or(Value::Null);
+    let ortho = g.get("orthogonalprojection");
+    let width = f(ortho.and_then(|o| o.get("width")), 1920.0);
+    let height = f(ortho.and_then(|o| o.get("height")), 1080.0);
+    let fov = f(g.get("fov"), 50.0);
+    let clear = if b(g.get("clearenabled"), true) { vec(g.get("clearcolor"), [0.0; 3]) } else { [0.0; 3] };
+    let empty = vec![];
+    let objs = j.get("objects").and_then(Value::as_array).unwrap_or(&empty);
+    let mut referenced = HashSet::new();
+    for o in objs {
+        referenced_layer_names(o, &mut referenced);
+    }
+    let mut layers = vec![];
+    let mut all_layers = vec![];
+    let mut scripts = vec![];
+    let mut skipped = vec![];
+    for o in objs {
+        let name = o.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+        let id = o.get("id").and_then(Value::as_i64).unwrap_or(-1);
+        let parent = o.get("parent").and_then(Value::as_i64);
+        let vis = b(o.get("visible"), true);
+        let local_xf = local(o);
+        let alpha = f(o.get("alpha"), 1.0);
+        let color = vec(o.get("color"), [1.0; 3]);
+        let obj_size = vec(o.get("size"), [0.0; 2]);
+        let obj_text = o.get("text").map(|v| val(v).as_str().unwrap_or("").to_string());
+        all_layers.push(LayerMeta {
+            id,
+            parent,
+            name: name.clone(),
+            visible: vis,
+            alpha,
+            color,
+            xform: local_xf,
+            size: obj_size,
+            text: obj_text.clone(),
+        });
+
+        let has_vis_script = script_of(o.get("visible")).is_some();
+        if !vis && !has_vis_script && !referenced.contains(&name) {
+            continue;
+        }
+        let world_xf = resolve(objs, o);
+
+        if let Some(img) = o.get("image").and_then(Value::as_str) {
+            let Some(model) = a.json(img) else {
+                skipped.push(("image (model missing)", name));
+                continue;
+            };
+            let Some(mat) = model.get("material").and_then(Value::as_str).and_then(|m| material(a, m)) else {
+                skipped.push(("image (material missing)", name));
+                continue;
+            };
+            let mut size = obj_size;
+            if size == [0.0; 2] {
+                size = [f(model.get("width"), 0.0), f(model.get("height"), 0.0)];
+            }
+            collect_script(&mut scripts, ScriptTarget::Visible(id), o.get("visible"), ScriptVal::Bool);
+            collect_script(&mut scripts, ScriptTarget::Alpha(id), o.get("alpha"), ScriptVal::Num(alpha));
+            collect_script(&mut scripts, ScriptTarget::Color(id), o.get("color"), ScriptVal::Vec3(color));
+            collect_script(&mut scripts, ScriptTarget::Origin(id), o.get("origin"), ScriptVal::Vec3(local_xf.origin));
+            collect_script(&mut scripts, ScriptTarget::Scale(id), o.get("scale"), ScriptVal::Vec3(local_xf.scale));
+            collect_script(&mut scripts, ScriptTarget::Angles(id), o.get("angles"), ScriptVal::Vec3(local_xf.angles));
+            let effects = parse_effects_scripts(a, o, id, Some(&mut scripts));
+            let anim_layers = parse_anim_layers(o, id, &mut scripts);
+            layers.push(Layer::Image(Image {
+                id,
+                parent,
+                name,
+                visible: vis,
+                xform: world_xf,
+                local_xform: local_xf,
+                size,
+                fullscreen: b(model.get("fullscreen"), false),
+                passthrough: b(model.get("passthrough"), false),
+                solidlayer: b(model.get("solidlayer"), false),
+                copy_background: b(o.get("copybackground"), false),
+                alignment: o.get("alignment").and_then(Value::as_str).unwrap_or("center").into(),
+                alpha,
+                brightness: f(o.get("brightness"), 1.0),
+                color,
+                color_blend: o.get("colorBlendMode").and_then(|v| val(v).as_i64()).unwrap_or(0) as i32,
+                material: mat,
+                effects,
+                puppet: model.get("puppet").and_then(Value::as_str).map(str::to_string),
+                anim_layers,
+            }));
+        } else if let Some(txt) = obj_text {
+            collect_script(&mut scripts, ScriptTarget::Visible(id), o.get("visible"), ScriptVal::Bool);
+            collect_script(&mut scripts, ScriptTarget::Alpha(id), o.get("alpha"), ScriptVal::Num(alpha));
+            collect_script(&mut scripts, ScriptTarget::Color(id), o.get("color"), ScriptVal::Vec3(color));
+            collect_script(&mut scripts, ScriptTarget::Origin(id), o.get("origin"), ScriptVal::Vec3(local_xf.origin));
+            collect_script(&mut scripts, ScriptTarget::Scale(id), o.get("scale"), ScriptVal::Vec3(local_xf.scale));
+            collect_script(&mut scripts, ScriptTarget::Angles(id), o.get("angles"), ScriptVal::Vec3(local_xf.angles));
+            collect_script(&mut scripts, ScriptTarget::Text(id), o.get("text"), ScriptVal::Str);
+            let effects = parse_effects_scripts(a, o, id, Some(&mut scripts));
+            let halign = match o.get("horizontalalign").and_then(Value::as_str) {
+                Some("left") => HAlign::Left,
+                Some("right") => HAlign::Right,
+                _ => HAlign::Center,
+            };
+            let valign = match o.get("verticalalign").and_then(Value::as_str) {
+                Some("top") => VAlign::Top,
+                Some("bottom") => VAlign::Bottom,
+                _ => VAlign::Center,
+            };
+            let spec = TextSpec {
+                font_path: o.get("font").and_then(Value::as_str).unwrap_or("").to_string(),
+                point_size: f(o.get("pointsize"), 24.0),
+                halign,
+                valign,
+                padding: vec(o.get("padding"), [32.0; 2]),
+                limit_width: b(o.get("limitwidth"), false),
+                opaque_bg: b(o.get("opaquebackground"), false),
+                bg_color: vec(o.get("backgroundcolor"), [0.0; 3]),
+                initial_size: obj_size,
+            };
+            layers.push(Layer::Text(TextLayer {
+                id,
+                parent,
+                name,
+                visible: vis,
+                xform: world_xf,
+                local_xform: local_xf,
+                alignment: o.get("alignment").and_then(Value::as_str).unwrap_or("center").into(),
+                alpha,
+                brightness: f(o.get("brightness"), 1.0),
+                color,
+                color_blend: o.get("colorBlendMode").and_then(|v| val(v).as_i64()).unwrap_or(0) as i32,
+                material: Material {
+                    shader: "genericimage2".into(),
+                    refract: false,
+                    refract_amount: 0.0,
+                    blend: Blend::Translucent,
+                    overbright: 1.0,
+                    textures: vec![],
+                    combos: vec![("VERSION".into(), 2)],
+                    constants: vec![],
+                },
+                effects,
+                spec,
+                text: txt,
+            }));
+        } else if let Some(p) = o.get("particle").and_then(Value::as_str) {
+            let Some(sys) = a.json(p) else {
+                skipped.push(("particle (file missing)", name));
+                continue;
+            };
+            collect_script(&mut scripts, ScriptTarget::Visible(id), o.get("visible"), ScriptVal::Bool);
+            collect_script(&mut scripts, ScriptTarget::Origin(id), o.get("origin"), ScriptVal::Vec3(local_xf.origin));
+            collect_script(&mut scripts, ScriptTarget::Scale(id), o.get("scale"), ScriptVal::Vec3(local_xf.scale));
+            collect_script(&mut scripts, ScriptTarget::Angles(id), o.get("angles"), ScriptVal::Vec3(local_xf.angles));
+            let mat = sys.get("material").and_then(Value::as_str).and_then(|m| material(a, m));
+            let children = sys
+                .get("children")
+                .and_then(Value::as_array)
+                .map(|c| {
+                    c.iter()
+                        .filter_map(|ch| {
+                            let path = ch.get("name").or_else(|| ch.get("particle")).and_then(Value::as_str)?;
+                            let s = a.json(path)?;
+                            let m = s.get("material").and_then(Value::as_str).and_then(|m| material(a, m));
+                            let kind = ch.get("type").and_then(Value::as_str).unwrap_or("static").to_string();
+                            let maxcount = ch.get("maxcount").and_then(Value::as_u64).map(|v| v as u32);
+                            Some(ParticleChild { system: s, material: m, kind, xform: local(ch), maxcount })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            layers.push(Layer::Particles(Particles {
+                id,
+                parent,
+                name,
+                visible: vis,
+                xform: world_xf,
+                local_xform: local_xf,
+                system: sys,
+                material: mat,
+                children,
+                over: o.get("instanceoverride").cloned().unwrap_or(Value::Null),
+            }));
+        } else if o.get("sound").is_some() {
+            skipped.push(("sound", name));
+        } else if o.get("light").is_some() {
+            skipped.push(("light", name));
+        } else if o.get("model").and_then(Value::as_str).is_some() {
+            skipped.push(("model", name));
+        }
+    }
+    Ok(Scene { width, height, fov, clear, layers, all_layers, scripts, user_props, skipped })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn user_bound_values_unwrap() {
+        let o = json!({"visible": {"user": "x", "value": false}, "alpha": {"user": "a", "value": 0.5}, "origin": "1 2 3"});
+        assert!(!b(o.get("visible"), true));
+        assert_eq!(f(o.get("alpha"), 1.0), 0.5);
+        assert_eq!(vec(o.get("origin"), [0.0; 3]), [1.0, 2.0, 3.0]);
+        assert_eq!(vec(Some(&json!(2.0)), [0.0; 2]), [2.0, 2.0]);
+    }
+
+    #[test]
+    fn parent_transform_folds() {
+        let objs = vec![
+            json!({"id": 1, "origin": "100 100 0", "scale": "2 2 1", "angles": "0 0 0"}),
+            json!({"id": 2, "parent": 1, "origin": "10 0 0", "scale": "1 1 1"}),
+        ];
+        let x = resolve(&objs, &objs[1]);
+        assert_eq!(x.origin[..2], [120.0, 100.0]);
+        assert_eq!(x.scale[..2], [2.0, 2.0]);
+    }
+
+    #[test]
+    fn parses_visible_effects_and_overrides() {
+        let dir = crate::ctl::workshop().unwrap_or_default().join("3701356561");
+        let global = crate::ctl::assets().unwrap_or_default();
+        if !dir.join("scene.pkg").exists() || !global.exists() {
+            return;
+        }
+        let a = Assets::open(&dir, Some(global)).unwrap();
+        let sc = load(&a).unwrap();
+        let post = sc.layers.iter().find_map(|l| match l {
+            Layer::Image(im) if im.name == "Couche de post-traitement" => Some(im),
+            _ => None,
+        }).expect("post layer");
+        assert!(post.fullscreen && post.passthrough);
+        assert_eq!(post.effects.len(), 2, "expected 2 effects on post layer");
+        assert_eq!(post.effects[1].passes.len(), 4);
+    }
+
+    #[test]
+    fn user_props_override_direct_nested_and_conditional() {
+        let mut sc = json!({
+            "visible": {"user": "smoke", "value": true},
+            "conditional": {"user": {"name": "weather", "condition": "3"}, "value": false},
+            "nested": {"user": "_12hformat", "value": {"user": "show12h", "value": false}}
+        });
+        let mut ov = HashMap::new();
+        ov.insert("smoke".into(), json!(false));
+        ov.insert("weather".into(), json!("3"));
+        ov.insert("_12hformat".into(), json!(true));
+        apply_user_props(&mut sc, &ov);
+        assert!(!b(sc.get("visible"), true));
+        assert!(b(sc.get("conditional"), false));
+        assert!(b(sc.get("nested"), false));
+
+        ov.insert("weather".into(), json!("1"));
+        apply_user_props(&mut sc, &ov);
+        assert!(!b(sc.get("conditional"), true));
+    }
+
+    #[test]
+    fn dateandclock_override_enables_hidden_clock_in_3803482159() {
+        let dir = crate::ctl::workshop().unwrap_or_default().join("3803482159");
+        let global = crate::ctl::assets().unwrap_or_default();
+        if !dir.join("scene.pkg").exists() || !global.exists() {
+            return;
+        }
+        let a = Assets::open(&dir, Some(global)).unwrap();
+        let sc_default = load(&a).unwrap();
+        assert!(sc_default.scripts.is_empty());
+
+        let mut ov = HashMap::new();
+        ov.insert("dateandclock".into(), json!(true));
+        let sc_on = load_with_props(&a, &ov).unwrap();
+        assert!(!sc_on.scripts.is_empty());
+    }
+}
