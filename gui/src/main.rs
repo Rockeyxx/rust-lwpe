@@ -404,11 +404,9 @@ impl App {
             save = ui.button("Save").clicked();
         });
         if save {
-            let r = self.save_settings();
-            let saved = r.is_ok();
-            self.report(r);
-            if saved {
-                self.reload(ctx);
+            match self.save_settings() {
+                Ok(()) => self.reload(ctx),
+                Err(e) => self.message = e,
             }
         } else if !open {
             self.settings = Settings::from_json(&model::read_json(&model::config_dir().join("settings.json")));

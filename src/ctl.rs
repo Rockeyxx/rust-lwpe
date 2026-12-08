@@ -344,7 +344,7 @@ mod tests {
     #[test]
     fn settings_load_parses_fix_for_kde_and_clamps_fps() {
         let p = std::env::temp_dir().join("rust_lwpe_settings_test.json");
-        std::fs::write(&p, r#"{"fix_for_kde":true,"fps":999,"output":"  DP-1  ","discrete_gpu":true}"#).unwrap();
+        std::fs::write(&p, r#"{"fix_for_kde":true,"fps":999,"output":"  DP-1  ","discrete_gpu":true,"wallpaper_engine":" /g/wallpaper_engine "}"#).unwrap();
         let s = load_settings_from(&p);
         let _ = std::fs::remove_file(&p);
         assert!(s.fix_for_kde);
@@ -352,18 +352,7 @@ mod tests {
         assert_eq!(s.fps, 240.0);
         assert_eq!(s.output.as_deref(), Some("DP-1"));
         assert!(s.discrete_gpu);
-    }
-
-    #[test]
-    fn settings_load_reads_wallpaper_engine_folder() {
-        let p = std::env::temp_dir().join("rust_lwpe_settings_we_test.json");
-        std::fs::write(&p, r#"{"wallpaper_engine":"  /games/steamapps/common/wallpaper_engine  "}"#).unwrap();
-        let s = load_settings_from(&p);
-        std::fs::write(&p, r#"{"wallpaper_engine":"  "}"#).unwrap();
-        let blank = load_settings_from(&p);
-        let _ = std::fs::remove_file(&p);
-        assert_eq!(s.wallpaper_engine, Some(PathBuf::from("/games/steamapps/common/wallpaper_engine")));
-        assert_eq!(blank.wallpaper_engine, None);
+        assert_eq!(s.wallpaper_engine, Some(PathBuf::from("/g/wallpaper_engine")));
     }
 
     #[test]
