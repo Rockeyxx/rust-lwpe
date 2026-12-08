@@ -285,7 +285,8 @@ impl App {
                     self.report(r);
                 }
                 ui.separator();
-                ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("Search").desired_width(220.0));
+                let l = ui.label("Search");
+                ui.add(egui::TextEdit::singleline(&mut self.search).desired_width(220.0)).labelled_by(l.id);
                 for f in FILTERS {
                     ui.selectable_value(&mut self.filter, f, f);
                 }
@@ -438,6 +439,7 @@ impl App {
                                 })
                                 .response
                                 .interact(egui::Sense::click());
+                            r.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, it.supported, sel, &it.title));
                             if r.clicked() {
                                 clicked = Some((it.id.clone(), false));
                             }
@@ -482,6 +484,7 @@ impl eframe::App for App {
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_inner_size([1060.0, 680.0]).with_app_id("rust-lwpe-gui").with_title("rust-lwpe"),
+        vsync: false,
         ..Default::default()
     };
     eframe::run_native("rust-lwpe", options, Box::new(|cc| Ok(Box::new(App::new(&cc.egui_ctx)))))
