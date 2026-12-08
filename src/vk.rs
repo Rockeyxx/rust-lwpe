@@ -1,0 +1,363 @@
+//! Vulkan core: instance, integrated-GPU device, swapchain on a Wayland surface,
+//! and GPU-only texture upload (staging copy freed right after).
+
+use ash::{khr, vk};
+use std::error::Error;
+
+pub type R<T> = Result<T, Box<dyn Error>>;
+
+pub struct Gpu {
+    _entry: ash::Entry,
+    _instance: ash::Instance,
+    pub pdev: vk::PhysicalDevice,
+    pub device: ash::Device,
+    pub queue: vk::Queue,
+    pub mem: vk::PhysicalDeviceMemoryProperties,
+    pub pool: vk::CommandPool,
+    pub surface_fn: khr::surface::Instance,
+    pub swap_fn: khr::swapchain::Device,
+    pub surface: vk::SurfaceKHR,
+    pub name: String,
+    pub ubo_align: u64,
+}
+
+impl Gpu {
+    /// Picks the integrated GPU unless `RUST_LWPE_GPU=discrete`.
+    pub fn new(display: *mut std::ffi::c_void, wl_surface: *mut std::ffi::c_void) -> R<Self> {
+        limit_loader();
+        let entry = unsafe { ash::Entry::load()? };
+        let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3);
+        let exts = [khr::surface::NAME.as_ptr(), khr::wayland_surface::NAME.as_ptr()];
+        let instance = unsafe {
+            entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app).enabled_extension_names(&exts), None)?
+        };
+        let surface_fn = khr::surface::Instance::new(&entry, &instance);
+        let surface = unsafe {
+            khr::wayland_surface::Instance::new(&entry, &instance).create_wayland_surface(
+                &vk::WaylandSurfaceCreateInfoKHR::default().display(display as _).surface(wl_surface as _),
+                None,
+            )?
+        };
+        let want = if std::env::var("RUST_LWPE_GPU").as_deref() == Ok("discrete") {
+            vk::PhysicalDeviceType::DISCRETE_GPU
+        } else {
+            vk::PhysicalDeviceType::INTEGRATED_GPU
+        };
+        let mut best: Option<(u8, vk::PhysicalDevice, u32, String, u64)> = None;
+        for pdev in unsafe { instance.enumerate_physical_devices()? } {
+            let props = unsafe { instance.get_physical_device_properties(pdev) };
+            if props.api_version < vk::API_VERSION_1_3 {
+                continue;
+            }
+            let qfs = unsafe { instance.get_physical_device_queue_family_properties(pdev) };
+            let Some(qfi) = (0..qfs.len() as u32).find(|&i| {
+                qfs[i as usize].queue_flags.contains(vk::QueueFlags::GRAPHICS)
+                    && unsafe { surface_fn.get_physical_device_surface_support(pdev, i, surface).unwrap_or(false) }
+            }) else {
+                continue;
+            };
+            let score = (props.device_type == want) as u8;
+            if best.as_ref().is_none_or(|(s, ..)| score > *s) {
+                let name = props.device_name_as_c_str().unwrap_or_default().to_string_lossy().into_owned();
+                let ubo_align = props.limits.min_uniform_buffer_offset_alignment.max(16);
+                best = Some((score, pdev, qfi, name, ubo_align));
+            }
+        }
+        let (_, pdev, qfi, name, ubo_align) = best.ok_or("no Vulkan 1.3 GPU can present to this Wayland surface")?;
+        let prio = [1.0];
+        let qinfo = [vk::DeviceQueueCreateInfo::default().queue_family_index(qfi).queue_priorities(&prio)];
+        let dexts = [khr::swapchain::NAME.as_ptr()];
+        let mut f13 = vk::PhysicalDeviceVulkan13Features::default().dynamic_rendering(true).synchronization2(true);
+        let device = unsafe {
+            instance.create_device(
+                pdev,
+                &vk::DeviceCreateInfo::default().queue_create_infos(&qinfo).enabled_extension_names(&dexts).push_next(&mut f13),
+                None,
+            )?
+        };
+        let queue = unsafe { device.get_device_queue(qfi, 0) };
+        let mem = unsafe { instance.get_physical_device_memory_properties(pdev) };
+        let pool = unsafe {
+            device.create_command_pool(
+                &vk::CommandPoolCreateInfo::default().queue_family_index(qfi).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
+                None,
+            )?
+        };
+        let swap_fn = khr::swapchain::Device::new(&instance, &device);
+        Ok(Gpu { _entry: entry, _instance: instance, pdev, device, queue, mem, pool, surface_fn, swap_fn, surface, name, ubo_align })
+    }
+
+    pub fn mem_type(&self, bits: u32, flags: vk::MemoryPropertyFlags) -> R<u32> {
+        (0..self.mem.memory_type_count)
+            .find(|&i| bits & (1 << i) != 0 && self.mem.memory_types[i as usize].property_flags.contains(flags))
+            .ok_or_else(|| format!("no memory type {flags:?}").into())
+    }
+
+    pub fn alloc(&self, req: vk::MemoryRequirements, flags: vk::MemoryPropertyFlags) -> R<vk::DeviceMemory> {
+        let info = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(self.mem_type(req.memory_type_bits, flags)?);
+        Ok(unsafe { self.device.allocate_memory(&info, None)? })
+    }
+
+    /// Host-visible buffer filled with `data`.
+    pub fn buffer(&self, data: &[u8], usage: vk::BufferUsageFlags) -> R<(vk::Buffer, vk::DeviceMemory)> {
+        self.buffer_with(data.len() as u64, usage, |dst| dst[..data.len()].copy_from_slice(data))
+    }
+
+    /// Host-visible buffer of `size` bytes, filled in place by `fill` (no extra CPU copy).
+    pub fn buffer_with(&self, size: u64, usage: vk::BufferUsageFlags, fill: impl FnOnce(&mut [u8])) -> R<(vk::Buffer, vk::DeviceMemory)> {
+        let d = &self.device;
+        let size = size.max(4);
+        unsafe {
+            let buf = d.create_buffer(&vk::BufferCreateInfo::default().size(size).usage(usage), None)?;
+            let mem = self.alloc(d.get_buffer_memory_requirements(buf), vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT)?;
+            d.bind_buffer_memory(buf, mem, 0)?;
+            let p = d.map_memory(mem, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())? as *mut u8;
+            fill(std::slice::from_raw_parts_mut(p, size as usize));
+            d.unmap_memory(mem);
+            Ok((buf, mem))
+        }
+    }
+
+    /// Run `f` on a one-shot command buffer and wait for it.
+    pub fn one_shot(&self, f: impl FnOnce(vk::CommandBuffer)) -> R<()> {
+        let d = &self.device;
+        unsafe {
+            let cb = d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(self.pool).command_buffer_count(1))?[0];
+            d.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))?;
+            f(cb);
+            d.end_command_buffer(cb)?;
+            let cbs = [cb];
+            d.queue_submit(self.queue, &[vk::SubmitInfo::default().command_buffers(&cbs)], vk::Fence::null())?;
+            d.queue_wait_idle(self.queue)?;
+            d.free_command_buffers(self.pool, &cbs);
+        }
+        Ok(())
+    }
+}
+
+/// Keep the Vulkan loader from loading drivers and layers a wallpaper never uses: only the
+/// boot GPU's Mesa driver (the integrated GPU on laptops), no implicit layers (overlays such as
+/// MangoHud). Measured on the floor spike: 82.6 MB -> 31.3 MB RSS. User-set variables win.
+fn limit_loader() {
+    let discrete = std::env::var("RUST_LWPE_GPU").as_deref() == Ok("discrete");
+    let set = |k: &str, v: &str| {
+        if std::env::var_os(k).is_none() {
+            // Safety: called before the loader or any other thread starts.
+            unsafe { std::env::set_var(k, v) };
+        }
+    };
+    set("VK_LOADER_LAYERS_DISABLE", "~implicit~");
+    if discrete {
+        return;
+    }
+    let boot = std::fs::read_dir("/sys/class/drm").into_iter().flatten().flatten().find_map(|e| {
+        let dev = e.path().join("device");
+        (std::fs::read_to_string(dev.join("boot_vga")).ok()?.trim() == "1").then(|| std::fs::read_to_string(dev.join("vendor")).ok())?
+    });
+    match boot.as_deref().map(str::trim) {
+        Some("0x1002") => set("VK_LOADER_DRIVERS_SELECT", "*radeon*"),
+        Some("0x8086") => set("VK_LOADER_DRIVERS_SELECT", "*intel*"),
+        _ => {}
+    }
+}
+
+pub fn barrier(
+    d: &ash::Device,
+    cb: vk::CommandBuffer,
+    img: vk::Image,
+    from: vk::ImageLayout,
+    to: vk::ImageLayout,
+    mips: u32,
+) {
+    let b = [vk::ImageMemoryBarrier2::default()
+        .image(img)
+        .old_layout(from)
+        .new_layout(to)
+        .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+        .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+        .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+        .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)
+        .subresource_range(color_range(mips))];
+    unsafe { d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(&b)) };
+}
+
+pub fn color_range(mips: u32) -> vk::ImageSubresourceRange {
+    vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(mips).layer_count(1)
+}
+
+/// A sampled image living only in DEVICE_LOCAL memory.
+pub struct Texture {
+    pub image: vk::Image,
+    pub view: vk::ImageView,
+    pub mem: vk::DeviceMemory,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Texture {
+    /// Upload mip levels (`mips[i]` = tightly packed bytes of level i, largest first).
+    /// The staging buffer is freed before returning; the caller drops its CPU bytes.
+    pub fn upload(gpu: &Gpu, format: vk::Format, width: u32, height: u32, mips: &[&[u8]]) -> R<Self> {
+        let d = &gpu.device;
+        let mut offsets = vec![];
+        let mut total = 0u64;
+        for m in mips {
+            offsets.push(total);
+            total = (total + m.len() as u64).next_multiple_of(16); // BC block alignment
+        }
+        let (sbuf, smem) = gpu.buffer_with(total, vk::BufferUsageFlags::TRANSFER_SRC, |dst| {
+            for (m, &o) in mips.iter().zip(&offsets) {
+                dst[o as usize..o as usize + m.len()].copy_from_slice(m);
+            }
+        })?;
+        let levels = mips.len() as u32;
+        unsafe {
+            let image = d.create_image(
+                &vk::ImageCreateInfo::default()
+                    .image_type(vk::ImageType::TYPE_2D)
+                    .format(format)
+                    .extent(vk::Extent3D { width, height, depth: 1 })
+                    .mip_levels(levels)
+                    .array_layers(1)
+                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .usage(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST),
+                None,
+            )?;
+            let mem = gpu.alloc(d.get_image_memory_requirements(image), vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
+            d.bind_image_memory(image, mem, 0)?;
+            gpu.one_shot(|cb| {
+                barrier(d, cb, image, vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL, levels);
+                let regions: Vec<_> = (0..levels)
+                    .map(|i| {
+                        vk::BufferImageCopy::default()
+                            .buffer_offset(offsets[i as usize])
+                            .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).mip_level(i).layer_count(1))
+                            .image_extent(vk::Extent3D { width: (width >> i).max(1), height: (height >> i).max(1), depth: 1 })
+                    })
+                    .collect();
+                d.cmd_copy_buffer_to_image(cb, sbuf, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &regions);
+                barrier(d, cb, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, levels);
+            })?;
+            d.destroy_buffer(sbuf, None);
+            d.free_memory(smem, None);
+            let view = d.create_image_view(
+                &vk::ImageViewCreateInfo::default().image(image).view_type(vk::ImageViewType::TYPE_2D).format(format).subresource_range(color_range(levels)),
+                None,
+            )?;
+            Ok(Texture { image, view, mem, width, height })
+        }
+    }
+
+    /// Offscreen render target in `SHADER_READ_ONLY_OPTIMAL` (supports color attachment + sampling + copy).
+    pub fn target(gpu: &Gpu, format: vk::Format, width: u32, height: u32) -> R<Self> {
+        let d = &gpu.device;
+        let (width, height) = (width.max(1), height.max(1));
+        unsafe {
+            let image = d.create_image(
+                &vk::ImageCreateInfo::default()
+                    .image_type(vk::ImageType::TYPE_2D)
+                    .format(format)
+                    .extent(vk::Extent3D { width, height, depth: 1 })
+                    .mip_levels(1)
+                    .array_layers(1)
+                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .tiling(vk::ImageTiling::OPTIMAL)
+                    .usage(
+                        vk::ImageUsageFlags::COLOR_ATTACHMENT
+                            | vk::ImageUsageFlags::SAMPLED
+                            | vk::ImageUsageFlags::TRANSFER_SRC
+                            | vk::ImageUsageFlags::TRANSFER_DST,
+                    )
+                    .initial_layout(vk::ImageLayout::UNDEFINED),
+                None,
+            )?;
+            let req = d.get_image_memory_requirements(image);
+            let mem = gpu.alloc(req, vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
+            d.bind_image_memory(image, mem, 0)?;
+            gpu.one_shot(|cb| barrier(d, cb, image, vk::ImageLayout::UNDEFINED, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, 1))?;
+            let view = d.create_image_view(
+                &vk::ImageViewCreateInfo::default().image(image).view_type(vk::ImageViewType::TYPE_2D).format(format).subresource_range(color_range(1)),
+                None,
+            )?;
+            Ok(Texture { image, view, mem, width, height })
+        }
+    }
+}
+
+pub fn copy_image(
+    d: &ash::Device,
+    cb: vk::CommandBuffer,
+    src: vk::Image,
+    src_layout: vk::ImageLayout,
+    dst: vk::Image,
+    dst_layout: vk::ImageLayout,
+    width: u32,
+    height: u32,
+) {
+    barrier(d, cb, src, src_layout, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, 1);
+    barrier(d, cb, dst, dst_layout, vk::ImageLayout::TRANSFER_DST_OPTIMAL, 1);
+    let sub = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
+    let region = [vk::ImageCopy::default()
+        .src_subresource(sub)
+        .dst_subresource(sub)
+        .extent(vk::Extent3D { width, height, depth: 1 })];
+    unsafe { d.cmd_copy_image(cb, src, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &region) };
+    barrier(d, cb, dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, 1);
+    barrier(d, cb, src, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, 1);
+}
+
+pub struct Swapchain {
+    pub swapchain: vk::SwapchainKHR,
+    pub images: Vec<vk::Image>,
+    pub views: Vec<vk::ImageView>,
+    pub format: vk::Format,
+    pub extent: vk::Extent2D,
+}
+
+impl Swapchain {
+    pub fn new(gpu: &Gpu, width: u32, height: u32) -> R<Self> {
+        let d = &gpu.device;
+        unsafe {
+            let caps = gpu.surface_fn.get_physical_device_surface_capabilities(gpu.pdev, gpu.surface)?;
+            let formats = gpu.surface_fn.get_physical_device_surface_formats(gpu.pdev, gpu.surface)?;
+            let format = formats
+                .iter()
+                .find(|f| f.format == vk::Format::B8G8R8A8_UNORM)
+                .copied()
+                .unwrap_or(formats[0]);
+            let extent = if caps.current_extent.width != u32::MAX {
+                caps.current_extent
+            } else {
+                vk::Extent2D { width, height }
+            };
+            // Two images: a wallpaper never needs triple buffering.
+            let count = caps.min_image_count.max(2).min(if caps.max_image_count == 0 { u32::MAX } else { caps.max_image_count });
+            let swapchain = gpu.swap_fn.create_swapchain(
+                &vk::SwapchainCreateInfoKHR::default()
+                    .surface(gpu.surface)
+                    .min_image_count(count)
+                    .image_format(format.format)
+                    .image_color_space(format.color_space)
+                    .image_extent(extent)
+                    .image_array_layers(1)
+                    .image_usage(vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC)
+                    .pre_transform(vk::SurfaceTransformFlagsKHR::IDENTITY)
+                    .composite_alpha(vk::CompositeAlphaFlagsKHR::OPAQUE)
+                    .present_mode(vk::PresentModeKHR::FIFO)
+                    .clipped(true),
+                None,
+            )?;
+            let images = gpu.swap_fn.get_swapchain_images(swapchain)?;
+            let views = images
+                .iter()
+                .map(|&image| {
+                    d.create_image_view(
+                        &vk::ImageViewCreateInfo::default().image(image).view_type(vk::ImageViewType::TYPE_2D).format(format.format).subresource_range(color_range(1)),
+                        None,
+                    )
+                })
+                .collect::<Result<_, _>>()?;
+            Ok(Swapchain { swapchain, images, views, format: format.format, extent })
+        }
+    }
+}
