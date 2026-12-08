@@ -1026,6 +1026,8 @@ fn patch_hlsl_scalars(src: &str, err: &str) -> Option<String> {
             bool_condition(l)
         } else if e.contains("scalar integer expression required") || e.contains("'%'") {
             Some(int_indices(&float_modulo(l)))
+        } else if e.contains("left of '[' is not of type array") {
+            Some(packed_index(l))
         } else if e.contains("wrong operand types") && e.contains(" bool'") {
             Some(bool_to_float(l))
         } else if e.contains("cannot convert return value") {
@@ -1085,6 +1087,15 @@ fn int_indices(l: &str) -> String {
         rest = &rest[c + 1..];
     }
     out + rest
+}
+
+fn packed_index(l: &str) -> String {
+    let mut out = l.to_string();
+    while let Some(j) = out.find("][") {
+        let (Some(o), Some(c)) = (out[..j].rfind('['), out[j + 2..].find(']').map(|c| j + 2 + c)) else { break };
+        out = format!("{}[{} * 4 + {}]{}", &out[..o], &out[o + 1..j], &out[j + 2..c], &out[c + 1..]);
+    }
+    out
 }
 
 fn bool_to_float(l: &str) -> String {
@@ -1296,6 +1307,12 @@ mod tests {
     #[test]
     fn compiles_hlsl_float_index_and_modulo() {
         compile_glsl("frag", &frag("vec4 a[16];\nfloat f(float i) { return a[i / 4][i % 4]; }\nvoid main() { o = vec4(f(5.)); }"), "t").unwrap();
+    }
+
+    #[test]
+    fn packed_float_array_double_index_reads_element() {
+        compile_glsl("frag", &frag("layout(std140, binding = 0) uniform U { float a[64]; };\nfloat f(float i) { return a[i / 4][i % 4]; }\nvoid main() { o = vec4(f(5.)); }"), "t").unwrap();
+        assert_eq!(packed_index("x = a[int(i / 4)][int(j)];"), "x = a[int(i / 4) * 4 + int(j)];");
     }
 
     #[test]
