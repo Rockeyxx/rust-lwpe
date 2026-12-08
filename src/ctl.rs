@@ -68,15 +68,23 @@ pub struct Settings {
     pub output: Option<String>,
     pub discrete_gpu: bool,
     pub wallpaper_engine: Option<PathBuf>,
+    pub muted: bool,
+    pub volume: f32,
+    pub auto_mute: bool,
+    pub mute_fullscreen: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { fix_for_kde: false, fps: 30.0, output: None, discrete_gpu: false, wallpaper_engine: None }
+        Self { fix_for_kde: false, fps: 30.0, output: None, discrete_gpu: false, wallpaper_engine: None, muted: true, volume: 0.5, auto_mute: true, mute_fullscreen: true }
     }
 }
 
 impl Settings {
+    pub fn sound_volume(&self) -> Option<f32> {
+        (!self.muted).then_some(self.volume)
+    }
+
     pub fn layer_level(&self) -> LayerLevel {
         if self.fix_for_kde { LayerLevel::Bottom } else { LayerLevel::Background }
     }
@@ -95,6 +103,10 @@ pub fn load_settings_from(path: &Path) -> Settings {
         output: v.get("output").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
         discrete_gpu: v.get("discrete_gpu").and_then(Value::as_bool).unwrap_or(false),
         wallpaper_engine: v.get("wallpaper_engine").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(PathBuf::from),
+        muted: v.get("muted").and_then(Value::as_bool).unwrap_or(true),
+        volume: v.get("volume").and_then(Value::as_f64).map(|x| (x as f32).clamp(0.0, 1.0)).unwrap_or(0.5),
+        auto_mute: v.get("auto_mute").and_then(Value::as_bool).unwrap_or(true),
+        mute_fullscreen: v.get("mute_fullscreen").and_then(Value::as_bool).unwrap_or(true),
     }
 }
 
@@ -242,7 +254,7 @@ pub fn send(cmd: &str, as_json: bool) -> R<()> {
     Ok(())
 }
 
-pub fn daemon(output: Option<&str>, fps: f32, layer: LayerLevel) -> R<()> {
+pub fn daemon(output: Option<&str>, fps: f32, layer: LayerLevel, sound: &Settings) -> R<()> {
     let path = socket_path();
     if UnixStream::connect(&path).is_ok() {
         return Err(format!("another daemon is already listening on {}", path.display()).into());
@@ -253,6 +265,7 @@ pub fn daemon(output: Option<&str>, fps: f32, layer: LayerLevel) -> R<()> {
     let assets = assets();
     let mut eng = Engine::new(output, layer)?;
     eng.set_fps(fps);
+    eng.set_sound(sound.sound_volume(), sound.auto_mute, sound.mute_fullscreen);
     if let Ok(id) = std::fs::read_to_string(state_file())
         && let Err(e) = resolve(id.trim()).and_then(|d| eng.load(&d, assets.as_deref())) {
             eprintln!("rust-lwpe: could not restore {}: {e}", id.trim());
@@ -353,6 +366,18 @@ mod tests {
         assert_eq!(s.output.as_deref(), Some("DP-1"));
         assert!(s.discrete_gpu);
         assert_eq!(s.wallpaper_engine, Some(PathBuf::from("/g/wallpaper_engine")));
+    }
+
+    #[test]
+    fn sound_is_muted_by_default_and_volume_clamps() {
+        assert_eq!(Settings::default().sound_volume(), None);
+        let p = std::env::temp_dir().join("rust_lwpe_settings_sound_test.json");
+        std::fs::write(&p, r#"{"muted":false,"volume":1.7,"auto_mute":false}"#).unwrap();
+        let s = load_settings_from(&p);
+        let _ = std::fs::remove_file(&p);
+        assert_eq!(s.sound_volume(), Some(1.0));
+        assert!(!s.auto_mute);
+        assert!(Settings::default().auto_mute);
     }
 
     #[test]
