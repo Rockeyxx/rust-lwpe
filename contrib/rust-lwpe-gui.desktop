@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=rust-lwpe
+Comment=Pick and configure Wallpaper Engine wallpapers
+Exec=rust-lwpe-gui
+Icon=rust-lwpe
+Categories=Utility;
+StartupWMClass=rust-lwpe-gui
