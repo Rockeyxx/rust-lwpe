@@ -17,22 +17,35 @@ fn home() -> PathBuf {
 
 /// Steam Workshop folder for Wallpaper Engine (app 431960).
 pub fn workshop() -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("RUST_LWPE_WORKSHOP") {
-        return Some(p.into());
+    workshop_from(std::env::var_os("RUST_LWPE_WORKSHOP").map(PathBuf::from), load_settings().wallpaper_engine.as_deref(), &home())
+}
+
+fn workshop_from(env: Option<PathBuf>, wallpaper_engine: Option<&Path>, home: &Path) -> Option<PathBuf> {
+    if env.is_some() {
+        return env;
     }
-    let h = home();
+    if let Some(we) = wallpaper_engine {
+        return Some(we.parent()?.parent()?.join("workshop/content/431960"));
+    }
     [".local/share/Steam", ".var/app/com.valvesoftware.Steam/.local/share/Steam", ".steam/steam"]
         .iter()
-        .map(|r| h.join(r).join("steamapps/workshop/content/431960"))
+        .map(|r| home.join(r).join("steamapps/workshop/content/431960"))
         .find(|p| p.is_dir())
 }
 
 /// Wallpaper Engine's own `assets/` folder (shared textures, materials, particles).
 pub fn assets() -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("RUST_LWPE_ASSETS") {
-        return Some(p.into());
+    assets_from(std::env::var_os("RUST_LWPE_ASSETS").map(PathBuf::from), load_settings().wallpaper_engine.as_deref(), workshop())
+}
+
+fn assets_from(env: Option<PathBuf>, wallpaper_engine: Option<&Path>, workshop: Option<PathBuf>) -> Option<PathBuf> {
+    if env.is_some() {
+        return env;
     }
-    let p = workshop()?.join("../../../common/wallpaper_engine/assets");
+    let p = match wallpaper_engine {
+        Some(we) => we.join("assets"),
+        None => workshop?.join("../../../common/wallpaper_engine/assets"),
+    };
     p.is_dir().then_some(p)
 }
 
@@ -54,11 +67,12 @@ pub struct Settings {
     pub fps: f32,
     pub output: Option<String>,
     pub discrete_gpu: bool,
+    pub wallpaper_engine: Option<PathBuf>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { fix_for_kde: false, fps: 30.0, output: None, discrete_gpu: false }
+        Self { fix_for_kde: false, fps: 30.0, output: None, discrete_gpu: false, wallpaper_engine: None }
     }
 }
 
@@ -80,6 +94,7 @@ pub fn load_settings_from(path: &Path) -> Settings {
         fps: v.get("fps").and_then(Value::as_f64).map(|x| (x as f32).clamp(1.0, 240.0)).unwrap_or(30.0),
         output: v.get("output").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
         discrete_gpu: v.get("discrete_gpu").and_then(Value::as_bool).unwrap_or(false),
+        wallpaper_engine: v.get("wallpaper_engine").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(PathBuf::from),
     }
 }
 
@@ -183,6 +198,12 @@ pub fn list(as_json: bool) {
             .collect();
         println!("{}", Value::Array(v));
         return;
+    }
+    if items.is_empty() {
+        eprintln!(
+            "No wallpapers or Wallpaper Engine folder found. If it is installed somewhere else, set \"wallpaper_engine\" in {}, for example ~/.local/share/Steam/steamapps/common/wallpaper_engine",
+            config_dir().join("settings.json").display()
+        );
     }
     for i in &items {
         println!("{:<12} {:<8} {} {}", i.id, i.kind, if i.supported() { " " } else { "-" }, i.title);
@@ -331,5 +352,46 @@ mod tests {
         assert_eq!(s.fps, 240.0);
         assert_eq!(s.output.as_deref(), Some("DP-1"));
         assert!(s.discrete_gpu);
+    }
+
+    #[test]
+    fn settings_load_reads_wallpaper_engine_folder() {
+        let p = std::env::temp_dir().join("rust_lwpe_settings_we_test.json");
+        std::fs::write(&p, r#"{"wallpaper_engine":"  /games/steamapps/common/wallpaper_engine  "}"#).unwrap();
+        let s = load_settings_from(&p);
+        std::fs::write(&p, r#"{"wallpaper_engine":"  "}"#).unwrap();
+        let blank = load_settings_from(&p);
+        let _ = std::fs::remove_file(&p);
+        assert_eq!(s.wallpaper_engine, Some(PathBuf::from("/games/steamapps/common/wallpaper_engine")));
+        assert_eq!(blank.wallpaper_engine, None);
+    }
+
+    #[test]
+    fn workshop_prefers_env_then_setting_then_steam_under_home() {
+        let home = std::env::temp_dir().join("rust_lwpe_home_test");
+        let detected = home.join(".steam/steam/steamapps/workshop/content/431960");
+        std::fs::create_dir_all(&detected).unwrap();
+        let we = Path::new("/drive2/SteamLibrary/steamapps/common/wallpaper_engine");
+        let env = Some(PathBuf::from("/env/431960"));
+        assert_eq!(workshop_from(env, Some(we), &home), Some(PathBuf::from("/env/431960")));
+        assert_eq!(workshop_from(None, Some(we), &home), Some(PathBuf::from("/drive2/SteamLibrary/steamapps/workshop/content/431960")));
+        assert_eq!(workshop_from(None, None, &home), Some(detected));
+        assert_eq!(workshop_from(None, None, Path::new("/nonexistent")), None);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn assets_come_from_env_then_picked_folder_then_workshop() {
+        let lib = std::env::temp_dir().join("rust_lwpe_lib_test/steamapps");
+        let we = lib.join("common/wallpaper_engine");
+        let ws = lib.join("workshop/content/431960");
+        std::fs::create_dir_all(we.join("assets")).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        let env = Some(PathBuf::from("/env/assets"));
+        assert_eq!(assets_from(env, Some(&we), Some(ws.clone())), Some(PathBuf::from("/env/assets")));
+        assert_eq!(assets_from(None, Some(&we), None), Some(we.join("assets")));
+        assert!(assets_from(None, None, Some(ws)).is_some_and(|p| p.is_dir()));
+        assert_eq!(assets_from(None, Some(Path::new("/nonexistent")), None), None);
+        let _ = std::fs::remove_dir_all(lib.parent().unwrap());
     }
 }
