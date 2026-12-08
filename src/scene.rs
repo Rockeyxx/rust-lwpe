@@ -38,6 +38,16 @@ impl Assets {
             .or_else(|| self.global.as_ref().and_then(|g| std::fs::read(g.join(path)).ok()))
     }
 
+    pub fn locate(&self, path: &str) -> Option<(PathBuf, u64)> {
+        if path.contains("..") {
+            return None;
+        }
+        if let Some(l) = self.pkg.as_ref().and_then(|p| p.locate(path)) {
+            return Some(l);
+        }
+        [Some(&self.dir), self.global.as_ref()].into_iter().flatten().map(|d| d.join(path)).find(|p| p.is_file()).map(|p| (p, 0))
+    }
+
     pub fn read_in(&self, subdir: Option<&str>, path: &str) -> Option<Vec<u8>> {
         if path.contains("..") {
             return None;

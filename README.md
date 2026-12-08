@@ -50,7 +50,7 @@ rust-lwpe-gui
 
 It runs the `rust-lwpe` next to its own binary, or the one on `PATH`.
 
-The AppImage on the [releases page](https://github.com/Rockeyxx/rust-lwpe/releases) holds the CLI, the app and the web helper. Started with arguments, it acts as the CLI. It needs glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36 and later) and a Vulkan 1.3 driver. Video wallpapers need `ffmpeg`, wallpaper sound needs `ffmpeg` and `pacat`, audio reactivity needs `parec`, and web wallpapers need WebKitGTK 4.1 and gtk-layer-shell, all from your distro.
+The AppImage on the [releases page](https://github.com/Rockeyxx/rust-lwpe/releases) holds the CLI, the app and the web helper. Started with arguments, it acts as the CLI. It needs glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36 and later) and a Vulkan 1.3 driver. Video wallpapers and scenes with video need `ffmpeg`, wallpaper sound needs `ffmpeg` and `pacat`, audio reactivity needs `parec`, and web wallpapers need WebKitGTK 4.1 and gtk-layer-shell, all from your distro.
 
 `contrib/build-appimage.sh` builds it into `target/rust-lwpe-x86_64.AppImage` when `appimagetool` is installed, or into `target/AppDir` otherwise. To build it on Debian 12 so it runs on older distros:
 
@@ -79,6 +79,14 @@ Two options, both on by default, mute the wallpaper for a while:
 
 - **Mute automatically while other apps play sound.** Every 2 seconds rust-lwpe listens to the other apps' audio streams for a moment and mutes while one of them is audible. Sound comes back 5 seconds after they go quiet. A stream that is open but silent, such as an idle voice chat, does not mute it.
 - **Mute while a fullscreen app is focused.** This needs a compositor with `wlr-foreign-toplevel-management`, such as Hyprland or Sway. Plasma does not offer it, so there the option does nothing.
+
+## Video in scenes
+
+Some scene wallpapers draw a video on one of their layers, such as 3648491942, whose main layer is an 8K (7680 x 2160) 60 fps video. These need `ffmpeg`. rust-lwpe decodes the video at the size it appears on screen, at most 4096 pixels wide.
+
+A video larger than the screen plays straight away while a smaller copy is made in the background. Once the copy is ready, rust-lwpe switches to it and uses it from then on. Copies are kept in `~/.cache/rust-lwpe/video/`. For 3648491942 on a laptop with 16 CPU threads, the first play used about 7 cores for the video and 5 more, at low priority, for the copy. The copy took 6 minutes and 15 MB, and playing it used about a quarter of a core. Neither of that laptop's GPUs (AMD Radeon Vega and NVIDIA RTX 3050) decodes H.264 wider than 4096 pixels, so the 8K original decodes in software.
+
+Like Wallpaper Engine, a video stops decoding when its layer has not been drawn for 30 frames, and its own sound stays silent.
 
 ## KDE Plasma
 

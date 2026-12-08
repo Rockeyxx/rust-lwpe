@@ -174,7 +174,7 @@ unsafe extern "C" {
     fn prctl(option: i32, ...) -> i32;
 }
 
-fn die_with_parent(cmd: &mut Command) -> &mut Command {
+pub(crate) fn die_with_parent(cmd: &mut Command) -> &mut Command {
     unsafe { cmd.pre_exec(|| if prctl(1, 9u64) == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }) }
 }
 
