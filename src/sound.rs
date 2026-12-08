@@ -12,28 +12,111 @@ pub struct Player {
     threads: Vec<JoinHandle<()>>,
 }
 
+pub type Track = (Sound, Vec<PathBuf>);
+
+pub fn tracks(sounds: &[Sound], assets: &Assets) -> Vec<Track> {
+    if sounds.is_empty() {
+        return Vec::new();
+    }
+    if !crate::video::find_bin("ffmpeg") || !crate::video::find_bin("pacat") {
+        eprintln!("rust-lwpe: sound needs ffmpeg and pacat on PATH");
+        return Vec::new();
+    }
+    sounds
+        .iter()
+        .map(|s| (s.clone(), s.files.iter().filter_map(|f| cache_file(assets, f)).collect::<Vec<_>>()))
+        .filter(|(_, files)| !files.is_empty())
+        .collect()
+}
+
 impl Player {
-    pub fn start(sounds: &[Sound], assets: &Assets, master: f32) -> Option<Player> {
-        if sounds.is_empty() {
-            return None;
-        }
-        if !crate::video::find_bin("ffmpeg") || !crate::video::find_bin("pacat") {
-            eprintln!("rust-lwpe: sound needs ffmpeg and pacat on PATH");
+    pub fn start(tracks: &[Track], master: f32) -> Option<Player> {
+        if tracks.is_empty() {
             return None;
         }
         let stop = Arc::new(AtomicBool::new(false));
-        let threads = sounds
+        let threads = tracks
             .iter()
-            .filter_map(|s| {
-                let files: Vec<PathBuf> = s.files.iter().filter_map(|f| cache_file(assets, f)).collect();
-                if files.is_empty() {
-                    return None;
-                }
-                let (stop, s, vol) = (Arc::clone(&stop), s.clone(), s.volume * master);
-                Some(thread::spawn(move || play(&s, &files, vol, &stop)))
+            .map(|(s, files)| {
+                let (stop, s, files, vol) = (Arc::clone(&stop), s.clone(), files.clone(), s.volume * master);
+                thread::spawn(move || play(&s, &files, vol, &stop))
             })
             .collect();
         Some(Player { stop, threads })
+    }
+}
+
+pub struct Listener {
+    loud: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Listener {
+    pub fn start() -> Listener {
+        let (loud, stop) = (Arc::new(AtomicBool::new(true)), Arc::new(AtomicBool::new(false)));
+        let (l, st) = (Arc::clone(&loud), Arc::clone(&stop));
+        let thread = thread::spawn(move || {
+            let mut last_loud: Option<Instant> = None;
+            while !st.load(Ordering::Relaxed) {
+                if others_loud() {
+                    last_loud = Some(Instant::now());
+                }
+                l.store(last_loud.is_some_and(|t| t.elapsed() < Duration::from_secs(5)), Ordering::Relaxed);
+                sleep_unless(&st, Duration::from_secs(2));
+            }
+        });
+        Listener { loud, stop, thread: Some(thread) }
+    }
+
+    pub fn loud(&self) -> bool {
+        self.loud.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for Listener {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+fn others_loud() -> bool {
+    let Ok(out) = Command::new("pactl").args(["-f", "json", "list", "sink-inputs"]).stderr(Stdio::null()).output() else { return false };
+    other_streams(&String::from_utf8_lossy(&out.stdout)).into_iter().any(|i| is_loud(&sample(i)))
+}
+
+fn other_streams(json: &str) -> Vec<u64> {
+    let Ok(serde_json::Value::Array(v)) = serde_json::from_str(json) else { return Vec::new() };
+    v.iter()
+        .filter(|s| s["corked"] == false && s["properties"]["application.name"] != "rust-lwpe")
+        .filter_map(|s| s["index"].as_u64())
+        .collect()
+}
+
+fn sample(index: u64) -> Vec<u8> {
+    let Ok(mut p) = die_with_parent(
+        Command::new("parec")
+            .args([format!("--monitor-stream={index}"), "--raw".into(), "--format=s16le".into(), "--channels=1".into(), "--rate=8000".into(), "--latency-msec=20".into()])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null()),
+    )
+    .spawn() else { return Vec::new() };
+    thread::sleep(Duration::from_millis(300));
+    let _ = p.kill();
+    p.wait_with_output().map(|o| o.stdout).unwrap_or_default()
+}
+
+fn is_loud(pcm: &[u8]) -> bool {
+    pcm.as_chunks::<2>().0.iter().any(|b| i16::from_le_bytes(*b).unsigned_abs() > 256)
+}
+
+fn sleep_unless(stop: &AtomicBool, d: Duration) {
+    let end = Instant::now() + d;
+    while Instant::now() < end && !stop.load(Ordering::Relaxed) {
+        thread::sleep(Duration::from_millis(100));
     }
 }
 
@@ -82,10 +165,7 @@ fn play(s: &Sound, files: &[PathBuf], volume: f32, stop: &AtomicBool) {
         }
         i += 1;
         if s.mode == "random" {
-            let wait = Instant::now() + Duration::from_secs_f32(s.mintime + rand() * (s.maxtime - s.mintime).max(0.0));
-            while Instant::now() < wait && !stop.load(Ordering::Relaxed) {
-                thread::sleep(Duration::from_millis(100));
-            }
+            sleep_unless(stop, Duration::from_secs_f32(s.mintime + rand() * (s.maxtime - s.mintime).max(0.0)));
         }
     }
 }
@@ -137,6 +217,23 @@ mod tests {
         assert!(looped.windows(2).any(|w| w == ["-stream_loop", "-1"]));
         assert!(looped.iter().any(|a| a == "volume=0.25"));
         assert!(!ffmpeg_args(Path::new("/c/a.mp3"), 1.0, false).iter().any(|a| a == "-stream_loop"));
+    }
+
+    #[test]
+    fn other_apps_streams_exclude_ours_and_corked_ones() {
+        let j = r#"[{"index":473,"corked":false,"properties":{"application.name":"WEBRTC VoiceEngine"}},
+            {"index":618,"corked":false,"properties":{"application.name":"rust-lwpe"}},
+            {"index":700,"corked":true,"properties":{"application.name":"Firefox"}}]"#;
+        assert_eq!(other_streams(j), vec![473]);
+        assert!(other_streams("not json").is_empty());
+    }
+
+    #[test]
+    fn silence_and_noise_are_not_loud() {
+        let pcm = |v: i16| [v, -v, 3].iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        assert!(!is_loud(&pcm(12)));
+        assert!(is_loud(&pcm(1500)));
+        assert!(is_loud(&pcm(-1500)));
     }
 
     #[test]

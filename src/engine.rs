@@ -25,7 +25,10 @@ pub struct Engine {
     fps: f32,
     web_child: Option<std::process::Child>,
     volume: Option<f32>,
+    auto_mute: bool,
+    tracks: Vec<crate::sound::Track>,
     sound: Option<crate::sound::Player>,
+    listener: Option<crate::sound::Listener>,
     pub current: Option<String>,
 }
 
@@ -60,7 +63,10 @@ impl Engine {
                 fps: 30.0,
                 web_child: None,
                 volume: None,
+                auto_mute: false,
+                tracks: Vec::new(),
                 sound: None,
+                listener: None,
                 current: None,
             })
         }
@@ -70,8 +76,24 @@ impl Engine {
         self.fps = fps;
     }
 
-    pub fn set_volume(&mut self, volume: Option<f32>) {
+    pub fn set_sound(&mut self, volume: Option<f32>, auto_mute: bool) {
         self.volume = volume;
+        self.auto_mute = auto_mute;
+    }
+
+    fn drop_sound(&mut self) {
+        self.sound = None;
+        self.listener = None;
+        self.tracks.clear();
+    }
+
+    fn update_sound(&mut self) {
+        let Some(v) = self.volume else { return };
+        if self.listener.as_ref().is_some_and(|l| l.loud()) {
+            self.sound = None;
+        } else if self.sound.is_none() {
+            self.sound = crate::sound::Player::start(&self.tracks, v);
+        }
     }
 
     fn kill_web(&mut self) {
@@ -86,7 +108,7 @@ impl Engine {
     pub fn load(&mut self, dir: &Path, global_assets: Option<&Path>) -> R<()> {
         let t0 = Instant::now();
         self.kill_web();
-        self.sound = None;
+        self.drop_sound();
         let (kind, file, _) = crate::ctl::project_meta(dir);
         match kind.as_str() {
             "video" => {
@@ -115,7 +137,10 @@ impl Engine {
                 let overrides = crate::ctl::load_wallpaper_props(dir);
                 let sc = scene::load_with_props(&assets, &overrides)?;
                 self.renderer.load(&self.gpu, &sc, &assets)?;
-                self.sound = self.volume.and_then(|v| crate::sound::Player::start(&sc.sounds, &assets, v));
+                if self.volume.is_some() {
+                    self.tracks = crate::sound::tracks(&sc.sounds, &assets);
+                    self.listener = (self.auto_mute && !self.tracks.is_empty()).then(crate::sound::Listener::start);
+                }
                 for n in &self.renderer.notes {
                     eprintln!("rust-lwpe: {n}");
                 }
@@ -131,7 +156,7 @@ impl Engine {
 
     pub fn unload(&mut self) {
         self.kill_web();
-        self.sound = None;
+        self.drop_sound();
         self.renderer.unload(&self.gpu);
         self.current = None;
         self.dirty = true;
@@ -158,6 +183,7 @@ impl Engine {
         {
             self.recreate()?;
         }
+        self.update_sound();
         let frame = Duration::from_secs_f32(1.0 / fps.max(1.0));
         if let Some(ref mut ch) = self.web_child {
             if let Ok(Some(st)) = ch.try_wait() {
