@@ -319,6 +319,7 @@ impl App {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.selectable_label(self.show_settings, "Settings").clicked() {
                         self.show_settings = !self.show_settings;
+                        self.settings = Settings::from_json(&model::read_json(&model::config_dir().join("settings.json")));
                     }
                     if ui.button("Refresh").clicked() {
                         self.reload(ctx);
