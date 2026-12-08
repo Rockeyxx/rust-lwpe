@@ -4,6 +4,8 @@ A low-memory renderer for Steam Wallpaper Engine wallpapers on Linux Wayland com
 
 On a 24-item Workshop library on an AMD integrated GPU, 17 of the 18 scene wallpapers ran at 4.6 to 50.1 MB of private memory (`293 MB` for an 8192 x 8192 5-frame atlas) against 68 to 1399 MB in `linux-wallpaperengine`. Video (`ffmpeg`) and web (`rust-lwpe-web`) wallpapers launch as separate optional processes and add zero linked dependencies to the main binary. Details and methods are in [docs/measurements.md](docs/measurements.md).
 
+![rust-lwpe memory use against linux-wallpaperengine r627 across ten wallpapers](docs/images/benchmark.svg)
+
 Supports image and solid layers, WE GLSL material and effect passes with ping-pong and full-frame composition, sprite/trail/refract particles, text objects (`fontdue`), `SceneScript` (`rquickjs`), puppet meshes and bone animations (`MDLV0019..0023`), system audio spectrum capture (`parec`), plus optional external video and web helpers.
 
 ## Getting started
@@ -37,7 +39,9 @@ The last played wallpaper comes back when the daemon restarts.
 
 ## Desktop app
 
-`rust-lwpe-gui` is an optional window on top of the CLI. It shows the Workshop library with previews, plays a wallpaper on double-click, edits a wallpaper's options, and has one button that starts or stops the wallpaper. Closing the window leaves the wallpaper running.
+![The rust-lwpe desktop app with a wallpaper's options open](docs/images/gui.png)
+
+`rust-lwpe-gui` (version 1) is an optional window on top of the CLI. It shows the Workshop library with previews, plays a wallpaper on double-click, edits a wallpaper's options, and has one button that starts or stops the wallpaper. Closing the window leaves the wallpaper running.
 
 ```sh
 cargo install --path gui
@@ -67,6 +71,10 @@ By default only the boot GPU's Vulkan driver is loaded and implicit Vulkan layer
 - [docs/decisions.md](docs/decisions.md): design choices and their reasons
 - [docs/measurements.md](docs/measurements.md): memory, GPU and image comparisons
 - [docs/formats/](docs/formats/): the file formats as rust-lwpe reads them
+
+## About this project
+
+I built rust-lwpe for my own desktop and my own Workshop library, so it follows what I need. If it doesn't do something the way you want, fork it and make it yours. If you find a bug, open an issue; if you can fix it, send a pull request from your fork.
 
 ## License
 
