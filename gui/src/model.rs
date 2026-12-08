@@ -247,6 +247,10 @@ pub fn pick_font(fc_list: &str) -> Option<(String, u32)> {
         .max_by_key(|(f, _)| (score(f), -(f.len() as i64)))
 }
 
+pub fn round_slider(x: f64) -> f64 {
+    (x * 1e6).round() / 1e6
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -361,5 +365,12 @@ mod tests {
         let list = "/f/NotoSerif-CondensedBoldItalic.ttf|0\n/f/NotoSansCJK-Bold.ttc|2\n/f/NotoSansCJK-Regular.ttc|1,0\n/f/DejaVuSans.ttf|0\n";
         assert_eq!(pick_font(list), Some(("/f/NotoSansCJK-Regular.ttc".into(), 1)));
         assert_eq!(pick_font(""), None);
+    }
+
+    #[test]
+    fn slider_rounding_keeps_step_multiples_equal_to_defaults() {
+        assert_eq!(round_slider(6.0 * 0.1), 0.6);
+        assert_eq!(round_slider(0.6), 0.6);
+        assert_eq!(round_slider(3.0), 3.0);
     }
 }
