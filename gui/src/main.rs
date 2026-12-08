@@ -7,10 +7,11 @@ use std::collections::HashMap;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
 const FILTERS: [&str; 4] = ["All", "Scene", "Video", "Web"];
+const WE_EXAMPLE: &str = "~/.local/share/Steam/steamapps/common/wallpaper_engine";
 
 fn cli_path() -> PathBuf {
     std::env::current_exe()
@@ -41,6 +42,15 @@ fn spawn_thumbs(items: Vec<(String, PathBuf)>, ctx: egui::Context) -> Receiver<(
             }
             ctx.request_repaint();
         }
+    });
+    rx
+}
+
+fn spawn_folder_pick(ctx: egui::Context) -> Receiver<Option<PathBuf>> {
+    let (tx, rx) = channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(rfd::FileDialog::new().set_title("Wallpaper Engine folder").pick_folder());
+        ctx.request_repaint();
     });
     rx
 }
@@ -137,6 +147,7 @@ struct App {
     values: HashMap<String, Value>,
     thumbs: HashMap<String, egui::TextureHandle>,
     rx: Receiver<(String, egui::ColorImage)>,
+    pick: Option<Receiver<Option<PathBuf>>>,
     children: Vec<Child>,
     message: String,
     polled: Instant,
@@ -163,6 +174,7 @@ impl App {
             values: HashMap::new(),
             thumbs: HashMap::new(),
             rx: channel().1,
+            pick: None,
             children: vec![],
             message: String::new(),
             polled: Instant::now(),
@@ -351,6 +363,21 @@ impl App {
         if !self.show_settings {
             return;
         }
+        let picked = match self.pick.as_ref().map(Receiver::try_recv) {
+            None | Some(Err(TryRecvError::Empty)) => None,
+            Some(r) => {
+                self.pick = None;
+                r.ok().flatten()
+            }
+        };
+        if let Some(dir) = picked {
+            if model::is_wallpaper_engine_dir(&dir) {
+                self.settings.wallpaper_engine = dir.display().to_string();
+                self.message.clear();
+            } else {
+                self.message = format!("{} is not the Wallpaper Engine folder: it has no assets folder. Pick the folder Steam opens with Browse local files, for example {WE_EXAMPLE}", dir.display());
+            }
+        }
         let mut open = true;
         let mut save = false;
         egui::Window::new("Settings").open(&mut open).collapsible(false).resizable(false).anchor(egui::Align2::RIGHT_TOP, [-8.0, 32.0]).show(ctx, |ui| {
@@ -362,12 +389,27 @@ impl App {
                 ui.add(egui::TextEdit::singleline(&mut self.settings.output).hint_text("auto")).labelled_by(l.id);
             });
             ui.checkbox(&mut self.settings.discrete_gpu, "Use discrete GPU");
+            ui.horizontal(|ui| {
+                ui.label("Wallpaper Engine folder");
+                if ui.add_enabled(self.pick.is_none(), egui::Button::new("Browse…")).clicked() {
+                    self.pick = Some(spawn_folder_pick(ctx.clone()));
+                }
+                if ui.add_enabled(!self.settings.wallpaper_engine.is_empty(), egui::Button::new("Clear")).clicked() {
+                    self.settings.wallpaper_engine.clear();
+                }
+            });
+            let we = if self.settings.wallpaper_engine.is_empty() { "Found automatically" } else { self.settings.wallpaper_engine.as_str() };
+            ui.label(egui::RichText::new(we).small().weak());
             ui.label(egui::RichText::new("Saving restarts the wallpaper if it is running.").small().weak());
             save = ui.button("Save").clicked();
         });
         if save {
             let r = self.save_settings();
+            let saved = r.is_ok();
             self.report(r);
+            if saved {
+                self.reload(ctx);
+            }
         } else if !open {
             self.settings = Settings::from_json(&model::read_json(&model::config_dir().join("settings.json")));
         }
@@ -427,7 +469,7 @@ impl App {
         let mut clicked = None;
         egui::CentralPanel::default().show(ctx, |ui| {
             if self.items.is_empty() {
-                ui.label("No Wallpaper Engine items found. Subscribe to wallpapers in Steam, or set RUST_LWPE_WORKSHOP.");
+                ui.label(format!("No wallpapers or Wallpaper Engine folder found. If it is installed somewhere else, pick its folder in Settings, for example {WE_EXAMPLE}"));
                 return;
             }
             let q = self.search.to_lowercase();
