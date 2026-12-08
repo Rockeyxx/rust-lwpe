@@ -56,11 +56,12 @@ pub struct Settings {
     pub fps: f32,
     pub output: String,
     pub discrete_gpu: bool,
+    pub wallpaper_engine: String,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { fix_for_kde: false, fps: 30.0, output: String::new(), discrete_gpu: false }
+        Self { fix_for_kde: false, fps: 30.0, output: String::new(), discrete_gpu: false, wallpaper_engine: String::new() }
     }
 }
 
@@ -72,16 +73,19 @@ impl Settings {
             fps: v.get("fps").and_then(Value::as_f64).map(|x| x as f32).unwrap_or(d.fps),
             output: v.get("output").and_then(Value::as_str).unwrap_or("").to_string(),
             discrete_gpu: v.get("discrete_gpu").and_then(Value::as_bool).unwrap_or(d.discrete_gpu),
+            wallpaper_engine: v.get("wallpaper_engine").and_then(Value::as_str).unwrap_or("").to_string(),
         }
     }
 
     pub fn to_json(&self) -> Value {
         let out = self.output.trim();
+        let we = self.wallpaper_engine.trim();
         json!({
             "fix_for_kde": self.fix_for_kde,
             "fps": self.fps,
             "output": if out.is_empty() { Value::Null } else { Value::from(out) },
             "discrete_gpu": self.discrete_gpu,
+            "wallpaper_engine": if we.is_empty() { Value::Null } else { Value::from(we) },
         })
     }
 }
@@ -91,6 +95,10 @@ pub fn config_dir() -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config"))
         .join("rust-lwpe")
+}
+
+pub fn is_wallpaper_engine_dir(dir: &Path) -> bool {
+    dir.join("assets").is_dir()
 }
 
 pub fn read_json(path: &Path) -> Value {
@@ -283,13 +291,27 @@ mod tests {
 
     #[test]
     fn settings_round_trip_matches_cli_schema() {
-        let s = Settings { fix_for_kde: true, fps: 60.0, output: " DP-1 ".into(), discrete_gpu: true };
+        let we = "/drive2/SteamLibrary/steamapps/common/wallpaper_engine";
+        let s = Settings { fix_for_kde: true, fps: 60.0, output: " DP-1 ".into(), discrete_gpu: true, wallpaper_engine: we.into() };
         let j = s.to_json();
         assert_eq!(j["output"], "DP-1");
         assert_eq!(j["fix_for_kde"], true);
+        assert_eq!(j["wallpaper_engine"], we);
         assert_eq!(Settings::from_json(&j).fps, 60.0);
+        assert_eq!(Settings::from_json(&j).wallpaper_engine, we);
         assert_eq!(Settings::default().to_json()["output"], Value::Null);
+        assert_eq!(Settings::default().to_json()["wallpaper_engine"], Value::Null);
         assert_eq!(Settings::from_json(&Value::Null), Settings::default());
+    }
+
+    #[test]
+    fn wallpaper_engine_folder_must_contain_assets() {
+        let we = std::env::temp_dir().join("rust_lwpe_gui_we_test");
+        std::fs::create_dir_all(&we).unwrap();
+        assert!(!is_wallpaper_engine_dir(&we));
+        std::fs::create_dir_all(we.join("assets")).unwrap();
+        assert!(is_wallpaper_engine_dir(&we));
+        let _ = std::fs::remove_dir_all(&we);
     }
 
     #[test]

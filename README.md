@@ -48,7 +48,28 @@ cargo install --path gui
 rust-lwpe-gui
 ```
 
-It runs the `rust-lwpe` next to its own binary, or the one on `PATH`. `contrib/build-appimage.sh` builds the CLI, the app and the web helper into `target/AppDir`, and into an AppImage when `appimagetool` is installed. Started with arguments, the AppImage acts as the CLI.
+It runs the `rust-lwpe` next to its own binary, or the one on `PATH`.
+
+The AppImage on the [releases page](https://github.com/Rockeyxx/rust-lwpe/releases) holds the CLI, the app and the web helper. Started with arguments, it acts as the CLI. It needs glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36 and later) and a Vulkan 1.3 driver. Video wallpapers need `ffmpeg`, audio reactivity needs `parec`, and web wallpapers need WebKitGTK 4.1 and gtk-layer-shell, all from your distro.
+
+`contrib/build-appimage.sh` builds it into `target/rust-lwpe-x86_64.AppImage` when `appimagetool` is installed, or into `target/AppDir` otherwise. To build it on Debian 12 so it runs on older distros:
+
+```sh
+podman build -t rust-lwpe-appimage -f contrib/appimage.Containerfile contrib
+podman run --rm -v "$PWD":/src -w /src rust-lwpe-appimage sh contrib/build-appimage.sh
+```
+
+## Wallpaper Engine folder
+
+rust-lwpe plays wallpapers made for Wallpaper Engine but does not run Wallpaper Engine itself. It needs Wallpaper Engine installed through Steam and the wallpapers you want subscribed in the Workshop. From that install it reads two folders: the Workshop folder with your wallpapers and Wallpaper Engine's `assets` folder, which scene wallpapers need.
+
+It looks for them in this order:
+
+1. `RUST_LWPE_WORKSHOP` and `RUST_LWPE_ASSETS`, when set.
+2. The Wallpaper Engine folder saved in the app's settings.
+3. The usual Steam locations: `~/.local/share/Steam`, Flatpak Steam and `~/.steam/steam`.
+
+A Steam library on another drive is not found automatically. In the app, open **Settings**, press **Browse…** and pick the Wallpaper Engine folder, the one Steam opens from Wallpaper Engine's **Manage → Browse local files**. Its path ends in `steamapps/common/wallpaper_engine`, for example `~/.local/share/Steam/steamapps/common/wallpaper_engine`. **Clear** goes back to automatic detection. Without the app, put the same path in `wallpaper_engine` in `settings.json`.
 
 ## KDE Plasma
 
@@ -58,11 +79,11 @@ Plasma 6 supports `wlr-layer-shell`, but its own desktop can cover the backgroun
 
 | Variable | Default |
 |---|---|
-| `RUST_LWPE_WORKSHOP` | the first existing `steamapps/workshop/content/431960` under `~/.local/share/Steam`, Flatpak Steam or `~/.steam/steam` |
-| `RUST_LWPE_ASSETS` | `steamapps/common/wallpaper_engine/assets` next to the Workshop folder |
+| `RUST_LWPE_WORKSHOP` | `steamapps/workshop/content/431960` in the Steam library found as described in [Wallpaper Engine folder](#wallpaper-engine-folder) |
+| `RUST_LWPE_ASSETS` | `steamapps/common/wallpaper_engine/assets` in the same library |
 | `RUST_LWPE_GPU=discrete` | use the discrete GPU instead of the integrated one |
 
-Saved settings live in `~/.config/rust-lwpe/settings.json` (`fix_for_kde`, `fps`, `output`, `discrete_gpu`); command-line flags override them. A wallpaper's changed options live in `~/.config/rust-lwpe/wallpapers/<id>.json` and apply the next time it plays.
+Saved settings live in `~/.config/rust-lwpe/settings.json` (`fix_for_kde`, `fps`, `output`, `discrete_gpu`, `wallpaper_engine`); command-line flags override them. A wallpaper's changed options live in `~/.config/rust-lwpe/wallpapers/<id>.json` and apply the next time it plays.
 
 By default only the boot GPU's Vulkan driver is loaded and implicit Vulkan layers are off. Setting `VK_LOADER_DRIVERS_SELECT` or `VK_LOADER_LAYERS_DISABLE` yourself overrides that.
 
