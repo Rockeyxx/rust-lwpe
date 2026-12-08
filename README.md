@@ -1,6 +1,6 @@
 # rust-lwpe
 
-A low-memory renderer for Steam Wallpaper Engine wallpapers on Linux Wayland compositors with `wlr-layer-shell` (Hyprland, sway). It draws scenes with Vulkan on the background layer and runs as a systemd user service; a small CLI controls it and exits.
+A low-memory renderer for Steam Wallpaper Engine wallpapers on Linux Wayland compositors with `wlr-layer-shell` (Hyprland, sway; KDE Plasma 6 through the bottom-layer setting below). It draws scenes with Vulkan on the background layer and runs as a systemd user service; a small CLI controls it and exits.
 
 On a 24-item Workshop library on an AMD integrated GPU, 17 of the 18 scene wallpapers ran at 4.6 to 50.1 MB of private memory (`293 MB` for an 8192 x 8192 5-frame atlas) against 68 to 1399 MB in `linux-wallpaperengine`. Video (`ffmpeg`) and web (`rust-lwpe-web`) wallpapers launch as separate optional processes and add zero linked dependencies to the main binary. Details and methods are in [docs/measurements.md](docs/measurements.md).
 
@@ -30,10 +30,25 @@ rust-lwpe play <workshop-id>
 | `rust-lwpe stop` | show nothing |
 | `rust-lwpe status [--json]` | what is playing and the daemon's memory |
 | `rust-lwpe quit` | stop the daemon |
-| `rust-lwpe daemon [--output NAME] [--fps N]` | the background service |
-| `rust-lwpe run <id or folder> [--output NAME] [--fps N]` | play in the foreground, for testing |
+| `rust-lwpe daemon [--output NAME] [--fps N] [--layer background\|bottom]` | the background service |
+| `rust-lwpe run <id or folder> [--output NAME] [--fps N] [--layer background\|bottom]` | play in the foreground, for testing |
 
 The last played wallpaper comes back when the daemon restarts.
+
+## Desktop app
+
+`rust-lwpe-gui` is an optional window on top of the CLI. It shows the Workshop library with previews, plays a wallpaper on double-click, edits a wallpaper's options, and has one button that starts or stops the wallpaper. Closing the window leaves the wallpaper running.
+
+```sh
+cargo install --path gui
+rust-lwpe-gui
+```
+
+It runs the `rust-lwpe` next to its own binary, or the one on `PATH`. `contrib/build-appimage.sh` builds the CLI, the app and the web helper into `target/AppDir`, and into an AppImage when `appimagetool` is installed. Started with arguments, the AppImage acts as the CLI.
+
+## KDE Plasma
+
+Plasma 6 supports `wlr-layer-shell`, but its own desktop can cover the background layer and hide the wallpaper. This setup has not yet been tested on a Plasma machine. Turn on **Fix for KDE** in the app's settings, or pass `--layer bottom`, to draw on the bottom layer instead. Desktop icons are then covered. GNOME does not support `wlr-layer-shell`, so rust-lwpe does not run there.
 
 ## Configuration
 
@@ -42,6 +57,8 @@ The last played wallpaper comes back when the daemon restarts.
 | `RUST_LWPE_WORKSHOP` | the first existing `steamapps/workshop/content/431960` under `~/.local/share/Steam`, Flatpak Steam or `~/.steam/steam` |
 | `RUST_LWPE_ASSETS` | `steamapps/common/wallpaper_engine/assets` next to the Workshop folder |
 | `RUST_LWPE_GPU=discrete` | use the discrete GPU instead of the integrated one |
+
+Saved settings live in `~/.config/rust-lwpe/settings.json` (`fix_for_kde`, `fps`, `output`, `discrete_gpu`); command-line flags override them. A wallpaper's changed options live in `~/.config/rust-lwpe/wallpapers/<id>.json` and apply the next time it plays.
 
 By default only the boot GPU's Vulkan driver is loaded and implicit Vulkan layers are off. Setting `VK_LOADER_DRIVERS_SELECT` or `VK_LOADER_LAYERS_DISABLE` yourself overrides that.
 
