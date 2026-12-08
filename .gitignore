@@ -1,6 +1,7 @@
 # Local only: handoff notes (machine paths, log history), EGM design files
 .handoff/
 .egm/
+.vibe-wise/
 CLAUDE.md
 .claude/
 
