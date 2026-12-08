@@ -1,0 +1,1259 @@
+//! Translates Wallpaper Engine HLSL-flavored GLSL shaders to Vulkan `#version 450`
+//! and compiles them to disk-cached SPIR-V on demand via `glslc`.
+
+use crate::scene::Assets;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+
+const CACHE_VER: u32 = 2;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UniformTy {
+    Float,
+    Int,
+    Uint,
+    Vec2,
+    Vec3,
+    Vec4,
+    Mat3,
+    Mat4,
+    Mat4x3,
+    FloatArr(usize),
+    Vec2Arr(usize),
+    Vec3Arr(usize),
+    Vec4Arr(usize),
+    UintArr(usize),
+    Mat4x3Arr(usize),
+}
+
+impl UniformTy {
+    fn from_glsl(ty: &str, count: usize) -> Option<Self> {
+        Some(if count > 0 {
+            match ty {
+                "float" => Self::FloatArr(count),
+                "vec2" => Self::Vec2Arr(count),
+                "vec3" => Self::Vec3Arr(count),
+                "vec4" => Self::Vec4Arr(count),
+                "uint" => Self::UintArr(count),
+                "mat4x3" => Self::Mat4x3Arr(count),
+                _ => return None,
+            }
+        } else {
+            match ty {
+                "float" => Self::Float,
+                "int" => Self::Int,
+                "uint" => Self::Uint,
+                "vec2" => Self::Vec2,
+                "vec3" => Self::Vec3,
+                "vec4" => Self::Vec4,
+                "mat3" => Self::Mat3,
+                "mat4" => Self::Mat4,
+                "mat4x3" => Self::Mat4x3,
+                _ => return None,
+            }
+        })
+    }
+
+    fn glsl_parts(&self) -> (&'static str, usize) {
+        match *self {
+            Self::Float => ("float", 0),
+            Self::Int => ("int", 0),
+            Self::Uint => ("uint", 0),
+            Self::Vec2 => ("vec2", 0),
+            Self::Vec3 => ("vec3", 0),
+            Self::Vec4 => ("vec4", 0),
+            Self::Mat3 => ("mat3", 0),
+            Self::Mat4 => ("mat4", 0),
+            Self::Mat4x3 => ("mat4x3", 0),
+            Self::FloatArr(n) => ("float", n),
+            Self::Vec2Arr(n) => ("vec2", n),
+            Self::Vec3Arr(n) => ("vec3", n),
+            Self::Vec4Arr(n) => ("vec4", n),
+            Self::UintArr(n) => ("uint", n),
+            Self::Mat4x3Arr(n) => ("mat4x3", n),
+        }
+    }
+
+    fn std140(&self) -> (usize, usize, usize) {
+        match *self {
+            Self::Float | Self::Int | Self::Uint => (4, 4, 4),
+            Self::Vec2 => (8, 8, 8),
+            Self::Vec3 => (16, 12, 16),
+            Self::Vec4 => (16, 16, 16),
+            Self::Mat3 => (16, 48, 16),
+            Self::Mat4 | Self::Mat4x3 => (16, 64, 16),
+            Self::FloatArr(n) | Self::Vec2Arr(n) | Self::Vec3Arr(n) | Self::Vec4Arr(n) | Self::UintArr(n) => (16, n * 16, 16),
+            Self::Mat4x3Arr(n) => (16, n * 64, 64),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct UboField {
+    pub name: String,
+    pub ty: UniformTy,
+    pub offset: usize,
+    pub size: usize,
+    pub stride: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct ParamMeta {
+    pub glsl_name: String,
+    pub material_key: String,
+    pub ty: UniformTy,
+    pub default: Vec<f32>,
+}
+
+#[derive(Clone, Debug)]
+pub struct CompiledShader {
+    pub vert_spv: Vec<u8>,
+    pub frag_spv: Vec<u8>,
+    pub ubo_fields: Vec<UboField>,
+    pub ubo_size: usize,
+    pub params: Vec<ParamMeta>,
+    pub default_textures: Vec<(usize, String)>,
+    pub attrs: Vec<(u32, String)>,
+}
+
+impl CompiledShader {
+    pub fn write_f32(&self, buf: &mut [u8], name: &str, vals: &[f32]) {
+        let Some(f) = self.ubo_fields.iter().find(|f| f.name == name) else { return };
+        if f.offset + f.size > buf.len() {
+            return;
+        }
+        match f.ty {
+            UniformTy::Int => {
+                let v = vals.first().copied().unwrap_or(0.0).round() as i32;
+                buf[f.offset..f.offset + 4].copy_from_slice(&v.to_ne_bytes());
+            }
+            UniformTy::Uint => {
+                let v = vals.first().copied().unwrap_or(0.0).max(0.0).round() as u32;
+                buf[f.offset..f.offset + 4].copy_from_slice(&v.to_ne_bytes());
+            }
+            UniformTy::Float | UniformTy::Vec2 | UniformTy::Vec3 | UniformTy::Vec4 => {
+                let n = (f.size / 4).min(vals.len());
+                for i in 0..n {
+                    buf[f.offset + i * 4..f.offset + i * 4 + 4].copy_from_slice(&vals[i].to_ne_bytes());
+                }
+            }
+            UniformTy::Mat4 => {
+                let n = 16.min(vals.len());
+                for i in 0..n {
+                    buf[f.offset + i * 4..f.offset + i * 4 + 4].copy_from_slice(&vals[i].to_ne_bytes());
+                }
+            }
+            UniformTy::Mat3 => {
+                for col in 0..3 {
+                    for row in 0..3 {
+                        let v = vals.get(col * 3 + row).copied().unwrap_or(0.0);
+                        let o = f.offset + col * 16 + row * 4;
+                        buf[o..o + 4].copy_from_slice(&v.to_ne_bytes());
+                    }
+                }
+            }
+            UniformTy::Mat4x3 => {
+                for col in 0..4 {
+                    for row in 0..3 {
+                        let v = vals.get(col * 3 + row).copied().unwrap_or(0.0);
+                        let o = f.offset + col * 16 + row * 4;
+                        buf[o..o + 4].copy_from_slice(&v.to_ne_bytes());
+                    }
+                }
+            }
+            UniformTy::FloatArr(cnt) => {
+                for (i, &v) in vals.iter().take(cnt).enumerate() {
+                    let o = f.offset + i * f.stride;
+                    buf[o..o + 4].copy_from_slice(&v.to_ne_bytes());
+                }
+            }
+            UniformTy::Vec2Arr(cnt) | UniformTy::Vec3Arr(cnt) | UniformTy::Vec4Arr(cnt) => {
+                let lanes = match f.ty {
+                    UniformTy::Vec2Arr(_) => 2,
+                    UniformTy::Vec3Arr(_) => 3,
+                    _ => 4,
+                };
+                for i in 0..cnt {
+                    for l in 0..lanes {
+                        let Some(&v) = vals.get(i * lanes + l) else { break };
+                        let o = f.offset + i * f.stride + l * 4;
+                        buf[o..o + 4].copy_from_slice(&v.to_ne_bytes());
+                    }
+                }
+            }
+            UniformTy::UintArr(cnt) => {
+                for (i, &v) in vals.iter().take(cnt).enumerate() {
+                    let o = f.offset + i * f.stride;
+                    buf[o..o + 4].copy_from_slice(&(v.max(0.0).round() as u32).to_ne_bytes());
+                }
+            }
+            UniformTy::Mat4x3Arr(cnt) => {
+                for i in 0..cnt {
+                    for col in 0..4 {
+                        for row in 0..3 {
+                            let Some(&v) = vals.get(i * 12 + col * 3 + row) else { return };
+                            let o = f.offset + i * f.stride + col * 16 + row * 4;
+                            buf[o..o + 4].copy_from_slice(&v.to_ne_bytes());
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn parse_vec(v: &Value) -> Vec<f32> {
+    match v {
+        Value::Number(n) => n.as_f64().map(|x| vec![x as f32]).unwrap_or_default(),
+        Value::Bool(b) => vec![if *b { 1.0 } else { 0.0 }],
+        Value::String(s) => s
+            .split(|c: char| c.is_whitespace() || c == ',')
+            .filter(|p| !p.is_empty())
+            .filter_map(|p| p.parse::<f32>().ok())
+            .collect(),
+        Value::Array(a) => a.iter().flat_map(parse_vec).collect(),
+        _ => vec![],
+    }
+}
+
+pub fn compile_shader(
+    assets: &Assets,
+    effect_dir: Option<&str>,
+    shader_name: &str,
+    combos: &[(String, i32)],
+    bound_slots: &[usize],
+    tex0_fmt: i32,
+    tex1_fmt: i32,
+) -> Result<CompiledShader, String> {
+    let v_raw = read_shader(assets, effect_dir, shader_name, "vert")?;
+    let f_raw = read_shader(assets, effect_dir, shader_name, "frag")?;
+    let v_exp = expand_includes(assets, effect_dir, &v_raw, 0);
+    let f_exp = expand_includes(assets, effect_dir, &f_raw, 0);
+
+    let mut active: BTreeMap<String, i32> = combos.iter().map(|(k, v)| (k.to_ascii_uppercase(), *v)).collect();
+    active.entry("GLSL".into()).or_insert(1);
+    active.insert("TEX0FORMAT".into(), tex0_fmt);
+    active.insert("TEX1FORMAT".into(), tex1_fmt);
+
+    let bound: BTreeSet<usize> = bound_slots.iter().copied().collect();
+    let v_meta = parse_unit_meta(&v_exp);
+    let f_meta = parse_unit_meta(&f_exp);
+    apply_meta_combos(&v_meta, &bound, &mut active);
+    apply_meta_combos(&f_meta, &bound, &mut active);
+
+    let key = cache_hash(&v_exp, &f_exp, &active);
+    if let Some(hit) = load_cache(&key) {
+        return Ok(hit);
+    }
+
+    let v_pp = preprocess_stage(&v_exp, &active)?;
+    let f_pp = preprocess_stage(&f_exp, &active)?;
+
+    let v_decl = parse_stage_decls(&v_pp);
+    let f_decl = parse_stage_decls(&f_pp);
+
+    let varyings = collect_varyings(&v_decl.varyings, &f_decl.varyings);
+    let promoted: BTreeSet<String> = varyings
+        .iter()
+        .filter_map(|v| {
+            let v_orig = v_decl.varyings.iter().find(|x| x.name == v.name)?;
+            (v.ty == "vec4" && v_orig.ty == "vec2").then(|| v.name.clone())
+        })
+        .collect();
+
+    let (ubo_fields, ubo_size) = build_ubo_layout(&v_decl.uniforms, &f_decl.uniforms);
+    let samplers = collect_samplers(&v_decl.samplers, &f_decl.samplers);
+    let attrs = collect_attrs(&v_decl.attrs);
+
+    let v_glsl = emit_stage(true, &v_pp, &attrs, &varyings, &promoted, &samplers, &ubo_fields);
+    let f_glsl = emit_stage(false, &f_pp, &attrs, &varyings, &promoted, &samplers, &ubo_fields);
+
+    let vert_spv = compile_glsl("vert", &v_glsl, shader_name)?;
+    let frag_spv = compile_glsl("frag", &f_glsl, shader_name)?;
+
+    let params = merge_params(&v_meta.params, &f_meta.params);
+    let mut def_tex: BTreeMap<usize, String> = BTreeMap::new();
+    for (i, n) in v_meta.default_tex.iter().chain(&f_meta.default_tex) {
+        def_tex.insert(*i, n.clone());
+    }
+    let default_textures: Vec<(usize, String)> = def_tex.into_iter().collect();
+
+    let compiled = CompiledShader { vert_spv, frag_spv, ubo_fields, ubo_size, params, default_textures, attrs };
+    save_cache(&key, &compiled);
+    Ok(compiled)
+}
+
+fn read_shader(a: &Assets, effect_dir: Option<&str>, name: &str, ext: &str) -> Result<String, String> {
+    let clean = name.trim_start_matches("shaders/");
+    let candidates = [
+        format!("shaders/{clean}.{ext}"),
+        format!("{clean}.{ext}"),
+    ];
+    for p in &candidates {
+        if let Some(b) = a.read_in(effect_dir, p) {
+            let s = String::from_utf8_lossy(&b);
+            return Ok(s.trim_start_matches('\u{feff}').replace("\r\n", "\n"));
+        }
+    }
+    Err(format!("shader not found: shaders/{clean}.{ext}"))
+}
+
+fn expand_includes(a: &Assets, effect_dir: Option<&str>, src: &str, depth: usize) -> String {
+    if depth >= 16 {
+        return src.to_string();
+    }
+    let mut out = String::with_capacity(src.len() + 256);
+    for line in src.lines() {
+        let t = line.trim_start();
+        if let Some(rest) = t.strip_prefix("#include") {
+            let inc = rest.trim().trim_matches(|c| c == '"' || c == '<' || c == '>');
+            let body = a
+                .read_in(effect_dir, &format!("shaders/{inc}"))
+                .or_else(|| a.read_in(effect_dir, inc))
+                .map(|b| String::from_utf8_lossy(&b).trim_start_matches('\u{feff}').replace("\r\n", "\n"));
+            if let Some(content) = body {
+                out.push_str(&expand_includes(a, effect_dir, &content, depth + 1));
+                out.push('\n');
+                continue;
+            }
+        } else if let Some(req) = t.strip_prefix("#require") {
+            if req.trim() == "LightingV1" {
+                out.push_str(
+                    "vec3 PerformLighting_V1(vec3 worldPos, vec3 albedo, vec3 normal, vec3 viewDir,\n\
+                     vec3 specularTint, vec3 baseReflectance, float roughness, float metallic) { return vec3(0.0); }\n",
+                );
+                continue;
+            }
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+#[derive(Default)]
+struct UnitMeta {
+    combos: Vec<(String, i32)>,
+    sampler_combos: Vec<(usize, String, Option<i32>, Option<Vec<(String, i32)>>, bool)>,
+    default_tex: Vec<(usize, String)>,
+    params: Vec<ParamMeta>,
+}
+
+fn parse_unit_meta(src: &str) -> UnitMeta {
+    let mut m = UnitMeta::default();
+    for line in src.lines() {
+        let t = line.trim();
+        if let Some(pos) = t.find("[COMBO]") {
+            if let Some(jstart) = t[pos..].find('{') {
+                if let Ok(v) = serde_json::from_str::<Value>(&t[pos + jstart..]) {
+                    if let Some(name) = v.get("combo").and_then(Value::as_str) {
+                        let def = match v.get("default") {
+                            Some(Value::Number(n)) => n.as_i64().unwrap_or(0) as i32,
+                            _ => 0,
+                        };
+                        m.combos.push((name.to_ascii_uppercase(), def));
+                    }
+                }
+            }
+            continue;
+        }
+        let Some(code_end) = t.find("//") else { continue };
+        let decl = t[..code_end].trim();
+        let comment = t[code_end + 2..].trim();
+        if !decl.starts_with("uniform ") || !comment.starts_with('{') {
+            continue;
+        }
+        let Ok(meta) = serde_json::from_str::<Value>(comment) else { continue };
+        let Some((ty_s, name, count)) = parse_decl_sig(decl.strip_prefix("uniform ").unwrap_or("")) else { continue };
+        if ty_s.starts_with("sampler") {
+            let idx = name.strip_prefix("g_Texture").and_then(|s| s.parse::<usize>().ok());
+            if let Some(idx) = idx {
+                if let Some(def) = meta.get("default").and_then(Value::as_str) {
+                    if !def.is_empty() && !def.chars().all(|c| c.is_ascii_digit()) {
+                        m.default_tex.push((idx, def.to_string()));
+                    }
+                }
+                if let Some(c) = meta.get("combo").and_then(Value::as_str) {
+                    let def_num = match meta.get("default") {
+                        Some(Value::Number(n)) => n.as_i64().map(|x| x as i32),
+                        Some(Value::String(s)) => s.parse::<i32>().ok(),
+                        _ => None,
+                    };
+                    let req = meta.get("require").and_then(Value::as_object).map(|o| {
+                        o.iter()
+                            .filter_map(|(k, v)| v.as_i64().map(|x| (k.to_ascii_uppercase(), x as i32)))
+                            .collect::<Vec<_>>()
+                    });
+                    let req_any = meta.get("requireany").and_then(Value::as_bool).unwrap_or(false);
+                    m.sampler_combos.push((idx, c.to_ascii_uppercase(), def_num, req, req_any));
+                }
+            }
+        } else if let Some(mat_key) = meta.get("material").and_then(Value::as_str) {
+            if let Some(ty) = UniformTy::from_glsl(ty_s, count) {
+                let default = meta.get("default").map(parse_vec).unwrap_or_default();
+                m.params.push(ParamMeta {
+                    glsl_name: name.to_string(),
+                    material_key: mat_key.to_string(),
+                    ty,
+                    default,
+                });
+            }
+        }
+    }
+    m
+}
+
+fn apply_meta_combos(m: &UnitMeta, bound: &BTreeSet<usize>, active: &mut BTreeMap<String, i32>) {
+    for (k, v) in &m.combos {
+        active.entry(k.clone()).or_insert(*v);
+    }
+    for (idx, combo, def_num, req, req_any) in &m.sampler_combos {
+        if bound.contains(idx) {
+            active.entry(combo.clone()).or_insert(1);
+            continue;
+        }
+        let req_ok = match req {
+            None => def_num.is_some(),
+            Some(pairs) => {
+                if *req_any {
+                    pairs.iter().any(|(k, want)| active.get(k).copied().unwrap_or(0) == *want)
+                } else {
+                    !pairs.is_empty() && pairs.iter().all(|(k, want)| active.get(k).copied().unwrap_or(0) == *want)
+                }
+            }
+        };
+        if req_ok {
+            if let Some(v) = def_num {
+                active.entry(combo.clone()).or_insert(*v);
+            }
+        }
+    }
+}
+
+fn sanitize_pp_balance(src: &str) -> String {
+    let mut depth = 0i32;
+    let mut in_block = false;
+    let mut out = String::with_capacity(src.len());
+    for line in src.lines() {
+        let mut t = line.trim_start();
+        if in_block {
+            if let Some(end) = t.find("*/") {
+                in_block = false;
+                t = t[end + 2..].trim_start();
+            } else {
+                out.push_str(line);
+                out.push('\n');
+                continue;
+            }
+        }
+        if t.starts_with("/*") && !t.contains("*/") {
+            in_block = true;
+            out.push_str(line);
+            out.push('\n');
+            continue;
+        }
+        if t.starts_with("#if") {
+            depth += 1;
+        } else if t.starts_with("#endif") {
+            if depth > 0 {
+                depth -= 1;
+            } else {
+                out.push_str("// stray #endif\n");
+                continue;
+            }
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    while depth > 0 {
+        out.push_str("#endif\n");
+        depth -= 1;
+    }
+    out
+}
+
+fn preprocess_stage(src: &str, combos: &BTreeMap<String, i32>) -> Result<String, String> {
+    let balanced = sanitize_pp_balance(src);
+    let mut input = String::from("#version 450\n");
+    for (k, v) in FORMAT_CONSTS {
+        input.push_str(&format!("#define {k} {v}\n"));
+    }
+    for (k, v) in combos {
+        input.push_str(&format!("#define {k} {v}\n"));
+    }
+    input.push_str(&balanced);
+    let mut child = Command::new("glslc")
+        .args(["-E", "-x", "glsl", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed to spawn glslc -E: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(input.as_bytes());
+    }
+    let out = child.wait_with_output().map_err(|e| format!("glslc -E wait failed: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("glslc -E error: {}", String::from_utf8_lossy(&out.stderr)));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+const FORMAT_CONSTS: &[(&str, i32)] = &[
+    ("FORMAT_RGBA8888", 0),
+    ("FORMAT_RGB888", 1),
+    ("FORMAT_RGB565", 2),
+    ("FORMAT_ETC1_RGB8", 3),
+    ("FORMAT_DXT5", 4),
+    ("FORMAT_ETC2_RGBA8", 5),
+    ("FORMAT_DXT3", 6),
+    ("FORMAT_DXT1", 7),
+    ("FORMAT_RG88", 8),
+    ("FORMAT_R8", 9),
+    ("FORMAT_RG1616F", 10),
+    ("FORMAT_R16F", 11),
+    ("FORMAT_BC7", 12),
+];
+
+#[derive(Clone, Debug)]
+struct Decl {
+    ty: String,
+    name: String,
+    count: usize,
+}
+
+#[derive(Default)]
+struct StageDecls {
+    attrs: Vec<Decl>,
+    varyings: Vec<Decl>,
+    samplers: Vec<Decl>,
+    uniforms: Vec<(String, UniformTy)>,
+}
+
+fn parse_decl_sig(rest: &str) -> Option<(&str, &str, usize)> {
+    let mut s = rest.split(';').next()?.trim();
+    for p in ["mediump ", "lowp ", "highp "] {
+        if let Some(r) = s.strip_prefix(p) {
+            s = r.trim_start();
+        }
+    }
+    let mut parts = s.split_whitespace();
+    let ty = parts.next()?;
+    let ident = parts.next()?;
+    if let Some(lb) = ident.find('[') {
+        let rb = ident.find(']')?;
+        let count = ident[lb + 1..rb].trim().parse::<usize>().ok()?;
+        Some((ty, &ident[..lb], count))
+    } else {
+        Some((ty, ident, 0))
+    }
+}
+
+fn parse_stage_decls(src: &str) -> StageDecls {
+    let mut out = StageDecls::default();
+    for line in src.lines() {
+        let t = line.trim();
+        if let Some(r) = t.strip_prefix("attribute ") {
+            if let Some((ty, name, count)) = parse_decl_sig(r) {
+                out.attrs.push(Decl { ty: ty.into(), name: name.into(), count });
+            }
+        } else if let Some(r) = t.strip_prefix("varying ") {
+            if let Some((ty, name, count)) = parse_decl_sig(r) {
+                out.varyings.push(Decl { ty: ty.into(), name: name.into(), count });
+            }
+        } else if let Some(r) = t.strip_prefix("uniform ") {
+            if let Some((ty, name, count)) = parse_decl_sig(r) {
+                if ty.starts_with("sampler") {
+                    out.samplers.push(Decl { ty: ty.into(), name: name.into(), count: 0 });
+                } else if let Some(uty) = UniformTy::from_glsl(ty, count) {
+                    out.uniforms.push((name.into(), uty));
+                }
+            }
+        }
+    }
+    out
+}
+
+#[derive(Clone)]
+struct VaryingSlot {
+    loc: u32,
+    ty: String,
+    name: String,
+    count: usize,
+}
+
+fn collect_varyings(v: &[Decl], f: &[Decl]) -> Vec<VaryingSlot> {
+    let mut by_name: BTreeMap<String, (String, usize)> = BTreeMap::new();
+    for d in v {
+        by_name.insert(d.name.clone(), (d.ty.clone(), d.count));
+    }
+    for d in f {
+        by_name
+            .entry(d.name.clone())
+            .and_modify(|cur| {
+                if d.ty == "vec4" && cur.0 == "vec2" {
+                    cur.0 = "vec4".into();
+                }
+            })
+            .or_insert_with(|| (d.ty.clone(), d.count));
+    }
+    let mut loc = 0u32;
+    by_name
+        .into_iter()
+        .map(|(name, (ty, count))| {
+            let slot = VaryingSlot { loc, ty, name, count };
+            loc += count.max(1) as u32;
+            slot
+        })
+        .collect()
+}
+
+fn collect_attrs(attrs: &[Decl]) -> Vec<(u32, String)> {
+    let mut next_custom = 8u32;
+    attrs
+        .iter()
+        .map(|a| {
+            let loc = match a.name.as_str() {
+                "a_Position" | "a_PositionVec4" => 0,
+                "a_TexCoord" => 1,
+                "a_Normal" => 2,
+                "a_Tangent4" => 3,
+                "a_BlendIndices" => 4,
+                "a_BlendWeights" => 5,
+                "a_Color" => 6,
+                "a_PositionC1" => 7,
+                _ => {
+                    let l = next_custom;
+                    next_custom += 1;
+                    l
+                }
+            };
+            (loc, a.name.clone())
+        })
+        .collect()
+}
+
+fn collect_samplers(v: &[Decl], f: &[Decl]) -> Vec<(u32, String, String)> {
+    let mut map: BTreeMap<String, (u32, String)> = BTreeMap::new();
+    let mut next_extra = 10u32;
+    for d in v.iter().chain(f.iter()) {
+        if map.contains_key(&d.name) {
+            continue;
+        }
+        let b = d
+            .name
+            .strip_prefix("g_Texture")
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or_else(|| {
+                let c = next_extra;
+                next_extra += 1;
+                c
+            });
+        let ty = if d.ty == "sampler2DComparison" {
+            "sampler2DShadow".to_string()
+        } else if d.ty == "sampler2DBackBuffer" {
+            "sampler2D".to_string()
+        } else {
+            d.ty.clone()
+        };
+        map.insert(d.name.clone(), (b, ty));
+    }
+    map.into_iter().map(|(name, (b, ty))| (b, ty, name)).collect()
+}
+
+fn build_ubo_layout(v: &[(String, UniformTy)], f: &[(String, UniformTy)]) -> (Vec<UboField>, usize) {
+    let mut unique: BTreeMap<String, UniformTy> = BTreeMap::new();
+    for (n, t) in v.iter().chain(f.iter()) {
+        unique.entry(n.clone()).or_insert_with(|| t.clone());
+    }
+    let mut items: Vec<(String, UniformTy)> = unique.into_iter().collect();
+    items.sort_by(|a, b| b.1.std140().0.cmp(&a.1.std140().0).then_with(|| a.0.cmp(&b.0)));
+
+    let mut off = 0usize;
+    let mut fields = Vec::with_capacity(items.len());
+    for (name, ty) in items {
+        let (align, size, stride) = ty.std140();
+        off = (off + align - 1) & !(align - 1);
+        fields.push(UboField { name, ty, offset: off, size, stride });
+        off += size;
+    }
+    let ubo_size = if fields.is_empty() { 16 } else { ((off + 15) & !15).max(16) };
+    (fields, ubo_size)
+}
+
+const VK_GLSL_PREAMBLE: &str = "\
+#define CAST2(x) (vec2(x))
+#define CAST3(x) (vec3(x))
+#define CAST4(x) (vec4(x))
+#define CAST3X3(x) (mat3(x))
+#define CASTF(x) (float(x))
+#define CASTU(x) (uint(x))
+#define mul(x, y) ((y) * (x))
+#define frac fract
+#define saturate(x) clamp((x), 0.0, 1.0)
+#define lerp mix
+#define ddx dFdx
+#define ddy dFdy
+#define atan2 atan
+#define texSample2D texture
+#define texSample2DBackBuffer texture
+#define texSample2DLod textureLod
+#define texSample3D texture
+#define texSample2DCompare texture
+#define gl_VertexID gl_VertexIndex
+#define gl_InstanceID gl_InstanceIndex
+#define mediump
+#define lowp
+#define highp
+#define sampler2DBackBuffer sampler2D
+#define input lwpe_input
+#define sample lwpe_sample
+float lwpe_mix(float a, float b, float t) { return a + (b - a) * t; }
+vec2 lwpe_mix(vec2 a, vec2 b, float t) { return a + (b - a) * t; }
+vec2 lwpe_mix(vec2 a, vec2 b, vec2 t) { return a + (b - a) * t; }
+vec3 lwpe_mix(vec3 a, vec3 b, float t) { return a + (b - a) * t; }
+vec3 lwpe_mix(vec3 a, vec3 b, vec3 t) { return a + (b - a) * t; }
+vec4 lwpe_mix(vec4 a, vec4 b, float t) { return a + (b - a) * t; }
+vec4 lwpe_mix(vec4 a, vec4 b, vec4 t) { return a + (b - a) * t; }
+vec2 lwpe_mix(float a, vec2 b, float t) { return vec2(a) + (b - vec2(a)) * t; }
+vec2 lwpe_mix(vec2 a, float b, float t) { return a + (vec2(b) - a) * t; }
+vec3 lwpe_mix(float a, vec3 b, float t) { return vec3(a) + (b - vec3(a)) * t; }
+vec3 lwpe_mix(vec3 a, float b, float t) { return a + (vec3(b) - a) * t; }
+vec4 lwpe_mix(float a, vec4 b, float t) { return vec4(a) + (b - vec4(a)) * t; }
+vec4 lwpe_mix(vec4 a, float b, float t) { return a + (vec4(b) - a) * t; }
+vec2 lwpe_mix(float a, vec2 b, vec2 t) { return vec2(a) + (b - vec2(a)) * t; }
+vec2 lwpe_mix(vec2 a, float b, vec2 t) { return a + (vec2(b) - a) * t; }
+vec3 lwpe_mix(float a, vec3 b, vec3 t) { return vec3(a) + (b - vec3(a)) * t; }
+vec3 lwpe_mix(vec3 a, float b, vec3 t) { return a + (vec3(b) - a) * t; }
+vec4 lwpe_mix(float a, vec4 b, vec4 t) { return vec4(a) + (b - vec4(a)) * t; }
+vec4 lwpe_mix(vec4 a, float b, vec4 t) { return a + (vec4(b) - a) * t; }
+float lwpe_mix(float a, float b, bool t) { return t ? b : a; }
+vec2 lwpe_mix(vec2 a, vec2 b, bvec2 t) { return mix(a, b, t); }
+vec3 lwpe_mix(vec3 a, vec3 b, bvec3 t) { return mix(a, b, t); }
+vec4 lwpe_mix(vec4 a, vec4 b, bvec4 t) { return mix(a, b, t); }
+#define mix lwpe_mix
+#undef lerp
+#define lerp lwpe_mix
+float lwpe_pow(float a, float b) { return pow(a, b); }
+vec2 lwpe_pow(vec2 a, vec2 b) { return pow(a, b); }
+vec3 lwpe_pow(vec3 a, vec3 b) { return pow(a, b); }
+vec4 lwpe_pow(vec4 a, vec4 b) { return pow(a, b); }
+vec2 lwpe_pow(vec2 a, float b) { return pow(a, vec2(b)); }
+vec3 lwpe_pow(vec3 a, float b) { return pow(a, vec3(b)); }
+vec4 lwpe_pow(vec4 a, float b) { return pow(a, vec4(b)); }
+#define pow lwpe_pow
+float lwpe_dot(float a, float b) { return a * b; }
+float lwpe_dot(vec2 a, vec2 b) { return dot(a, b); }
+float lwpe_dot(vec3 a, vec3 b) { return dot(a, b); }
+float lwpe_dot(vec4 a, vec4 b) { return dot(a, b); }
+float lwpe_dot(vec4 a, vec3 b) { return dot(a.xyz, b); }
+float lwpe_dot(vec3 a, vec4 b) { return dot(a, b.xyz); }
+#define dot lwpe_dot
+";
+
+fn emit_stage(
+    is_vert: bool,
+    pp: &str,
+    attrs: &[(u32, String)],
+    varyings: &[VaryingSlot],
+    promoted: &BTreeSet<String>,
+    samplers: &[(u32, String, String)],
+    ubo: &[UboField],
+) -> String {
+    let mut out = String::from("#version 450\n");
+    out.push_str(VK_GLSL_PREAMBLE);
+    if !pp.contains("log10(float") {
+        out.push_str(
+            "float log10(float x) { return log(x) * 0.4342944819; }\n\
+             vec2 log10(vec2 x) { return log(x) * 0.4342944819; }\n\
+             vec3 log10(vec3 x) { return log(x) * 0.4342944819; }\n\
+             vec4 log10(vec4 x) { return log(x) * 0.4342944819; }\n",
+        );
+    }
+    if !is_vert {
+        out.push_str("layout(location = 0) out vec4 lwpe_FragColor;\n#define gl_FragColor lwpe_FragColor\n");
+    }
+    for (b, ty, name) in samplers {
+        out.push_str(&format!("layout(set = 0, binding = {b}) uniform {ty} {name};\n"));
+    }
+    if !ubo.is_empty() {
+        out.push_str("layout(std140, set = 1, binding = 0) uniform LwpeParams {\n");
+        for f in ubo {
+            let (ty_s, cnt) = f.ty.glsl_parts();
+            if cnt > 0 {
+                out.push_str(&format!("    {ty_s} {}[{cnt}];\n", f.name));
+            } else {
+                out.push_str(&format!("    {ty_s} {};\n", f.name));
+            }
+        }
+        out.push_str("};\n");
+    }
+
+    let mut body = String::with_capacity(pp.len());
+    for line in pp.lines() {
+        let t = line.trim();
+        if t.starts_with("#version") || t.starts_with("#line") {
+            continue;
+        }
+        if let Some(r) = t.strip_prefix("attribute ") {
+            if let Some((ty, name, _)) = parse_decl_sig(r) {
+                if is_vert {
+                    if let Some((loc, _)) = attrs.iter().find(|(_, n)| n == name) {
+                        body.push_str(&format!("layout(location = {loc}) in {ty} {name};\n"));
+                        continue;
+                    }
+                }
+            }
+            continue;
+        }
+        if let Some(r) = t.strip_prefix("varying ") {
+            if let Some((_, name, _)) = parse_decl_sig(r) {
+                if let Some(v) = varyings.iter().find(|v| v.name == name) {
+                    let dir = if is_vert { "out" } else { "in" };
+                    if v.count > 0 {
+                        body.push_str(&format!("layout(location = {}) {dir} {} {}[{}];\n", v.loc, v.ty, v.name, v.count));
+                    } else {
+                        body.push_str(&format!("layout(location = {}) {dir} {} {};\n", v.loc, v.ty, v.name));
+                    }
+                }
+            }
+            continue;
+        }
+        if t.starts_with("uniform ") {
+            continue;
+        }
+        if is_vert && !promoted.is_empty() {
+            let mut fixed = line.to_string();
+            for p in promoted {
+                if let Some(eq) = fixed.find('=') {
+                    let lhs = fixed[..eq].trim();
+                    if lhs == p {
+                        if let Some(semi) = fixed[eq + 1..].rfind(';') {
+                            let rhs = fixed[eq + 1..eq + 1 + semi].trim();
+                            fixed = format!("{p} = vec4({rhs}, 0.0, 1.0);");
+                            break;
+                        }
+                    }
+                }
+            }
+            body.push_str(&fixed);
+            body.push('\n');
+            continue;
+        }
+        body.push_str(line);
+        body.push('\n');
+    }
+    if !is_vert {
+        let written: BTreeSet<String> = varyings
+            .iter()
+            .filter(|v| frag_writes_var(&body, &v.name))
+            .map(|v| v.name.clone())
+            .collect();
+        if !written.is_empty() {
+            body = rewrite_frag_written_varyings(&body, varyings, &written);
+        }
+        body = fix_frag_texcoord_cast2(&body, varyings);
+    }
+    out.push_str(&body);
+    out
+}
+
+fn frag_writes_var(src: &str, name: &str) -> bool {
+    const TYPES: &[&str] = &["float", "int", "uint", "bool", "vec2", "vec3", "vec4", "mat3", "mat4", "in", "out"];
+    for line in src.lines() {
+        let mut rest = line;
+        while let Some(pos) = rest.find(name) {
+            let before = rest[..pos].trim_end();
+            let prev_tok = before.rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_').next().unwrap_or("");
+            let is_decl = TYPES.contains(&prev_tok);
+            let prev_ok = pos == 0 || !rest.as_bytes()[pos - 1].is_ascii_alphanumeric() && rest.as_bytes()[pos - 1] != b'_';
+            let after = &rest[pos + name.len()..];
+            let next_ch = after.as_bytes().first().copied().unwrap_or(b' ');
+            if !is_decl && prev_ok && !(next_ch.is_ascii_alphanumeric() || next_ch == b'_') {
+                let mut a = after.trim_start();
+                if let Some(dot) = a.strip_prefix('.') {
+                    a = dot.trim_start_matches(|c: char| "xyzwrgba".contains(c)).trim_start();
+                }
+                if a.starts_with("+=") || a.starts_with("-=") || a.starts_with("*=") || a.starts_with("/=")
+                    || (a.starts_with('=') && !a.starts_with("=="))
+                {
+                    return true;
+                }
+            }
+            rest = after;
+        }
+    }
+    false
+}
+
+fn rewrite_frag_written_varyings(body: &str, varyings: &[VaryingSlot], written: &BTreeSet<String>) -> String {
+    let mut s = body.to_string();
+    for v in varyings {
+        if !written.contains(&v.name) || v.count > 0 {
+            continue;
+        }
+        let old_decl = format!("layout(location = {}) in {} {};", v.loc, v.ty, v.name);
+        let new_decl = format!("layout(location = {}) in {} lwpe_in_{};\n{} {};", v.loc, v.ty, v.name, v.ty, v.name);
+        s = s.replacen(&old_decl, &new_decl, 1);
+    }
+    if let Some(mpos) = s.find("void main") {
+        if let Some(brace) = s[mpos..].find('{') {
+            let at = mpos + brace + 1;
+            let mut init = String::from("\n");
+            for v in varyings {
+                if written.contains(&v.name) && v.count == 0 {
+                    init.push_str(&format!("    {} = lwpe_in_{};\n", v.name, v.name));
+                }
+            }
+            s.insert_str(at, &init);
+        }
+    }
+    s
+}
+
+/// Narrow `v_TexCoord` to `v_TexCoord.xy` in fragment operations expecting `vec2` when declared vec3/vec4.
+fn fix_frag_texcoord_cast2(src: &str, varyings: &[VaryingSlot]) -> String {
+    let wide = varyings.iter().any(|v| v.name == "v_TexCoord" && (v.ty == "vec3" || v.ty == "vec4"));
+    if !wide || !src.contains("v_TexCoord") {
+        return src.to_string();
+    }
+    let mut out = String::with_capacity(src.len());
+    for line in src.lines() {
+        let mut s = line.to_string();
+        if s.contains("rotateVec2(v_TexCoord,") {
+            s = s.replace("rotateVec2(v_TexCoord,", "rotateVec2(v_TexCoord.xy,");
+        }
+        if s.contains("v_TexCoord") && s.contains("CAST2") && !s.contains("v_TexCoord.") {
+            s = s.replace("v_TexCoord + CAST2", "v_TexCoord.xy + CAST2");
+            s = s.replace("v_TexCoord - CAST2", "v_TexCoord.xy - CAST2");
+            s = s.replace("v_TexCoord * CAST2", "v_TexCoord.xy * CAST2");
+            s = s.replace("v_TexCoord / CAST2", "v_TexCoord.xy / CAST2");
+        }
+        out.push_str(&s);
+        out.push('\n');
+    }
+    out
+}
+
+fn compile_glsl(stage: &str, src: &str, label: &str) -> Result<Vec<u8>, String> {
+    let mut current = src.to_string();
+    for _ in 0..4 {
+        let mut child = Command::new("glslc")
+            .args([&format!("-fshader-stage={stage}"), "--target-env=vulkan1.3", "-O", "-o", "-", "-x", "glsl", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("failed to spawn glslc: {e}"))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(current.as_bytes());
+        }
+        let out = child.wait_with_output().map_err(|e| format!("glslc wait failed: {e}"))?;
+        if out.status.success() {
+            return Ok(out.stdout);
+        }
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        if let Some(patched) = patch_hlsl_truncation(&current, &err) {
+            current = patched;
+            continue;
+        }
+        let snippet: String = current.lines().enumerate().map(|(i, l)| format!("{:3}: {l}\n", i + 1)).collect();
+        return Err(format!("glslc {stage} failed for '{label}':\n{err}\n--- source ---\n{snippet}"));
+    }
+    Err(format!("glslc {stage} failed for '{label}' after truncation retries"))
+}
+
+/// Rewrite HLSL-style implicit vector truncations (`float x = vec2_expr;`)
+/// and scalar-to-vector splats (`vec3 x = float_expr;`) to explicit GLSL constructors/swizzles.
+fn patch_hlsl_truncation(src: &str, err: &str) -> Option<String> {
+    let mut fixes: BTreeMap<usize, (&'static str, &'static str)> = BTreeMap::new();
+    for line in err.lines() {
+        let Some((lhs, rhs)) = line.split_once("' to '") else { continue };
+        let fix = if lhs.contains("component vector of float") {
+            if rhs.contains("3-component vector of float'") { ("(", ").xyz") }
+            else if rhs.contains("2-component vector of float'") { ("(", ").xy") }
+            else if rhs.ends_with(" float'") { ("(", ").x") }
+            else { continue }
+        } else if lhs.ends_with(" float") || lhs.ends_with(" int") {
+            if rhs.contains("4-component vector of float'") { ("vec4(", ")") }
+            else if rhs.contains("3-component vector of float'") { ("vec3(", ")") }
+            else if rhs.contains("2-component vector of float'") { ("vec2(", ")") }
+            else { continue }
+        } else {
+            continue;
+        };
+        if let Some(num) = line.strip_prefix("<stdin>:").and_then(|r| r.split(':').next()?.parse::<usize>().ok()) {
+            fixes.insert(num, fix);
+        }
+    }
+    if fixes.is_empty() {
+        return None;
+    }
+    let mut changed = false;
+    let out = src
+        .lines()
+        .enumerate()
+        .map(|(i, l)| {
+            if let Some(&(pre, post)) = fixes.get(&(i + 1)) {
+                if let (Some(eq), Some(semi)) = (l.find('='), l.rfind(';')) {
+                    if eq < semi {
+                        changed = true;
+                        let rhs = l[eq + 1..semi].trim();
+                        return format!("{} = {pre}{rhs}{post}{}", l[..eq].trim_end(), &l[semi..]);
+                    }
+                }
+            }
+            l.to_string()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    changed.then_some(out)
+}
+
+fn merge_params(v: &[ParamMeta], f: &[ParamMeta]) -> Vec<ParamMeta> {
+    let mut map: HashMap<String, ParamMeta> = HashMap::new();
+    for p in v.iter().chain(f.iter()) {
+        map.entry(p.glsl_name.clone()).or_insert_with(|| p.clone());
+    }
+    let mut out: Vec<_> = map.into_values().collect();
+    out.sort_by(|a, b| a.glsl_name.cmp(&b.glsl_name));
+    out
+}
+
+fn fnv128(parts: &[&[u8]]) -> String {
+    let (mut h1, mut h2) = (0xcbf29ce484222325u64, 0x100000001b3u64);
+    for p in parts {
+        for &b in *p {
+            h1 = (h1 ^ b as u64).wrapping_mul(0x100000001b3);
+            h2 = h2.wrapping_mul(0x9e3779b97f4a7c15) ^ (b as u64 + 0x517cc1b727220a95);
+        }
+        h1 ^= 0xff;
+        h2 ^= 0xaa;
+    }
+    format!("{h1:016x}{h2:016x}")
+}
+
+fn cache_hash(v: &str, f: &str, combos: &BTreeMap<String, i32>) -> String {
+    let mut cbytes = Vec::new();
+    cbytes.extend_from_slice(&CACHE_VER.to_le_bytes());
+    for (k, val) in combos {
+        cbytes.extend_from_slice(k.as_bytes());
+        cbytes.push(b'=');
+        cbytes.extend_from_slice(&val.to_le_bytes());
+        cbytes.push(b';');
+    }
+    fnv128(&[&cbytes, v.as_bytes(), f.as_bytes()])
+}
+
+fn cache_dir() -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))?;
+    Some(base.join("rust-lwpe/shaders"))
+}
+
+fn ty_to_json(ty: &UniformTy) -> (&'static str, usize) {
+    ty.glsl_parts()
+}
+
+fn load_cache(key: &str) -> Option<CompiledShader> {
+    let dir = cache_dir()?;
+    let vert_spv = std::fs::read(dir.join(format!("{key}.vert.spv"))).ok()?;
+    let frag_spv = std::fs::read(dir.join(format!("{key}.frag.spv"))).ok()?;
+    let meta: Value = serde_json::from_slice(&std::fs::read(dir.join(format!("{key}.json"))).ok()?).ok()?;
+    let ubo_size = meta.get("ubo_size")?.as_u64()? as usize;
+    let ubo_fields = meta
+        .get("ubo_fields")?
+        .as_array()?
+        .iter()
+        .filter_map(|v| {
+            let ty = UniformTy::from_glsl(v.get("ty")?.as_str()?, v.get("cnt")?.as_u64()? as usize)?;
+            Some(UboField {
+                name: v.get("name")?.as_str()?.to_string(),
+                ty,
+                offset: v.get("off")?.as_u64()? as usize,
+                size: v.get("sz")?.as_u64()? as usize,
+                stride: v.get("str")?.as_u64()? as usize,
+            })
+        })
+        .collect();
+    let params = meta
+        .get("params")?
+        .as_array()?
+        .iter()
+        .filter_map(|v| {
+            let ty = UniformTy::from_glsl(v.get("ty")?.as_str()?, v.get("cnt")?.as_u64()? as usize)?;
+            let default = v.get("def")?.as_array()?.iter().filter_map(|x| x.as_f64().map(|n| n as f32)).collect();
+            Some(ParamMeta {
+                glsl_name: v.get("glsl")?.as_str()?.to_string(),
+                material_key: v.get("key")?.as_str()?.to_string(),
+                ty,
+                default,
+            })
+        })
+        .collect();
+    let default_textures = meta
+        .get("def_tex")?
+        .as_array()?
+        .iter()
+        .filter_map(|v| Some((v.get(0)?.as_u64()? as usize, v.get(1)?.as_str()?.to_string())))
+        .collect();
+    let attrs = meta
+        .get("attrs")?
+        .as_array()?
+        .iter()
+        .filter_map(|v| Some((v.get(0)?.as_u64()? as u32, v.get(1)?.as_str()?.to_string())))
+        .collect();
+    Some(CompiledShader { vert_spv, frag_spv, ubo_fields, ubo_size, params, default_textures, attrs })
+}
+
+fn save_cache(key: &str, c: &CompiledShader) {
+    let Some(dir) = cache_dir() else { return };
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let _ = std::fs::write(dir.join(format!("{key}.vert.spv")), &c.vert_spv);
+    let _ = std::fs::write(dir.join(format!("{key}.frag.spv")), &c.frag_spv);
+    let meta = json!({
+        "ubo_size": c.ubo_size,
+        "ubo_fields": c.ubo_fields.iter().map(|f| {
+            let (ty, cnt) = ty_to_json(&f.ty);
+            json!({"name": f.name, "ty": ty, "cnt": cnt, "off": f.offset, "sz": f.size, "str": f.stride})
+        }).collect::<Vec<_>>(),
+        "params": c.params.iter().map(|p| {
+            let (ty, cnt) = ty_to_json(&p.ty);
+            json!({"glsl": p.glsl_name, "key": p.material_key, "ty": ty, "cnt": cnt, "def": p.default})
+        }).collect::<Vec<_>>(),
+        "def_tex": c.default_textures.iter().map(|(i, n)| json!([i, n])).collect::<Vec<_>>(),
+        "attrs": c.attrs.iter().map(|(l, n)| json!([l, n])).collect::<Vec<_>>(),
+    });
+    if let Ok(s) = serde_json::to_vec(&meta) {
+        let _ = std::fs::write(dir.join(format!("{key}.json")), s);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn we_assets() -> Option<Assets> {
+        let g = crate::ctl::assets().filter(|p| p.join("shaders/common.h").exists())?;
+        Assets::open(&g, Some(g.clone())).ok()
+    }
+
+    #[test]
+    fn translates_genericimage2_and_genericimage4() {
+        let Some(a) = we_assets() else { return };
+        for s in ["genericimage2", "genericimage4", "composelayer", "passthrough", "flat"] {
+            let c = compile_shader(&a, None, s, &[], &[0], 0, 0).unwrap_or_else(|e| panic!("{s}: {e}"));
+            assert!(c.vert_spv.starts_with(&[0x03, 0x02, 0x23, 0x07]), "{s} vert not SPIR-V");
+            assert!(c.frag_spv.starts_with(&[0x03, 0x02, 0x23, 0x07]), "{s} frag not SPIR-V");
+        }
+    }
+
+    #[test]
+    fn translates_effects_with_arrays_varyings_and_combos() {
+        let Some(a) = we_assets() else { return };
+        let c = compile_shader(&a, Some("effects/blur"), "effects/blur_gaussian", &[("KERNEL".into(), 0), ("VERTICAL".into(), 1)], &[0], 0, 0)
+            .expect("blur_gaussian");
+        assert!(c.ubo_fields.iter().any(|f| f.name == "g_Scale" && f.ty == UniformTy::Vec2));
+        let g = compile_shader(&a, Some("effects/godrays"), "effects/godrays_combine", &[("COPYBG".into(), 1), ("BLENDMODE".into(), 9)], &[0, 1], 0, 0)
+            .expect("godrays_combine");
+        assert!(g.default_textures.iter().any(|(slot, name)| *slot == 2 && name == "_rt_FullFrameBuffer"));
+    }
+
+    #[test]
+    fn translates_genericparticle_refract_and_propagates_combos() {
+        let Some(a) = we_assets() else { return };
+        let p = compile_shader(&a, None, "genericparticle", &[("REFRACT".into(), 1)], &[0, 1], 0, 12)
+            .expect("genericparticle refract");
+        assert!(p.default_textures.iter().any(|(slot, name)| *slot == 3 && name == "_rt_FullFrameBuffer"));
+        assert!(p.ubo_fields.iter().any(|f| f.name == "g_Texture0Resolution"));
+    }
+
+    #[test]
+    fn compiles_all_installed_scene_and_effect_shaders() {
+        let Some(a) = we_assets() else { return };
+        let ws = crate::ctl::workshop().unwrap_or_default();
+        if !ws.exists() {
+            return;
+        }
+        let mut tested = 0usize;
+        for ent in std::fs::read_dir(&ws).unwrap().flatten() {
+            let dir = ent.path();
+            if !dir.join("scene.pkg").exists() {
+                continue;
+            }
+            let assets = Assets::open(&dir, a.global.clone()).unwrap();
+            let Some(sc) = assets.json(&assets.scene_file) else { continue };
+            for obj in sc.get("objects").and_then(Value::as_array).into_iter().flatten() {
+                if let Some(img) = obj.get("image").and_then(Value::as_str) {
+                    if let Some(mj) = assets.json(img).and_then(|m| m.get("material").and_then(Value::as_str).map(str::to_string)) {
+                        if let Some(mat) = assets.json_in(None, &mj) {
+                            for p in mat.get("passes").and_then(Value::as_array).into_iter().flatten() {
+                                if let Some(sh) = p.get("shader").and_then(Value::as_str) {
+                                    let combos = extract_combos(p);
+                                    let slots = extract_slots(p, 0);
+                                    compile_shader(&assets, None, sh, &combos, &slots, 0, 0).unwrap_or_else(|e| panic!("{}: {mj} ({sh}): {e}", dir.display()));
+                                    tested += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                for fx in obj.get("effects").and_then(Value::as_array).into_iter().flatten() {
+                    let Some(fx_path) = fx.get("file").and_then(Value::as_str) else { continue };
+                    let fx_dir = std::path::Path::new(fx_path).parent().and_then(|p| p.to_str());
+                    let Some(fx_json) = assets.json_in(fx_dir, fx_path) else { continue };
+                    let pass_ovs = fx.get("passes").and_then(Value::as_array);
+                    for (pi, ep) in fx_json.get("passes").and_then(Value::as_array).into_iter().flatten().enumerate() {
+                        let Some(mp) = ep.get("material").and_then(Value::as_str) else { continue };
+                        let Some(mat) = assets.json_in(fx_dir, mp) else { continue };
+                        let ov = pass_ovs.and_then(|v| v.get(pi));
+                        for p in mat.get("passes").and_then(Value::as_array).into_iter().flatten() {
+                            let Some(sh) = p.get("shader").and_then(Value::as_str) else { continue };
+                            let mut combos = extract_combos(p);
+                            if let Some(o) = ov {
+                                combos.extend(extract_combos(o));
+                            }
+                            let mut slots = extract_slots(p, 0);
+                            if let Some(o) = ov {
+                                slots.extend(extract_slots(o, 0));
+                            }
+                            if let Some(b) = ep.get("bind").and_then(Value::as_array) {
+                                for bi in b {
+                                    if let Some(i) = bi.get("index").and_then(Value::as_u64) {
+                                        slots.push(i as usize);
+                                    }
+                                }
+                            }
+                            slots.push(0);
+                            compile_shader(&assets, fx_dir, sh, &combos, &slots, 0, 0)
+                                .unwrap_or_else(|e| panic!("{}: {fx_path} pass {pi} ({sh}): {e}", dir.display()));
+                            tested += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(tested > 100, "expected >100 scene/effect shader passes tested, got {tested}");
+    }
+
+    fn extract_combos(v: &Value) -> Vec<(String, i32)> {
+        v.get("combos")
+            .and_then(Value::as_object)
+            .map(|o| o.iter().filter_map(|(k, v)| v.as_i64().map(|x| (k.clone(), x as i32))).collect())
+            .unwrap_or_default()
+    }
+
+    fn extract_slots(v: &Value, _base: usize) -> Vec<usize> {
+        v.get("textures")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().enumerate().filter_map(|(i, x)| x.as_str().map(|_| i)).collect())
+            .unwrap_or_default()
+    }
+}
