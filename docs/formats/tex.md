@@ -18,19 +18,21 @@ Integers are little-endian `u32`, floats are `f32`. Magic strings are 8 ASCII by
 | container | 9 bytes | `TEXB0001` to `TEXB0004` |
 | image count | u32 | number of images (more than 1 for animated atlases) |
 | fif | i32 | `TEXB0003`/`0004` only: FreeImage format of embedded files, -1 for raw texels |
-| mp4 flag | u32 | `TEXB0004` only: 1 means the payload is an MP4 video |
+| extended mips | u32 | `TEXB0004` only: non-zero means each mip starts with extra editor data |
 
 Then, for each image: `u32` mip count, then for each mip:
 
 | Field | Type | Present in |
 |---|---|---|
-| two u32, a NUL-terminated JSON string, one u32 | editor data, skipped | `TEXB0004` with MP4 only |
+| two u32, a NUL-terminated JSON string, one u32 | editor data, skipped | `TEXB0004` with the extended-mips field non-zero |
 | width, height | u32, u32 | all |
 | lz4 flag, uncompressed size | u32, u32 | `TEXB0002` and later |
 | stored size | u32 | all |
 | bytes | `stored size` bytes | LZ4 block data when the flag is 1, otherwise raw |
 
 When `fif` is 0 or more, each mip's bytes are a whole image file (JPEG is 2, PNG is 13).
+
+When the video flag (32) is set, mip 0 holds a whole MP4 file, stored uncompressed, in both `TEXB0003` and `TEXB0004`. The extended-mips field does not mark video: in 3648491942's `materials/1月18日.tex` (`TEXB0004`, 7680x2160 H.264) it is 0, and 2955378002's `materials/238322824.tex` uses `TEXB0003`. The scene layer that uses it is an ordinary image layer.
 
 If the animated flag (4) is set, an animation block follows: magic `TEXS0001`, `0002` or `0003`, a `u32` frame count, for `TEXS0003` two more `u32` (atlas width and height), then per frame: `u32` image index, `f32` duration in seconds, then x, y, width, (unused), (unused), height. `TEXS0001` stores those six as `u32`, later versions as `f32`.
 
@@ -71,4 +73,4 @@ Each image is parsed, uploaded to `DEVICE_LOCAL` memory and dropped before the n
 
 ## Not handled yet
 
-Formats 1, 2, 10 to 15 (RGB888, RGB565, float, BC7, 10-bit) and MP4 payloads are refused with a message. None appear in the user's library.
+Formats 1, 2, 10 to 15 (RGB888, RGB565, float, BC7, 10-bit) are refused with a message. None appear in the user's library.

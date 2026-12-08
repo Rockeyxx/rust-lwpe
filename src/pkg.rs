@@ -62,6 +62,10 @@ impl Pkg {
         Ok(Pkg { path: path.to_owned(), version, entries, data_start })
     }
 
+    pub fn locate(&self, name: &str) -> Option<(PathBuf, u64)> {
+        self.entries.iter().find(|e| e.name == name).map(|e| (self.path.clone(), self.data_start + e.offset))
+    }
+
     pub fn read(&self, name: &str) -> io::Result<Vec<u8>> {
         let e = self
             .entries
@@ -110,6 +114,9 @@ mod tests {
         assert_eq!(p.read("a/b.tex").unwrap(), b"xyz");
         assert_eq!(p.read("scene.json").unwrap(), b"{}");
         assert!(p.read("missing").is_err());
+        let (path, at) = p.locate("a/b.tex").unwrap();
+        assert_eq!(&std::fs::read(&path).unwrap()[at as usize..at as usize + 3], b"xyz");
+        assert!(p.locate("missing").is_none());
         std::fs::remove_file(dir).unwrap();
     }
 

@@ -6,9 +6,11 @@ use crate::vk::R;
 use std::io::Read;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 pub struct VideoFrameSlot {
     pub seq: u64,
@@ -53,6 +55,63 @@ pub fn cover_ndc_scale(vid: [f32; 2], out: [f32; 2]) -> [f32; 2] {
     [(va / oa).max(1.0), (oa / va).max(1.0)]
 }
 
+pub fn now_ms() -> u64 {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+pub fn subfile(path: &Path, start: u64, len: u64) -> String {
+    format!("subfile,,start,{start},end,{},,:{}", start + len, path.display())
+}
+
+pub fn screen_size(tex: [u32; 2], scale: f32) -> [u32; 2] {
+    let s = scale.min(1.0).min(4096.0 / tex[0].max(1) as f32);
+    tex.map(|v| {
+        let v = ((v as f32 * s).round() as u32).max(2);
+        v + (v & 1)
+    })
+}
+
+pub fn texture_args(input: &str, size: [u32; 2], fps: f32, seek: f32, hw: bool) -> Vec<String> {
+    let mut a: Vec<String> = ["-nostdin", "-loglevel", "error"].map(String::from).into();
+    if hw {
+        a.extend(["-hwaccel", "auto"].map(String::from));
+    }
+    a.extend(["-stream_loop".into(), "-1".into(), "-ss".into(), seek.to_string(), "-i".into(), input.into()]);
+    a.extend(["-an".into(), "-vf".into(), format!("scale={}:{},fps={fps}", size[0], size[1])]);
+    a.extend(["-pix_fmt", "nv12", "-f", "rawvideo", "pipe:1"].map(String::from));
+    a
+}
+
+pub fn convert_args(input: &str, size: [u32; 2], out: &Path) -> Vec<String> {
+    let mut a: Vec<String> = ["-nostdin", "-loglevel", "error", "-y", "-i", input, "-an", "-vf"].map(String::from).into();
+    a.push(format!("scale={}:{}", size[0], size[1]));
+    a.extend(["-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-f", "mp4"].map(String::from));
+    a.push(out.display().to_string());
+    a
+}
+
+pub fn cache_path(dir: &Path, tex: &str, size: [u32; 2], mtime: u64) -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))?;
+    let id = dir.file_name()?.to_string_lossy();
+    let tex: String = tex.chars().map(|c| if c.is_alphanumeric() { c } else { '_' }).collect();
+    Some(base.join("rust-lwpe/video").join(format!("{id}-{tex}-{}x{}-{mtime}.mp4", size[0], size[1])))
+}
+
+pub fn probe(input: &str) -> R<(u32, u32, f32)> {
+    let out = Command::new("ffprobe")
+        .args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height:format=duration", "-of", "default=nw=1", input])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("ffprobe: {e}"))?;
+    let txt = String::from_utf8_lossy(&out.stdout);
+    let get = |k: &str| txt.lines().find_map(|l| l.strip_prefix(k)?.strip_prefix('=')?.trim().parse::<f32>().ok());
+    match (get("width"), get("height"), get("duration")) {
+        (Some(w), Some(h), Some(d)) if w > 0.0 && h > 0.0 => Ok((w as u32, h as u32, d)),
+        _ => Err(format!("ffprobe could not read {input}").into()),
+    }
+}
+
 pub fn probe_size(path: &Path) -> R<(u32, u32)> {
     let out = Command::new("ffprobe")
         .args([
@@ -86,8 +145,6 @@ pub fn probe_size(path: &Path) -> R<(u32, u32)> {
 impl VideoPlayer {
     pub fn open(path: &Path, fps: f32) -> R<Self> {
         let (w, h) = probe_size(path)?;
-        let (y_sz, uv_sz) = nv12_plane_sizes(w, h);
-        let frame_sz = y_sz + uv_sz;
         let even_w = w + (w & 1);
         let even_h = h + (h & 1);
         let fps_cap = fps.clamp(1.0, 60.0);
@@ -97,22 +154,23 @@ impl VideoPlayer {
             format!("fps={fps_cap},pad={even_w}:{even_h}")
         };
 
-        let mut proc = Command::new("ffmpeg")
-            .args([
-                "-nostdin",
-                "-loglevel",
-                "error",
-                "-threads",
-                "1",
-                "-filter_threads",
-                "1",
-                "-stream_loop",
-                "-1",
-                "-re",
-                "-i",
-            ])
+        let mut cmd = Command::new("ffmpeg");
+        cmd.args(["-nostdin", "-loglevel", "error", "-threads", "1", "-filter_threads", "1", "-stream_loop", "-1", "-re", "-i"])
             .arg(path)
-            .args(["-an", "-vf", &vf, "-pix_fmt", "nv12", "-f", "rawvideo", "pipe:1"])
+            .args(["-an", "-vf", &vf, "-pix_fmt", "nv12", "-f", "rawvideo", "pipe:1"]);
+        Self::start(cmd, even_w, even_h, None)
+    }
+
+    pub fn open_texture(args: &[String], size: [u32; 2], fps: f32, drawn: Arc<AtomicU64>) -> R<Self> {
+        let mut cmd = Command::new("ffmpeg");
+        cmd.args(args);
+        Self::start(cmd, size[0], size[1], Some((fps, drawn)))
+    }
+
+    fn start(mut cmd: Command, w: u32, h: u32, pace: Option<(f32, Arc<AtomicU64>)>) -> R<Self> {
+        let (y_sz, uv_sz) = nv12_plane_sizes(w, h);
+        let frame_sz = y_sz + uv_sz;
+        let mut proc = crate::sound::die_with_parent(&mut cmd)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -136,7 +194,17 @@ impl VideoPlayer {
         let thread = thread::spawn(move || {
             let mut local = vec![0u8; frame_sz];
             let mut seq = 1u64;
+            let mut next = Instant::now();
             while !stop_t.load(Ordering::Relaxed) {
+                if let Some((fps, drawn)) = &pace {
+                    if now_ms().saturating_sub(drawn.load(Ordering::Relaxed)) as f32 > 30_000.0 / fps {
+                        thread::sleep(Duration::from_millis(50));
+                        continue;
+                    }
+                    next = next.max(Instant::now());
+                    thread::sleep(next - Instant::now().min(next));
+                    next += Duration::from_secs_f32(1.0 / fps);
+                }
                 if out.read_exact(&mut local).is_err() {
                     break;
                 }
@@ -154,7 +222,7 @@ impl VideoPlayer {
             }
         });
 
-        Ok(Self { width: even_w, height: even_h, stop, child, slot, thread: Some(thread) })
+        Ok(Self { width: w, height: h, stop, child, slot, thread: Some(thread) })
     }
 
     pub fn try_copy_if_newer(&self, last_seq: &mut u64, dst: &mut [u8]) -> bool {
@@ -200,6 +268,34 @@ mod tests {
         assert!(wide[0] > 1.3 && (wide[1] - 1.0).abs() < 1e-6);
         let tall = cover_ndc_scale([1080.0, 1920.0], [1920.0, 1080.0]);
         assert!((tall[0] - 1.0).abs() < 1e-6 && tall[1] > 3.1);
+    }
+
+    #[test]
+    fn video_textures_decode_at_screen_size_capped_for_hardware_decoders() {
+        assert_eq!(screen_size([7680, 2160], 0.5), [3840, 1080]);
+        assert_eq!(screen_size([7680, 2160], 1.0), [4096, 1152]);
+        assert_eq!(screen_size([580, 326], 2.0), [580, 326]);
+        assert_eq!(screen_size([581, 327], 1.0), [582, 328]);
+    }
+
+    #[test]
+    fn video_texture_ffmpeg_commands() {
+        let input = subfile(Path::new("/w/scene.pkg"), 100, 50);
+        assert_eq!(input, "subfile,,start,100,end,150,,:/w/scene.pkg");
+        let live = texture_args(&input, [3840, 1080], 30.0, 12.5, false);
+        assert!(live.windows(2).any(|w| w == ["-ss", "12.5"]) && live.windows(2).any(|w| w == ["-i", input.as_str()]));
+        assert!(live.windows(2).any(|w| w == ["-vf", "scale=3840:1080,fps=30"]) && !live.contains(&"-re".to_string()));
+        assert!(!live.contains(&"-hwaccel".to_string()));
+        assert!(texture_args("/c/v.mp4", [3840, 1080], 30.0, 0.0, true).windows(2).any(|w| w == ["-hwaccel", "auto"]));
+        let conv = convert_args(&input, [3840, 1080], Path::new("/c/v.part"));
+        assert!(conv.windows(2).any(|w| w == ["-vf", "scale=3840:1080"]) && conv.windows(2).any(|w| w == ["-f", "mp4"]));
+        assert_eq!(conv.last().map(String::as_str), Some("/c/v.part"));
+    }
+
+    #[test]
+    fn video_cache_name_tracks_wallpaper_texture_size_and_mtime() {
+        let p = cache_path(Path::new("/w/3648491942"), "materials/1月18日.tex", [3840, 1080], 1700000000).unwrap();
+        assert!(p.ends_with("rust-lwpe/video/3648491942-materials_1月18日_tex-3840x1080-1700000000.mp4"), "{}", p.display());
     }
 
     #[test]

@@ -15,7 +15,10 @@ use ash::vk;
 use glam::{Mat4, Vec3, Vec4};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::process::Child;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const VERT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/quad.vert.spv"));
 const FRAG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/quad.frag.spv"));
@@ -120,6 +123,22 @@ struct VideoState {
     uv_sz: usize,
     last_seq: u64,
     desc_set: vk::DescriptorSet,
+}
+
+struct VideoTex {
+    st: VideoState,
+    tex: usize,
+    drawn: Arc<AtomicU64>,
+    ready: bool,
+    size: [u32; 2],
+    fps: f32,
+    duration: f32,
+    seek: f32,
+    convert: Option<(Child, PathBuf)>,
+}
+
+fn part_path(cache: &Path) -> PathBuf {
+    cache.with_extension("part")
 }
 
 struct PuppetRig {
@@ -249,6 +268,9 @@ pub struct Renderer {
     scripts: Option<ScriptRuntime>,
     audio: Option<AudioMonitor>,
     video: Option<VideoState>,
+    video_texs: Vec<VideoTex>,
+    video_out: [f32; 2],
+    video_fps: f32,
     last_time: f32,
     meta_state: HashMap<i64, (Option<i64>, bool, Xform)>,
     draws_by_id: HashMap<i64, Vec<usize>>,
@@ -393,6 +415,9 @@ impl Renderer {
                 scripts: None,
                 audio: None,
                 video: None,
+                video_texs: vec![],
+                video_out: [1920.0, 1080.0],
+                video_fps: 30.0,
                 last_time: 0.0,
                 meta_state: HashMap::new(),
                 draws_by_id: HashMap::new(),
@@ -562,8 +587,10 @@ impl Renderer {
         }
     }
 
-    pub fn load(&mut self, gpu: &Gpu, sc: &Scene, assets: &Assets) -> R<()> {
+    pub fn load(&mut self, gpu: &Gpu, sc: &Scene, assets: &Assets, out: [f32; 2], fps: f32) -> R<()> {
         self.unload(gpu);
+        self.video_out = out;
+        self.video_fps = fps.clamp(1.0, 60.0);
         let d = &gpu.device;
         let pass_est: usize = sc.layers.iter().map(|l| match l {
             Layer::Image(im) => 2 + im.effects.iter().map(|e| e.passes.len()).sum::<usize>(),
@@ -749,16 +776,21 @@ impl Renderer {
     pub fn load_video(&mut self, gpu: &Gpu, path: &Path, fps: f32) -> R<()> {
         self.unload(gpu);
         let player = VideoPlayer::open(path, fps)?;
+        let sizes = [vk::DescriptorPoolSize { ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER, descriptor_count: FX_SLOTS as u32 }];
+        self.pool = unsafe { gpu.device.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(2).pool_sizes(&sizes), None)? };
+        self.video = Some(self.video_state(gpu, player)?);
+        self.animated = true;
+        Ok(())
+    }
+
+    fn video_state(&self, gpu: &Gpu, player: VideoPlayer) -> R<VideoState> {
         let (w, h) = (player.width, player.height);
         let (y_sz, uv_sz) = video::nv12_plane_sizes(w, h);
         let y_tex = Texture::upload(gpu, vk::Format::R8_UNORM, w, h, &[&vec![0u8; y_sz]])?;
         let uv_tex = Texture::upload(gpu, vk::Format::R8G8_UNORM, w / 2, h / 2, &[&vec![128u8; uv_sz]])?;
 
         let d = &gpu.device;
-        let sizes = [vk::DescriptorPoolSize { ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER, descriptor_count: FX_SLOTS as u32 }];
-        let pool = unsafe { d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(2).pool_sizes(&sizes), None)? };
-        self.pool = pool;
-        let desc_set = unsafe { d.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&[self.fx_set_layout]))?[0] };
+        let desc_set = unsafe { d.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(self.pool).set_layouts(&[self.fx_set_layout]))?[0] };
 
         let mut infos = [vk::DescriptorImageInfo::default(); FX_SLOTS];
         infos[0] = vk::DescriptorImageInfo::default().sampler(self.samplers[2]).image_view(y_tex.view).image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
@@ -787,9 +819,101 @@ impl Renderer {
             let p = d.map_memory(m, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())? as *mut u8;
             (b, m, p)
         };
-        self.video = Some(VideoState { player, y_tex, uv_tex, stg_buf, stg_mem, stg_ptr, y_sz, uv_sz, last_seq: 0, desc_set });
+        Ok(VideoState { player, y_tex, uv_tex, stg_buf, stg_mem, stg_ptr, y_sz, uv_sz, last_seq: 0, desc_set })
+    }
+
+    fn video_texture(&mut self, gpu: &Gpu, assets: &Assets, path: &str, t: &tex::Tex) -> R<(GpuTex, VideoTex)> {
+        let (off, len) = t.video.ok_or("not a video texture")?;
+        let (file, base) = assets.locate(path).ok_or("file not found")?;
+        let input = video::subfile(&file, base + off as u64, len as u64);
+        let (sw, sh, duration) = video::probe(&input)?;
+        let size = video::screen_size([t.width, t.height], cover_scale(self.scene_size, self.video_out));
+        let fps = self.video_fps;
+        let mtime = std::fs::metadata(&file).and_then(|m| m.modified()).ok().and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
+        let small = sw as f32 <= self.video_out[0] && sh as f32 <= self.video_out[1];
+        let cache = if small { None } else { video::cache_path(&assets.dir, path, size, mtime) };
+        let cached = cache.as_ref().filter(|c| c.is_file()).map(|c| c.display().to_string());
+        let drawn = Arc::new(AtomicU64::new(video::now_ms()));
+        let args = video::texture_args(cached.as_deref().unwrap_or(&input), size, fps, 0.0, cached.is_some());
+        let player = VideoPlayer::open_texture(&args, size, fps, drawn.clone())?;
+        let convert = cache.filter(|_| cached.is_none()).and_then(|c| {
+            std::fs::create_dir_all(c.parent()?).ok()?;
+            let mut cmd = std::process::Command::new("nice");
+            cmd.args(["-n", "19", "ffmpeg"]).args(video::convert_args(&input, size, &part_path(&c)));
+            let child = crate::sound::die_with_parent(&mut cmd).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().ok()?;
+            Some((child, c))
+        });
+        let st = self.video_state(gpu, player)?;
+        let target = Texture::target(gpu, self.format, size[0], size[1])?;
+        let (w, h) = (size[0] as f32, size[1] as f32);
+        let g = GpuTex {
+            images: vec![target],
+            quad_views: vec![],
+            sets: vec![],
+            uv: [0.0, 0.0, 1.0, 1.0],
+            size: [t.width as f32, t.height as f32],
+            res: [w, h, w, h],
+            fmt_code: 0,
+            frames: vec![],
+            sampler: (t.flags & tex::FLAG_NO_INTERP != 0) as usize | ((t.flags & tex::FLAG_CLAMP != 0) as usize) << 1,
+        };
         self.animated = true;
-        Ok(())
+        Ok((g, VideoTex { st, tex: 0, drawn, ready: false, size, fps, duration, seek: 0.0, convert }))
+    }
+
+    fn update_video_texs(&mut self, gpu: &Gpu, cb: vk::CommandBuffer) {
+        let d = &gpu.device;
+        for v in &mut self.video_texs {
+            if let Some((c, cache)) = &mut v.convert
+                && let Ok(Some(status)) = c.try_wait()
+            {
+                let part = part_path(cache);
+                if status.success() && std::fs::rename(&part, &*cache).is_ok() {
+                    let pos = (v.seek + v.st.last_seq as f32 / v.fps) % v.duration.max(0.001);
+                    let args = video::texture_args(&cache.display().to_string(), v.size, v.fps, pos, true);
+                    match VideoPlayer::open_texture(&args, v.size, v.fps, v.drawn.clone()) {
+                        Ok(p) => {
+                            v.st.player = p;
+                            v.st.last_seq = 0;
+                            v.seek = pos;
+                            eprintln!("rust-lwpe: video texture now plays from {}", cache.display());
+                        }
+                        Err(e) => eprintln!("rust-lwpe: cached video texture: {e}"),
+                    }
+                } else {
+                    let _ = std::fs::remove_file(&part);
+                }
+                v.convert = None;
+            }
+            let fresh = unsafe { upload_frame(d, cb, &mut v.st) };
+            if !fresh && v.ready {
+                continue;
+            }
+            v.ready = true;
+            let tgt = &self.texs[v.tex].images[0];
+            let extent = vk::Extent2D { width: tgt.width, height: tgt.height };
+            unsafe {
+                gvk::barrier(d, cb, tgt.image, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, 1);
+                let att = [vk::RenderingAttachmentInfo::default()
+                    .image_view(tgt.view)
+                    .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                    .load_op(vk::AttachmentLoadOp::CLEAR)
+                    .store_op(vk::AttachmentStoreOp::STORE)
+                    .clear_value(vk::ClearValue { color: vk::ClearColorValue { float32: [0.0, 0.0, 0.0, 1.0] } })];
+                let area = vk::Rect2D { offset: vk::Offset2D::default(), extent };
+                d.cmd_begin_rendering(cb, &vk::RenderingInfo::default().render_area(area).layer_count(1).color_attachments(&att));
+                d.cmd_set_viewport(cb, 0, &[vk::Viewport { x: 0.0, y: 0.0, width: extent.width as f32, height: extent.height as f32, min_depth: 0.0, max_depth: 1.0 }]);
+                d.cmd_set_scissor(cb, 0, &[area]);
+                let push = Push { mvp: Mat4::IDENTITY.to_cols_array(), uv: [0.0, 0.0, 1.0, 1.0], color: [1.0; 4], size: [1.0, 1.0], extra: [0.0; 2] };
+                d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, self.video_pipe);
+                d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::GRAPHICS, self.refract_layout, 0, &[v.st.desc_set], &[]);
+                d.cmd_push_constants(cb, self.refract_layout, vk::ShaderStageFlags::VERTEX, 0, bytes(std::slice::from_ref(&push)));
+                d.cmd_bind_vertex_buffers(cb, 0, &[self.quad_ndc.0], &[0]);
+                d.cmd_draw(cb, 6, 1, 0, 0);
+                d.cmd_end_rendering(cb);
+                gvk::barrier(d, cb, tgt.image, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, 1);
+            }
+        }
     }
 
     fn build_image_layer(
@@ -1300,7 +1424,18 @@ impl Renderer {
         if let Some(&i) = cache.get(name) {
             return Some(i);
         }
-        let t = match load_tex(gpu, assets, name) {
+        let path = scene::tex_path(name);
+        let loaded = match assets.read(&path) {
+            None => Err("file not found".into()),
+            Some(raw) => match tex::video_range(&raw) {
+                Ok(Some(t)) => {
+                    drop(raw);
+                    self.video_texture(gpu, assets, &path, &t).map(|(g, v)| (g, Some(v)))
+                }
+                _ => load_tex(gpu, raw).map(|g| (g, None)),
+            },
+        };
+        let (t, vt) = match loaded {
             Ok(t) => t,
             Err(e) => {
                 self.notes.push(format!("texture {name}: {e}"));
@@ -1324,6 +1459,10 @@ impl Renderer {
             unsafe { d.update_descriptor_sets(&w, &[]) };
         }
         self.texs.push(t);
+        if let Some(mut v) = vt {
+            v.tex = self.texs.len() - 1;
+            self.video_texs.push(v);
+        }
         cache.insert(name.into(), self.texs.len() - 1);
         Some(self.texs.len() - 1)
     }
@@ -1364,7 +1503,14 @@ impl Renderer {
                 d.destroy_descriptor_pool(self.pool, None);
                 self.pool = vk::DescriptorPool::null();
             }
-            if let Some(v) = self.video.take() {
+            for v in self.video.take().into_iter().chain(self.video_texs.drain(..).map(|mut v| {
+                if let Some((mut c, cache)) = v.convert.take() {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                    let _ = std::fs::remove_file(part_path(&cache));
+                }
+                v.st
+            })) {
                 d.unmap_memory(v.stg_mem);
                 d.destroy_buffer(v.stg_buf, None);
                 d.free_memory(v.stg_mem, None);
@@ -1699,20 +1845,7 @@ impl Renderer {
         if let Some(ref mut v) = self.video {
             let d = &gpu.device;
             unsafe {
-                let dst = std::slice::from_raw_parts_mut(v.stg_ptr, v.y_sz + v.uv_sz);
-                if v.player.try_copy_if_newer(&mut v.last_seq, dst) {
-                    let (w, h) = (v.player.width, v.player.height);
-                    let sub = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
-                    for (tex, ext, off) in [
-                        (&v.y_tex, vk::Extent3D { width: w, height: h, depth: 1 }, 0u64),
-                        (&v.uv_tex, vk::Extent3D { width: w / 2, height: h / 2, depth: 1 }, v.y_sz as u64),
-                    ] {
-                        gvk::barrier(d, cb, tex.image, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, vk::ImageLayout::TRANSFER_DST_OPTIMAL, 1);
-                        let copy = [vk::BufferImageCopy::default().buffer_offset(off).image_subresource(sub).image_extent(ext)];
-                        d.cmd_copy_buffer_to_image(cb, v.stg_buf, tex.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &copy);
-                        gvk::barrier(d, cb, tex.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, 1);
-                    }
-                }
+                upload_frame(d, cb, v);
                 gvk::barrier(d, cb, swap_image, vk::ImageLayout::UNDEFINED, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, 1);
                 let att = [vk::RenderingAttachmentInfo::default()
                     .image_view(swap_view)
@@ -1746,6 +1879,7 @@ impl Renderer {
             self.scripts = Some(rt);
         }
         let _ = self.ensure_targets(gpu, extent);
+        self.update_video_texs(gpu, cb);
         let d = &gpu.device;
         let out_sz = [extent.width as f32, extent.height as f32];
         let view_proj = cover(self.scene_size, out_sz);
@@ -1798,6 +1932,11 @@ impl Renderer {
                             }
                         }
                         for p in passes.iter_mut() {
+                            for v in &self.video_texs {
+                                if p.slots.iter().any(|s| *s == Some(TexRef::Asset(v.tex))) {
+                                    v.drawn.store(video::now_ms(), Ordering::Relaxed);
+                                }
+                            }
                             let anim_frame = if p.tex0_anim {
                                 if let Some(TexRef::Asset(ti)) = p.slots[0] {
                                     let t = &self.texs[ti];
@@ -2126,10 +2265,14 @@ fn particle_mvp(scene: [f32; 2], out: [f32; 2], view_proj: Mat4, fov: f32, flags
 }
 
 /// Scene space (pixels, y up, origin bottom-left) to clip space.
-pub fn cover(scene: [f32; 2], out: [f32; 2]) -> Mat4 {
+fn cover_scale(scene: [f32; 2], out: [f32; 2]) -> f32 {
     let (sx, sy) = (out[0] / scene[0], out[1] / scene[1]);
     let same = (scene[0] >= scene[1]) == (out[0] >= out[1]);
-    let s = if same { sx.max(sy) } else { sx.min(sy) };
+    if same { sx.max(sy) } else { sx.min(sy) }
+}
+
+pub fn cover(scene: [f32; 2], out: [f32; 2]) -> Mat4 {
+    let s = cover_scale(scene, out);
     let (vw, vh) = (out[0] / s, out[1] / s);
     let (cx, cy) = (scene[0] / 2.0, scene[1] / 2.0);
     Mat4::from_scale(Vec3::new(2.0 / vw, -2.0 / vh, 1.0)) * Mat4::from_translation(Vec3::new(-cx, -cy, 0.0))
@@ -2177,8 +2320,28 @@ fn fmt_code(f: Format, fif: i32) -> i32 {
     }
 }
 
-fn load_tex(gpu: &Gpu, assets: &Assets, name: &str) -> R<GpuTex> {
-    let raw = assets.read(&scene::tex_path(name)).ok_or("file not found")?;
+unsafe fn upload_frame(d: &ash::Device, cb: vk::CommandBuffer, v: &mut VideoState) -> bool {
+    unsafe {
+        let dst = std::slice::from_raw_parts_mut(v.stg_ptr, v.y_sz + v.uv_sz);
+        if !v.player.try_copy_if_newer(&mut v.last_seq, dst) {
+            return false;
+        }
+        let (w, h) = (v.player.width, v.player.height);
+        let sub = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
+        for (tex, ext, off) in [
+            (&v.y_tex, vk::Extent3D { width: w, height: h, depth: 1 }, 0u64),
+            (&v.uv_tex, vk::Extent3D { width: w / 2, height: h / 2, depth: 1 }, v.y_sz as u64),
+        ] {
+            gvk::barrier(d, cb, tex.image, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, vk::ImageLayout::TRANSFER_DST_OPTIMAL, 1);
+            let copy = [vk::BufferImageCopy::default().buffer_offset(off).image_subresource(sub).image_extent(ext)];
+            d.cmd_copy_buffer_to_image(cb, v.stg_buf, tex.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &copy);
+            gvk::barrier(d, cb, tex.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, 1);
+        }
+        true
+    }
+}
+
+fn load_tex(gpu: &Gpu, raw: Vec<u8>) -> R<GpuTex> {
     let mut images: Vec<Texture> = vec![];
     let mut quad_views: Vec<vk::ImageView> = vec![];
     let mut fmt_out = vk::Format::R8G8B8A8_UNORM;
@@ -2293,9 +2456,6 @@ fn destroy_tex(gpu: &Gpu, t: Texture) {
 }
 
 fn upload_image(gpu: &Gpu, t: &tex::Tex, mips: &[tex::Mip]) -> R<(Texture, vk::Format, Option<[vk::ComponentSwizzle; 4]>, Option<vk::ImageView>)> {
-    if t.flags & tex::FLAG_VIDEO != 0 {
-        return Err("video textures not supported yet".into());
-    }
     let (fmt, swz) = match t.format {
         _ if t.fif >= 0 => (vk::Format::R8G8B8A8_UNORM, None),
         Format::Rgba8 => (vk::Format::R8G8B8A8_UNORM, None),

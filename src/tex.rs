@@ -46,6 +46,7 @@ pub struct Tex {
     pub fif: i32,
     pub images: Vec<Vec<Mip>>,
     pub frames: Vec<Frame>,
+    pub video: Option<(usize, usize)>,
 }
 
 fn bad(msg: String) -> io::Error {
@@ -98,6 +99,13 @@ pub fn parse(buf: &[u8]) -> io::Result<Tex> {
     Ok(t)
 }
 
+pub fn video_range(buf: &[u8]) -> io::Result<Option<Tex>> {
+    if buf.get(22..26).is_none_or(|f| u32::from_le_bytes(f.try_into().unwrap()) & FLAG_VIDEO == 0) {
+        return Ok(None);
+    }
+    parse_each(buf, |_, _| Ok(())).map(|t| t.video.is_some().then_some(t))
+}
+
 /// Like `parse`, but hands each image's mips to `on_image` as soon as it is decoded,
 /// so only one image is in memory at a time. The returned `Tex` has no images.
 pub fn parse_each(buf: &[u8], mut on_image: impl FnMut(&Tex, Vec<Mip>) -> io::Result<()>) -> io::Result<Tex> {
@@ -123,8 +131,7 @@ pub fn parse_each(buf: &[u8], mut on_image: impl FnMut(&Tex, Vec<Mip>) -> io::Re
     let ver = match &container {
         b"TEXB0004" => {
             fif = r.u32()? as i32;
-            let mp4 = r.u32()? == 1;
-            if mp4 { 4 } else { 3 } // only MP4 payloads keep the v4 mip header
+            if r.u32()? != 0 { 4 } else { 3 }
         }
         b"TEXB0003" => {
             fif = r.u32()? as i32;
@@ -137,7 +144,7 @@ pub fn parse_each(buf: &[u8], mut on_image: impl FnMut(&Tex, Vec<Mip>) -> io::Re
     if image_count > 4096 {
         return Err(bad(format!("implausible image count {image_count}")));
     }
-    let mut t = Tex { format, flags, tex_width, tex_height, width, height, fif, images: vec![], frames: vec![] };
+    let mut t = Tex { format, flags, tex_width, tex_height, width, height, fif, images: vec![], frames: vec![], video: None };
     for _ in 0..image_count {
         let mip_count = r.u32()?;
         if mip_count > 32 {
@@ -154,6 +161,16 @@ pub fn parse_each(buf: &[u8], mut on_image: impl FnMut(&Tex, Vec<Mip>) -> io::Re
             let (w, h) = (r.u32()?, r.u32()?);
             let (lz4, raw_size) = if ver >= 2 { (r.u32()? == 1, r.u32()?) } else { (false, 0) };
             let stored = r.u32()?;
+            if flags & FLAG_VIDEO != 0 {
+                let at = r.0.position() as usize;
+                if at + stored as usize > buf.len() {
+                    return Err(bad(format!("video of {stored} bytes runs past the texture")));
+                }
+                r.0.set_position((at + stored as usize) as u64);
+                t.video.get_or_insert((at, stored as usize));
+                mips.push(Mip { width: w, height: h, data: vec![] });
+                continue;
+            }
             let bytes = r.bytes(stored)?;
             let data = if lz4 {
                 if raw_size > 1 << 30 {
@@ -237,6 +254,26 @@ mod tests {
         assert_eq!(t.fif, -1);
         assert_eq!(t.images[0][0].data, pixels);
         assert_eq!(t.images[0][1].data, &pixels[..8]);
+    }
+
+    #[test]
+    fn video_textures_point_at_the_mp4_in_both_containers() {
+        let mp4 = b"\0\0\0\x20ftypisom";
+        for (container, extra) in [(b"TEXB0004", Some(0u32)), (b"TEXB0003", None)] {
+            let mut b = header(container, 0);
+            b[22..26].copy_from_slice(&0x22u32.to_le_bytes());
+            b.extend(1u32.to_le_bytes());
+            b.extend((-1i32).to_le_bytes());
+            b.extend(extra.iter().flat_map(|v| v.to_le_bytes()));
+            b.extend(1u32.to_le_bytes());
+            b.extend([3u32, 2, 0, 0, mp4.len() as u32].iter().flat_map(|v| v.to_le_bytes()));
+            let at = b.len();
+            b.extend(mp4);
+            let t = video_range(&b).unwrap().unwrap();
+            assert_eq!(t.video, Some((at, mp4.len())));
+            assert_eq!(&b[at + 4..at + 8], b"ftyp");
+        }
+        assert!(video_range(&header(b"TEXB0003", 0)).unwrap().is_none());
     }
 
     #[test]

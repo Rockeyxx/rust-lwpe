@@ -139,7 +139,8 @@ impl Engine {
                 let assets = Assets::open(dir, global_assets.map(Path::to_owned))?;
                 let overrides = crate::ctl::load_wallpaper_props(dir);
                 let sc = scene::load_with_props(&assets, &overrides)?;
-                self.renderer.load(&self.gpu, &sc, &assets)?;
+                let out = [self.sc.extent.width as f32, self.sc.extent.height as f32];
+                self.renderer.load(&self.gpu, &sc, &assets, out, self.fps)?;
                 if self.volume.is_some() {
                     self.tracks = crate::sound::tracks(&sc.sounds, &assets);
                     self.listener = (self.auto_mute && !self.tracks.is_empty()).then(crate::sound::Listener::start);
