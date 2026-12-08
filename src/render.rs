@@ -17,8 +17,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Child;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 
 const VERT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/quad.vert.spv"));
 const FRAG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/quad.frag.spv"));
@@ -128,7 +127,6 @@ struct VideoState {
 struct VideoTex {
     st: VideoState,
     tex: usize,
-    drawn: Arc<AtomicU64>,
     ready: bool,
     size: [u32; 2],
     fps: f32,
@@ -833,9 +831,8 @@ impl Renderer {
         let small = sw as f32 <= self.video_out[0] && sh as f32 <= self.video_out[1];
         let cache = if small { None } else { video::cache_path(&assets.dir, path, size, mtime) };
         let cached = cache.as_ref().filter(|c| c.is_file()).map(|c| c.display().to_string());
-        let drawn = Arc::new(AtomicU64::new(video::now_ms()));
         let args = video::texture_args(cached.as_deref().unwrap_or(&input), size, fps, 0.0, cached.is_some());
-        let player = VideoPlayer::open_texture(&args, size, fps, drawn.clone())?;
+        let player = VideoPlayer::open_texture(&args, size, fps)?;
         let convert = cache.filter(|_| cached.is_none()).and_then(|c| {
             std::fs::create_dir_all(c.parent()?).ok()?;
             let mut cmd = std::process::Command::new("nice");
@@ -858,7 +855,7 @@ impl Renderer {
             sampler: (t.flags & tex::FLAG_NO_INTERP != 0) as usize | ((t.flags & tex::FLAG_CLAMP != 0) as usize) << 1,
         };
         self.animated = true;
-        Ok((g, VideoTex { st, tex: 0, drawn, ready: false, size, fps, duration, seek: 0.0, convert }))
+        Ok((g, VideoTex { st, tex: 0, ready: false, size, fps, duration, seek: 0.0, convert }))
     }
 
     fn update_video_texs(&mut self, gpu: &Gpu, cb: vk::CommandBuffer) {
@@ -871,7 +868,7 @@ impl Renderer {
                 if status.success() && std::fs::rename(&part, &*cache).is_ok() {
                     let pos = (v.seek + v.st.last_seq as f32 / v.fps) % v.duration.max(0.001);
                     let args = video::texture_args(&cache.display().to_string(), v.size, v.fps, pos, true);
-                    match VideoPlayer::open_texture(&args, v.size, v.fps, v.drawn.clone()) {
+                    match VideoPlayer::open_texture(&args, v.size, v.fps) {
                         Ok(p) => {
                             v.st.player = p;
                             v.st.last_seq = 0;
@@ -1845,6 +1842,7 @@ impl Renderer {
         if let Some(ref mut v) = self.video {
             let d = &gpu.device;
             unsafe {
+                v.player.drawn.store(video::now_ms(), Ordering::Relaxed);
                 upload_frame(d, cb, v);
                 gvk::barrier(d, cb, swap_image, vk::ImageLayout::UNDEFINED, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, 1);
                 let att = [vk::RenderingAttachmentInfo::default()
@@ -1934,7 +1932,7 @@ impl Renderer {
                         for p in passes.iter_mut() {
                             for v in &self.video_texs {
                                 if p.slots.iter().any(|s| *s == Some(TexRef::Asset(v.tex))) {
-                                    v.drawn.store(video::now_ms(), Ordering::Relaxed);
+                                    v.st.player.drawn.store(video::now_ms(), Ordering::Relaxed);
                                 }
                             }
                             let anim_frame = if p.tex0_anim {

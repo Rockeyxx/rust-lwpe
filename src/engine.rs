@@ -8,6 +8,30 @@ use ash::vk;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+const SIGCONT: i32 = 18;
+const SIGSTOP: i32 = 19;
+
+unsafe extern "C" {
+    fn kill(pid: i32, sig: i32) -> i32;
+}
+
+fn descendants(pid: i32) -> Vec<i32> {
+    let kids: Vec<i32> = std::fs::read_dir(format!("/proc/{pid}/task"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|t| std::fs::read_to_string(t.path().join("children")).ok())
+        .flat_map(|s| s.split_whitespace().filter_map(|p| p.parse().ok()).collect::<Vec<i32>>())
+        .collect();
+    kids.iter().flat_map(|&k| std::iter::once(k).chain(descendants(k))).collect()
+}
+
+fn signal_all(pids: &[i32], sig: i32) {
+    for &p in pids {
+        unsafe { kill(p, sig) };
+    }
+}
+
 pub struct Engine {
     layer: Layer,
     gpu: Gpu,
@@ -27,6 +51,8 @@ pub struct Engine {
     volume: Option<f32>,
     auto_mute: bool,
     mute_fullscreen: bool,
+    pause_fullscreen: bool,
+    paused_at: Option<Instant>,
     tracks: Vec<crate::sound::Track>,
     sound: Option<crate::sound::Player>,
     listener: Option<crate::sound::Listener>,
@@ -66,6 +92,8 @@ impl Engine {
                 volume: None,
                 auto_mute: false,
                 mute_fullscreen: false,
+                pause_fullscreen: false,
+                paused_at: None,
                 tracks: Vec::new(),
                 sound: None,
                 listener: None,
@@ -84,6 +112,22 @@ impl Engine {
         self.mute_fullscreen = mute_fullscreen;
     }
 
+    pub fn set_pause(&mut self, pause_fullscreen: bool) {
+        self.pause_fullscreen = pause_fullscreen;
+    }
+
+    fn set_paused(&mut self, paused: bool) {
+        let me = descendants(std::process::id() as i32);
+        if paused {
+            self.paused_at.get_or_insert_with(Instant::now);
+            signal_all(&me, SIGSTOP);
+        } else if let Some(t) = self.paused_at.take() {
+            signal_all(&me, SIGCONT);
+            self.start += t.elapsed();
+            self.last = Instant::now();
+        }
+    }
+
     fn drop_sound(&mut self) {
         self.sound = None;
         self.listener = None;
@@ -92,7 +136,7 @@ impl Engine {
 
     fn update_sound(&mut self) {
         let Some(v) = self.volume else { return };
-        if self.listener.as_ref().is_some_and(|l| l.loud()) || (self.mute_fullscreen && self.layer.state.fullscreen_focused()) {
+        if self.listener.as_ref().is_some_and(|l| l.loud()) || (self.mute_fullscreen && !self.pause_fullscreen && self.layer.state.fullscreen_focused()) {
             self.sound = None;
         } else if self.sound.is_none() {
             self.sound = crate::sound::Player::start(&self.tracks, v);
@@ -110,6 +154,7 @@ impl Engine {
     /// Load a wallpaper folder (Workshop item). Textures go to the GPU; CPU copies are dropped.
     pub fn load(&mut self, dir: &Path, global_assets: Option<&Path>) -> R<()> {
         let t0 = Instant::now();
+        self.set_paused(false);
         self.kill_web();
         self.drop_sound();
         let (kind, file, _) = crate::ctl::project_meta(dir);
@@ -159,6 +204,7 @@ impl Engine {
     }
 
     pub fn unload(&mut self) {
+        self.set_paused(false);
         self.kill_web();
         self.drop_sound();
         self.renderer.unload(&self.gpu);
@@ -188,6 +234,11 @@ impl Engine {
             self.recreate()?;
         }
         self.update_sound();
+        if self.pause_fullscreen && self.layer.state.fullscreen_focused() {
+            self.set_paused(true);
+            return Ok(Some(Duration::from_millis(250)));
+        }
+        self.set_paused(false);
         let frame = Duration::from_secs_f32(1.0 / fps.max(1.0));
         if let Some(ref mut ch) = self.web_child {
             if let Ok(Some(st)) = ch.try_wait() {
@@ -262,7 +313,33 @@ impl Engine {
 
 impl Drop for Engine {
     fn drop(&mut self) {
+        self.set_paused(false);
         self.kill_web();
         self.renderer.unload(&self.gpu);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state(pid: i32) -> char {
+        std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap().rsplit(')').next().unwrap().trim().chars().next().unwrap()
+    }
+
+    #[test]
+    fn freezing_stops_every_descendant_and_thawing_resumes_them() {
+        let mut sh = std::process::Command::new("sh").args(["-c", "sh -c 'sleep 30 & wait' & wait"]).spawn().unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        let pids = descendants(sh.id() as i32);
+        assert_eq!(pids.len(), 2);
+        signal_all(&pids, SIGSTOP);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(pids.iter().all(|&p| state(p) == 'T'));
+        signal_all(&pids, SIGCONT);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(pids.iter().all(|&p| state(p) != 'T'));
+        signal_all(&pids, 9);
+        let _ = sh.wait();
     }
 }
