@@ -46,18 +46,20 @@ impl AudioMonitor {
         let child_t = Arc::clone(&child);
 
         let thread = thread::spawn(move || {
-            let Ok(mut proc) = Command::new("parec")
-                .args([
-                    "--format=float32le",
-                    &format!("--rate={SAMPLE_RATE}"),
-                    "--channels=2",
-                    "--latency-msec=20",
-                    "--device=@DEFAULT_MONITOR@",
-                ])
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()
+            let Ok(mut proc) = crate::sound::die_with_parent(
+                Command::new("parec")
+                    .args([
+                        "--format=float32le",
+                        &format!("--rate={SAMPLE_RATE}"),
+                        "--channels=2",
+                        "--latency-msec=20",
+                        "--device=@DEFAULT_MONITOR@",
+                    ])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null()),
+            )
+            .spawn()
             else {
                 return;
             };
