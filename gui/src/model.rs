@@ -136,6 +136,9 @@ pub enum Kind {
     Color,
     Combo(Vec<(String, Value)>),
     Text,
+    Label,
+    File,
+    Dir,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -144,21 +147,32 @@ pub struct Prop {
     pub label: String,
     pub kind: Kind,
     pub default: Value,
+    pub condition: Option<String>,
 }
 
-pub fn clean_label(text: &str, key: &str) -> String {
+pub fn strip_html(text: &str) -> String {
     let mut out = String::new();
     let mut in_tag = false;
     for c in text.chars() {
         match c {
             '<' => in_tag = true,
-            '>' => in_tag = false,
+            '>' => {
+                in_tag = false;
+                out.push(' ');
+            }
             _ if !in_tag => out.push(c),
             _ => {}
         }
     }
-    let out = out.trim();
-    let base = if out.is_empty() || out.chars().count() > 60 { key } else { out };
+    let out = [("&nbsp;", " "), ("&ensp;", " "), ("&emsp;", " "), ("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&amp;", "&")]
+        .iter()
+        .fold(out, |s, (from, to)| s.replace(from, to));
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+pub fn clean_label(text: &str, key: &str) -> String {
+    let out = strip_html(text);
+    let base = if out.is_empty() || out.chars().count() > 60 { key } else { &out };
     let base = base.strip_prefix("ui_browse_properties_").or_else(|| base.strip_prefix("ui_")).unwrap_or(base);
     if base.contains(' ') || !base.contains('_') {
         return base.to_string();
@@ -169,18 +183,24 @@ pub fn clean_label(text: &str, key: &str) -> String {
 }
 
 pub fn parse_props(project: &Value) -> Vec<Prop> {
-    let Some(map) = project.get("general").and_then(|g| g.get("properties")).and_then(Value::as_object) else {
+    let general = project.get("general");
+    let Some(map) = general.and_then(|g| g.get("properties")).and_then(Value::as_object) else {
         return vec![];
     };
+    let loc = general.and_then(|g| g.get("localization")).and_then(|l| l.get("en-us"));
+    let tr = |s: &str| loc.and_then(|l| l.get(s)).and_then(Value::as_str).unwrap_or(s).to_string();
     let mut props: Vec<(i64, Prop)> = map
         .iter()
         .filter_map(|(key, p)| {
-            let default = p.get("value")?.clone();
             let num = |k: &str, d: f64| p.get(k).and_then(Value::as_f64).unwrap_or(d);
+            let text = tr(p.get("text").and_then(Value::as_str).unwrap_or(""));
             let kind = match p.get("type").and_then(Value::as_str)? {
                 "bool" => Kind::Bool,
                 "color" => Kind::Color,
                 "textinput" => Kind::Text,
+                "text" => Kind::Label,
+                "file" => Kind::File,
+                "directory" => Kind::Dir,
                 "slider" => {
                     let fraction = p.get("fraction").and_then(Value::as_bool).unwrap_or(false);
                     let step = num("step", 0.0);
@@ -190,17 +210,127 @@ pub fn parse_props(project: &Value) -> Vec<Prop> {
                     p.get("options")?
                         .as_array()?
                         .iter()
-                        .filter_map(|o| Some((o.get("label")?.as_str()?.to_string(), o.get("value")?.clone())))
+                        .filter_map(|o| Some((strip_html(&tr(o.get("label")?.as_str()?)), o.get("value")?.clone())))
                         .collect(),
                 ),
                 _ => return None,
             };
-            let label = clean_label(p.get("text").and_then(Value::as_str).unwrap_or(""), key);
-            Some((p.get("order").and_then(Value::as_i64).unwrap_or(0), Prop { key: key.clone(), label, kind, default }))
+            let label = if kind == Kind::Label { strip_html(&text) } else { clean_label(&text, key) };
+            if label.is_empty() {
+                return None;
+            }
+            let default = match &kind {
+                Kind::Label | Kind::File | Kind::Dir => p.get("value").cloned().unwrap_or_else(|| "".into()),
+                _ => p.get("value")?.clone(),
+            };
+            let condition = p.get("condition").and_then(Value::as_str).map(str::to_string);
+            Some((p.get("order").and_then(Value::as_i64).unwrap_or(0), Prop { key: key.clone(), label, kind, default, condition }))
         })
         .collect();
     props.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.key.cmp(&b.1.key)));
     props.into_iter().map(|(_, p)| p).collect()
+}
+
+pub fn condition_holds(cond: &str, values: &HashMap<String, Value>) -> bool {
+    let mut toks = vec![];
+    let mut rest = cond.trim_start();
+    while let Some(c) = rest.chars().next() {
+        let len = if c.is_alphanumeric() || c == '_' || c == '.' {
+            rest.find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.')).unwrap_or(rest.len())
+        } else {
+            ["===", "!==", "==", "!=", "&&", "||"].iter().find(|op| rest.starts_with(*op)).map_or(c.len_utf8(), |op| op.len())
+        };
+        toks.push(&rest[..len]);
+        rest = rest[len..].trim_start();
+    }
+    let mut c = Cond { toks, i: 0, values };
+    match c.or() {
+        Some(v) if c.i == c.toks.len() => truthy(&v),
+        _ => true,
+    }
+}
+
+struct Cond<'a> {
+    toks: Vec<&'a str>,
+    i: usize,
+    values: &'a HashMap<String, Value>,
+}
+
+impl Cond<'_> {
+    fn eat(&mut self, ops: &[&str]) -> Option<String> {
+        let t = self.toks.get(self.i).filter(|t| ops.contains(t))?.to_string();
+        self.i += 1;
+        Some(t)
+    }
+
+    fn or(&mut self) -> Option<Value> {
+        let mut v = truthy(&self.and()?);
+        while self.eat(&["||"]).is_some() {
+            v |= truthy(&self.and()?);
+        }
+        Some(v.into())
+    }
+
+    fn and(&mut self) -> Option<Value> {
+        let mut v = truthy(&self.cmp()?);
+        while self.eat(&["&&"]).is_some() {
+            v &= truthy(&self.cmp()?);
+        }
+        Some(v.into())
+    }
+
+    fn cmp(&mut self) -> Option<Value> {
+        let mut v = self.unary()?;
+        while let Some(op) = self.eat(&["==", "===", "!=", "!=="]) {
+            let eq = loose_eq(&v, &self.unary()?);
+            v = (eq == op.starts_with('=')).into();
+        }
+        Some(v)
+    }
+
+    fn unary(&mut self) -> Option<Value> {
+        if self.eat(&["!"]).is_some() {
+            return Some((!truthy(&self.unary()?)).into());
+        }
+        if self.eat(&["("]).is_some() {
+            let v = self.or()?;
+            return self.eat(&[")"]).map(|_| v);
+        }
+        let t = *self.toks.get(self.i)?;
+        self.i += 1;
+        Some(match t {
+            "true" => true.into(),
+            "false" => false.into(),
+            _ if t.starts_with(|c: char| c.is_ascii_digit()) => serde_json::from_str(t).ok()?,
+            _ => self.values.get(t.strip_suffix(".value").unwrap_or(t)).cloned().unwrap_or(Value::Null),
+        })
+    }
+}
+
+fn as_num(v: &Value) -> Option<f64> {
+    match v {
+        Value::Number(n) => n.as_f64(),
+        Value::Bool(b) => Some(*b as u8 as f64),
+        Value::String(s) => s.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+fn loose_eq(a: &Value, b: &Value) -> bool {
+    match (as_num(a), as_num(b)) {
+        (Some(x), Some(y)) => x == y,
+        _ => a == b,
+    }
+}
+
+fn truthy(v: &Value) -> bool {
+    match v {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_f64() != Some(0.0),
+        Value::String(s) => !s.is_empty(),
+        _ => true,
+    }
 }
 
 pub fn parse_color(v: &Value) -> [f32; 3] {
@@ -335,30 +465,52 @@ mod tests {
         assert_eq!(clean_label("ui_browse_properties_scheme_color", "schemecolor"), "Scheme color");
         assert_eq!(clean_label("<img src='x'>", "audio_bars"), "Audio bars");
         assert_eq!(clean_label(&"x".repeat(80), "clock"), "clock");
+        assert_eq!(clean_label("<br/>Logo<br/>Image&nbsp;&amp; more", "logo"), "Logo Image & more");
     }
 
     #[test]
-    fn props_parse_supported_types_in_order_and_skip_the_rest() {
+    fn props_parse_every_wallpaper_engine_type_in_order() {
         let project: Value = serde_json::from_str(
-            r#"{"general":{"properties":{
+            r#"{"general":{"localization":{"en-us":{"ui_logo":"<br/>Logo Image<br/>","ui_all":"All"}},"properties":{
                 "schemecolor":{"order":0,"text":"ui_browse_properties_scheme_color","type":"color","value":"0.1 0.2 0.3"},
                 "music":{"order":107,"text":"Music","type":"slider","fraction":true,"min":0,"max":1,"step":0.1,"value":0.6},
                 "count":{"order":108,"text":"Count","type":"slider","min":1,"max":10,"value":3},
-                "bar":{"order":106,"text":"Bar","type":"combo","value":"1","options":[{"label":"H","value":"0"},{"label":"V","value":"1"}]},
+                "bar":{"order":106,"text":"Bar","type":"combo","value":"1","options":[{"label":"H&ensp;/&ensp;x","value":"0"},{"label":"ui_all","value":"1"}]},
                 "blur":{"order":102,"text":"Blur","type":"bool","value":true},
                 "url":{"order":110,"text":"Url","type":"textinput","value":"a"},
-                "pub":{"order":100,"text":"<p>About</p>","type":"text"},
-                "logo":{"order":5,"text":"ui_logo","type":"file"}
+                "pub":{"order":100,"text":"<h3><b>Menu</b></h3><small>Pick one.</small>","type":"text"},
+                "empty":{"order":101,"text":"<img src='x'>","type":"text"},
+                "logo":{"order":5,"text":"ui_logo","type":"file","condition":"blur.value"},
+                "pics":{"order":6,"text":"Pics","type":"directory"},
+                "odd":{"order":7,"text":"Odd","type":""}
             }}}"#,
         )
         .unwrap();
         let props = parse_props(&project);
         let keys: Vec<&str> = props.iter().map(|p| p.key.as_str()).collect();
-        assert_eq!(keys, ["schemecolor", "blur", "bar", "music", "count", "url"]);
-        assert_eq!(props[3].kind, Kind::Slider { min: 0.0, max: 1.0, step: 0.1 });
-        assert_eq!(props[4].kind, Kind::Slider { min: 1.0, max: 10.0, step: 1.0 });
-        assert_eq!(props[2].kind, Kind::Combo(vec![("H".into(), json!("0")), ("V".into(), json!("1"))]));
+        assert_eq!(keys, ["schemecolor", "logo", "pics", "pub", "blur", "bar", "music", "count", "url"]);
+        assert_eq!(props[1].label, "Logo Image");
+        assert_eq!((&props[1].kind, &props[1].default, props[1].condition.as_deref()), (&Kind::File, &json!(""), Some("blur.value")));
+        assert_eq!(props[2].kind, Kind::Dir);
+        assert_eq!((&props[3].kind, props[3].label.as_str()), (&Kind::Label, "Menu Pick one."));
+        assert_eq!(props[5].kind, Kind::Combo(vec![("H / x".into(), json!("0")), ("All".into(), json!("1"))]));
+        assert_eq!(props[6].kind, Kind::Slider { min: 0.0, max: 1.0, step: 0.1 });
+        assert_eq!(props[7].kind, Kind::Slider { min: 1.0, max: 10.0, step: 1.0 });
         assert!(parse_props(&Value::Null).is_empty());
+    }
+
+    #[test]
+    fn conditions_follow_javascript_rules() {
+        let vals: HashMap<String, Value> =
+            [("mode", json!(2)), ("on", json!(true)), ("off", json!(false)), ("s", json!("3"))].into_iter().map(|(k, v)| (k.into(), v)).collect();
+        let t = |c: &str| condition_holds(c, &vals);
+        assert!(t("(mode.value == 1 || mode.value == 2) && on.value"));
+        assert!(!t("mode.value == 1 || mode.value == 3"));
+        assert!(t("mode.value === 2 && s.value == 3 && mode.value !== 3"));
+        assert!(t("!off.value && on.value == true && on.value == 1"));
+        assert!(!t("!on.value || missing.value"));
+        assert!(t("mode.value != 1 && off.value == false"));
+        assert!(t("mode.value == ("));
     }
 
     #[test]
@@ -371,8 +523,8 @@ mod tests {
     #[test]
     fn overrides_keep_only_changed_values_and_saved_values_win() {
         let props = vec![
-            Prop { key: "a".into(), label: "A".into(), kind: Kind::Bool, default: json!(true) },
-            Prop { key: "b".into(), label: "B".into(), kind: Kind::Text, default: json!("x") },
+            Prop { key: "a".into(), label: "A".into(), kind: Kind::Bool, default: json!(true), condition: None },
+            Prop { key: "b".into(), label: "B".into(), kind: Kind::Text, default: json!("x"), condition: None },
         ];
         let mut vals = merged_values(&props, &json!({"b": "saved", "gone": 1}));
         assert_eq!(vals["a"], json!(true));
