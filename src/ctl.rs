@@ -1,7 +1,7 @@
 //! Controller and daemon: library discovery, the control socket, and the commands
 //! the CLI sends. The CLI process exits after each command.
 
-use crate::engine::Engine;
+use crate::engine::{Engine, Fullscreen};
 use crate::vk::R;
 use crate::wl::LayerLevel;
 use serde_json::{Value, json};
@@ -72,12 +72,12 @@ pub struct Settings {
     pub volume: f32,
     pub auto_mute: bool,
     pub mute_fullscreen: bool,
-    pub pause_fullscreen: bool,
+    pub fullscreen: Fullscreen,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { fix_for_kde: false, fps: 30.0, output: None, discrete_gpu: false, wallpaper_engine: None, muted: true, volume: 0.5, auto_mute: true, mute_fullscreen: true, pause_fullscreen: true }
+        Self { fix_for_kde: false, fps: 30.0, output: None, discrete_gpu: false, wallpaper_engine: None, muted: true, volume: 0.5, auto_mute: true, mute_fullscreen: true, fullscreen: Fullscreen::Stop }
     }
 }
 
@@ -108,7 +108,13 @@ pub fn load_settings_from(path: &Path) -> Settings {
         volume: v.get("volume").and_then(Value::as_f64).map(|x| (x as f32).clamp(0.0, 1.0)).unwrap_or(0.5),
         auto_mute: v.get("auto_mute").and_then(Value::as_bool).unwrap_or(true),
         mute_fullscreen: v.get("mute_fullscreen").and_then(Value::as_bool).unwrap_or(true),
-        pause_fullscreen: v.get("pause_fullscreen").and_then(Value::as_bool).unwrap_or(true),
+        fullscreen: match v.get("fullscreen").and_then(Value::as_str) {
+            Some("play") => Fullscreen::Play,
+            Some("pause") => Fullscreen::Pause,
+            Some("stop") => Fullscreen::Stop,
+            _ if v.get("pause_fullscreen") == Some(&Value::Bool(false)) => Fullscreen::Play,
+            _ => Fullscreen::Stop,
+        },
     }
 }
 
@@ -268,7 +274,7 @@ pub fn daemon(output: Option<&str>, fps: f32, layer: LayerLevel, sound: &Setting
     let mut eng = Engine::new(output, layer)?;
     eng.set_fps(fps);
     eng.set_sound(sound.sound_volume(), sound.auto_mute, sound.mute_fullscreen);
-    eng.set_pause(sound.pause_fullscreen);
+    eng.set_fullscreen(sound.fullscreen);
     if let Ok(id) = std::fs::read_to_string(state_file())
         && let Err(e) = resolve(id.trim()).and_then(|d| eng.load(&d, assets.as_deref())) {
             eprintln!("rust-lwpe: could not restore {}: {e}", id.trim());
@@ -384,13 +390,21 @@ mod tests {
     }
 
     #[test]
-    fn pause_under_fullscreen_is_on_by_default() {
-        assert!(Settings::default().pause_fullscreen);
-        let p = std::env::temp_dir().join("rust_lwpe_settings_pause_test.json");
-        std::fs::write(&p, r#"{"pause_fullscreen":false}"#).unwrap();
-        let s = load_settings_from(&p);
+    fn fullscreen_stops_by_default_and_old_pause_off_means_play() {
+        assert_eq!(Settings::default().fullscreen, Fullscreen::Stop);
+        let p = std::env::temp_dir().join("rust_lwpe_settings_fullscreen_test.json");
+        for (json, want) in [
+            (r#"{"fullscreen":"play"}"#, Fullscreen::Play),
+            (r#"{"fullscreen":"pause"}"#, Fullscreen::Pause),
+            (r#"{"fullscreen":"stop"}"#, Fullscreen::Stop),
+            (r#"{"pause_fullscreen":false}"#, Fullscreen::Play),
+            (r#"{"pause_fullscreen":true}"#, Fullscreen::Stop),
+            (r#"{"fullscreen":"pause","pause_fullscreen":false}"#, Fullscreen::Pause),
+        ] {
+            std::fs::write(&p, json).unwrap();
+            assert_eq!(load_settings_from(&p).fullscreen, want, "{json}");
+        }
         let _ = std::fs::remove_file(&p);
-        assert!(!s.pause_fullscreen);
     }
 
     #[test]

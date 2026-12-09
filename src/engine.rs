@@ -5,8 +5,15 @@ use crate::scene::{self, Assets};
 use crate::vk::{Gpu, R, Swapchain};
 use crate::wl::{Layer, LayerLevel};
 use ash::vk;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Fullscreen {
+    Play,
+    Pause,
+    Stop,
+}
 
 const SIGCONT: i32 = 18;
 const SIGSTOP: i32 = 19;
@@ -51,8 +58,10 @@ pub struct Engine {
     volume: Option<f32>,
     auto_mute: bool,
     mute_fullscreen: bool,
-    pause_fullscreen: bool,
+    fullscreen: Fullscreen,
     paused_at: Option<Instant>,
+    loaded: Option<(PathBuf, Option<PathBuf>)>,
+    stopped: bool,
     tracks: Vec<crate::sound::Track>,
     sound: Option<crate::sound::Player>,
     listener: Option<crate::sound::Listener>,
@@ -92,8 +101,10 @@ impl Engine {
                 volume: None,
                 auto_mute: false,
                 mute_fullscreen: false,
-                pause_fullscreen: false,
+                fullscreen: Fullscreen::Play,
                 paused_at: None,
+                loaded: None,
+                stopped: false,
                 tracks: Vec::new(),
                 sound: None,
                 listener: None,
@@ -112,8 +123,17 @@ impl Engine {
         self.mute_fullscreen = mute_fullscreen;
     }
 
-    pub fn set_pause(&mut self, pause_fullscreen: bool) {
-        self.pause_fullscreen = pause_fullscreen;
+    pub fn set_fullscreen(&mut self, fullscreen: Fullscreen) {
+        self.fullscreen = fullscreen;
+    }
+
+    fn stop(&mut self) {
+        if !self.stopped && self.current.is_some() {
+            self.kill_web();
+            self.drop_sound();
+            self.renderer.unload(&self.gpu);
+            self.stopped = true;
+        }
     }
 
     fn set_paused(&mut self, paused: bool) {
@@ -136,7 +156,7 @@ impl Engine {
 
     fn update_sound(&mut self) {
         let Some(v) = self.volume else { return };
-        if self.listener.as_ref().is_some_and(|l| l.loud()) || (self.mute_fullscreen && !self.pause_fullscreen && self.layer.state.fullscreen_focused()) {
+        if self.listener.as_ref().is_some_and(|l| l.loud()) || (self.mute_fullscreen && self.fullscreen == Fullscreen::Play && self.layer.state.fullscreen_focused()) {
             self.sound = None;
         } else if self.sound.is_none() {
             self.sound = crate::sound::Player::start(&self.tracks, v);
@@ -200,6 +220,8 @@ impl Engine {
         self.start = Instant::now();
         self.last = self.start;
         self.current = Some(dir.file_name().unwrap_or_default().to_string_lossy().into_owned());
+        self.loaded = Some((dir.to_owned(), global_assets.map(Path::to_owned)));
+        self.stopped = false;
         Ok(())
     }
 
@@ -209,6 +231,7 @@ impl Engine {
         self.drop_sound();
         self.renderer.unload(&self.gpu);
         self.current = None;
+        self.stopped = false;
         self.dirty = true;
     }
 
@@ -234,11 +257,18 @@ impl Engine {
             self.recreate()?;
         }
         self.update_sound();
-        if self.pause_fullscreen && self.layer.state.fullscreen_focused() {
-            self.set_paused(true);
+        if self.fullscreen != Fullscreen::Play && self.layer.state.fullscreen_focused() {
+            if self.fullscreen == Fullscreen::Stop { self.stop() } else { self.set_paused(true) }
             return Ok(Some(Duration::from_millis(250)));
         }
         self.set_paused(false);
+        if self.stopped
+            && let Some((dir, assets)) = self.loaded.clone()
+            && let Err(e) = self.load(&dir, assets.as_deref())
+        {
+            eprintln!("rust-lwpe: could not restart {}: {e}", dir.display());
+            self.stopped = false;
+        }
         let frame = Duration::from_secs_f32(1.0 / fps.max(1.0));
         if let Some(ref mut ch) = self.web_child {
             if let Ok(Some(st)) = ch.try_wait() {
