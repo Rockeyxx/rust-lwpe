@@ -177,14 +177,21 @@ pub fn material_in(a: &Assets, subdir: Option<&str>, path: &str) -> Option<Mater
         refract_amount: f(pass.get("constantshadervalues").and_then(|c| c.get("ui_editor_properties_refract_amount")), 0.05),
         blend: Blend::parse(pass.get("blending").and_then(Value::as_str)),
         overbright: f(pass.get("constantshadervalues").and_then(|c| c.get("ui_editor_properties_overbright")), 1.0),
-        textures: pass
-            .get("textures")
-            .and_then(Value::as_array)
-            .map(|t| t.iter().map(|x| x.as_str().unwrap_or("").to_string()).collect())
-            .unwrap_or_default(),
+        textures: pass_textures(pass),
         combos,
         constants,
     })
+}
+
+fn pass_textures(pass: &Value) -> Vec<String> {
+    let mut t: Vec<String> = pass.get("textures").and_then(Value::as_array).map(|t| t.iter().map(|x| x.as_str().unwrap_or("").to_string()).collect()).unwrap_or_default();
+    for (i, u) in pass.get("usertextures").and_then(Value::as_array).into_iter().flatten().enumerate() {
+        if let Some(n) = u.get("name").and_then(Value::as_str).filter(|n| n.starts_with("$media") && u.get("type").and_then(Value::as_str) == Some("system")) {
+            t.resize(t.len().max(i + 1), String::new());
+            t[i] = n.into();
+        }
+    }
+    t
 }
 
 pub fn material(a: &Assets, path: &str) -> Option<Material> {
@@ -302,16 +309,7 @@ fn parse_effects_scripts(a: &Assets, obj: &Value, obj_id: i64, mut scripts: Opti
                             .collect()
                     })
                     .unwrap_or_default();
-                let textures = ov
-                    .and_then(|o| o.get("textures"))
-                    .and_then(Value::as_array)
-                    .map(|t| {
-                        t.iter()
-                            .enumerate()
-                            .filter_map(|(i, x)| x.as_str().filter(|s| !s.is_empty()).map(|s| (i, s.to_string())))
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                let textures = ov.map(pass_textures).unwrap_or_default().into_iter().enumerate().filter(|(_, s)| !s.is_empty()).collect();
                 let pass_idx = passes.len();
                 let constants = ov.map(|o| parse_constants(o.get("constantshadervalues"))).unwrap_or_default();
                 if let Some(sc_vec) = scripts.as_deref_mut() {
@@ -900,6 +898,13 @@ pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>) -> Result
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn system_user_textures_replace_pass_textures() {
+        let p = json!({"textures": [null, "cover", "cover"], "usertextures": [null, {"name": "$mediaPreviousThumbnail", "type": "system"}, {"name": "$mediaThumbnail", "type": "system"}]});
+        assert_eq!(pass_textures(&p), ["", "$mediaPreviousThumbnail", "$mediaThumbnail"]);
+        assert_eq!(pass_textures(&json!({"textures": ["a"], "usertextures": [{"name": "$unknown", "type": "system"}]})), ["a"]);
+    }
 
     #[test]
     fn camera_parallax_reads_amount_delay_influence_only_when_on() {
