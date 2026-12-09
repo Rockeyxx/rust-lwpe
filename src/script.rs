@@ -80,6 +80,7 @@ globalThis.localStorage = globalThis.localstorage = {
   clear() { this.__d = Object.create(null); }
 };
 globalThis.MediaPlaybackEvent = globalThis.MediaPlaybackEvent || { PLAYBACK_STOPPED: 0, PLAYBACK_PLAYING: 1, PLAYBACK_PAUSED: 2 };
+globalThis.console = globalThis.console || { log() {}, info() {}, warn() {}, error() {}, debug() {} };
 globalThis.shared = globalThis.shared || Object.create(null);
 globalThis.__modules = Object.create(null);
 globalThis.__layers = Object.create(null);
@@ -264,16 +265,16 @@ function __writeSlot(s, v) {
 }
 globalThis.__startupScripts = function() {
   for (const s of globalThis.__scripts) {
-    if (s.mod._applyUser) {
-      try { s.mod._applyUser(Object.assign({}, globalThis.engine.userProperties || {}, s.mod._sp || {})); } catch(_) {}
-    }
-  }
-  for (const s of globalThis.__scripts) {
     if (s.mod._init) {
       try {
         const r = s.mod._init(__readSlot(s));
         if (r !== undefined && r !== null) __writeSlot(s, r);
       } catch(_) {}
+    }
+  }
+  for (const s of globalThis.__scripts) {
+    if (s.mod._applyUser) {
+      try { s.mod._applyUser(Object.assign({}, globalThis.engine.userProperties || {}, s.mod._sp || {})); } catch(_) {}
     }
   }
 };
@@ -814,6 +815,14 @@ mod tests {
         let p = rt.tick(1.0, 0.016);
         let o = p.layers.iter().find(|l| l.id == 2215).expect("2215 patched").origin;
         assert!((o[0] - 147.4).abs() < 0.1 && (o[1] + 355.5).abs() < 0.1, "{o:?}");
+    }
+
+    #[test]
+    fn init_runs_before_apply_user_properties() {
+        let Some((sc, a)) = load_ws("2955378002") else { return };
+        let rt = ScriptRuntime::new(&sc, &a).expect("2955378002");
+        let on: bool = rt.ctx.with(|ctx| ctx.eval("shared.enablePlayer === true")).unwrap();
+        assert!(on, "applyUserProperties threw because init had not defined shared.playTrack yet");
     }
 
     #[test]
