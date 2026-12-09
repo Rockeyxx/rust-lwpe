@@ -229,6 +229,84 @@ struct PipeKey {
     skinned: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Scaling {
+    #[default]
+    Fill,
+    Fit,
+    Stretch,
+}
+
+pub fn place(mode: Scaling, scene: [f32; 2], out: [f32; 2]) -> ([f32; 2], vk::Rect2D) {
+    let full = vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width: out[0] as u32, height: out[1] as u32 } };
+    match mode {
+        Scaling::Fill => (out, full),
+        Scaling::Stretch => (scene, full),
+        Scaling::Fit => {
+            let s = (out[0] / scene[0]).min(out[1] / scene[1]);
+            let (w, h) = ((scene[0] * s).round().min(out[0]), (scene[1] * s).round().min(out[1]));
+            let offset = vk::Offset2D { x: ((out[0] - w) / 2.0) as i32, y: ((out[1] - h) / 2.0) as i32 };
+            ([w, h], vk::Rect2D { offset, extent: vk::Extent2D { width: w as u32, height: h as u32 } })
+        }
+    }
+}
+
+pub fn edge_blits(full: vk::Extent2D, r: vk::Rect2D) -> Vec<([i32; 4], [i32; 4])> {
+    let (x0, y0) = (r.offset.x, r.offset.y);
+    let (x1, y1) = (x0 + r.extent.width as i32, y0 + r.extent.height as i32);
+    let (w, h) = (full.width as i32, full.height as i32);
+    let mut v = vec![];
+    if x0 > 0 {
+        v.push(([x0, y0, x0 + 1, y1], [0, y0, x0, y1]));
+    }
+    if x1 < w {
+        v.push(([x1 - 1, y0, x1, y1], [x1, y0, w, y1]));
+    }
+    if y0 > 0 {
+        v.push(([x0, y0, x1, y0 + 1], [x0, 0, x1, y0]));
+    }
+    if y1 < h {
+        v.push(([x0, y1 - 1, x1, y1], [x0, y1, x1, h]));
+    }
+    v
+}
+
+fn viewport(r: vk::Rect2D) -> vk::Viewport {
+    vk::Viewport { x: r.offset.x as f32, y: r.offset.y as f32, width: r.extent.width as f32, height: r.extent.height as f32, min_depth: 0.0, max_depth: 1.0 }
+}
+
+unsafe fn present(d: &ash::Device, cb: vk::CommandBuffer, img: vk::Image, from: vk::ImageLayout, full: vk::Extent2D, r: vk::Rect2D, strip: Option<vk::Image>) {
+    let (Some(s), blits) = (strip, edge_blits(full, r)) else {
+        return gvk::barrier(d, cb, img, from, vk::ImageLayout::PRESENT_SRC_KHR, 1);
+    };
+    let sub = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
+    let off = |x: i32, y: i32, z: i32| vk::Offset3D { x, y, z };
+    let at = |k: usize, b: &[i32; 4]| if b[2] - b[0] == 1 { (k as i32, b[1]) } else { (b[0], k as i32) };
+    let copies: Vec<_> = blits
+        .iter()
+        .enumerate()
+        .map(|(k, (b, _))| {
+            let (x, y) = at(k, b);
+            vk::ImageCopy::default().src_subresource(sub).dst_subresource(sub).src_offset(off(b[0], b[1], 0)).dst_offset(off(x, y, 0)).extent(vk::Extent3D { width: (b[2] - b[0]) as u32, height: (b[3] - b[1]) as u32, depth: 1 })
+        })
+        .collect();
+    let regions: Vec<_> = blits
+        .iter()
+        .enumerate()
+        .map(|(k, (b, t))| {
+            let (x, y) = at(k, b);
+            vk::ImageBlit::default().src_subresource(sub).dst_subresource(sub).src_offsets([off(x, y, 0), off(x + b[2] - b[0], y + b[3] - b[1], 1)]).dst_offsets([off(t[0], t[1], 0), off(t[2], t[3], 1)])
+        })
+        .collect();
+    gvk::barrier(d, cb, img, from, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, 1);
+    gvk::barrier(d, cb, s, vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL, 1);
+    unsafe { d.cmd_copy_image(cb, img, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, s, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &copies) };
+    gvk::barrier(d, cb, s, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, 1);
+    gvk::barrier(d, cb, img, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::ImageLayout::TRANSFER_DST_OPTIMAL, 1);
+    unsafe { d.cmd_blit_image(cb, s, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, img, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &regions, vk::Filter::NEAREST) };
+    gvk::barrier(d, cb, img, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::PRESENT_SRC_KHR, 1);
+}
+
 pub struct Renderer {
     format: vk::Format,
     layout: vk::PipelineLayout,
@@ -254,14 +332,17 @@ pub struct Renderer {
     draws: Vec<Draw>,
     scene_fb: Option<Texture>,
     full_fb: Option<Texture>,
+    edge_strip: Option<Texture>,
     pp_targets: HashMap<(u32, u32), [Texture; 2]>,
     named_targets: HashMap<(String, u32, u32), Texture>,
-    target_extent: vk::Extent2D,
+    target_extent: (vk::Extent2D, vk::Extent2D),
     target_gen: u64,
     needs_full_fb: bool,
     clear: [f32; 3],
     scene_size: [f32; 2],
     fov: f32,
+    pub scaling: Scaling,
+    pub edge: bool,
     pub animated: bool,
     scripts: Option<ScriptRuntime>,
     audio: Option<AudioMonitor>,
@@ -401,14 +482,17 @@ impl Renderer {
                 draws: vec![],
                 scene_fb: None,
                 full_fb: None,
+                edge_strip: None,
                 pp_targets: HashMap::new(),
                 named_targets: HashMap::new(),
-                target_extent: vk::Extent2D::default(),
+                target_extent: Default::default(),
                 target_gen: 0,
                 needs_full_fb: false,
                 clear: [0.0; 3],
                 scene_size: [1920.0, 1080.0],
                 fov: 50.0,
+                scaling: Scaling::Fill,
+                edge: false,
                 animated: false,
                 scripts: None,
                 audio: None,
@@ -1711,6 +1795,9 @@ impl Renderer {
         if let Some(t) = self.full_fb.take() {
             destroy_tex(gpu, t);
         }
+        if let Some(t) = self.edge_strip.take() {
+            destroy_tex(gpu, t);
+        }
         for (_, pair) in self.pp_targets.drain() {
             for t in pair {
                 destroy_tex(gpu, t);
@@ -1719,11 +1806,11 @@ impl Renderer {
         for (_, t) in self.named_targets.drain() {
             destroy_tex(gpu, t);
         }
-        self.target_extent = vk::Extent2D::default();
+        self.target_extent = Default::default();
     }
 
-    fn ensure_targets(&mut self, gpu: &Gpu, extent: vk::Extent2D) -> R<()> {
-        if self.target_extent == extent && (!self.needs_full_fb || self.full_fb.is_some()) {
+    fn ensure_targets(&mut self, gpu: &Gpu, full: vk::Extent2D, extent: vk::Extent2D) -> R<()> {
+        if self.target_extent == (full, extent) && (!self.needs_full_fb || self.full_fb.is_some()) {
             // Also verify scratch / named dimensions used by current draws are allocated
             let mut missing = false;
             for dr in &self.draws {
@@ -1747,13 +1834,13 @@ impl Renderer {
                 return Ok(());
             }
         }
-        if self.target_extent != extent {
+        if self.target_extent != (full, extent) {
             unsafe { gpu.device.device_wait_idle()? };
             self.destroy_targets(gpu);
-            self.target_extent = extent;
+            self.target_extent = (full, extent);
         }
         if self.needs_full_fb && self.scene_fb.is_none() {
-            self.scene_fb = Some(Texture::target(gpu, self.format, extent.width, extent.height)?);
+            self.scene_fb = Some(Texture::target(gpu, self.format, full.width, full.height)?);
             self.full_fb = Some(Texture::target(gpu, self.format, extent.width, extent.height)?);
         }
         let mut need_pp = vec![];
@@ -1792,6 +1879,21 @@ impl Renderer {
         }
         self.target_gen = self.target_gen.wrapping_add(1);
         Ok(())
+    }
+
+    fn strip(&mut self, gpu: &Gpu, full: vk::Extent2D, r: vk::Rect2D) -> Option<vk::Image> {
+        if !self.edge || edge_blits(full, r).is_empty() {
+            return None;
+        }
+        let (w, h) = if r.extent.width < full.width { (2, full.height) } else { (full.width, 2) };
+        if self.edge_strip.as_ref().is_some_and(|t| (t.width, t.height) != (w, h)) {
+            unsafe { gpu.device.device_wait_idle().ok()? };
+            destroy_tex(gpu, self.edge_strip.take()?);
+        }
+        if self.edge_strip.is_none() {
+            self.edge_strip = Texture::target(gpu, self.format, w, h).ok();
+        }
+        self.edge_strip.as_ref().map(|t| t.image)
     }
 
     pub fn update(&mut self, dt: f32) {
@@ -1839,7 +1941,10 @@ impl Renderer {
     pub fn record(&mut self, gpu: &Gpu, cb: vk::CommandBuffer, swap_image: vk::Image, swap_view: vk::ImageView, extent: vk::Extent2D, time: f32) {
         let dt = (time - self.last_time).clamp(0.0, 0.25);
         self.last_time = time;
-        if let Some(ref mut v) = self.video {
+        if let Some((w, h)) = self.video.as_ref().map(|v| (v.player.width as f32, v.player.height as f32)) {
+            let (msz, r) = place(self.scaling, [w, h], [extent.width as f32, extent.height as f32]);
+            let strip = self.strip(gpu, extent, r);
+            let v = self.video.as_mut().expect("video");
             let d = &gpu.device;
             unsafe {
                 v.player.drawn.store(video::now_ms(), Ordering::Relaxed);
@@ -1853,9 +1958,9 @@ impl Renderer {
                     .clear_value(vk::ClearValue { color: vk::ClearColorValue { float32: [0.0, 0.0, 0.0, 1.0] } })];
                 let area = vk::Rect2D { offset: vk::Offset2D::default(), extent };
                 d.cmd_begin_rendering(cb, &vk::RenderingInfo::default().render_area(area).layer_count(1).color_attachments(&att));
-                d.cmd_set_viewport(cb, 0, &[vk::Viewport { x: 0.0, y: 0.0, width: extent.width as f32, height: extent.height as f32, min_depth: 0.0, max_depth: 1.0 }]);
-                d.cmd_set_scissor(cb, 0, &[area]);
-                let sc = video::cover_ndc_scale([v.player.width as f32, v.player.height as f32], [extent.width as f32, extent.height as f32]);
+                d.cmd_set_viewport(cb, 0, &[viewport(r)]);
+                d.cmd_set_scissor(cb, 0, &[r]);
+                let sc = video::cover_ndc_scale([w, h], msz);
                 let push = Push { mvp: Mat4::from_scale(Vec3::new(sc[0], sc[1], 1.0)).to_cols_array(), uv: [0.0, 0.0, 1.0, 1.0], color: [1.0; 4], size: [1.0, 1.0], extra: [0.0; 2] };
                 d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, self.video_pipe);
                 d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::GRAPHICS, self.refract_layout, 0, &[v.desc_set], &[]);
@@ -1863,7 +1968,7 @@ impl Renderer {
                 d.cmd_bind_vertex_buffers(cb, 0, &[self.quad_ndc.0], &[0]);
                 d.cmd_draw(cb, 6, 1, 0, 0);
                 d.cmd_end_rendering(cb);
-                gvk::barrier(d, cb, swap_image, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, vk::ImageLayout::PRESENT_SRC_KHR, 1);
+                present(d, cb, swap_image, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, extent, r, strip);
             }
             return;
         }
@@ -1876,10 +1981,14 @@ impl Renderer {
             self.apply_patch(gpu, &patch);
             self.scripts = Some(rt);
         }
-        let _ = self.ensure_targets(gpu, extent);
+        let full = extent;
+        let (out_sz, rect) = place(self.scaling, self.scene_size, [full.width as f32, full.height as f32]);
+        let extent = rect.extent;
+        let px = [extent.width as f32, extent.height as f32];
+        let _ = self.ensure_targets(gpu, full, extent);
+        let strip = self.strip(gpu, full, rect);
         self.update_video_texs(gpu, cb);
         let d = &gpu.device;
-        let out_sz = [extent.width as f32, extent.height as f32];
         let view_proj = cover(self.scene_size, out_sz);
         let (scene_img, scene_view) = self.scene_fb.as_ref().map_or((swap_image, swap_view), |t| (t.image, t.view));
         let res_dim = |w: u32, h: u32| ((if w == 0 { extent.width } else { w }).max(1), (if h == 0 { extent.height } else { h }).max(1));
@@ -1895,16 +2004,21 @@ impl Renderer {
                 }
                 let load = if *cleared { vk::AttachmentLoadOp::LOAD } else { *cleared = true; vk::AttachmentLoadOp::CLEAR };
                 let c = self.clear;
+                let area = vk::Rect2D { offset: vk::Offset2D::default(), extent: full };
+                let scene_color = vk::ClearValue { color: vk::ClearColorValue { float32: [c[0], c[1], c[2], 1.0] } };
                 let att = [vk::RenderingAttachmentInfo::default()
                     .image_view(scene_view)
                     .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
                     .load_op(load)
                     .store_op(vk::AttachmentStoreOp::STORE)
-                    .clear_value(vk::ClearValue { color: vk::ClearColorValue { float32: [c[0], c[1], c[2], 1.0] } })];
-                let area = vk::Rect2D { offset: vk::Offset2D::default(), extent };
+                    .clear_value(if rect == area { scene_color } else { vk::ClearValue::default() })];
                 d.cmd_begin_rendering(cb, &vk::RenderingInfo::default().render_area(area).layer_count(1).color_attachments(&att));
-                d.cmd_set_viewport(cb, 0, &[vk::Viewport { x: 0.0, y: 0.0, width: out_sz[0], height: out_sz[1], min_depth: 0.0, max_depth: 1.0 }]);
-                d.cmd_set_scissor(cb, 0, &[area]);
+                if load == vk::AttachmentLoadOp::CLEAR && rect != area {
+                    let ca = [vk::ClearAttachment::default().aspect_mask(vk::ImageAspectFlags::COLOR).clear_value(scene_color)];
+                    d.cmd_clear_attachments(cb, &ca, &[vk::ClearRect { rect, base_array_layer: 0, layer_count: 1 }]);
+                }
+                d.cmd_set_viewport(cb, 0, &[viewport(rect)]);
+                d.cmd_set_scissor(cb, 0, &[rect]);
                 *in_rp = true;
             };
 
@@ -1926,7 +2040,7 @@ impl Renderer {
                         if *snapshot_before {
                             if let Some(full) = &self.full_fb {
                                 end_scene(d, &mut in_scene_rp);
-                                gvk::copy_image(d, cb, scene_img, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, full.image, vk::ImageLayout::UNDEFINED, extent.width, extent.height);
+                                gvk::copy_image(d, cb, scene_img, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, full.image, vk::ImageLayout::UNDEFINED, rect);
                             }
                         }
                         for p in passes.iter_mut() {
@@ -2027,11 +2141,11 @@ impl Renderer {
                                 }
                                 wr(dst_slice, &p.dyn_f.texel, &[1.0 / dst_ext.width as f32, 1.0 / dst_ext.height as f32]);
                                 wr(dst_slice, &p.dyn_f.texel_half, &[0.5 / dst_ext.width as f32, 0.5 / dst_ext.height as f32]);
-                                wr(dst_slice, &p.dyn_f.screen, &[out_sz[0], out_sz[1], out_sz[0] / out_sz[1]]);
+                                wr(dst_slice, &p.dyn_f.screen, &[px[0], px[1], px[0] / px[1]]);
                                 for (si, fld) in &p.res_fields {
                                     if let Some(fld) = fld {
                                         let r = match &p.slots[*si] {
-                                            Some(TexRef::FullFb) => [out_sz[0], out_sz[1], out_sz[0], out_sz[1]],
+                                            Some(TexRef::FullFb) => [px[0], px[1], px[0], px[1]],
                                             Some(TexRef::Scratch(w, h, _)) | Some(TexRef::Named(_, w, h)) => {
                                                 let (rw, rh) = res_dim(*w, *h);
                                                 [rw as f32, rh as f32, rw as f32, rh as f32]
@@ -2106,7 +2220,7 @@ impl Renderer {
                         if let Some((ni, rset, tgen)) = norm_tex {
                             if let Some(full) = &self.full_fb {
                                 end_scene(d, &mut in_scene_rp);
-                                gvk::copy_image(d, cb, scene_img, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, full.image, vk::ImageLayout::UNDEFINED, extent.width, extent.height);
+                                gvk::copy_image(d, cb, scene_img, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, full.image, vk::ImageLayout::UNDEFINED, rect);
                                 if *tgen != self.target_gen {
                                     let t0 = &self.texs[*tex];
                                     let tn = &self.texs[*ni];
@@ -2154,11 +2268,11 @@ impl Renderer {
                 gvk::barrier(d, cb, scene_img, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, 1);
                 gvk::barrier(d, cb, swap_image, vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL, 1);
                 let sub = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
-                let region = [vk::ImageCopy::default().src_subresource(sub).dst_subresource(sub).extent(vk::Extent3D { width: extent.width, height: extent.height, depth: 1 })];
+                let region = [vk::ImageCopy::default().src_subresource(sub).dst_subresource(sub).extent(vk::Extent3D { width: full.width, height: full.height, depth: 1 })];
                 d.cmd_copy_image(cb, scene_img, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, swap_image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &region);
-                gvk::barrier(d, cb, swap_image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::PRESENT_SRC_KHR, 1);
+                present(d, cb, swap_image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, full, rect, strip);
             } else {
-                gvk::barrier(d, cb, swap_image, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, vk::ImageLayout::PRESENT_SRC_KHR, 1);
+                present(d, cb, swap_image, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, full, rect, strip);
             }
         }
     }
@@ -2264,9 +2378,7 @@ fn particle_mvp(scene: [f32; 2], out: [f32; 2], view_proj: Mat4, fov: f32, flags
 
 /// Scene space (pixels, y up, origin bottom-left) to clip space.
 fn cover_scale(scene: [f32; 2], out: [f32; 2]) -> f32 {
-    let (sx, sy) = (out[0] / scene[0], out[1] / scene[1]);
-    let same = (scene[0] >= scene[1]) == (out[0] >= out[1]);
-    if same { sx.max(sy) } else { sx.min(sy) }
+    (out[0] / scene[0]).max(out[1] / scene[1])
 }
 
 pub fn cover(scene: [f32; 2], out: [f32; 2]) -> Mat4 {
@@ -2278,9 +2390,7 @@ pub fn cover(scene: [f32; 2], out: [f32; 2]) -> Mat4 {
 
 /// Perspective projection (`flags & 4`) matching CParticle's `eye = (0,0,1000)` camera.
 pub fn persp_mvp(scene: [f32; 2], out: [f32; 2], fov_deg: f32, x: Xform) -> Mat4 {
-    let (sx, sy) = (out[0] / scene[0], out[1] / scene[1]);
-    let same = (scene[0] >= scene[1]) == (out[0] >= out[1]);
-    let s = if same { sx.max(sy) } else { sx.min(sy) };
+    let s = cover_scale(scene, out);
     let (vw, vh) = (out[0] / s, out[1] / s);
     let clip = Mat4::from_scale(Vec3::new(scene[0] / vw, -scene[1] / vh, 1.0));
     let (g, aspect, n, f) = (1.0 / (fov_deg.to_radians() * 0.5).tan(), scene[0] / scene[1], 0.01f32, 10000.0f32);
@@ -2510,7 +2620,8 @@ fn check_mip_sizes(fmt: vk::Format, mips: &[tex::Mip]) -> R<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{EffectFailed, cover, frame_uv, is_render_target, persp_mvp, retry_without_failing_effects, write_field_slice};
+    use super::{EffectFailed, Scaling, cover, edge_blits, frame_uv, is_render_target, persp_mvp, place, retry_without_failing_effects, write_field_slice};
+    use ash::vk;
     use crate::scene::Xform;
     use crate::shader::{UboField, UniformTy};
     use glam::Vec4;
@@ -2520,8 +2631,32 @@ mod tests {
         let m = cover([1920.0, 1080.0], [1920.0, 1080.0]);
         assert_eq!(m * Vec4::new(0.0, 0.0, 0.0, 1.0), Vec4::new(-1.0, 1.0, 0.0, 1.0));
         assert_eq!(m * Vec4::new(1920.0, 1080.0, 0.0, 1.0), Vec4::new(1.0, -1.0, 0.0, 1.0));
-        let p = cover([1080.0, 1920.0], [1920.0, 1080.0]) * Vec4::new(540.0, 1920.0, 0.0, 1.0);
-        assert!((p.y + 1.0).abs() < 1e-5 && p.x.abs() < 1e-5);
+        let p = cover([1080.0, 1920.0], [1920.0, 1080.0]) * Vec4::new(1080.0, 960.0, 0.0, 1.0);
+        assert!((p.x - 1.0).abs() < 1e-5 && p.y.abs() < 1e-5);
+    }
+
+    fn rect(x: i32, y: i32, w: u32, h: u32) -> vk::Rect2D {
+        vk::Rect2D { offset: vk::Offset2D { x, y }, extent: vk::Extent2D { width: w, height: h } }
+    }
+
+    #[test]
+    fn place_fills_fits_and_stretches() {
+        let (scene, wide, tall) = ([1920.0, 1080.0], [2560.0, 1080.0], [1080.0, 1920.0]);
+        assert_eq!(place(Scaling::Fill, scene, wide), (wide, rect(0, 0, 2560, 1080)));
+        assert_eq!(place(Scaling::Fill, scene, tall), (tall, rect(0, 0, 1080, 1920)));
+        assert_eq!(place(Scaling::Stretch, scene, wide), (scene, rect(0, 0, 2560, 1080)));
+        assert_eq!(place(Scaling::Fit, scene, wide), ([1920.0, 1080.0], rect(320, 0, 1920, 1080)));
+        assert_eq!(place(Scaling::Fit, scene, tall), ([1080.0, 608.0], rect(0, 656, 1080, 608)));
+        assert_eq!(place(Scaling::Fit, scene, scene), (scene, rect(0, 0, 1920, 1080)));
+    }
+
+    #[test]
+    fn edge_blits_stretch_the_outer_pixels_into_the_bars() {
+        let full = vk::Extent2D { width: 2560, height: 1080 };
+        assert_eq!(edge_blits(full, rect(320, 0, 1920, 1080)), vec![([320, 0, 321, 1080], [0, 0, 320, 1080]), ([2239, 0, 2240, 1080], [2240, 0, 2560, 1080])]);
+        let tall = vk::Extent2D { width: 1080, height: 1920 };
+        assert_eq!(edge_blits(tall, rect(0, 656, 1080, 608)), vec![([0, 656, 1080, 657], [0, 0, 1080, 656]), ([0, 1263, 1080, 1264], [0, 1264, 1080, 1920])]);
+        assert!(edge_blits(full, rect(0, 0, 2560, 1080)).is_empty());
     }
 
     #[test]

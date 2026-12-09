@@ -291,8 +291,7 @@ pub fn copy_image(
     src_layout: vk::ImageLayout,
     dst: vk::Image,
     dst_layout: vk::ImageLayout,
-    width: u32,
-    height: u32,
+    from: vk::Rect2D,
 ) {
     barrier(d, cb, src, src_layout, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, 1);
     barrier(d, cb, dst, dst_layout, vk::ImageLayout::TRANSFER_DST_OPTIMAL, 1);
@@ -300,7 +299,8 @@ pub fn copy_image(
     let region = [vk::ImageCopy::default()
         .src_subresource(sub)
         .dst_subresource(sub)
-        .extent(vk::Extent3D { width, height, depth: 1 })];
+        .src_offset(vk::Offset3D { x: from.offset.x, y: from.offset.y, z: 0 })
+        .extent(vk::Extent3D { width: from.extent.width, height: from.extent.height, depth: 1 })];
     unsafe { d.cmd_copy_image(cb, src, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &region) };
     barrier(d, cb, dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, 1);
     barrier(d, cb, src, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, 1);

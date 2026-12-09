@@ -238,11 +238,21 @@ pub fn parse_props(project: &Value) -> Vec<Prop> {
     props.into_iter().map(|(_, p)| p).collect()
 }
 
+pub fn layout_props() -> Vec<Prop> {
+    let combo = |opts: &[(&str, &str)]| Kind::Combo(opts.iter().map(|(l, v)| (l.to_string(), Value::from(*v))).collect());
+    vec![
+        Prop { key: "_scaling".into(), label: "Scaling".into(), kind: combo(&[("Fill (crop)", "fill"), ("Fit (bars)", "fit"), ("Stretch", "stretch")]), default: "fill".into(), condition: None },
+        Prop { key: "_bars".into(), label: "Bars".into(), kind: combo(&[("Black", "black"), ("Edge pixels", "edge")]), default: "black".into(), condition: Some("_scaling == 'fit'".into()) },
+    ]
+}
+
 pub fn condition_holds(cond: &str, values: &HashMap<String, Value>) -> bool {
     let mut toks = vec![];
     let mut rest = cond.trim_start();
     while let Some(c) = rest.chars().next() {
-        let len = if c.is_alphanumeric() || c == '_' || c == '.' {
+        let len = if c == '\'' || c == '"' {
+            rest[1..].find(c).map_or(rest.len(), |i| i + 2)
+        } else if c.is_alphanumeric() || c == '_' || c == '.' {
             rest.find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.')).unwrap_or(rest.len())
         } else {
             ["===", "!==", "==", "!=", "&&", "||"].iter().find(|op| rest.starts_with(*op)).map_or(c.len_utf8(), |op| op.len())
@@ -309,6 +319,7 @@ impl Cond<'_> {
             "true" => true.into(),
             "false" => false.into(),
             _ if t.starts_with(|c: char| c.is_ascii_digit()) => serde_json::from_str(t).ok()?,
+            _ if t.len() >= 2 && (t.starts_with('\'') || t.starts_with('"')) && t.ends_with(&t[..1]) => t[1..t.len() - 1].into(),
             _ => self.values.get(t.strip_suffix(".value").unwrap_or(t)).cloned().unwrap_or(Value::Null),
         })
     }
@@ -544,6 +555,27 @@ mod tests {
         vals.insert("a".into(), json!(false));
         assert_eq!(overrides(&props, &vals), json!({"a": false, "b": "saved"}));
         assert_eq!(overrides(&props, &merged_values(&props, &Value::Null)), json!({}));
+    }
+
+    #[test]
+    fn layout_props_save_only_when_changed_and_bars_show_only_for_fit() {
+        let props = layout_props();
+        let mut vals = merged_values(&props, &json!({"_scaling": "fit"}));
+        assert_eq!(vals["_bars"], json!("black"));
+        assert!(condition_holds(props[1].condition.as_deref().unwrap(), &vals));
+        vals.insert("_bars".into(), json!("edge"));
+        assert_eq!(overrides(&props, &vals), json!({"_scaling": "fit", "_bars": "edge"}));
+        vals.insert("_scaling".into(), json!("fill"));
+        assert!(!condition_holds(props[1].condition.as_deref().unwrap(), &vals));
+        assert_eq!(overrides(&props, &merged_values(&props, &Value::Null)), json!({}));
+    }
+
+    #[test]
+    fn conditions_compare_quoted_strings() {
+        let vals = HashMap::from([("mode".to_string(), json!("a b"))]);
+        assert!(condition_holds("mode == 'a b'", &vals));
+        assert!(condition_holds("mode.value != \"x\"", &vals));
+        assert!(!condition_holds("mode === 'x'", &vals));
     }
 
     #[test]

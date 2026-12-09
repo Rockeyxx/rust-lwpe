@@ -88,6 +88,16 @@ A video larger than the screen plays straight away while a smaller copy is made 
 
 Like Wallpaper Engine, a video stops decoding when its layer has not been drawn for 30 frames, and its own sound stays silent.
 
+## Screen shape
+
+When a wallpaper and the screen have different shapes, the **Scaling** option at the top of each scene or video wallpaper's options decides what you see:
+
+- **Fill (crop)** (the default) covers the screen and crops what does not fit.
+- **Fit (bars)** shows the whole wallpaper and leaves bars at two edges. **Bars** sets what fills them: **Black** (the default) or **Edge pixels**, which stretch the wallpaper's outermost row or column across each bar, so a blue sky stays blue.
+- **Stretch** fills the screen exactly and distorts the wallpaper.
+
+Web wallpapers lay themselves out, so they don't have this option. On a screen with the wallpaper's own shape, all three look the same. In tests on a 2560 x 1080 screen, Fit with edge pixels used the same memory and GPU memory as Fill.
+
 ## Fullscreen apps
 
 The setting **When a fullscreen app is focused** (`fullscreen` in `settings.json`) decides what the wallpaper does while a fullscreen window has focus:
@@ -110,7 +120,7 @@ Plasma 6 supports `wlr-layer-shell`, but its own desktop can cover the backgroun
 | `RUST_LWPE_ASSETS` | `steamapps/common/wallpaper_engine/assets` in the same library |
 | `RUST_LWPE_GPU=discrete` | use the discrete GPU instead of the integrated one |
 
-Saved settings live in `~/.config/rust-lwpe/settings.json` (`fix_for_kde`, `fps`, `output`, `discrete_gpu`, `wallpaper_engine`, `muted`, `volume`, `auto_mute`, `mute_fullscreen`, `fullscreen`); command-line flags override them. A wallpaper's changed options live in `~/.config/rust-lwpe/wallpapers/<id>.json` and apply the next time it plays.
+Saved settings live in `~/.config/rust-lwpe/settings.json` (`fix_for_kde`, `fps`, `output`, `discrete_gpu`, `wallpaper_engine`, `muted`, `volume`, `auto_mute`, `mute_fullscreen`, `fullscreen`); command-line flags override them. A wallpaper's changed options live in `~/.config/rust-lwpe/wallpapers/<id>.json` and apply the next time it plays. The same file holds `_scaling` (`"fill"`, `"fit"` or `"stretch"`) and `_bars` (`"black"` or `"edge"`).
 
 By default only the boot GPU's Vulkan driver is loaded and implicit Vulkan layers are off. Setting `VK_LOADER_DRIVERS_SELECT` or `VK_LOADER_LAYERS_DISABLE` yourself overrides that.
 

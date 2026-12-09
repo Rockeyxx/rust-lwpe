@@ -294,6 +294,9 @@ impl App {
     fn select(&mut self, id: &str) {
         let Some(item) = self.items.iter().find(|i| i.id == id) else { return };
         self.props = model::parse_props(&model::read_json(&item.path.join("project.json")));
+        if item.kind != "web" {
+            self.props.splice(0..0, model::layout_props());
+        }
         self.values = model::merged_values(&self.props, &model::read_json(&model::props_path(id)));
         self.selected = Some(id.to_string());
     }
@@ -656,6 +659,17 @@ esac
         assert!(log.lines().any(|l| l == "play 42"));
         assert!(log.lines().any(|l| l == "quit"));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn scaling_options_show_for_scenes_and_videos_but_not_web() {
+        let mut app = App::with_cli(PathBuf::from("/nonexistent"));
+        let item = |id: &str, kind: &str| Item { id: id.into(), kind: kind.into(), title: "T".into(), supported: true, path: "/nonexistent".into() };
+        app.items = vec![item("rust_lwpe_s", "scene"), item("rust_lwpe_v", "video"), item("rust_lwpe_w", "web")];
+        for (id, want) in [("rust_lwpe_s", Some("_scaling")), ("rust_lwpe_v", Some("_scaling")), ("rust_lwpe_w", None)] {
+            app.select(id);
+            assert_eq!(app.props.first().map(|p| p.key.as_str()), want, "{id}");
+        }
     }
 
     #[test]
