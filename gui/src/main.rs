@@ -293,9 +293,9 @@ impl App {
 
     fn select(&mut self, id: &str) {
         let Some(item) = self.items.iter().find(|i| i.id == id) else { return };
-        self.props = model::parse_props(&model::read_json(&item.path.join("project.json")));
+        self.props = model::wallpaper_props(&item.path);
         if item.kind != "web" {
-            self.props.splice(0..0, model::layout_props(item.kind == "scene"));
+            self.props.splice(0..0, model::layout_props(&item.kind));
         }
         self.values = model::merged_values(&self.props, &model::read_json(&model::props_path(id)));
         self.selected = Some(id.to_string());
@@ -409,24 +409,26 @@ impl App {
                 ui.add(egui::TextEdit::singleline(&mut self.settings.output).hint_text("auto")).labelled_by(l.id);
             });
             ui.checkbox(&mut self.settings.discrete_gpu, "Use discrete GPU");
-            ui.horizontal(|ui| {
-                ui.checkbox(&mut self.settings.muted, "Mute");
-                ui.add_enabled(!self.settings.muted, egui::Slider::new(&mut self.settings.volume, 0.0..=1.0).text("Volume"));
+            ui.checkbox(&mut self.settings.muted, "Mute all wallpapers");
+            ui.label(egui::RichText::new("Each wallpaper has its own Volume in its options.").small().weak());
+            ui.label("Playback");
+            let names = [("play", "Keep running"), ("mute", "Mute"), ("pause", "Pause"), ("stop", "Stop (free memory)")];
+            egui::Grid::new("playback").num_columns(2).show(ui, |ui| {
+                for (i, what) in ["Other app focused", "Other app maximized", "Other app fullscreen", "Other app playing audio"].into_iter().enumerate() {
+                    let l = ui.label(what);
+                    let cur = &mut self.settings.playback[i];
+                    egui::ComboBox::from_id_salt(model::PLAYBACK_KEYS[i])
+                        .selected_text(names.iter().find(|n| n.0 == cur.as_str()).map_or("Keep running", |n| n.1))
+                        .show_ui(ui, |ui| {
+                            for (v, n) in names {
+                                ui.selectable_value(cur, v.to_string(), n);
+                            }
+                        })
+                        .response
+                        .labelled_by(l.id);
+                    ui.end_row();
+                }
             });
-            ui.add_enabled(!self.settings.muted, egui::Checkbox::new(&mut self.settings.auto_mute, "Mute automatically while other apps play sound"));
-            ui.horizontal(|ui| {
-                let l = ui.label("When a fullscreen app is focused");
-                egui::ComboBox::from_id_salt("fullscreen")
-                    .selected_text(match self.settings.fullscreen.as_str() { "play" => "Keep playing", "pause" => "Pause", _ => "Stop" })
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.settings.fullscreen, "play".into(), "Keep playing");
-                        ui.selectable_value(&mut self.settings.fullscreen, "pause".into(), "Pause (continue where it stopped)");
-                        ui.selectable_value(&mut self.settings.fullscreen, "stop".into(), "Stop (free memory, start over)");
-                    })
-                    .response
-                    .labelled_by(l.id);
-            });
-            ui.add_enabled(!self.settings.muted && self.settings.fullscreen == "play", egui::Checkbox::new(&mut self.settings.mute_fullscreen, "Mute while a fullscreen app is focused"));
             ui.horizontal(|ui| {
                 ui.label("Wallpaper Engine folder");
                 if ui.add_enabled(self.pick.is_none(), egui::Button::new("Browse…")).clicked() {
