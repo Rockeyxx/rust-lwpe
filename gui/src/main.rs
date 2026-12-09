@@ -408,8 +408,19 @@ impl App {
                 ui.add_enabled(!self.settings.muted, egui::Slider::new(&mut self.settings.volume, 0.0..=1.0).text("Volume"));
             });
             ui.add_enabled(!self.settings.muted, egui::Checkbox::new(&mut self.settings.auto_mute, "Mute automatically while other apps play sound"));
-            ui.add_enabled(!self.settings.muted, egui::Checkbox::new(&mut self.settings.mute_fullscreen, "Mute while a fullscreen app is focused"));
-            ui.checkbox(&mut self.settings.pause_fullscreen, "Pause while a fullscreen app is focused");
+            ui.horizontal(|ui| {
+                let l = ui.label("When a fullscreen app is focused");
+                egui::ComboBox::from_id_salt("fullscreen")
+                    .selected_text(match self.settings.fullscreen.as_str() { "play" => "Keep playing", "pause" => "Pause", _ => "Stop" })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.settings.fullscreen, "play".into(), "Keep playing");
+                        ui.selectable_value(&mut self.settings.fullscreen, "pause".into(), "Pause (continue where it stopped)");
+                        ui.selectable_value(&mut self.settings.fullscreen, "stop".into(), "Stop (free memory, start over)");
+                    })
+                    .response
+                    .labelled_by(l.id);
+            });
+            ui.add_enabled(!self.settings.muted && self.settings.fullscreen == "play", egui::Checkbox::new(&mut self.settings.mute_fullscreen, "Mute while a fullscreen app is focused"));
             ui.horizontal(|ui| {
                 ui.label("Wallpaper Engine folder");
                 if ui.add_enabled(self.pick.is_none(), egui::Button::new("Browse…")).clicked() {
