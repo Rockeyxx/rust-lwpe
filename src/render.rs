@@ -273,6 +273,45 @@ pub fn pointer_uv(p: [f32; 2], r: vk::Rect2D) -> [f32; 2] {
     [(p[0] - r.offset.x as f32) / r.extent.width as f32, (p[1] - r.offset.y as f32) / r.extent.height as f32]
 }
 
+#[derive(Default)]
+struct Cursor {
+    hover: Option<i64>,
+    pressed: Option<i64>,
+    down: bool,
+}
+
+fn cursor_events(c: &mut Cursor, hit: Option<i64>, down: bool, moved: bool) -> Vec<(&'static str, i64)> {
+    let mut ev = vec![];
+    if c.hover != hit {
+        ev.extend(c.hover.map(|h| ("cursorLeave", h)));
+        ev.extend(hit.map(|h| ("cursorEnter", h)));
+        c.hover = hit;
+    }
+    if moved {
+        ev.extend(hit.map(|h| ("cursorMove", h)));
+        ev.extend(c.pressed.filter(|&p| Some(p) != hit).map(|p| ("cursorMove", p)));
+    }
+    if down && !c.down {
+        ev.extend(hit.map(|h| ("cursorDown", h)));
+        c.pressed = hit;
+    } else if !down && let Some(p) = c.pressed.take() {
+        ev.push(("cursorUp", p));
+        ev.extend((hit == Some(p)).then_some(("cursorClick", p)));
+    }
+    c.down = down;
+    ev
+}
+
+fn cursor_world(uv: [f32; 2], scene: [f32; 2], out: [f32; 2]) -> [f32; 2] {
+    let p = cover(scene, out).inverse().transform_point3(Vec3::new(uv[0] * 2.0 - 1.0, uv[1] * 2.0 - 1.0, 0.0));
+    [p.x, p.y]
+}
+
+fn layer_local(world: [f32; 2], model: Mat4, size: [f32; 2]) -> Option<[f32; 2]> {
+    let l = model.inverse().transform_point3(Vec3::new(world[0], world[1], 0.0));
+    (l.x.abs() <= size[0] / 2.0 && l.y.abs() <= size[1] / 2.0).then_some([l.x, l.y])
+}
+
 pub fn edge_blits(full: vk::Extent2D, r: vk::Rect2D) -> Vec<([i32; 4], [i32; 4])> {
     let (x0, y0) = (r.offset.x, r.offset.y);
     let (x1, y1) = (x0 + r.extent.width as i32, y0 + r.extent.height as i32);
@@ -374,6 +413,8 @@ pub struct Renderer {
     parallax_cam: [f32; 2],
     depth: HashMap<i64, [f32; 2]>,
     draw_root: Vec<i64>,
+    draw_id: Vec<i64>,
+    cursor: Cursor,
     scripts: Option<ScriptRuntime>,
     audio: Option<AudioMonitor>,
     video: Option<VideoState>,
@@ -532,6 +573,8 @@ impl Renderer {
                 parallax_cam: [960.0, 540.0],
                 depth: HashMap::new(),
                 draw_root: vec![],
+                draw_id: vec![],
+                cursor: Cursor::default(),
                 scripts: None,
                 audio: None,
                 video: None,
@@ -733,6 +776,8 @@ impl Renderer {
         self.needs_full_fb = false;
         self.last_time = 0.0;
         self.scripts = if sc.scripts.is_empty() { None } else { self.animated = true; ScriptRuntime::new(sc, assets).ok() };
+        self.uses_pointer = self.scripts.as_ref().is_some_and(|rt| !rt.cursor_ids.is_empty());
+        self.cursor = Cursor::default();
         let init_patch = self.scripts.as_mut().map(|rt| rt.tick(0.0, 0.0));
         self.meta_state.clear();
         for m in &sc.all_layers {
@@ -890,6 +935,7 @@ impl Renderer {
             self.apply_patch(gpu, p);
         }
         self.draw_root = vec![-1; self.draws.len()];
+        self.draw_id = vec![-1; self.draws.len()];
         for (&id, idxs) in &self.draws_by_id {
             let mut root = id;
             for _ in 0..32 {
@@ -900,6 +946,7 @@ impl Renderer {
             }
             for &i in idxs {
                 self.draw_root[i] = root;
+                self.draw_id[i] = id;
             }
         }
         let uses_audio = self.draws.iter().any(|d| matches!(d, Draw::ImageLayer { passes, .. } if passes.iter().any(|p| p.dyn_f.has_audio())))
@@ -1668,6 +1715,24 @@ impl Renderer {
         self.notes.clear();
     }
 
+    fn par_shift(&self, di: usize) -> Mat4 {
+        let r = self.draw_root.get(di).unwrap_or(&-1);
+        match (self.parallax, self.meta_state.get(r), self.depth.get(r)) {
+            (Some([amount, ..]), Some(m), Some(&depth)) => {
+                let o = parallax_offset([m.2.origin[0], m.2.origin[1]], self.parallax_cam, amount, depth);
+                Mat4::from_translation(Vec3::new(o[0], o[1], 0.0))
+            }
+            _ => Mat4::IDENTITY,
+        }
+    }
+
+    fn hit_box(&self, di: usize) -> Option<(Mat4, [f32; 2])> {
+        match &self.draws[di] {
+            Draw::ImageLayer { passes, .. } => passes.first().map(|p| (self.par_shift(di) * p.model, p.size)),
+            Draw::Particles { .. } => None,
+        }
+    }
+
     fn resolve_meta(&self, parent: Option<i64>, local_vis: bool, local_xf: Xform) -> (bool, Xform) {
         let mut chain = Vec::with_capacity(8);
         let mut cur = parent;
@@ -2036,21 +2101,39 @@ impl Renderer {
             }
             return;
         }
-        let audio_sp = self.audio.as_mut().map(|a| a.update(dt).clone());
-        if let Some(mut rt) = self.scripts.take() {
-            if let Some(ref sp) = audio_sp {
-                rt.set_audio(sp);
-            }
-            let patch = rt.tick(time, dt);
-            self.apply_patch(gpu, &patch);
-            self.scripts = Some(rt);
-        }
         let full = extent;
         let (out_sz, rect) = place(self.scaling, self.scene_size, [full.width as f32, full.height as f32]);
         let extent = rect.extent;
         let px = [extent.width as f32, extent.height as f32];
         let pointer = self.pointer.map_or([0.5, 0.5], |p| pointer_uv(p, rect));
         let (pointer_last, pointer_state) = (std::mem::replace(&mut self.pointer_last, pointer), [self.pointer_down as u8 as f32]);
+        let audio_sp = self.audio.as_mut().map(|a| a.update(dt).clone());
+        if let Some(mut rt) = self.scripts.take() {
+            if let Some(ref sp) = audio_sp {
+                rt.set_audio(sp);
+            }
+            if !rt.cursor_ids.is_empty() {
+                let world = cursor_world(pointer, self.scene_size, out_sz);
+                let mut cursor = std::mem::take(&mut self.cursor);
+                let local = |id: i64, size: Option<[f32; 2]>| {
+                    self.draws_by_id.get(&id)?.iter().find_map(|&di| self.hit_box(di)).and_then(|(m, s)| layer_local(world, m, size.unwrap_or(s)))
+                };
+                let hit = self.pointer.and_then(|_| {
+                    self.draw_id.iter().rev().copied().filter(|id| rt.cursor_ids.contains(id)).find(|&id| local(id, None).is_some())
+                });
+                let evs: Vec<_> = cursor_events(&mut cursor, hit, self.pointer_down, pointer != pointer_last)
+                    .into_iter()
+                    .map(|(n, id)| (n, id, local(id, Some([f32::MAX; 2])).unwrap_or_default()))
+                    .collect();
+                self.cursor = cursor;
+                if !evs.is_empty() {
+                    rt.cursor(world, [pointer[0] * px[0], pointer[1] * px[1]], self.pointer_down, &evs);
+                }
+            }
+            let patch = rt.tick(time, dt);
+            self.apply_patch(gpu, &patch);
+            self.scripts = Some(rt);
+        }
         let _ = self.ensure_targets(gpu, full, extent);
         let strip = self.strip(gpu, full, rect);
         self.update_video_texs(gpu, cb);
@@ -2097,17 +2180,7 @@ impl Renderer {
 
             begin_scene(d, &mut scene_cleared, &mut in_scene_rp);
 
-            let par_vp: Vec<Mat4> = self
-                .draw_root
-                .iter()
-                .map(|r| match (self.parallax, self.meta_state.get(r), self.depth.get(r)) {
-                    (Some([amount, ..]), Some(m), Some(&depth)) => {
-                        let o = parallax_offset([m.2.origin[0], m.2.origin[1]], self.parallax_cam, amount, depth);
-                        view_proj * Mat4::from_translation(Vec3::new(o[0], o[1], 0.0))
-                    }
-                    _ => view_proj,
-                })
-                .collect();
+            let par_vp: Vec<Mat4> = (0..self.draws.len()).map(|di| view_proj * self.par_shift(di)).collect();
             let parallax_pos = match self.parallax {
                 Some(_) => [0, 1].map(|i| (self.parallax_cam[i] / self.scene_size[i]).clamp(0.0, 1.0)),
                 None => [0.5, 0.5],
@@ -2704,11 +2777,11 @@ fn check_mip_sizes(fmt: vk::Format, mips: &[tex::Mip]) -> R<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{EffectFailed, Scaling, cover, edge_blits, frame_uv, is_render_target, parallax_offset, parallax_step, persp_mvp, place, pointer_uv, retry_without_failing_effects, write_field_slice};
+    use super::{EffectFailed, Scaling, cover, edge_blits, frame_uv, is_render_target, Cursor, cursor_events, cursor_world, layer_local, parallax_offset, parallax_step, persp_mvp, place, pointer_uv, retry_without_failing_effects, write_field_slice};
     use ash::vk;
     use crate::scene::Xform;
     use crate::shader::{UboField, UniformTy};
-    use glam::Vec4;
+    use glam::{Mat4, Vec3, Vec4};
 
     #[test]
     fn scene_corners_map_to_clip() {
@@ -2750,6 +2823,39 @@ mod tests {
         let o = parallax_offset([1445.0, 307.0], [1240.0, 698.0], 0.5, [0.1, 0.2]);
         assert!((o[0] - 10.25).abs() < 1e-4 && (o[1] + 39.1).abs() < 1e-4, "{o:?}");
         assert_eq!(parallax_offset([1445.0, 307.0], [1240.0, 698.0], 0.5, [0.0, 0.0]), [0.0, 0.0]);
+    }
+
+    #[test]
+    fn cursor_events_enter_leave_and_capture_the_pressed_layer() {
+        let mut c = Cursor::default();
+        assert_eq!(cursor_events(&mut c, Some(1), false, true), vec![("cursorEnter", 1), ("cursorMove", 1)]);
+        assert_eq!(cursor_events(&mut c, Some(1), true, false), vec![("cursorDown", 1)]);
+        assert_eq!(cursor_events(&mut c, None, true, true), vec![("cursorLeave", 1), ("cursorMove", 1)]);
+        assert_eq!(cursor_events(&mut c, None, false, false), vec![("cursorUp", 1)]);
+        assert_eq!(cursor_events(&mut c, Some(2), true, true), vec![("cursorEnter", 2), ("cursorMove", 2), ("cursorDown", 2)]);
+        assert_eq!(cursor_events(&mut c, Some(2), false, false), vec![("cursorUp", 2), ("cursorClick", 2)]);
+        assert_eq!(cursor_events(&mut c, Some(2), false, false), vec![]);
+    }
+
+    #[test]
+    fn cursor_world_inverts_the_scene_projection() {
+        let w = cursor_world([0.0, 0.0], [1920.0, 1080.0], [1920.0, 1080.0]);
+        assert!((w[0]).abs() < 1e-3 && (w[1] - 1080.0).abs() < 1e-3, "{w:?}");
+        let w = cursor_world([0.5, 0.5], [1920.0, 1080.0], [1920.0, 1080.0]);
+        assert!((w[0] - 960.0).abs() < 1e-3 && (w[1] - 540.0).abs() < 1e-3, "{w:?}");
+        let w = cursor_world([0.0, 0.0], [1920.0, 1080.0], [2560.0, 1080.0]);
+        assert!((w[0]).abs() < 1e-3 && (w[1] - 945.0).abs() < 1e-3, "{w:?}");
+    }
+
+    #[test]
+    fn layer_hit_test_handles_scale_and_rotation() {
+        let m = Mat4::from_translation(Vec3::new(100.0, 100.0, 0.0));
+        assert_eq!(layer_local([110.0, 95.0], m, [40.0, 20.0]), Some([10.0, -5.0]));
+        assert_eq!(layer_local([125.0, 100.0], m, [40.0, 20.0]), None);
+        let r = m * Mat4::from_rotation_z(std::f32::consts::FRAC_PI_2);
+        let l = layer_local([100.0, 108.0], r, [20.0, 4.0]).unwrap();
+        assert!((l[0] - 8.0).abs() < 1e-4 && l[1].abs() < 1e-4, "{l:?}");
+        assert_eq!(layer_local([108.0, 100.0], r, [20.0, 4.0]), None);
     }
 
     #[test]

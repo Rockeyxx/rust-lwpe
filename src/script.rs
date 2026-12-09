@@ -47,6 +47,7 @@ pub struct ScriptRuntime {
     _rt: Runtime,
     ctx: Context,
     has_audio: bool,
+    pub cursor_ids: HashSet<i64>,
 }
 
 const PRELUDE_JS: &str = r#"
@@ -276,6 +277,16 @@ globalThis.__startupScripts = function() {
     }
   }
 };
+globalThis.input = { cursorWorldPosition: new Vec3(0, 0, 0), cursorScreenPosition: new Vec2(0, 0), cursorLeftDown: false };
+globalThis.__cursor = function(wx, wy, sx, sy, down, evs) {
+  globalThis.input = { cursorWorldPosition: new Vec3(wx, wy, 0), cursorScreenPosition: new Vec2(sx, sy), cursorLeftDown: down };
+  for (const [name, id, lx, ly] of evs) {
+    for (const s of globalThis.__scripts) {
+      const f = s.layer.id === id && s.mod._on[name];
+      if (f) { try { f({ worldPosition: new Vec3(wx, wy, 0), localPosition: new Vec3(lx, ly, 0) }); } catch(_) {} }
+    }
+  }
+};
 globalThis.__tickAll = function(time, dt) {
   globalThis.engine.runtime = time;
   globalThis.engine.frametime = dt;
@@ -457,6 +468,7 @@ impl ScriptRuntime {
         let mod_vec = load_module_js(assets, "scripts/jsmodules/wevector.js", FALLBACK_WEVECTOR, "WEVector");
 
         let mut has_audio = false;
+        let mut cursor_ids = HashSet::new();
         ctx.with(|ctx| -> Result<(), String> {
             let eval_str = |code: &str, tag: &str| -> Result<(), String> {
                 ctx.eval::<Value, _>(code).map(|_| ()).map_err(|e| format!("{tag}: {e}"))
@@ -579,21 +591,36 @@ impl ScriptRuntime {
       _init: (typeof init === 'function') ? init : null,
       _update: (typeof update === 'function') ? update : null,
       _applyUser: (typeof applyUserProperties === 'function') ? applyUserProperties : null,
+      _on: {{ cursorEnter: typeof cursorEnter === 'function' && cursorEnter, cursorLeave: typeof cursorLeave === 'function' && cursorLeave,
+        cursorMove: typeof cursorMove === 'function' && cursorMove, cursorDown: typeof cursorDown === 'function' && cursorDown,
+        cursorUp: typeof cursorUp === 'function' && cursorUp, cursorClick: typeof cursorClick === 'function' && cursorClick }},
       _sp: (typeof scriptProperties !== 'undefined') ? scriptProperties : (__sp || {{}})
     }};
   }})(__layer, __layer, globalThis.__seedProps);
   globalThis.__seedProps = null;
   globalThis.__scripts.push({{ kind: {kind}, layer: __layer, {prop_setup}, mod: __mod }});
+  if (Object.values(__mod._on).some(Boolean)) __watchId(__layer.id);
 }} catch(_) {{ globalThis.__seedProps = null; }}"
                 );
                 let _ = ctx.eval::<Value, _>(reg);
             }
             eval_str("__startupScripts();", "startup")?;
             has_audio = ctx.eval::<bool, _>("Object.keys(globalThis.__audioCache).length > 0").unwrap_or(false);
+            cursor_ids = ctx
+                .eval::<Vec<i64>, _>("__scripts.filter(s => Object.values(s.mod._on).some(Boolean)).map(s => s.layer.id)")
+                .unwrap_or_default()
+                .into_iter()
+                .collect();
             Ok(())
         })?;
 
-        Ok(ScriptRuntime { _rt: rt, ctx, has_audio })
+        Ok(ScriptRuntime { _rt: rt, ctx, has_audio, cursor_ids })
+    }
+
+    pub fn cursor(&mut self, world: [f32; 2], screen: [f32; 2], down: bool, events: &[(&str, i64, [f32; 2])]) {
+        let evs: Vec<String> = events.iter().map(|(n, id, l)| format!("['{n}', {id}, {}, {}]", l[0], l[1])).collect();
+        let code = format!("__cursor({}, {}, {}, {}, {down}, [{}]);", world[0], world[1], screen[0], screen[1], evs.join(","));
+        let _ = self.ctx.with(|ctx| ctx.eval::<Value, _>(code).map(|_| ()));
     }
 
     pub fn has_audio_buffers(&self) -> bool {
@@ -775,6 +802,18 @@ mod tests {
         assert!(!patch.fx.is_empty() || patch.layers.iter().any(|l| l.text.is_some()));
         let text_count = sc.layers.iter().filter(|l| matches!(l, Layer::Text(_))).count();
         assert!(text_count >= 5);
+    }
+
+    #[test]
+    fn cursor_drag_moves_a_persona_layer() {
+        let Some((sc, a)) = load_ws("2955378002") else { return };
+        let mut rt = ScriptRuntime::new(&sc, &a).expect("2955378002");
+        assert!(rt.cursor_ids.contains(&2215), "{:?}", rt.cursor_ids);
+        rt.cursor([0.0, 0.0], [0.0; 2], true, &[("cursorDown", 2215, [0.0; 2])]);
+        rt.cursor([100.0, 50.0], [0.0; 2], true, &[("cursorMove", 2215, [0.0; 2])]);
+        let p = rt.tick(1.0, 0.016);
+        let o = p.layers.iter().find(|l| l.id == 2215).expect("2215 patched").origin;
+        assert!((o[0] - 147.4).abs() < 0.1 && (o[1] + 355.5).abs() < 0.1, "{o:?}");
     }
 
     #[test]
