@@ -101,6 +101,7 @@ struct DynUbo {
     pointer: Option<UboField>,
     pointer_last: Option<UboField>,
     pointer_state: Option<UboField>,
+    parallax: Option<UboField>,
 }
 
 impl DynUbo {
@@ -254,6 +255,20 @@ pub fn place(mode: Scaling, scene: [f32; 2], out: [f32; 2]) -> ([f32; 2], vk::Re
     }
 }
 
+fn parallax_step(cam: [f32; 2], pointer: [f32; 2], size: [f32; 2], [_, delay, influence]: [f32; 3], dt: f32) -> [f32; 2] {
+    let m = [pointer[0].clamp(0.0, 1.0), (1.0 - pointer[1]).clamp(0.0, 1.0)];
+    let target = [0, 1].map(|i| size[i] * (0.5 + (m[i] - 0.5) * influence));
+    if delay <= 0.0 {
+        return target;
+    }
+    let k = ((1.0 - delay / 3.0) * 10.0 * dt).min(1.0);
+    [0, 1].map(|i| cam[i] + (target[i] - cam[i]) * k)
+}
+
+fn parallax_offset(origin: [f32; 2], cam: [f32; 2], amount: f32, depth: [f32; 2]) -> [f32; 2] {
+    [0, 1].map(|i| (origin[i] - cam[i]) * amount * depth[i])
+}
+
 pub fn pointer_uv(p: [f32; 2], r: vk::Rect2D) -> [f32; 2] {
     [(p[0] - r.offset.x as f32) / r.extent.width as f32, (p[1] - r.offset.y as f32) / r.extent.height as f32]
 }
@@ -355,6 +370,10 @@ pub struct Renderer {
     pub pointer: Option<[f32; 2]>,
     pub pointer_down: bool,
     pointer_last: [f32; 2],
+    parallax: Option<[f32; 3]>,
+    parallax_cam: [f32; 2],
+    depth: HashMap<i64, [f32; 2]>,
+    draw_root: Vec<i64>,
     scripts: Option<ScriptRuntime>,
     audio: Option<AudioMonitor>,
     video: Option<VideoState>,
@@ -509,6 +528,10 @@ impl Renderer {
                 pointer: None,
                 pointer_down: false,
                 pointer_last: [0.5, 0.5],
+                parallax: None,
+                parallax_cam: [960.0, 540.0],
+                depth: HashMap::new(),
+                draw_root: vec![],
                 scripts: None,
                 audio: None,
                 video: None,
@@ -715,6 +738,10 @@ impl Renderer {
         for m in &sc.all_layers {
             self.meta_state.insert(m.id, (m.parent, m.visible, m.xform));
         }
+        self.depth = sc.all_layers.iter().map(|m| (m.id, m.depth)).collect();
+        self.parallax = sc.parallax;
+        self.parallax_cam = [sc.width / 2.0, sc.height / 2.0];
+        self.animated |= self.parallax.is_some();
         self.draws_by_id.clear();
 
         let mut cache: HashMap<String, usize> = HashMap::new();
@@ -861,6 +888,19 @@ impl Renderer {
         self.ubo_set = uset;
         if let Some(ref p) = init_patch {
             self.apply_patch(gpu, p);
+        }
+        self.draw_root = vec![-1; self.draws.len()];
+        for (&id, idxs) in &self.draws_by_id {
+            let mut root = id;
+            for _ in 0..32 {
+                match self.meta_state.get(&root).and_then(|m| m.0) {
+                    Some(p) => root = p,
+                    None => break,
+                }
+            }
+            for &i in idxs {
+                self.draw_root[i] = root;
+            }
         }
         let uses_audio = self.draws.iter().any(|d| matches!(d, Draw::ImageLayer { passes, .. } if passes.iter().any(|p| p.dyn_f.has_audio())))
             || self.scripts.as_ref().is_some_and(ScriptRuntime::has_audio_buffers);
@@ -1376,6 +1416,7 @@ impl Renderer {
                 pointer: find_f("g_PointerPosition"),
                 pointer_last: find_f("g_PointerPositionLast"),
                 pointer_state: find_f("g_PointerState"),
+                parallax: find_f("g_ParallaxPosition"),
             };
             if dyn_f.time.is_some() {
                 self.animated = true;
@@ -1917,6 +1958,9 @@ impl Renderer {
     }
 
     pub fn update(&mut self, dt: f32) {
+        if let Some(p) = self.parallax {
+            self.parallax_cam = parallax_step(self.parallax_cam, self.pointer_last, self.scene_size, p, dt);
+        }
         let (scratch, texs) = (&mut self.scratch, &self.texs);
         let len = self.draws.len();
         for idx in 0..len {
@@ -2053,7 +2097,23 @@ impl Renderer {
 
             begin_scene(d, &mut scene_cleared, &mut in_scene_rp);
 
-            for dr in &mut self.draws {
+            let par_vp: Vec<Mat4> = self
+                .draw_root
+                .iter()
+                .map(|r| match (self.parallax, self.meta_state.get(r), self.depth.get(r)) {
+                    (Some([amount, ..]), Some(m), Some(&depth)) => {
+                        let o = parallax_offset([m.2.origin[0], m.2.origin[1]], self.parallax_cam, amount, depth);
+                        view_proj * Mat4::from_translation(Vec3::new(o[0], o[1], 0.0))
+                    }
+                    _ => view_proj,
+                })
+                .collect();
+            let parallax_pos = match self.parallax {
+                Some(_) => [0, 1].map(|i| (self.parallax_cam[i] / self.scene_size[i]).clamp(0.0, 1.0)),
+                None => [0.5, 0.5],
+            };
+            for (di, dr) in self.draws.iter_mut().enumerate() {
+                let vp = par_vp.get(di).copied().unwrap_or(view_proj);
                 match dr {
                     Draw::ImageLayer { world_visible, manual_tex_frame, snapshot_before, passes, .. } => {
                         if !*world_visible {
@@ -2126,7 +2186,7 @@ impl Renderer {
                             let scene_mvp = if p.fullscreen_passthrough {
                                 Mat4::IDENTITY
                             } else {
-                                view_proj * p.model * Mat4::from_scale(Vec3::new(p.size[0], p.size[1], 1.0))
+                                vp * p.model * Mat4::from_scale(Vec3::new(p.size[0], p.size[1], 1.0))
                             };
                             let mvp = match &p.dst {
                                 PassDst::Scene => scene_mvp,
@@ -2156,6 +2216,7 @@ impl Renderer {
                                 wr(dst_slice, &p.dyn_f.pointer, &pointer);
                                 wr(dst_slice, &p.dyn_f.pointer_last, &pointer_last);
                                 wr(dst_slice, &p.dyn_f.pointer_state, &pointer_state);
+                                wr(dst_slice, &p.dyn_f.parallax, &parallax_pos);
                                 if let Some(ref sp) = audio_sp {
                                     wr(dst_slice, &p.dyn_f.audio16_l, &sp.l16);
                                     wr(dst_slice, &p.dyn_f.audio16_r, &sp.r16);
@@ -2263,7 +2324,7 @@ impl Renderer {
                                 }
                             }
                             begin_scene(d, &mut scene_cleared, &mut in_scene_rp);
-                            let m = particle_mvp(self.scene_size, out_sz, view_proj, self.fov, *flags, *xform);
+                            let m = particle_mvp(self.scene_size, out_sz, vp, self.fov, *flags, *xform);
                             let t0 = &self.texs[*tex];
                             let tn = &self.texs[*ni];
                             let push = Push { mvp: m.to_cols_array(), uv: t0.uv, color: [*overbright, *overbright, *overbright, 1.0], size: [1.0, 1.0], extra: [*refract_amount, tn.fmt_code as f32] };
@@ -2274,7 +2335,7 @@ impl Renderer {
                             d.cmd_draw(cb, 6, *count, 0, 0);
                         } else {
                             begin_scene(d, &mut scene_cleared, &mut in_scene_rp);
-                            let m = particle_mvp(self.scene_size, out_sz, view_proj, self.fov, *flags, *xform);
+                            let m = particle_mvp(self.scene_size, out_sz, vp, self.fov, *flags, *xform);
                             let t = &self.texs[*tex];
                             let push = Push { mvp: m.to_cols_array(), uv: t.uv, color: [*overbright, *overbright, *overbright, 1.0], size: [1.0, 1.0], extra: [0.0; 2] };
                             let bi = match blend { Blend::Opaque => 0, Blend::Translucent => 1, Blend::Additive => 2 };
@@ -2643,7 +2704,7 @@ fn check_mip_sizes(fmt: vk::Format, mips: &[tex::Mip]) -> R<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{EffectFailed, Scaling, cover, edge_blits, frame_uv, is_render_target, persp_mvp, place, pointer_uv, retry_without_failing_effects, write_field_slice};
+    use super::{EffectFailed, Scaling, cover, edge_blits, frame_uv, is_render_target, parallax_offset, parallax_step, persp_mvp, place, pointer_uv, retry_without_failing_effects, write_field_slice};
     use ash::vk;
     use crate::scene::Xform;
     use crate::shader::{UboField, UniformTy};
@@ -2671,6 +2732,24 @@ mod tests {
         assert_eq!(place(Scaling::Fit, scene, wide), ([1920.0, 1080.0], rect(320, 0, 1920, 1080)));
         assert_eq!(place(Scaling::Fit, scene, tall), ([1080.0, 608.0], rect(0, 656, 1080, 608)));
         assert_eq!(place(Scaling::Fit, scene, scene), (scene, rect(0, 0, 1920, 1080)));
+    }
+
+    #[test]
+    fn parallax_camera_follows_the_pointer_with_influence_and_delay() {
+        let size = [2480.0, 1396.0];
+        assert_eq!(parallax_step([0.0, 0.0], [0.5, 0.5], size, [0.5, 0.0, 0.5], 0.016), [1240.0, 698.0]);
+        assert_eq!(parallax_step([0.0, 0.0], [1.0, 0.0], size, [0.5, 0.0, 0.5], 0.016), [1860.0, 1047.0]);
+        let c = parallax_step([1240.0, 698.0], [1.0, 0.5], size, [0.5, 0.1, 1.0], 0.016);
+        assert!((c[0] - (1240.0 + 1240.0 * (1.0 - 0.1 / 3.0) * 0.16)).abs() < 0.01 && c[1] == 698.0, "{c:?}");
+        assert_eq!(parallax_step([0.0, 0.0], [1.0, 1.0], size, [0.5, 3.0, 1.0], 10.0), [0.0, 0.0]);
+        assert_eq!(parallax_step([0.0, 0.0], [2.0, -1.0], size, [0.5, 0.0, 1.0], 0.016), [2480.0, 1396.0]);
+    }
+
+    #[test]
+    fn parallax_offset_is_root_distance_from_camera_times_amount_and_depth() {
+        let o = parallax_offset([1445.0, 307.0], [1240.0, 698.0], 0.5, [0.1, 0.2]);
+        assert!((o[0] - 10.25).abs() < 1e-4 && (o[1] + 39.1).abs() < 1e-4, "{o:?}");
+        assert_eq!(parallax_offset([1445.0, 307.0], [1240.0, 698.0], 0.5, [0.0, 0.0]), [0.0, 0.0]);
     }
 
     #[test]
