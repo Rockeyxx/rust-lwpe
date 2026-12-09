@@ -1,7 +1,7 @@
 //! Controller and daemon: library discovery, the control socket, and the commands
 //! the CLI sends. The CLI process exits after each command.
 
-use crate::engine::{Engine, Fullscreen};
+use crate::engine::Engine;
 use crate::render::Scaling;
 use crate::vk::R;
 use crate::wl::LayerLevel;
@@ -106,26 +106,60 @@ pub struct Settings {
     pub discrete_gpu: bool,
     pub wallpaper_engine: Option<PathBuf>,
     pub muted: bool,
-    pub volume: f32,
-    pub auto_mute: bool,
-    pub mute_fullscreen: bool,
-    pub fullscreen: Fullscreen,
+    pub rules: Rules,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Action {
+    Run,
+    Mute,
+    Pause,
+    Stop,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rules {
+    pub focused: Action,
+    pub maximized: Action,
+    pub fullscreen: Action,
+    pub audio: Action,
+}
+
+impl Default for Rules {
+    fn default() -> Self {
+        Self { focused: Action::Run, maximized: Action::Pause, fullscreen: Action::Stop, audio: Action::Mute }
+    }
+}
+
+fn parse_action(v: Option<&Value>) -> Option<Action> {
+    match v?.as_str()? {
+        "play" => Some(Action::Run),
+        "mute" => Some(Action::Mute),
+        "pause" => Some(Action::Pause),
+        "stop" => Some(Action::Stop),
+        _ => None,
+    }
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { fix_for_kde: false, fps: 30.0, output: None, discrete_gpu: false, wallpaper_engine: None, muted: true, volume: 0.5, auto_mute: true, mute_fullscreen: true, fullscreen: Fullscreen::Stop }
+        Self { fix_for_kde: false, fps: 30.0, output: None, discrete_gpu: false, wallpaper_engine: None, muted: true, rules: Rules::default() }
     }
 }
 
 impl Settings {
-    pub fn sound_volume(&self) -> Option<f32> {
-        (!self.muted).then_some(self.volume)
-    }
-
     pub fn layer_level(&self) -> LayerLevel {
         if self.fix_for_kde { LayerLevel::Bottom } else { LayerLevel::Background }
     }
+}
+
+pub fn action(rules: Rules, window: [bool; 3], loud: Option<bool>) -> Action {
+    let audio = match loud {
+        Some(true) => rules.audio,
+        None if rules.audio == Action::Mute => Action::Mute,
+        _ => Action::Run,
+    };
+    [(window[0], rules.focused), (window[1], rules.maximized), (window[2], rules.fullscreen)].into_iter().filter(|w| w.0).map(|w| w.1).fold(audio, Action::max)
 }
 
 pub fn load_settings_from(path: &Path) -> Settings {
@@ -142,15 +176,23 @@ pub fn load_settings_from(path: &Path) -> Settings {
         discrete_gpu: v.get("discrete_gpu").and_then(Value::as_bool).unwrap_or(false),
         wallpaper_engine: v.get("wallpaper_engine").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(PathBuf::from),
         muted: v.get("muted").and_then(Value::as_bool).unwrap_or(true),
-        volume: v.get("volume").and_then(Value::as_f64).map(|x| (x as f32).clamp(0.0, 1.0)).unwrap_or(0.5),
-        auto_mute: v.get("auto_mute").and_then(Value::as_bool).unwrap_or(true),
-        mute_fullscreen: v.get("mute_fullscreen").and_then(Value::as_bool).unwrap_or(true),
-        fullscreen: match v.get("fullscreen").and_then(Value::as_str) {
-            Some("play") => Fullscreen::Play,
-            Some("pause") => Fullscreen::Pause,
-            Some("stop") => Fullscreen::Stop,
-            _ if v.get("pause_fullscreen") == Some(&Value::Bool(false)) => Fullscreen::Play,
-            _ => Fullscreen::Stop,
+        rules: {
+            let flag = |k: &str| v.get(k).and_then(Value::as_bool).unwrap_or(true);
+            let play = if flag("mute_fullscreen") { Action::Mute } else { Action::Run };
+            let old_fullscreen = match v.get("fullscreen").and_then(Value::as_str) {
+                Some("play") => Some(play),
+                Some("pause") => Some(Action::Pause),
+                Some("stop") => Some(Action::Stop),
+                _ if v.get("pause_fullscreen") == Some(&Value::Bool(false)) => Some(play),
+                _ => None,
+            };
+            let d = Rules::default();
+            Rules {
+                focused: parse_action(v.get("playback_focused")).unwrap_or(d.focused),
+                maximized: parse_action(v.get("playback_maximized")).unwrap_or(d.maximized),
+                fullscreen: parse_action(v.get("playback_fullscreen")).or(old_fullscreen).unwrap_or(d.fullscreen),
+                audio: parse_action(v.get("playback_audio")).unwrap_or(if flag("auto_mute") { d.audio } else { Action::Run }),
+            }
         },
     }
 }
@@ -170,16 +212,22 @@ pub fn wallpaper_props_file(dir: &Path) -> Option<PathBuf> {
 }
 
 pub fn load_wallpaper_props(dir: &Path) -> HashMap<String, Value> {
-    let Some(p) = wallpaper_props_file(dir) else {
-        return HashMap::new();
-    };
-    let Ok(bytes) = std::fs::read(p) else {
-        return HashMap::new();
-    };
-    let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(&bytes) else {
-        return HashMap::new();
-    };
-    map.into_iter().collect()
+    let mut out: HashMap<String, Value> = preset(dir)
+        .map(|(_, p)| p.into_iter().filter(|(_, v)| !v.is_null()).map(|(k, v)| match v.as_str().map(|f| dir.join(f)).filter(|f| f.is_file()) {
+            Some(f) => (k, Value::from(f.to_string_lossy().trim_start_matches('/'))),
+            None => (k, v),
+        }))
+        .into_iter()
+        .flatten()
+        .collect();
+    if let Some(Value::Object(map)) = wallpaper_props_file(dir).and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice::<Value>(&b).ok()) {
+        out.extend(map);
+    }
+    out
+}
+
+pub fn volume(props: &HashMap<String, Value>) -> f32 {
+    (props.get("_volume").and_then(Value::as_f64).unwrap_or(50.0) as f32 / 100.0).clamp(0.0, 1.0)
 }
 
 pub fn mouse(props: &HashMap<String, Value>) -> bool {
@@ -203,24 +251,40 @@ pub struct Item {
     pub dir: PathBuf,
 }
 
-pub fn project_meta(dir: &Path) -> (String, String, String) {
-    let proj: Value = std::fs::read(dir.join("project.json"))
+fn read_project(dir: &Path) -> Value {
+    std::fs::read(dir.join("project.json"))
         .ok()
         .and_then(|b| serde_json::from_slice(b.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&b)).ok())
-        .unwrap_or(Value::Null);
-    let s = |k: &str| proj.get(k).and_then(Value::as_str).unwrap_or("").to_string();
-    (s("type").to_lowercase(), s("file"), s("title"))
+        .unwrap_or(Value::Null)
+}
+
+fn preset(dir: &Path) -> Option<(PathBuf, serde_json::Map<String, Value>)> {
+    let proj = read_project(dir);
+    let dep = proj.get("dependency")?.as_str().filter(|d| !d.is_empty() && !d.contains(['/', '.']))?;
+    Some((dir.with_file_name(dep), proj.get("preset")?.as_object()?.clone()))
+}
+
+pub fn content_dir(dir: &Path) -> PathBuf {
+    preset(dir).map_or_else(|| dir.to_owned(), |p| p.0)
+}
+
+pub fn project_meta(dir: &Path) -> (String, String, String) {
+    let proj = read_project(dir);
+    let s = |p: &Value, k: &str| p.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+    let content = preset(dir).map_or_else(|| proj.clone(), |p| read_project(&p.0));
+    (s(&content, "type").to_lowercase(), s(&content, "file"), s(&proj, "title"))
 }
 
 impl Item {
     pub fn supported(&self) -> bool {
         match self.kind.as_str() {
             "scene" => {
-                let f = crate::scene::scene_file(&self.dir);
-                self.dir.join(&f).exists() || self.dir.join(Path::new(&f).with_extension("pkg")).exists()
+                let dir = content_dir(&self.dir);
+                let f = crate::scene::scene_file(&dir);
+                dir.join(&f).exists() || dir.join(Path::new(&f).with_extension("pkg")).exists()
             }
-            "video" => !self.file.is_empty() && self.dir.join(&self.file).is_file() && crate::video::available(),
-            "web" => !self.file.is_empty() && self.dir.join(&self.file).is_file() && crate::web::helper_path().is_some(),
+            "video" => !self.file.is_empty() && content_dir(&self.dir).join(&self.file).is_file() && crate::video::available(),
+            "web" => !self.file.is_empty() && content_dir(&self.dir).join(&self.file).is_file() && crate::web::helper_path().is_some(),
             _ => false,
         }
     }
@@ -331,8 +395,7 @@ pub fn daemon(output: Option<&str>, fps: f32, layer: LayerLevel, sound: &Setting
     let assets = assets();
     let mut eng = Engine::new(output, layer)?;
     eng.set_fps(fps);
-    eng.set_sound(sound.sound_volume(), sound.auto_mute, sound.mute_fullscreen);
-    eng.set_fullscreen(sound.fullscreen);
+    eng.set_sound(sound.muted, sound.rules);
     if let Ok(id) = std::fs::read_to_string(state_file())
         && let Err(e) = resolve(id.trim()).and_then(|d| eng.load(&d, assets.as_deref())) {
             eprintln!("rust-lwpe: could not restore {}: {e}", id.trim());
@@ -437,7 +500,10 @@ mod tests {
         }
         for it in &all {
             match it.id.as_str() {
-                "1704451349" => assert!(!it.supported(), "broken preset should remain unsupported"),
+                "1704451349" => {
+                    assert_eq!(it.kind, "web");
+                    assert_eq!(it.supported(), crate::web::helper_path().is_some());
+                }
                 "1729449664" | "2946502656" | "3172783821" | "3653696043" => {
                     assert_eq!(it.kind, "video");
                     assert_eq!(it.supported(), crate::video::available());
@@ -467,33 +533,67 @@ mod tests {
     }
 
     #[test]
-    fn sound_is_muted_by_default_and_volume_clamps() {
-        assert_eq!(Settings::default().sound_volume(), None);
-        let p = std::env::temp_dir().join("rust_lwpe_settings_sound_test.json");
-        std::fs::write(&p, r#"{"muted":false,"volume":1.7,"auto_mute":false}"#).unwrap();
-        let s = load_settings_from(&p);
+    fn sound_is_muted_by_default_and_playback_rules_read_old_keys() {
+        assert!(Settings::default().muted);
+        assert_eq!(Settings::default().rules, Rules { focused: Action::Run, maximized: Action::Pause, fullscreen: Action::Stop, audio: Action::Mute });
+        let p = std::env::temp_dir().join("rust_lwpe_settings_rules_test.json");
+        for (json, want) in [
+            (r#"{"playback_focused":"pause","playback_maximized":"play","playback_fullscreen":"mute","playback_audio":"stop","fullscreen":"stop"}"#, Rules { focused: Action::Pause, maximized: Action::Run, fullscreen: Action::Mute, audio: Action::Stop }),
+            (r#"{"fullscreen":"play","mute_fullscreen":true,"auto_mute":false}"#, Rules { fullscreen: Action::Mute, audio: Action::Run, ..Rules::default() }),
+            (r#"{"fullscreen":"play","mute_fullscreen":false}"#, Rules { fullscreen: Action::Run, ..Rules::default() }),
+            (r#"{"pause_fullscreen":false}"#, Rules { fullscreen: Action::Mute, ..Rules::default() }),
+            (r#"{"fullscreen":"pause","pause_fullscreen":false}"#, Rules { fullscreen: Action::Pause, ..Rules::default() }),
+            (r#"{"playback_fullscreen":"play"}"#, Rules { fullscreen: Action::Run, ..Rules::default() }),
+            (r#"{"playback_fullscreen":"bogus","playback_audio":"bogus"}"#, Rules::default()),
+        ] {
+            std::fs::write(&p, json).unwrap();
+            assert_eq!(load_settings_from(&p).rules, want, "{json}");
+        }
         let _ = std::fs::remove_file(&p);
-        assert_eq!(s.sound_volume(), Some(1.0));
-        assert!(!s.auto_mute);
-        assert!(Settings::default().auto_mute);
     }
 
     #[test]
-    fn fullscreen_stops_by_default_and_old_pause_off_means_play() {
-        assert_eq!(Settings::default().fullscreen, Fullscreen::Stop);
-        let p = std::env::temp_dir().join("rust_lwpe_settings_fullscreen_test.json");
-        for (json, want) in [
-            (r#"{"fullscreen":"play"}"#, Fullscreen::Play),
-            (r#"{"fullscreen":"pause"}"#, Fullscreen::Pause),
-            (r#"{"fullscreen":"stop"}"#, Fullscreen::Stop),
-            (r#"{"pause_fullscreen":false}"#, Fullscreen::Play),
-            (r#"{"pause_fullscreen":true}"#, Fullscreen::Stop),
-            (r#"{"fullscreen":"pause","pause_fullscreen":false}"#, Fullscreen::Pause),
-        ] {
-            std::fs::write(&p, json).unwrap();
-            assert_eq!(load_settings_from(&p).fullscreen, want, "{json}");
-        }
-        let _ = std::fs::remove_file(&p);
+    fn the_strongest_matching_rule_wins() {
+        let r = Rules::default();
+        assert_eq!(action(r, [false; 3], Some(false)), Action::Run);
+        assert_eq!(action(r, [true, false, false], Some(false)), Action::Run);
+        assert_eq!(action(r, [true, true, false], Some(false)), Action::Pause);
+        assert_eq!(action(r, [true, true, true], Some(true)), Action::Stop);
+        assert_eq!(action(r, [true, false, false], Some(true)), Action::Mute);
+        assert_eq!(action(r, [false; 3], None), Action::Mute);
+        assert_eq!(action(Rules { audio: Action::Pause, ..r }, [false; 3], None), Action::Run);
+        assert_eq!(action(Rules { audio: Action::Pause, ..r }, [false; 3], Some(true)), Action::Pause);
+    }
+
+    #[test]
+    fn presets_load_their_dependency_with_preset_values() {
+        let ws = std::env::temp_dir().join("rust_lwpe_preset_ws");
+        let (dep, pre) = (ws.join("111"), ws.join("222"));
+        std::fs::create_dir_all(&dep).unwrap();
+        std::fs::create_dir_all(pre.join("files")).unwrap();
+        std::fs::write(dep.join("project.json"), r#"{"type":"Web","file":"index.html","title":"Dep"}"#).unwrap();
+        std::fs::write(dep.join("index.html"), "").unwrap();
+        std::fs::write(pre.join("files/bg.jpg"), "").unwrap();
+        std::fs::write(pre.join("project.json"), r#"{"file":"","dependency":"111","title":"Mine","preset":{"mode":1,"bg":"files/bg.jpg","gone":"files/no.jpg","label":null}}"#).unwrap();
+        assert_eq!(project_meta(&pre), ("web".into(), "index.html".into(), "Mine".into()));
+        assert_eq!(content_dir(&pre), dep);
+        assert_eq!(content_dir(&dep), dep);
+        let props = load_wallpaper_props(&pre);
+        assert_eq!(props["mode"], json!(1));
+        assert_eq!(props["bg"], json!(pre.join("files/bg.jpg").to_string_lossy().trim_start_matches('/')));
+        assert_eq!(props["gone"], json!("files/no.jpg"));
+        assert!(!props.contains_key("label"));
+        assert!(load_wallpaper_props(&dep).is_empty());
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn volume_is_per_wallpaper_and_defaults_to_half() {
+        let props = |j: Value| j.as_object().unwrap().clone().into_iter().collect::<HashMap<_, _>>();
+        assert_eq!(volume(&HashMap::new()), 0.5);
+        assert_eq!(volume(&props(json!({"_volume": 80}))), 0.8);
+        assert_eq!(volume(&props(json!({"_volume": 150}))), 1.0);
+        assert_eq!(volume(&props(json!({"_volume": -3}))), 0.0);
     }
 
     #[test]

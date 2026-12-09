@@ -6,7 +6,7 @@ On a 24-item Workshop library on an AMD integrated GPU, 17 of the 18 scene wallp
 
 ![rust-lwpe memory use against linux-wallpaperengine r627 across ten wallpapers](docs/images/benchmark.svg)
 
-Supports image and solid layers, WE GLSL material and effect passes with ping-pong and full-frame composition, sprite/trail/refract particles, text objects (`fontdue`), `SceneScript` (`rquickjs`), puppet meshes and bone animations (`MDLV0019..0023`), system audio spectrum capture (`parec`), plus optional external video and web helpers.
+Supports image and solid layers, WE GLSL material and effect passes with ping-pong and full-frame composition, sprite/trail/refract particles, text objects (`fontdue`), `SceneScript` (`rquickjs`), puppet meshes and bone animations (`MDLV0019..0023`), system audio spectrum capture (`parec`), plus optional external video and web helpers. Workshop presets, which reuse another item's wallpaper with their own option values and files, play with that wallpaper once it is subscribed too.
 
 ## Getting started
 
@@ -78,16 +78,13 @@ A Steam library on another drive is not found automatically. In the app, open **
 
 ## Sound
 
-Scene wallpapers with sound start muted. Turn off **Mute** in the app's settings and pick a **Volume**. While muted, no audio process runs.
+Wallpaper sound starts muted. Turn off **Mute all wallpapers** in the app's settings to hear it. While that is on, no audio process runs. Each scene and video wallpaper then has its own **Volume** (0 to 100, 50 by default) in its options, as in Wallpaper Engine. Video wallpapers play their sound track, and scene wallpapers play their sound layers.
 
 Scene scripts can start, pause and stop sounds, so music players built into wallpapers work: a paused song resumes where it stopped, and the next song starts when one ends. A volume a script sets applies the next time that sound starts.
 
 Wallpapers that show what you are playing get it from any MPRIS player, such as Spotify, a browser or mpv: the title, artist, play state, progress and album art. This needs `busctl` (part of systemd), and album art from the web needs `curl`. Wallpapers that don't use it never start the check.
 
-Two options, both on by default, mute the wallpaper for a while:
-
-- **Mute automatically while other apps play sound.** Every 2 seconds rust-lwpe listens to the other apps' audio streams for a moment and mutes while one of them is audible. Sound comes back 5 seconds after they go quiet. A stream that is open but silent, such as an idle voice chat, does not mute it.
-- **Mute while a fullscreen app is focused.** This applies when the fullscreen setting below is **Keep playing**. It needs a compositor with `wlr-foreign-toplevel-management`, such as Hyprland or Sway. Plasma does not offer it, so there the option does nothing.
+Sound fades in and out over 10 milliseconds, so starting, pausing and stopping it does not click. A muted wallpaper keeps playing silently, so a video's sound stays in step with its picture.
 
 ## Video in scenes
 
@@ -111,15 +108,27 @@ Web wallpapers lay themselves out, so they don't have this option. On a screen w
 
 Scenes that react to the mouse get the pointer position and the left button while the pointer is over bare desktop, scenes with camera parallax shift their layers by depth as the pointer moves, and scene scripts get hover, press, release, click and drag events on their layers, so buttons and sliders work. Over a window, they keep the last position. The **Mouse** option in each scene's options (on by default) turns this off for that wallpaper. With **Fix for KDE**, the wallpaper never takes mouse input, so desktop icons and clicks keep working.
 
-## Fullscreen apps
+## Playback rules
 
-The setting **When a fullscreen app is focused** (`fullscreen` in `settings.json`) decides what the wallpaper does while a fullscreen window has focus:
+The **Playback** settings decide what the wallpaper does while another app needs the screen or the speakers, like Wallpaper Engine's playback settings. Each of these four situations has its own choice:
 
-- **Stop** (`"stop"`, the default) unloads the wallpaper, so its memory, its GPU memory and its video, sound, audio capture and web helper processes are all freed. When the window loses focus or leaves fullscreen, the wallpaper loads again and starts over; the scenes, videos and web wallpapers tried so far took 0.1 to 0.8 seconds. In one test, the 8K video scene 3648491942 went from 470 MB of memory and 260 MB of GPU memory to 19 MB and none, and a pixel-art scene on the NVIDIA GPU freed 380 MB of GPU memory.
-- **Pause** (`"pause"`) keeps everything in memory but stops it: no frames are drawn, and the wallpaper's processes are frozen. When the window loses focus, everything continues from where it stopped, including a sound track mid-way through.
-- **Keep playing** (`"play"`) changes nothing, apart from the fullscreen mute above.
+| Situation | Default | `settings.json` key |
+|---|---|---|
+| Other app focused | Keep running | `playback_focused` |
+| Other app maximized | Pause | `playback_maximized` |
+| Other app fullscreen | Stop | `playback_fullscreen` |
+| Other app playing audio | Mute | `playback_audio` |
 
-Stop and Pause need `wlr-foreign-toplevel-management`, so they do nothing on Plasma. Settings saved by version 1.1, which had a **Pause** checkbox, read as **Keep playing** when that box was off and as **Stop** otherwise.
+The choices are:
+
+- **Keep running** (`"play"`) changes nothing.
+- **Mute** (`"mute"`) silences the wallpaper. It keeps playing, so its sound continues from the right place when the situation ends.
+- **Pause** (`"pause"`) keeps everything in memory but stops it: no frames are drawn, and the wallpaper's processes are frozen. When the situation ends, everything continues from where it stopped, including a sound track mid-way through.
+- **Stop (free memory)** (`"stop"`) unloads the wallpaper, so its memory, its GPU memory and its video, sound, audio capture and web helper processes are all freed. When the situation ends, the wallpaper loads again and starts over; the scenes, videos and web wallpapers tried so far took 0.1 to 0.8 seconds. In one test, the 8K video scene 3648491942 went from 470 MB of memory and 260 MB of GPU memory to 19 MB and none, and Persona (2955378002) freed 1.8 GB of GPU memory.
+
+When several situations apply at once, the strongest choice wins, in the order above. For audio, every 2 seconds rust-lwpe listens to the other apps' audio streams for a moment, and the situation lasts until 5 seconds after they go quiet. A stream that is open but silent, such as an idle voice chat, does not count.
+
+The window situations need `wlr-foreign-toplevel-management`, such as Hyprland or Sway offer, so they do nothing on Plasma. Settings saved by earlier versions keep their meaning: the old fullscreen choice and its mute option become **Other app fullscreen**, and turning off the old automatic mute becomes **Keep running** for audio.
 
 ## KDE Plasma
 
@@ -133,7 +142,7 @@ Plasma 6 supports `wlr-layer-shell`, but its own desktop can cover the backgroun
 | `RUST_LWPE_ASSETS` | `steamapps/common/wallpaper_engine/assets` in the same library |
 | `RUST_LWPE_GPU=discrete` | use the discrete GPU instead of the integrated one |
 
-Saved settings live in `~/.config/rust-lwpe/settings.json` (`fix_for_kde`, `fps`, `output`, `discrete_gpu`, `wallpaper_engine`, `muted`, `volume`, `auto_mute`, `mute_fullscreen`, `fullscreen`); command-line flags override them. A wallpaper's changed options live in `~/.config/rust-lwpe/wallpapers/<id>.json` and apply the next time it plays. The same file holds `_scaling` (`"fill"`, `"fit"` or `"stretch"`), `_bars` (`"black"` or `"edge"`) and `_mouse` (`false` turns the mouse off).
+Saved settings live in `~/.config/rust-lwpe/settings.json` (`fix_for_kde`, `fps`, `output`, `discrete_gpu`, `wallpaper_engine`, `muted` and the four `playback_` keys); command-line flags override them. A wallpaper's changed options live in `~/.config/rust-lwpe/wallpapers/<id>.json` and apply the next time it plays. The same file holds `_scaling` (`"fill"`, `"fit"` or `"stretch"`), `_bars` (`"black"` or `"edge"`), `_mouse` (`false` turns the mouse off) and `_volume` (0 to 100).
 
 By default only the boot GPU's Vulkan driver is loaded and implicit Vulkan layers are off. Setting `VK_LOADER_DRIVERS_SELECT` or `VK_LOADER_LAYERS_DISABLE` yourself overrides that.
 

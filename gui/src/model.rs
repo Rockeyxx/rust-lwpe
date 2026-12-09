@@ -58,15 +58,14 @@ pub struct Settings {
     pub discrete_gpu: bool,
     pub wallpaper_engine: String,
     pub muted: bool,
-    pub volume: f32,
-    pub auto_mute: bool,
-    pub mute_fullscreen: bool,
-    pub fullscreen: String,
+    pub playback: [String; 4],
 }
+
+pub const PLAYBACK_KEYS: [&str; 4] = ["playback_focused", "playback_maximized", "playback_fullscreen", "playback_audio"];
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { fix_for_kde: false, fps: 30.0, output: String::new(), discrete_gpu: false, wallpaper_engine: String::new(), muted: true, volume: 0.5, auto_mute: true, mute_fullscreen: true, fullscreen: "stop".into() }
+        Self { fix_for_kde: false, fps: 30.0, output: String::new(), discrete_gpu: false, wallpaper_engine: String::new(), muted: true, playback: ["play", "pause", "stop", "mute"].map(String::from) }
     }
 }
 
@@ -80,13 +79,24 @@ impl Settings {
             discrete_gpu: v.get("discrete_gpu").and_then(Value::as_bool).unwrap_or(d.discrete_gpu),
             wallpaper_engine: v.get("wallpaper_engine").and_then(Value::as_str).unwrap_or("").to_string(),
             muted: v.get("muted").and_then(Value::as_bool).unwrap_or(d.muted),
-            volume: v.get("volume").and_then(Value::as_f64).map(|x| (x as f32).clamp(0.0, 1.0)).unwrap_or(d.volume),
-            auto_mute: v.get("auto_mute").and_then(Value::as_bool).unwrap_or(d.auto_mute),
-            mute_fullscreen: v.get("mute_fullscreen").and_then(Value::as_bool).unwrap_or(d.mute_fullscreen),
-            fullscreen: match v.get("fullscreen").and_then(Value::as_str) {
-                Some(m @ ("play" | "pause" | "stop")) => m.into(),
-                _ if v.get("pause_fullscreen") == Some(&Value::Bool(false)) => "play".into(),
-                _ => d.fullscreen,
+            playback: {
+                let flag = |k: &str| v.get(k).and_then(Value::as_bool).unwrap_or(true);
+                let play = if flag("mute_fullscreen") { "mute" } else { "play" };
+                let old = [
+                    None,
+                    None,
+                    match v.get("fullscreen").and_then(Value::as_str) {
+                        Some("play") => Some(play),
+                        Some(m @ ("pause" | "stop")) => Some(m),
+                        _ if v.get("pause_fullscreen") == Some(&Value::Bool(false)) => Some(play),
+                        _ => None,
+                    },
+                    (!flag("auto_mute")).then_some("play"),
+                ];
+                std::array::from_fn(|i| {
+                    let new = v.get(PLAYBACK_KEYS[i]).and_then(Value::as_str).filter(|m| ["play", "mute", "pause", "stop"].contains(m));
+                    new.or(old[i]).map_or_else(|| d.playback[i].clone(), str::to_string)
+                })
             },
         }
     }
@@ -101,10 +111,10 @@ impl Settings {
             "discrete_gpu": self.discrete_gpu,
             "wallpaper_engine": if we.is_empty() { Value::Null } else { Value::from(we) },
             "muted": self.muted,
-            "volume": self.volume,
-            "auto_mute": self.auto_mute,
-            "mute_fullscreen": self.mute_fullscreen,
-            "fullscreen": self.fullscreen,
+            "playback_focused": self.playback[0],
+            "playback_maximized": self.playback[1],
+            "playback_fullscreen": self.playback[2],
+            "playback_audio": self.playback[3],
         })
     }
 }
@@ -243,14 +253,30 @@ pub fn parse_props(project: &Value) -> Vec<Prop> {
     props.into_iter().map(|(_, p)| p).collect()
 }
 
-pub fn layout_props(scene: bool) -> Vec<Prop> {
+pub fn wallpaper_props(dir: &Path) -> Vec<Prop> {
+    let proj = read_json(&dir.join("project.json"));
+    let Some((dep, preset)) = proj.get("dependency").and_then(Value::as_str).zip(proj.get("preset").and_then(Value::as_object)) else {
+        return parse_props(&proj);
+    };
+    let mut props = parse_props(&read_json(&dir.with_file_name(dep).join("project.json")));
+    for p in &mut props {
+        if let Some(v) = preset.get(&p.key).filter(|v| !v.is_null()) {
+            p.default = v.clone();
+        }
+    }
+    props
+}
+
+pub fn layout_props(kind: &str) -> Vec<Prop> {
     let combo = |opts: &[(&str, &str)]| Kind::Combo(opts.iter().map(|(l, v)| (l.to_string(), Value::from(*v))).collect());
     let mouse = Prop { key: "_mouse".into(), label: "Mouse".into(), kind: Kind::Bool, default: true.into(), condition: None };
     let mut props = vec![
         Prop { key: "_scaling".into(), label: "Scaling".into(), kind: combo(&[("Fill (crop)", "fill"), ("Fit (bars)", "fit"), ("Stretch", "stretch")]), default: "fill".into(), condition: None },
         Prop { key: "_bars".into(), label: "Bars".into(), kind: combo(&[("Black", "black"), ("Edge pixels", "edge")]), default: "black".into(), condition: Some("_scaling == 'fit'".into()) },
     ];
-    props.extend(scene.then_some(mouse));
+    let volume = Prop { key: "_volume".into(), label: "Volume".into(), kind: Kind::Slider { min: 0.0, max: 100.0, step: 1.0 }, default: 50.into(), condition: None };
+    props.extend((kind == "scene").then_some(mouse));
+    props.push(volume);
     props
 }
 
@@ -460,23 +486,26 @@ mod tests {
     #[test]
     fn settings_round_trip_matches_cli_schema() {
         let we = "/drive2/SteamLibrary/steamapps/common/wallpaper_engine";
-        let s = Settings { fix_for_kde: true, fps: 60.0, output: " DP-1 ".into(), discrete_gpu: true, wallpaper_engine: we.into(), muted: false, volume: 0.8, auto_mute: false, mute_fullscreen: false, fullscreen: "pause".into() };
+        let s = Settings { fix_for_kde: true, fps: 60.0, output: " DP-1 ".into(), discrete_gpu: true, wallpaper_engine: we.into(), muted: false, playback: ["pause".into(), "play".into(), "mute".into(), "stop".into()] };
         let j = s.to_json();
         assert_eq!(j["output"], "DP-1");
         assert_eq!(j["fix_for_kde"], true);
         assert_eq!(j["wallpaper_engine"], we);
-        assert_eq!(j["fullscreen"], "pause");
-        assert!(j.get("pause_fullscreen").is_none());
+        assert_eq!((&j["playback_focused"], &j["playback_maximized"], &j["playback_fullscreen"], &j["playback_audio"]), (&json!("pause"), &json!("play"), &json!("mute"), &json!("stop")));
+        assert!(j.get("fullscreen").is_none() && j.get("volume").is_none() && j.get("auto_mute").is_none());
         assert_eq!(Settings::from_json(&j).fps, 60.0);
         assert_eq!(Settings::from_json(&j).wallpaper_engine, we);
         assert_eq!(Settings::default().to_json()["output"], Value::Null);
         assert_eq!(Settings::default().to_json()["wallpaper_engine"], Value::Null);
         assert_eq!(Settings::from_json(&j), Settings { output: "DP-1".into(), ..s });
         let d = Settings::default();
-        assert!(d.muted && d.auto_mute && d.mute_fullscreen && d.fullscreen == "stop" && d.volume == 0.5);
-        assert_eq!(Settings::from_json(&json!({"pause_fullscreen": false})).fullscreen, "play");
-        assert_eq!(Settings::from_json(&json!({"pause_fullscreen": true})).fullscreen, "stop");
-        assert_eq!(Settings::from_json(&json!({"fullscreen": "bogus"})).fullscreen, "stop");
+        assert!(d.muted && d.playback == ["play", "pause", "stop", "mute"]);
+        let pb = |v: Value| Settings::from_json(&v).playback;
+        assert_eq!(pb(json!({"fullscreen": "play", "auto_mute": false}))[2..], ["mute", "play"]);
+        assert_eq!(pb(json!({"fullscreen": "play", "mute_fullscreen": false}))[2], "play");
+        assert_eq!(pb(json!({"pause_fullscreen": false}))[2], "mute");
+        assert_eq!(pb(json!({"fullscreen": "pause", "playback_fullscreen": "play"}))[2], "play");
+        assert_eq!(pb(json!({"playback_fullscreen": "bogus"}))[2], "stop");
         assert_eq!(Settings::from_json(&Value::Null), d);
     }
 
@@ -571,7 +600,7 @@ mod tests {
 
     #[test]
     fn layout_props_save_only_when_changed_and_bars_show_only_for_fit() {
-        let props = layout_props(true);
+        let props = layout_props("scene");
         let mut vals = merged_values(&props, &json!({"_scaling": "fit"}));
         assert_eq!(vals["_mouse"], json!(true));
         assert_eq!(vals["_bars"], json!("black"));
@@ -583,7 +612,24 @@ mod tests {
         assert_eq!(overrides(&props, &merged_values(&props, &Value::Null)), json!({}));
         vals.insert("_mouse".into(), json!(false));
         assert_eq!(overrides(&props, &vals)["_mouse"], json!(false));
-        assert!(layout_props(false).iter().all(|p| p.key != "_mouse"));
+        assert!(layout_props("video").iter().all(|p| p.key != "_mouse"));
+        assert!(layout_props("video").iter().any(|p| p.key == "_volume" && p.default == json!(50)));
+        assert_eq!(vals["_volume"], json!(50));
+    }
+
+    #[test]
+    fn presets_show_their_dependency_options_with_preset_values() {
+        let ws = std::env::temp_dir().join("rust_lwpe_gui_preset_ws");
+        let (dep, pre) = (ws.join("111"), ws.join("222"));
+        std::fs::create_dir_all(&dep).unwrap();
+        std::fs::create_dir_all(&pre).unwrap();
+        std::fs::write(dep.join("project.json"), r#"{"type":"web","general":{"properties":{"clock":{"type":"bool","text":"Clock","value":false},"label":{"type":"textinput","text":"Label","value":"x"}}}}"#).unwrap();
+        std::fs::write(pre.join("project.json"), r#"{"dependency":"111","preset":{"clock":true,"label":null}}"#).unwrap();
+        let props = wallpaper_props(&pre);
+        let get = |k: &str| props.iter().find(|p| p.key == k).unwrap().default.clone();
+        assert_eq!((get("clock"), get("label")), (json!(true), json!("x")));
+        assert_eq!(wallpaper_props(&dep).iter().find(|p| p.key == "clock").unwrap().default, json!(false));
+        let _ = std::fs::remove_dir_all(&ws);
     }
 
     #[test]

@@ -42,7 +42,7 @@ pub struct State {
     pub configured: Option<(u32, u32)>,
     pub closed: bool,
     pub frame_done: bool,
-    toplevels: Vec<(top::ZwlrForeignToplevelHandleV1, bool)>,
+    toplevels: Vec<(top::ZwlrForeignToplevelHandleV1, [bool; 3])>,
     wl_pointer: Option<wl_pointer::WlPointer>,
     pub pointer: Option<[f32; 2]>,
     pub pointer_down: bool,
@@ -50,14 +50,15 @@ pub struct State {
 }
 
 impl State {
-    pub fn fullscreen_focused(&self) -> bool {
-        self.toplevels.iter().any(|t| t.1)
+    pub fn window(&self) -> [bool; 3] {
+        self.toplevels.iter().fold([false; 3], |a, t| [a[0] | t.1[0], a[1] | t.1[1], a[2] | t.1[2]])
     }
 }
 
-fn focused_fullscreen(states: &[u8]) -> bool {
-    let has = |v: u32| states.as_chunks::<4>().0.iter().any(|b| u32::from_ne_bytes(*b) == v);
-    has(top::State::Activated as u32) && has(top::State::Fullscreen as u32)
+fn window_state(states: &[u8]) -> [bool; 3] {
+    let has = |v: top::State| states.as_chunks::<4>().0.iter().any(|b| u32::from_ne_bytes(*b) == v as u32);
+    let focused = has(top::State::Activated);
+    [focused, focused && has(top::State::Maximized), focused && has(top::State::Fullscreen)]
 }
 
 pub struct Layer {
@@ -203,7 +204,7 @@ wayland_client::delegate_noop!(State: ignore wl_surface::WlSurface);
 impl Dispatch<tops::ZwlrForeignToplevelManagerV1, ()> for State {
     fn event(s: &mut Self, _: &tops::ZwlrForeignToplevelManagerV1, e: tops::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
         if let tops::Event::Toplevel { toplevel } = e {
-            s.toplevels.push((toplevel, false));
+            s.toplevels.push((toplevel, [false; 3]));
         }
     }
 
@@ -220,7 +221,7 @@ impl Dispatch<top::ZwlrForeignToplevelHandleV1, ()> for State {
         if let top::Event::State { state } = e
             && let Some(t) = s.toplevels.iter_mut().find(|t| &t.0 == h)
         {
-            t.1 = focused_fullscreen(&state);
+            t.1 = window_state(&state);
         }
     }
 }
@@ -264,11 +265,11 @@ mod tests {
     }
 
     #[test]
-    fn only_the_focused_fullscreen_window_counts() {
+    fn only_the_focused_window_counts() {
         let st = |v: &[u32]| v.iter().flat_map(|x| x.to_ne_bytes()).collect::<Vec<u8>>();
-        assert!(focused_fullscreen(&st(&[2, 3])));
-        assert!(!focused_fullscreen(&st(&[3])));
-        assert!(!focused_fullscreen(&st(&[0, 2])));
-        assert!(!focused_fullscreen(&[]));
+        assert_eq!(window_state(&st(&[2, 3])), [true, false, true]);
+        assert_eq!(window_state(&st(&[3])), [false; 3]);
+        assert_eq!(window_state(&st(&[0, 2])), [true, true, false]);
+        assert_eq!(window_state(&[]), [false; 3]);
     }
 }

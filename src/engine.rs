@@ -2,6 +2,7 @@
 
 use crate::render::Renderer;
 use crate::scene::{self, Assets};
+use crate::ctl::{Action, Rules};
 use crate::script::SoundCmd;
 use crate::vk::{Gpu, R, Swapchain};
 use crate::wl::{Layer, LayerLevel};
@@ -9,13 +10,6 @@ use ash::vk;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Fullscreen {
-    Play,
-    Pause,
-    Stop,
-}
 
 const SIGCONT: i32 = 18;
 const SIGSTOP: i32 = 19;
@@ -57,10 +51,9 @@ pub struct Engine {
     layer_level: LayerLevel,
     fps: f32,
     web_child: Option<std::process::Child>,
-    volume: Option<f32>,
-    auto_mute: bool,
-    mute_fullscreen: bool,
-    fullscreen: Fullscreen,
+    muted: bool,
+    rules: Rules,
+    volume: f32,
     paused_at: Option<Instant>,
     loaded: Option<(PathBuf, Option<PathBuf>)>,
     stopped: bool,
@@ -101,10 +94,9 @@ impl Engine {
                 layer_level,
                 fps: 30.0,
                 web_child: None,
-                volume: None,
-                auto_mute: false,
-                mute_fullscreen: false,
-                fullscreen: Fullscreen::Play,
+                muted: true,
+                volume: 0.5,
+                rules: Rules { focused: Action::Run, maximized: Action::Run, fullscreen: Action::Run, audio: Action::Run },
                 paused_at: None,
                 loaded: None,
                 stopped: false,
@@ -121,14 +113,10 @@ impl Engine {
         self.fps = fps;
     }
 
-    pub fn set_sound(&mut self, volume: Option<f32>, auto_mute: bool, mute_fullscreen: bool) {
-        self.volume = volume;
-        self.auto_mute = auto_mute;
-        self.mute_fullscreen = mute_fullscreen;
-    }
-
-    pub fn set_fullscreen(&mut self, fullscreen: Fullscreen) {
-        self.fullscreen = fullscreen;
+    pub fn set_sound(&mut self, muted: bool, rules: Rules) {
+        (self.muted, self.rules) = (muted, rules);
+        let listen = rules.audio > Action::Mute || (rules.audio == Action::Mute && !muted);
+        self.listener = listen.then(crate::sound::Listener::start);
     }
 
     fn stop(&mut self) {
@@ -155,16 +143,15 @@ impl Engine {
     fn drop_sound(&mut self) {
         self.sound = None;
         self.sound_on.clear();
-        self.listener = None;
         self.tracks.clear();
     }
 
-    fn update_sound(&mut self) {
-        let Some(v) = self.volume else { return };
-        if self.listener.as_ref().is_some_and(|l| l.loud()) || (self.mute_fullscreen && self.fullscreen == Fullscreen::Play && self.layer.state.fullscreen_focused()) {
-            self.sound = None;
-        } else if self.sound.is_none() {
-            self.sound = crate::sound::Player::start(&self.tracks, v, &self.sound_on);
+    fn update_sound(&mut self, mute: bool) {
+        if self.sound.is_none() {
+            self.sound = crate::sound::Player::start(&self.tracks, self.volume, &self.sound_on);
+        }
+        if let Some(p) = &self.sound {
+            p.set_muted(mute);
         }
     }
 
@@ -204,39 +191,46 @@ impl Engine {
         self.kill_web();
         self.drop_sound();
         let (kind, file, _) = crate::ctl::project_meta(dir);
+        let content = crate::ctl::content_dir(dir);
         let overrides = crate::ctl::load_wallpaper_props(dir);
+        self.volume = crate::ctl::volume(&overrides);
         (self.renderer.scaling, self.renderer.edge) = crate::ctl::scaling(&overrides);
         self.layer.set_mouse(kind != "video" && kind != "web" && crate::ctl::mouse(&overrides));
         match kind.as_str() {
             "video" => {
-                let path = dir.join(&file);
+                let path = content.join(&file);
                 if !path.is_file() {
                     return Err(format!("video file missing: {}", path.display()).into());
                 }
                 self.renderer.load_video(&self.gpu, &path, self.fps)?;
+                if !self.muted {
+                    self.tracks = crate::sound::video_track(&path);
+                }
                 eprintln!("rust-lwpe: loaded video {} ({file}) in {:?}", dir.display(), t0.elapsed());
                 self.dirty = true;
             }
             "web" => {
-                let path = dir.join(&file);
+                let path = content.join(&file);
                 if !path.is_file() {
                     return Err(format!("web file missing: {}", path.display()).into());
                 }
                 self.renderer.unload(&self.gpu);
                 self.layer.hide();
-                let props_file = crate::ctl::wallpaper_props_file(dir);
+                let id = dir.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                let props_file = crate::shader::cache_dir("web").map(|d| d.join(format!("{id}.json"))).filter(|f| {
+                    !overrides.is_empty() && std::fs::create_dir_all(f.parent().unwrap_or(f)).is_ok() && std::fs::write(f, serde_json::to_vec(&overrides).unwrap_or_default()).is_ok()
+                });
                 self.web_child = Some(crate::web::spawn(&path, self.output.as_deref(), self.layer_level, props_file.as_deref())?);
                 eprintln!("rust-lwpe: loaded web {} ({file}) in {:?}", dir.display(), t0.elapsed());
                 self.dirty = false;
             }
             _ => {
-                let assets = Assets::open(dir, global_assets.map(Path::to_owned))?;
+                let assets = Assets::open(&content, global_assets.map(Path::to_owned))?;
                 let sc = scene::load_with_props(&assets, &overrides)?;
                 let out = [self.sc.extent.width as f32, self.sc.extent.height as f32];
                 self.renderer.load(&self.gpu, &sc, &assets, out, self.fps)?;
-                if self.volume.is_some() {
+                if !self.muted {
                     self.tracks = crate::sound::tracks(&sc.sounds, &assets);
-                    self.listener = (self.auto_mute && !self.tracks.is_empty()).then(crate::sound::Listener::start);
                 }
                 for n in &self.renderer.notes {
                     eprintln!("rust-lwpe: {n}");
@@ -289,9 +283,10 @@ impl Engine {
         {
             self.recreate()?;
         }
-        self.update_sound();
-        if self.fullscreen != Fullscreen::Play && self.layer.state.fullscreen_focused() {
-            if self.fullscreen == Fullscreen::Stop { self.stop() } else { self.set_paused(true) }
+        let action = crate::ctl::action(self.rules, self.layer.state.window(), self.listener.as_ref().and_then(|l| l.loud()));
+        self.update_sound(action == Action::Mute);
+        if action >= Action::Pause {
+            if action == Action::Stop { self.stop() } else { self.set_paused(true) }
             return Ok(Some(Duration::from_millis(250)));
         }
         self.set_paused(false);
