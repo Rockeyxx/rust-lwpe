@@ -50,6 +50,7 @@ pub struct ScriptPatch {
     pub fx: Vec<FxPatch>,
     pub anims: Vec<AnimPatch>,
     pub sounds: Vec<(i64, SoundCmd)>,
+    pub fx_vis: Vec<(i64, usize, bool)>,
 }
 
 pub struct ScriptRuntime {
@@ -105,6 +106,9 @@ globalThis.__watchId = function(id) {
 };
 globalThis.__fxSlots = Object.create(null);
 globalThis.__fxList = [];
+globalThis.__fxvList = [];
+globalThis.__fxVis = (objId, fxIdx, v) => globalThis.__fxvList[globalThis.__fxvList.push({ objId, fxIdx, _v: v, dirty: false,
+  get visible() { return this._v; }, set visible(x) { if (typeof x === 'boolean' && x !== this._v) { this._v = x; this.dirty = true; } } }) - 1];
 globalThis.__animSlots = Object.create(null);
 globalThis.__animList = [];
 globalThis.__scripts = [];
@@ -258,6 +262,7 @@ function __readSlot(s) {
   if (s.kind === 0) return s.layer[s.prop];
   if (s.kind === 1) return s.fx.val;
   if (s.kind === 2) return s.anim[s.prop];
+  if (s.kind === 3) return s.fxv.visible;
   return undefined;
 }
 function __writeSlot(s, v) {
@@ -272,6 +277,8 @@ function __writeSlot(s, v) {
     if (s.fx.isVec || (typeof v === 'object')) s.fx.val = __toVec3(v, s.fx.val);
     else { const n = Number(v); if (Number.isFinite(n)) s.fx.val = n; }
     s.fx.dirty = true;
+  } else if (s.kind === 3) {
+    s.fxv.visible = v;
   } else if (s.kind === 2) {
     const n = Number(v);
     if (Number.isFinite(n)) { s.anim[s.prop] = n; s.anim.dirty = true; }
@@ -579,6 +586,10 @@ impl ScriptRuntime {
                             ),
                         )
                     }
+                    ScriptTarget::FxVisible { obj_id, fx_idx } => {
+                        let iv = matches!(b.initial, ScriptVal::Num(n) if n != 0.0);
+                        (3, *obj_id, format!("fxv: __fxVis({obj_id}, {fx_idx}, {iv})"))
+                    }
                     ScriptTarget::AnimRate { obj_id, anim_idx } => {
                         let iv = match b.initial { ScriptVal::Num(n) => n, _ => 1.0 };
                         let kj = format!("'{obj_id}:{anim_idx}'");
@@ -610,6 +621,7 @@ impl ScriptRuntime {
                     "try {{
   globalThis.__seedProps = {seed_json};
   const __layer = __layers[{layer_id}] || thisScene.createLayer();
+  const __slot = {{ {prop_setup} }};
   const __mod = (function(thisLayer, thisObject, __sp) {{
 {body}
     return {{
@@ -625,9 +637,9 @@ impl ScriptRuntime {
         mediaThumbnailChanged: typeof mediaThumbnailChanged === 'function' && mediaThumbnailChanged }},
       _sp: (typeof scriptProperties !== 'undefined') ? scriptProperties : (__sp || {{}})
     }};
-  }})(__layer, __layer, globalThis.__seedProps);
+  }})(__layer, __slot.fxv || __layer, globalThis.__seedProps);
   globalThis.__seedProps = null;
-  globalThis.__scripts.push({{ kind: {kind}, layer: __layer, {prop_setup}, mod: __mod }});
+  globalThis.__scripts.push({{ kind: {kind}, layer: __layer, ...__slot, mod: __mod }});
   if (Object.values(__mod._on).some(Boolean)) __watchId(__layer.id);
 }} catch(_) {{ globalThis.__seedProps = null; }}"
                 );
@@ -789,6 +801,15 @@ impl ScriptRuntime {
                 }
             }
 
+            if let Ok(list) = g.get::<_, Array>("__fxvList") {
+                for fv in list.iter::<Object>().flatten() {
+                    if fv.get::<_, bool>("dirty").unwrap_or(false) {
+                        let _ = fv.set("dirty", false);
+                        out.fx_vis.push((fv.get("objId").unwrap_or(-1), fv.get("fxIdx").unwrap_or(0), fv.get("_v").unwrap_or(true)));
+                    }
+                }
+            }
+
             if let Ok(anim_list) = g.get::<_, Array>("__animList") {
                 for i in 0..anim_list.len() {
                     if let Ok(an) = anim_list.get::<Object>(i) {
@@ -875,6 +896,27 @@ mod tests {
         let rt = ScriptRuntime::new(&sc, &a).expect("2955378002");
         let on: bool = rt.ctx.with(|ctx| ctx.eval("shared.enablePlayer === true")).unwrap();
         assert!(on, "applyUserProperties threw because init had not defined shared.playTrack yet");
+    }
+
+    #[test]
+    fn scripts_show_and_hide_effects() {
+        let Some((sc, a)) = load_ws("3451208575") else { return };
+        let fx0 = sc.layers.iter().find_map(|l| match l { Layer::Image(i) if i.id == 460 => i.effects.first().map(|e| e.visible), _ => None });
+        assert_eq!(fx0, Some(Some(false)));
+        let mut rt = ScriptRuntime::new(&sc, &a).expect("3451208575");
+        let _ = rt.tick(0.0, 0.0);
+        rt.media(&MediaEvent::Thumbnail { primary: [1.0; 3], secondary: [0.0; 3] });
+        let p = rt.tick(0.1, 0.1);
+        assert!(p.fx_vis.contains(&(460, 0, true)), "{:?}", p.fx_vis);
+    }
+
+    #[test]
+    fn non_boolean_script_results_leave_effect_visibility_alone() {
+        let Some((sc, a)) = load_ws("3740847613") else { return };
+        let mut rt = ScriptRuntime::new(&sc, &a).expect("3740847613");
+        let mut seen = rt.tick(0.0, 0.0).fx_vis;
+        seen.extend(rt.tick(0.1, 0.1).fx_vis);
+        assert!(!seen.iter().any(|v| v.0 == 17), "{seen:?}");
     }
 
     #[test]

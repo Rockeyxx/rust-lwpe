@@ -287,6 +287,18 @@ impl Texture {
     }
 }
 
+pub fn blit(d: &ash::Device, cb: vk::CommandBuffer, src: &Texture, dst: &Texture) {
+    let ro = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+    barrier(d, cb, src.image, ro, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, 1);
+    barrier(d, cb, dst.image, ro, vk::ImageLayout::TRANSFER_DST_OPTIMAL, 1);
+    let sub = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
+    let end = |t: &Texture| vk::Offset3D { x: t.width as i32, y: t.height as i32, z: 1 };
+    let r = [vk::ImageBlit::default().src_subresource(sub).src_offsets([vk::Offset3D::default(), end(src)]).dst_subresource(sub).dst_offsets([vk::Offset3D::default(), end(dst)])];
+    unsafe { d.cmd_blit_image(cb, src.image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, dst.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &r, vk::Filter::LINEAR) };
+    barrier(d, cb, src.image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, ro, 1);
+    barrier(d, cb, dst.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, ro, 1);
+}
+
 pub fn copy_image(
     d: &ash::Device,
     cb: vk::CommandBuffer,
