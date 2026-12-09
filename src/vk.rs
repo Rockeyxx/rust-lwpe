@@ -19,6 +19,7 @@ pub struct Gpu {
     pub surface: vk::SurfaceKHR,
     pub name: String,
     pub ubo_align: u64,
+    pub max_aniso: f32,
 }
 
 impl Gpu {
@@ -43,7 +44,7 @@ impl Gpu {
         } else {
             vk::PhysicalDeviceType::INTEGRATED_GPU
         };
-        let mut best: Option<(u8, vk::PhysicalDevice, u32, String, u64)> = None;
+        let mut best: Option<(u8, vk::PhysicalDevice, u32, String, u64, f32)> = None;
         for pdev in unsafe { instance.enumerate_physical_devices()? } {
             let props = unsafe { instance.get_physical_device_properties(pdev) };
             if props.api_version < vk::API_VERSION_1_3 {
@@ -60,10 +61,11 @@ impl Gpu {
             if best.as_ref().is_none_or(|(s, ..)| score > *s) {
                 let name = props.device_name_as_c_str().unwrap_or_default().to_string_lossy().into_owned();
                 let ubo_align = props.limits.min_uniform_buffer_offset_alignment.max(16);
-                best = Some((score, pdev, qfi, name, ubo_align));
+                let aniso = unsafe { instance.get_physical_device_features(pdev) }.sampler_anisotropy == vk::TRUE;
+                best = Some((score, pdev, qfi, name, ubo_align, if aniso { props.limits.max_sampler_anisotropy.min(16.0) } else { 1.0 }));
             }
         }
-        let (_, pdev, qfi, name, ubo_align) = best.ok_or("no Vulkan 1.3 GPU can present to this Wayland surface")?;
+        let (_, pdev, qfi, name, ubo_align, max_aniso) = best.ok_or("no Vulkan 1.3 GPU can present to this Wayland surface")?;
         let prio = [1.0];
         let qinfo = [vk::DeviceQueueCreateInfo::default().queue_family_index(qfi).queue_priorities(&prio)];
         let dexts = [khr::swapchain::NAME.as_ptr()];
@@ -71,7 +73,7 @@ impl Gpu {
         let device = unsafe {
             instance.create_device(
                 pdev,
-                &vk::DeviceCreateInfo::default().queue_create_infos(&qinfo).enabled_extension_names(&dexts).push_next(&mut f13),
+                &vk::DeviceCreateInfo::default().queue_create_infos(&qinfo).enabled_extension_names(&dexts).enabled_features(&vk::PhysicalDeviceFeatures::default().sampler_anisotropy(max_aniso > 1.0)).push_next(&mut f13),
                 None,
             )?
         };
@@ -84,7 +86,7 @@ impl Gpu {
             )?
         };
         let swap_fn = khr::swapchain::Device::new(&instance, &device);
-        Ok(Gpu { _entry: entry, _instance: instance, pdev, device, queue, mem, pool, surface_fn, swap_fn, surface, name, ubo_align })
+        Ok(Gpu { _entry: entry, _instance: instance, pdev, device, queue, mem, pool, surface_fn, swap_fn, surface, name, ubo_align, max_aniso })
     }
 
     pub fn mem_type(&self, bits: u32, flags: vk::MemoryPropertyFlags) -> R<u32> {
@@ -189,6 +191,8 @@ pub fn color_range(mips: u32) -> vk::ImageSubresourceRange {
 pub struct Texture {
     pub image: vk::Image,
     pub view: vk::ImageView,
+    pub rt_view: vk::ImageView,
+    pub levels: u32,
     pub mem: vk::DeviceMemory,
     pub width: u32,
     pub height: u32,
@@ -244,12 +248,12 @@ impl Texture {
                 &vk::ImageViewCreateInfo::default().image(image).view_type(vk::ImageViewType::TYPE_2D).format(format).subresource_range(color_range(levels)),
                 None,
             )?;
-            Ok(Texture { image, view, mem, width, height })
+            Ok(Texture { image, view, rt_view: view, levels, mem, width, height })
         }
     }
 
     /// Offscreen render target in `SHADER_READ_ONLY_OPTIMAL` (supports color attachment + sampling + copy).
-    pub fn target(gpu: &Gpu, format: vk::Format, width: u32, height: u32) -> R<Self> {
+    pub fn target(gpu: &Gpu, format: vk::Format, width: u32, height: u32, levels: u32) -> R<Self> {
         let d = &gpu.device;
         let (width, height) = (width.max(1), height.max(1));
         unsafe {
@@ -258,7 +262,7 @@ impl Texture {
                     .image_type(vk::ImageType::TYPE_2D)
                     .format(format)
                     .extent(vk::Extent3D { width, height, depth: 1 })
-                    .mip_levels(1)
+                    .mip_levels(levels)
                     .array_layers(1)
                     .samples(vk::SampleCountFlags::TYPE_1)
                     .tiling(vk::ImageTiling::OPTIMAL)
@@ -274,12 +278,11 @@ impl Texture {
             let req = d.get_image_memory_requirements(image);
             let mem = gpu.alloc(req, vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
             d.bind_image_memory(image, mem, 0)?;
-            gpu.one_shot(|cb| barrier(d, cb, image, vk::ImageLayout::UNDEFINED, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, 1))?;
-            let view = d.create_image_view(
-                &vk::ImageViewCreateInfo::default().image(image).view_type(vk::ImageViewType::TYPE_2D).format(format).subresource_range(color_range(1)),
-                None,
-            )?;
-            Ok(Texture { image, view, mem, width, height })
+            gpu.one_shot(|cb| barrier(d, cb, image, vk::ImageLayout::UNDEFINED, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, levels))?;
+            let make_view = |n| d.create_image_view(&vk::ImageViewCreateInfo::default().image(image).view_type(vk::ImageViewType::TYPE_2D).format(format).subresource_range(color_range(n)), None);
+            let view = make_view(levels)?;
+            let rt_view = if levels > 1 { make_view(1)? } else { view };
+            Ok(Texture { image, view, rt_view, levels, mem, width, height })
         }
     }
 }
