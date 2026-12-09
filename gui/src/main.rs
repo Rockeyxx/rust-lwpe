@@ -486,7 +486,7 @@ impl App {
                     ui.label("This wallpaper has no options.");
                     return;
                 }
-                egui::Grid::new("props").num_columns(2).striped(true).show(ui, |ui| {
+                egui::Grid::new("props").num_columns(2).striped(true).max_col_width(160.0).show(ui, |ui| {
                     for p in &self.props {
                         if p.condition.as_deref().is_some_and(|c| !model::condition_holds(c, &self.values)) {
                             continue;
@@ -496,7 +496,7 @@ impl App {
                             ui.end_row();
                             continue;
                         }
-                        let l = ui.label(&p.label);
+                        let l = ui.add(egui::Label::new(&p.label).wrap());
                         let v = self.values.entry(p.key.clone()).or_insert_with(|| p.default.clone());
                         if prop_editor(ui, p, v).labelled_by(l.id).clicked() && matches!(p.kind, Kind::File | Kind::Dir) {
                             pick = Some((p.key.clone(), p.label.clone(), p.kind == Kind::Dir));

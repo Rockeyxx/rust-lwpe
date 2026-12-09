@@ -179,7 +179,12 @@ pub fn strip_html(text: &str) -> String {
 
 pub fn clean_label(text: &str, key: &str) -> String {
     let out = strip_html(text);
-    let base = if out.is_empty() || out.chars().count() > 60 { key } else { &out };
+    let short = |s: &str| s.chars().count() <= 60;
+    let base = match (out.is_empty(), short(&out), short(key)) {
+        (false, true, _) | (false, false, false) => &out,
+        (_, _, true) => key,
+        _ => "",
+    };
     let base = base.strip_prefix("ui_browse_properties_").or_else(|| base.strip_prefix("ui_")).unwrap_or(base);
     if base.contains(' ') || !base.contains('_') {
         return base.to_string();
@@ -489,6 +494,10 @@ mod tests {
         assert_eq!(clean_label("<img src='x'>", "audio_bars"), "Audio bars");
         assert_eq!(clean_label(&"x".repeat(80), "clock"), "clock");
         assert_eq!(clean_label("<br/>Logo<br/>Image&nbsp;&amp; more", "logo"), "Logo Image & more");
+        let junk = "ahrefhttpskoficomy8y1j3ty0target_blankimgheight36styleborder0pxheight36pxsrchttpsstoragekoficom";
+        assert_eq!(clean_label("<a href='https://ko-fi.com'><img src='x'></a>", junk), "");
+        let long = "A label that is longer than sixty characters but still readable text";
+        assert_eq!(clean_label(long, junk), long);
     }
 
     #[test]
