@@ -299,6 +299,18 @@ fn rgba_mips(w: u32, h: u32, rgba: &[u8]) -> Vec<Vec<u8>> {
     out
 }
 
+fn scene_scratch(dst: &PassDst, slots: &[Option<TexRef>]) -> Vec<(u32, u32, usize)> {
+    let mut out = vec![];
+    for s in slots.iter().filter(|_| *dst == PassDst::Scene) {
+        if let Some(TexRef::Scratch(w, h, i)) = s
+            && !out.contains(&(*w, *h, *i))
+        {
+            out.push((*w, *h, *i));
+        }
+    }
+    out
+}
+
 fn screen_footprint(mvp: Mat4, px: [f32; 2]) -> [f32; 2] {
     [mvp.x_axis, mvp.y_axis].map(|c| (c.x * px[0] / 2.0).hypot(c.y * px[1] / 2.0))
 }
@@ -2459,8 +2471,8 @@ impl Renderer {
                             }
 
                             let vb = p.custom_vb.as_ref().map(|x| x.0).unwrap_or_else(|| if p.quad_ndc { self.quad_ndc.0 } else { self.quad_unit.0 });
-                            if let (PassDst::Scene, Some(TexRef::Scratch(w, h, idx))) = (&p.dst, &p.slots[0]) {
-                                let t = &self.pp_targets[&res_dim(*w, *h)][*idx];
+                            for (w, h, idx) in scene_scratch(&p.dst, &p.slots) {
+                                let t = &self.pp_targets[&res_dim(w, h)][idx];
                                 let f = screen_footprint(mvp, px).map(|v| v * if p.quad_ndc { 2.0 } else { 1.0 });
                                 if t.levels > 1 && (f[0] < t.width as f32 || f[1] < t.height as f32) {
                                     end_scene(d, &mut in_scene_rp);
@@ -2958,7 +2970,7 @@ fn check_mip_sizes(fmt: vk::Format, mips: &[tex::Mip]) -> R<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{EffectFailed, Scaling, cover, edge_blits, frame_uv, is_render_target, mip_count, rgba_mips, screen_footprint, Cursor, cursor_events, cursor_world, layer_local, parallax_offset, parallax_step, persp_mvp, place, pointer_uv, refit, retry_without_failing_effects, write_field_slice};
+    use super::{EffectFailed, Scaling, cover, edge_blits, frame_uv, is_render_target, mip_count, scene_scratch, PassDst, TexRef, rgba_mips, screen_footprint, Cursor, cursor_events, cursor_world, layer_local, parallax_offset, parallax_step, persp_mvp, place, pointer_uv, refit, retry_without_failing_effects, write_field_slice};
     use ash::vk;
     use crate::scene::Xform;
     use crate::shader::{UboField, UniformTy};
@@ -3025,6 +3037,14 @@ mod tests {
         assert_eq!(rgba_mips(5, 3, &[9; 60]).iter().map(|l| l.len() / 4).collect::<Vec<_>>(), vec![15, 2, 1]);
         assert_eq!(mip_count(2781, 1308), 12);
         assert_eq!(mip_count(1, 1), 1);
+    }
+
+    #[test]
+    fn scene_passes_build_mips_for_every_scratch_input() {
+        let mut slots: [Option<TexRef>; super::FX_SLOTS] = Default::default();
+        (slots[0], slots[2], slots[3]) = (Some(TexRef::Named("_rt_QuarterCompoBuffer1".into(), 960, 540)), Some(TexRef::Scratch(3840, 2160, 0)), Some(TexRef::Scratch(3840, 2160, 0)));
+        assert_eq!(scene_scratch(&PassDst::Scene, &slots), vec![(3840, 2160, 0)]);
+        assert!(scene_scratch(&PassDst::Scratch(3840, 2160, 1), &slots).is_empty());
     }
 
     #[test]
