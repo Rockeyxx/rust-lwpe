@@ -2,9 +2,11 @@
 
 use crate::render::Renderer;
 use crate::scene::{self, Assets};
+use crate::script::SoundCmd;
 use crate::vk::{Gpu, R, Swapchain};
 use crate::wl::{Layer, LayerLevel};
 use ash::vk;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -64,6 +66,7 @@ pub struct Engine {
     stopped: bool,
     tracks: Vec<crate::sound::Track>,
     sound: Option<crate::sound::Player>,
+    sound_on: HashMap<i64, Option<f32>>,
     listener: Option<crate::sound::Listener>,
     pub current: Option<String>,
 }
@@ -107,6 +110,7 @@ impl Engine {
                 stopped: false,
                 tracks: Vec::new(),
                 sound: None,
+                sound_on: HashMap::new(),
                 listener: None,
                 current: None,
             })
@@ -150,6 +154,7 @@ impl Engine {
 
     fn drop_sound(&mut self) {
         self.sound = None;
+        self.sound_on.clear();
         self.listener = None;
         self.tracks.clear();
     }
@@ -159,7 +164,28 @@ impl Engine {
         if self.listener.as_ref().is_some_and(|l| l.loud()) || (self.mute_fullscreen && self.fullscreen == Fullscreen::Play && self.layer.state.fullscreen_focused()) {
             self.sound = None;
         } else if self.sound.is_none() {
-            self.sound = crate::sound::Player::start(&self.tracks, v);
+            self.sound = crate::sound::Player::start(&self.tracks, v, &self.sound_on);
+        }
+    }
+
+    fn sync_sound(&mut self) {
+        for (id, c) in std::mem::take(&mut self.renderer.sound_cmds) {
+            match c {
+                SoundCmd::Play(v) => self.sound_on.insert(id, v),
+                SoundCmd::Pause | SoundCmd::Stop => self.sound_on.remove(&id),
+            };
+            if let Some(p) = self.sound.as_mut() {
+                match c {
+                    SoundCmd::Play(v) => p.play(id, v),
+                    SoundCmd::Pause => p.pause(id),
+                    SoundCmd::Stop => p.stop(id),
+                }
+            }
+        }
+        let ended = self.sound.as_mut().map(crate::sound::Player::ended).unwrap_or_default();
+        if !ended.is_empty() {
+            ended.iter().for_each(|id| _ = self.sound_on.remove(id));
+            self.renderer.sounds_ended(&ended);
         }
     }
 
@@ -293,6 +319,7 @@ impl Engine {
                 self.renderer.update(dt);
             }
             self.draw()?;
+            self.sync_sound();
             self.dirty = false;
         }
         Ok(Some(if animated { frame } else { Duration::from_millis(250) }))

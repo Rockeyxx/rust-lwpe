@@ -80,6 +80,8 @@ A Steam library on another drive is not found automatically. In the app, open **
 
 Scene wallpapers with sound start muted. Turn off **Mute** in the app's settings and pick a **Volume**. While muted, no audio process runs.
 
+Scene scripts can start, pause and stop sounds, so music players built into wallpapers work: a paused song resumes where it stopped, and the next song starts when one ends. A volume a script sets applies the next time that sound starts.
+
 Two options, both on by default, mute the wallpaper for a while:
 
 - **Mute automatically while other apps play sound.** Every 2 seconds rust-lwpe listens to the other apps' audio streams for a moment and mutes while one of them is audible. Sound comes back 5 seconds after they go quiet. A stream that is open but silent, such as an idle voice chat, does not mute it.

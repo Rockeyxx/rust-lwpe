@@ -36,11 +36,19 @@ pub struct AnimPatch {
     pub blend: Option<f32>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SoundCmd {
+    Play(Option<f32>),
+    Pause,
+    Stop,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ScriptPatch {
     pub layers: Vec<LayerPatch>,
     pub fx: Vec<FxPatch>,
     pub anims: Vec<AnimPatch>,
+    pub sounds: Vec<(i64, SoundCmd)>,
 }
 
 pub struct ScriptRuntime {
@@ -98,6 +106,7 @@ globalThis.__fxList = [];
 globalThis.__animSlots = Object.create(null);
 globalThis.__animList = [];
 globalThis.__scripts = [];
+globalThis.__soundCmds = [];
 globalThis.__timers = [];
 globalThis.__nextTimerId = 1;
 globalThis.__audioCache = Object.create(null);
@@ -218,7 +227,10 @@ globalThis.__makeLayer = function(id, name, visible, alpha, c, o, s, a, sz, text
         getFrame() { return Math.max(0, l.__texFrame); }
       };
     },
-    play(){}, stop(){}, isPlaying(){ return false; }
+    play() { l.__playing = true; globalThis.__soundCmds.push([l.id, 0, typeof l.volume === 'number' ? l.volume : -1]); },
+    pause() { l.__playing = false; globalThis.__soundCmds.push([l.id, 1, 0]); },
+    stop() { l.__playing = false; globalThis.__soundCmds.push([l.id, 2, 0]); },
+    isPlaying() { return !!l.__playing; }
   };
   globalThis.__layers[id] = l;
   if (name && !globalThis.__layersByName[name]) globalThis.__layersByName[name] = l;
@@ -488,6 +500,9 @@ impl ScriptRuntime {
                 "scene init",
             )?;
 
+            for s in sc.sounds.iter().filter(|s| !s.silent) {
+                let _ = eval_str(&format!("if (__layers[{0}]) __layers[{0}].__playing = true;", s.id), "sound state");
+            }
             for m in &sc.all_layers {
                 let nj = serde_json::to_string(&m.name).unwrap_or_else(|_| "\"\"".into());
                 let tj = serde_json::to_string(m.text.as_deref().unwrap_or("")).unwrap_or_else(|_| "\"\"".into());
@@ -655,11 +670,22 @@ impl ScriptRuntime {
         });
     }
 
+    pub fn sounds_ended(&mut self, ids: &[i64]) {
+        let ids: Vec<String> = ids.iter().map(i64::to_string).collect();
+        let code = format!("for (const id of [{}]) if (__layers[id]) __layers[id].__playing = false;", ids.join(","));
+        let _ = self.ctx.with(|ctx| ctx.eval::<Value, _>(code).map(|_| ()));
+    }
+
     pub fn tick(&mut self, time: f32, dt: f32) -> ScriptPatch {
         let mut out = ScriptPatch::default();
         let _ = self.ctx.with(|ctx| -> rquickjs::Result<()> {
             let code = format!("__tickAll({}, {});", time as f64, dt as f64);
             let _ = ctx.eval::<Value, _>(code);
+            let cmds: Vec<f64> = ctx.eval("__soundCmds.splice(0).flat()").unwrap_or_default();
+            out.sounds = cmds
+                .as_chunks::<3>().0.iter()
+                .map(|c| (c[0] as i64, match c[1] as u8 { 0 => SoundCmd::Play((c[2] >= 0.0).then_some(c[2] as f32)), 1 => SoundCmd::Pause, _ => SoundCmd::Stop }))
+                .collect();
 
             let g = ctx.globals();
             if let Ok(wids) = g.get::<_, Array>("__watchedIds") {
@@ -823,6 +849,21 @@ mod tests {
         let rt = ScriptRuntime::new(&sc, &a).expect("2955378002");
         let on: bool = rt.ctx.with(|ctx| ctx.eval("shared.enablePlayer === true")).unwrap();
         assert!(on, "applyUserProperties threw because init had not defined shared.playTrack yet");
+    }
+
+    #[test]
+    fn scripts_drive_sound_layers() {
+        let Some((sc, a)) = load_ws("2955378002") else { return };
+        let mut rt = ScriptRuntime::new(&sc, &a).expect("2955378002");
+        let _ = rt.tick(0.0, 0.0);
+        let id: i64 = rt.ctx.with(|ctx| ctx.eval("const d = thisScene.getLayer('dial.wav'); d.volume = 0.3; d.play(); d.id")).unwrap();
+        let playing = |rt: &ScriptRuntime| -> bool { rt.ctx.with(|ctx| ctx.eval("thisScene.getLayer('dial.wav').isPlaying()")).unwrap() };
+        assert!(playing(&rt));
+        assert!(rt.tick(0.1, 0.1).sounds.contains(&(id, SoundCmd::Play(Some(0.3)))));
+        rt.sounds_ended(&[id]);
+        assert!(!playing(&rt));
+        let _: () = rt.ctx.with(|ctx| ctx.eval("thisScene.getLayer('dial.wav').pause()")).unwrap();
+        assert_eq!(rt.tick(0.2, 0.1).sounds, vec![(id, SoundCmd::Pause)]);
     }
 
     #[test]
