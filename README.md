@@ -78,7 +78,7 @@ A Steam library on another drive is not found automatically. In the app, open **
 
 ## Sound
 
-Wallpaper sound starts muted. Turn off **Mute all wallpapers** in the app's settings to hear it. While that is on, no audio process runs. Each scene and video wallpaper then has its own **Volume** (0 to 100, 50 by default) in its options, as in Wallpaper Engine. Video wallpapers play their sound track, and scene wallpapers play their sound layers.
+Wallpaper sound starts muted. Turn off **Mute all wallpapers** in the app's settings to hear it. While that is on, no audio process runs. Each scene and video wallpaper then has its own **Volume** (0 to 100, 50 by default) in its options, as in Wallpaper Engine. Video wallpapers play their sound track, and scene wallpapers play their sound layers. Web wallpapers play their own sound through WebKit, which needs GStreamer's PulseAudio plugin (`gst-plugins-good` on Arch); **Mute all wallpapers** and the playback rules mute them too, and their volume is set in the wallpaper's own options.
 
 Scene scripts can start, pause and stop sounds, so music players built into wallpapers work: a paused song resumes where it stopped, and the next song starts when one ends. A volume a script sets applies the next time that sound starts.
 

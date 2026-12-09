@@ -4,7 +4,16 @@
 #include <gtk/gtk.h>
 #include <gtk-layer-shell/gtk-layer-shell.h>
 #include <webkit2/webkit2.h>
+#include <glib-unix.h>
 #include <string.h>
+#include <unistd.h>
+
+static gboolean on_stdin(gint fd, GIOCondition cond, gpointer wv) {
+    char c;
+    if (read(fd, &c, 1) != 1) return G_SOURCE_REMOVE;
+    webkit_web_view_set_is_muted(WEBKIT_WEB_VIEW(wv), c == '1');
+    return G_SOURCE_CONTINUE;
+}
 
 static void select_output(GtkWindow *win, const char *name) {
     if (!name || !name[0]) return;
@@ -94,7 +103,9 @@ int main(int argc, char **argv) {
     webkit_user_content_manager_add_script(ucm, script);
     webkit_user_script_unref(script);
 
-    WebKitWebView *wv = WEBKIT_WEB_VIEW(webkit_web_view_new_with_user_content_manager(ucm));
+    WebKitWebsitePolicies *policies = webkit_website_policies_new_with_policies("autoplay", WEBKIT_AUTOPLAY_ALLOW, NULL);
+    WebKitWebView *wv = WEBKIT_WEB_VIEW(g_object_new(WEBKIT_TYPE_WEB_VIEW, "user-content-manager", ucm, "website-policies", policies, NULL));
+    g_unix_fd_add(0, G_IO_IN | G_IO_HUP, on_stdin, wv);
     WebKitSettings *st = webkit_web_view_get_settings(wv);
     webkit_settings_set_allow_file_access_from_file_urls(st, TRUE);
     webkit_settings_set_allow_universal_access_from_file_urls(st, TRUE);

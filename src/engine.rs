@@ -60,6 +60,7 @@ pub struct Engine {
     layer_level: LayerLevel,
     fps: f32,
     web_child: Option<std::process::Child>,
+    web_muted: bool,
     muted: bool,
     rules: Rules,
     volume: f32,
@@ -103,6 +104,7 @@ impl Engine {
                 layer_level,
                 fps: 30.0,
                 web_child: None,
+                web_muted: false,
                 muted: true,
                 volume: 0.5,
                 rules: Rules { focused: Action::Run, maximized: Action::Run, fullscreen: Action::Run, audio: Action::Run },
@@ -227,6 +229,7 @@ impl Engine {
                 let props_file = crate::shader::cache_dir("web").map(|d| d.join(format!("{id}.json"))).filter(|f| {
                     !overrides.is_empty() && std::fs::create_dir_all(f.parent().unwrap_or(f)).is_ok() && std::fs::write(f, serde_json::to_vec(&overrides).unwrap_or_default()).is_ok()
                 });
+                self.web_muted = false;
                 self.web_child = Some(crate::web::spawn(&path, self.output.as_deref(), self.layer_level, props_file.as_deref())?);
                 eprintln!("rust-lwpe: loaded web {} ({file}) in {:?}", dir.display(), t0.elapsed());
                 self.dirty = false;
@@ -291,6 +294,13 @@ impl Engine {
             self.recreate()?;
         }
         let action = crate::ctl::action(self.rules, self.layer.state.window(), self.listener.as_ref().and_then(|l| l.loud()));
+        let web_muted = self.muted || action >= Action::Mute;
+        if let Some(ch) = self.web_child.as_mut()
+            && web_muted != self.web_muted
+        {
+            crate::web::set_muted(ch, web_muted);
+            self.web_muted = web_muted;
+        }
         let fading = self.update_sound(action >= Action::Mute);
         if action >= Action::Pause {
             match (fading, action) {
