@@ -1,4 +1,5 @@
 use crate::scene::{Assets, Sound};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
@@ -8,8 +9,26 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 pub struct Player {
+    master: f32,
+    chans: HashMap<i64, Chan>,
+}
+
+struct Chan {
+    track: Track,
     stop: Arc<AtomicBool>,
-    threads: Vec<JoinHandle<()>>,
+    done: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+    started: Instant,
+    offset: f32,
+}
+
+impl Chan {
+    fn halt(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
 }
 
 pub type Track = (Sound, Vec<PathBuf>);
@@ -30,19 +49,65 @@ pub fn tracks(sounds: &[Sound], assets: &Assets) -> Vec<Track> {
 }
 
 impl Player {
-    pub fn start(tracks: &[Track], master: f32) -> Option<Player> {
+    pub fn start(tracks: &[Track], master: f32, on: &HashMap<i64, Option<f32>>) -> Option<Player> {
         if tracks.is_empty() {
             return None;
         }
-        let stop = Arc::new(AtomicBool::new(false));
-        let threads = tracks
+        let chans = tracks
             .iter()
-            .map(|(s, files)| {
-                let (stop, s, files, vol) = (Arc::clone(&stop), s.clone(), files.clone(), s.volume * master);
-                thread::spawn(move || play(&s, &files, vol, &stop))
+            .map(|t| {
+                let c = Chan { track: t.clone(), stop: Arc::default(), done: Arc::default(), thread: None, started: Instant::now(), offset: 0.0 };
+                (t.0.id, c)
             })
             .collect();
-        Some(Player { stop, threads })
+        let mut p = Player { master, chans };
+        for (s, _) in tracks {
+            match on.get(&s.id) {
+                Some(&v) => p.play(s.id, v),
+                None if !s.silent => p.play(s.id, None),
+                None => {}
+            }
+        }
+        Some(p)
+    }
+
+    pub fn play(&mut self, id: i64, volume: Option<f32>) {
+        let master = self.master;
+        let Some(c) = self.chans.get_mut(&id) else { return };
+        c.halt();
+        (c.stop, c.done, c.started) = (Arc::default(), Arc::default(), Instant::now());
+        let (stop, done, (s, files), offset) = (Arc::clone(&c.stop), Arc::clone(&c.done), c.track.clone(), c.offset);
+        let vol = volume.unwrap_or(s.volume) * master;
+        c.thread = Some(thread::spawn(move || {
+            play(&s, &files, vol, &stop, offset);
+            done.store(true, Ordering::Relaxed);
+        }));
+    }
+
+    pub fn pause(&mut self, id: i64) {
+        if let Some(c) = self.chans.get_mut(&id).filter(|c| c.thread.is_some()) {
+            c.offset += c.started.elapsed().as_secs_f32();
+            c.halt();
+        }
+    }
+
+    pub fn stop(&mut self, id: i64) {
+        if let Some(c) = self.chans.get_mut(&id) {
+            c.halt();
+            c.offset = 0.0;
+        }
+    }
+
+    pub fn ended(&mut self) -> Vec<i64> {
+        let mut out = vec![];
+        for (&id, c) in &mut self.chans {
+            if c.thread.is_some() && c.done.load(Ordering::Relaxed) {
+                c.halt();
+                c.offset = 0.0;
+                out.push(id);
+            }
+        }
+        out
     }
 }
 
@@ -122,10 +187,7 @@ fn sleep_unless(stop: &AtomicBool, d: Duration) {
 
 impl Drop for Player {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        for t in self.threads.drain(..) {
-            let _ = t.join();
-        }
+        self.chans.values_mut().for_each(Chan::halt);
     }
 }
 
@@ -140,17 +202,20 @@ fn cache_file(assets: &Assets, name: &str) -> Option<PathBuf> {
     Some(path)
 }
 
-fn ffmpeg_args(file: &Path, volume: f32, looped: bool) -> Vec<String> {
+fn ffmpeg_args(file: &Path, volume: f32, looped: bool, offset: f32) -> Vec<String> {
     let mut a: Vec<String> = ["-nostdin", "-loglevel", "error"].map(String::from).to_vec();
     if looped {
         a.extend(["-stream_loop", "-1"].map(String::from));
+    }
+    if offset > 0.0 {
+        a.extend(["-ss".into(), offset.to_string()]);
     }
     a.extend(["-i".into(), file.display().to_string(), "-af".into(), format!("volume={volume}")]);
     a.extend(["-f", "s16le", "-ac", "2", "-ar", "48000", "-"].map(String::from));
     a
 }
 
-fn play(s: &Sound, files: &[PathBuf], volume: f32, stop: &AtomicBool) {
+fn play(s: &Sound, files: &[PathBuf], volume: f32, stop: &AtomicBool, mut offset: f32) {
     let mut seed = Instant::now().elapsed().subsec_nanos() as u64 ^ std::process::id() as u64;
     let mut rand = move || {
         seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
@@ -160,7 +225,7 @@ fn play(s: &Sound, files: &[PathBuf], volume: f32, stop: &AtomicBool) {
     while !stop.load(Ordering::Relaxed) {
         let looped = s.mode == "loop" && files.len() == 1;
         let file = if s.mode == "random" { &files[(rand() * files.len() as f32) as usize % files.len()] } else { &files[i % files.len()] };
-        if !run_once(file, volume, looped, stop) || s.mode == "single" {
+        if !run_once(file, volume, looped, std::mem::take(&mut offset), stop) || s.mode == "single" {
             return;
         }
         i += 1;
@@ -178,9 +243,9 @@ pub(crate) fn die_with_parent(cmd: &mut Command) -> &mut Command {
     unsafe { cmd.pre_exec(|| if prctl(1, 9u64) == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }) }
 }
 
-fn run_once(file: &Path, volume: f32, looped: bool, stop: &AtomicBool) -> bool {
+fn run_once(file: &Path, volume: f32, looped: bool, offset: f32, stop: &AtomicBool) -> bool {
     let spawn = |cmd: &mut Command| die_with_parent(cmd.stderr(Stdio::null())).spawn().ok();
-    let Some(mut dec) = spawn(Command::new("ffmpeg").args(ffmpeg_args(file, volume, looped)).stdin(Stdio::null()).stdout(Stdio::piped())) else { return false };
+    let Some(mut dec) = spawn(Command::new("ffmpeg").args(ffmpeg_args(file, volume, looped, offset)).stdin(Stdio::null()).stdout(Stdio::piped())) else { return false };
     let Some(pcm) = dec.stdout.take() else { return end(&mut [dec]) };
     let Some(sink) = spawn(
         Command::new("pacat")
@@ -213,10 +278,12 @@ mod tests {
 
     #[test]
     fn decode_command_loops_and_scales_volume() {
-        let looped = ffmpeg_args(Path::new("/c/a.mp3"), 0.25, true);
+        let looped = ffmpeg_args(Path::new("/c/a.mp3"), 0.25, true, 0.0);
         assert!(looped.windows(2).any(|w| w == ["-stream_loop", "-1"]));
         assert!(looped.iter().any(|a| a == "volume=0.25"));
-        assert!(!ffmpeg_args(Path::new("/c/a.mp3"), 1.0, false).iter().any(|a| a == "-stream_loop"));
+        assert!(!ffmpeg_args(Path::new("/c/a.mp3"), 1.0, false, 0.0).iter().any(|a| a == "-stream_loop" || a == "-ss"));
+        let resumed = ffmpeg_args(Path::new("/c/a.mp3"), 1.0, false, 12.5);
+        assert!(resumed.windows(3).any(|w| w == ["-ss", "12.5", "-i"]), "{resumed:?}");
     }
 
     #[test]

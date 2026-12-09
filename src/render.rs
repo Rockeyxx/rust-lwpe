@@ -5,7 +5,7 @@ use crate::audio::AudioMonitor;
 use crate::mdl;
 use crate::particles::{Inst, Sim};
 use crate::scene::{self, Assets, Blend, Layer, Material, Scene, Xform};
-use crate::script::{ScriptPatch, ScriptRuntime};
+use crate::script::{ScriptPatch, ScriptRuntime, SoundCmd};
 use crate::shader::{self, CompiledShader, UboField};
 use crate::tex::{self, Format};
 use crate::text;
@@ -302,28 +302,27 @@ fn screen_footprint(mvp: Mat4, px: [f32; 2]) -> [f32; 2] {
 
 #[derive(Default)]
 struct Cursor {
-    hover: Option<i64>,
-    pressed: Option<i64>,
+    hover: Vec<i64>,
+    pressed: Vec<i64>,
     down: bool,
 }
 
-fn cursor_events(c: &mut Cursor, hit: Option<i64>, down: bool, moved: bool) -> Vec<(&'static str, i64)> {
-    let mut ev = vec![];
-    if c.hover != hit {
-        ev.extend(c.hover.map(|h| ("cursorLeave", h)));
-        ev.extend(hit.map(|h| ("cursorEnter", h)));
-        c.hover = hit;
-    }
+fn cursor_events(c: &mut Cursor, hits: &[i64], down: bool, moved: bool) -> Vec<(&'static str, i64)> {
+    let mut ev: Vec<(&'static str, i64)> = c.hover.iter().filter(|h| !hits.contains(h)).map(|&h| ("cursorLeave", h)).collect();
+    ev.extend(hits.iter().filter(|h| !c.hover.contains(h)).map(|&h| ("cursorEnter", h)));
+    c.hover = hits.to_vec();
     if moved {
-        ev.extend(hit.map(|h| ("cursorMove", h)));
-        ev.extend(c.pressed.filter(|&p| Some(p) != hit).map(|p| ("cursorMove", p)));
+        ev.extend(hits.iter().map(|&h| ("cursorMove", h)));
+        ev.extend(c.pressed.iter().filter(|p| !hits.contains(p)).map(|&p| ("cursorMove", p)));
     }
     if down && !c.down {
-        ev.extend(hit.map(|h| ("cursorDown", h)));
-        c.pressed = hit;
-    } else if !down && let Some(p) = c.pressed.take() {
-        ev.push(("cursorUp", p));
-        ev.extend((hit == Some(p)).then_some(("cursorClick", p)));
+        ev.extend(hits.iter().map(|&h| ("cursorDown", h)));
+        c.pressed = hits.to_vec();
+    } else if !down {
+        for p in std::mem::take(&mut c.pressed) {
+            ev.push(("cursorUp", p));
+            ev.extend(hits.contains(&p).then_some(("cursorClick", p)));
+        }
     }
     c.down = down;
     ev
@@ -433,6 +432,7 @@ pub struct Renderer {
     pub edge: bool,
     pub animated: bool,
     pub uses_pointer: bool,
+    pub sound_cmds: Vec<(i64, SoundCmd)>,
     pub pointer: Option<[f32; 2]>,
     pub pointer_down: bool,
     pointer_last: [f32; 2],
@@ -595,6 +595,7 @@ impl Renderer {
                 edge: false,
                 animated: false,
                 uses_pointer: false,
+                sound_cmds: vec![],
                 pointer: None,
                 pointer_down: false,
                 pointer_last: [0.5, 0.5],
@@ -1739,6 +1740,7 @@ impl Renderer {
         }
         self.audio = None;
         self.scripts = None;
+        self.sound_cmds.clear();
         self.meta_state.clear();
         self.draws_by_id.clear();
         self.last_time = 0.0;
@@ -1788,7 +1790,14 @@ impl Renderer {
         (vis, scene::fold_xform(acc, local_xf))
     }
 
+    pub fn sounds_ended(&mut self, ids: &[i64]) {
+        if let Some(rt) = self.scripts.as_mut() {
+            rt.sounds_ended(ids);
+        }
+    }
+
     fn apply_patch(&mut self, gpu: &Gpu, patch: &ScriptPatch) {
+        self.sound_cmds.extend_from_slice(&patch.sounds);
         let mut dirty_ids: Vec<i64> = Vec::with_capacity(patch.layers.len());
         for lp in &patch.layers {
             dirty_ids.push(lp.id);
@@ -2148,10 +2157,12 @@ impl Renderer {
                 let local = |id: i64, size: Option<[f32; 2]>| {
                     self.draws_by_id.get(&id)?.iter().find_map(|&di| self.hit_box(di)).and_then(|(m, s)| layer_local(world, m, size.unwrap_or(s)))
                 };
-                let hit = self.pointer.and_then(|_| {
-                    self.draw_id.iter().rev().copied().filter(|id| rt.cursor_ids.contains(id)).find(|&id| local(id, None).is_some())
-                });
-                let evs: Vec<_> = cursor_events(&mut cursor, hit, self.pointer_down, pointer != pointer_last)
+                let mut hits: Vec<i64> = match self.pointer {
+                    Some(_) => self.draw_id.iter().rev().copied().filter(|id| rt.cursor_ids.contains(id) && local(*id, None).is_some()).collect(),
+                    None => vec![],
+                };
+                hits.dedup();
+                let evs: Vec<_> = cursor_events(&mut cursor, &hits, self.pointer_down, pointer != pointer_last)
                     .into_iter()
                     .map(|(n, id)| (n, id, local(id, Some([f32::MAX; 2])).unwrap_or_default()))
                     .collect();
@@ -2914,13 +2925,15 @@ mod tests {
     #[test]
     fn cursor_events_enter_leave_and_capture_the_pressed_layer() {
         let mut c = Cursor::default();
-        assert_eq!(cursor_events(&mut c, Some(1), false, true), vec![("cursorEnter", 1), ("cursorMove", 1)]);
-        assert_eq!(cursor_events(&mut c, Some(1), true, false), vec![("cursorDown", 1)]);
-        assert_eq!(cursor_events(&mut c, None, true, true), vec![("cursorLeave", 1), ("cursorMove", 1)]);
-        assert_eq!(cursor_events(&mut c, None, false, false), vec![("cursorUp", 1)]);
-        assert_eq!(cursor_events(&mut c, Some(2), true, true), vec![("cursorEnter", 2), ("cursorMove", 2), ("cursorDown", 2)]);
-        assert_eq!(cursor_events(&mut c, Some(2), false, false), vec![("cursorUp", 2), ("cursorClick", 2)]);
-        assert_eq!(cursor_events(&mut c, Some(2), false, false), vec![]);
+        assert_eq!(cursor_events(&mut c, &[1], false, true), vec![("cursorEnter", 1), ("cursorMove", 1)]);
+        assert_eq!(cursor_events(&mut c, &[1], true, false), vec![("cursorDown", 1)]);
+        assert_eq!(cursor_events(&mut c, &[], true, true), vec![("cursorLeave", 1), ("cursorMove", 1)]);
+        assert_eq!(cursor_events(&mut c, &[], false, false), vec![("cursorUp", 1)]);
+        assert_eq!(cursor_events(&mut c, &[2], true, true), vec![("cursorEnter", 2), ("cursorMove", 2), ("cursorDown", 2)]);
+        assert_eq!(cursor_events(&mut c, &[2], false, false), vec![("cursorUp", 2), ("cursorClick", 2)]);
+        assert_eq!(cursor_events(&mut c, &[2], false, false), vec![]);
+        assert_eq!(cursor_events(&mut c, &[3, 2], true, false), vec![("cursorEnter", 3), ("cursorDown", 3), ("cursorDown", 2)]);
+        assert_eq!(cursor_events(&mut c, &[3], false, false), vec![("cursorLeave", 2), ("cursorUp", 3), ("cursorClick", 3), ("cursorUp", 2)]);
     }
 
     #[test]
