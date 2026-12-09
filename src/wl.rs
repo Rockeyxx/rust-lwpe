@@ -2,8 +2,8 @@
 
 use std::error::Error;
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
-use wayland_client::protocol::{wl_callback, wl_compositor, wl_output, wl_region, wl_registry, wl_surface};
-use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
+use wayland_client::protocol::{wl_callback, wl_compositor, wl_output, wl_pointer, wl_region, wl_registry, wl_seat, wl_surface};
+use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
 use wayland_protocols_wlr::foreign_toplevel::v1::client::{zwlr_foreign_toplevel_handle_v1 as top, zwlr_foreign_toplevel_manager_v1 as tops};
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1 as shell, zwlr_layer_surface_v1 as lsurf};
 
@@ -43,6 +43,10 @@ pub struct State {
     pub closed: bool,
     pub frame_done: bool,
     toplevels: Vec<(top::ZwlrForeignToplevelHandleV1, bool)>,
+    wl_pointer: Option<wl_pointer::WlPointer>,
+    pub pointer: Option<[f32; 2]>,
+    pub pointer_down: bool,
+    pub pointer_moved: bool,
 }
 
 impl State {
@@ -62,6 +66,8 @@ pub struct Layer {
     pub state: State,
     pub surface: wl_surface::WlSurface,
     _layer: lsurf::ZwlrLayerSurfaceV1,
+    compositor: wl_compositor::WlCompositor,
+    level: LayerLevel,
 }
 
 impl Layer {
@@ -73,7 +79,8 @@ impl Layer {
         let compositor: wl_compositor::WlCompositor = globals.bind(&qh, 4..=6, ())?;
         let shell: shell::ZwlrLayerShellV1 = globals.bind(&qh, 1..=4, ())?;
         let _tops: Option<tops::ZwlrForeignToplevelManagerV1> = globals.bind(&qh, 1..=3, ()).ok();
-        let mut state = State { outputs: vec![], configured: None, closed: false, frame_done: true, toplevels: vec![] };
+        let _seat: Option<wl_seat::WlSeat> = globals.bind(&qh, 1..=5, ()).ok();
+        let mut state = State { outputs: vec![], configured: None, closed: false, frame_done: true, toplevels: vec![], wl_pointer: None, pointer: None, pointer_down: false, pointer_moved: false };
         for g in globals.contents().clone_list() {
             if g.interface == "wl_output" && g.version >= 4 {
                 let o: wl_output::WlOutput = globals.registry().bind(g.name, 4, &qh, ());
@@ -96,7 +103,6 @@ impl Layer {
             ),
         };
         let surface = compositor.create_surface(&qh, ());
-        // Empty input region: clicks fall through to the desktop.
         let region = compositor.create_region(&qh, ());
         surface.set_input_region(Some(&region));
         region.destroy();
@@ -111,7 +117,18 @@ impl Layer {
         if state.closed {
             return Err("layer surface closed by compositor".into());
         }
-        Ok(Layer { conn, queue, state, surface, _layer: layer })
+        Ok(Layer { conn, queue, state, surface, _layer: layer, compositor, level })
+    }
+
+    pub fn set_mouse(&mut self, on: bool) {
+        if on && self.level == LayerLevel::Background {
+            self.surface.set_input_region(None);
+        } else {
+            let region = self.compositor.create_region(&self.queue.handle(), ());
+            self.surface.set_input_region(Some(&region));
+            region.destroy();
+        }
+        self.surface.commit();
     }
 
     pub fn display_ptr(&self) -> *mut std::ffi::c_void {
@@ -207,6 +224,29 @@ impl Dispatch<top::ZwlrForeignToplevelHandleV1, ()> for State {
         }
     }
 }
+impl Dispatch<wl_seat::WlSeat, ()> for State {
+    fn event(s: &mut Self, seat: &wl_seat::WlSeat, e: wl_seat::Event, _: &(), _: &Connection, qh: &QueueHandle<Self>) {
+        if let wl_seat::Event::Capabilities { capabilities: WEnum::Value(c) } = e
+            && c.contains(wl_seat::Capability::Pointer)
+            && s.wl_pointer.is_none()
+        {
+            s.wl_pointer = Some(seat.get_pointer(qh, ()));
+        }
+    }
+}
+
+impl Dispatch<wl_pointer::WlPointer, ()> for State {
+    fn event(s: &mut Self, _: &wl_pointer::WlPointer, e: wl_pointer::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        match e {
+            wl_pointer::Event::Enter { surface_x, surface_y, .. } | wl_pointer::Event::Motion { surface_x, surface_y, .. } => s.pointer = Some([surface_x as f32, surface_y as f32]),
+            wl_pointer::Event::Leave { .. } => s.pointer_down = false,
+            wl_pointer::Event::Button { button: 0x110, state: WEnum::Value(st), .. } => s.pointer_down = st == wl_pointer::ButtonState::Pressed,
+            _ => return,
+        }
+        s.pointer_moved = true;
+    }
+}
+
 wayland_client::delegate_noop!(State: ignore wl_region::WlRegion);
 wayland_client::delegate_noop!(State: ignore shell::ZwlrLayerShellV1);
 
