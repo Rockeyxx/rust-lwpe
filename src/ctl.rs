@@ -272,8 +272,15 @@ pub fn send(cmd: &str, as_json: bool) -> R<()> {
     Ok(())
 }
 
+fn instance_lock(path: &Path) -> R<std::fs::File> {
+    let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(path)?;
+    f.try_lock().map_err(|_| format!("another daemon is already running ({} is locked)", path.display()))?;
+    Ok(f)
+}
+
 pub fn daemon(output: Option<&str>, fps: f32, layer: LayerLevel, sound: &Settings) -> R<()> {
     let path = socket_path();
+    let _lock = instance_lock(&path.with_extension("lock"))?;
     if UnixStream::connect(&path).is_ok() {
         return Err(format!("another daemon is already listening on {}", path.display()).into());
     }
@@ -349,6 +356,16 @@ fn handle(eng: &mut Engine, s: UnixStream, assets: Option<&Path>, output: Option
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn instance_lock_refuses_a_second_daemon_until_the_first_drops() {
+        let path = std::env::temp_dir().join(format!("rust-lwpe-lock-test-{}", std::process::id()));
+        let first = instance_lock(&path).unwrap();
+        assert!(instance_lock(&path).is_err());
+        drop(first);
+        assert!(instance_lock(&path).is_ok());
+        let _ = std::fs::remove_file(&path);
+    }
 
     #[test]
     fn workshop_items_classify_scene_video_web_and_broken() {
