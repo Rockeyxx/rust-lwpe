@@ -82,6 +82,8 @@ Scene wallpapers with sound start muted. Turn off **Mute** in the app's settings
 
 Scene scripts can start, pause and stop sounds, so music players built into wallpapers work: a paused song resumes where it stopped, and the next song starts when one ends. A volume a script sets applies the next time that sound starts.
 
+Wallpapers that show what you are playing get it from any MPRIS player, such as Spotify, a browser or mpv: the title, artist, play state, progress and album art. This needs `busctl` (part of systemd), and album art from the web needs `curl`. Wallpapers that don't use it never start the check.
+
 Two options, both on by default, mute the wallpaper for a while:
 
 - **Mute automatically while other apps play sound.** Every 2 seconds rust-lwpe listens to the other apps' audio streams for a moment and mutes while one of them is audible. Sound comes back 5 seconds after they go quiet. A stream that is open but silent, such as an idle voice chat, does not mute it.

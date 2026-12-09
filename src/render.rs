@@ -3,6 +3,7 @@
 
 use crate::audio::AudioMonitor;
 use crate::mdl;
+use crate::media::{self, MediaEvent, MediaInfo};
 use crate::particles::{Inst, Sim};
 use crate::scene::{self, Assets, Blend, Layer, Material, Scene, Xform};
 use crate::script::{ScriptPatch, ScriptRuntime, SoundCmd};
@@ -17,6 +18,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Child;
+use std::sync::mpsc::Receiver;
 use std::sync::atomic::Ordering;
 
 const VERT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/quad.vert.spv"));
@@ -433,6 +435,9 @@ pub struct Renderer {
     pub animated: bool,
     pub uses_pointer: bool,
     pub sound_cmds: Vec<(i64, SoundCmd)>,
+    media: Option<(Receiver<media::Msg>, MediaInfo)>,
+    media_tex: Vec<(usize, bool)>,
+    media_art: Option<media::Art>,
     pub pointer: Option<[f32; 2]>,
     pub pointer_down: bool,
     pointer_last: [f32; 2],
@@ -596,6 +601,9 @@ impl Renderer {
                 animated: false,
                 uses_pointer: false,
                 sound_cmds: vec![],
+                media: None,
+                media_tex: vec![],
+                media_art: None,
                 pointer: None,
                 pointer_down: false,
                 pointer_last: [0.5, 0.5],
@@ -985,7 +993,39 @@ impl Renderer {
             self.animated = true;
             self.audio = Some(AudioMonitor::start());
         }
+        if self.scripts.as_ref().is_some_and(|rt| rt.uses_media) || !self.media_tex.is_empty() {
+            self.animated = true;
+            self.media = Some((media::start(), MediaInfo::default()));
+        }
         Ok(())
+    }
+
+    fn poll_media(&mut self, gpu: &Gpu) -> Vec<MediaEvent> {
+        let Some((rx, last)) = self.media.as_mut() else { return vec![] };
+        let (mut evs, mut art) = (vec![], None);
+        while let Ok(m) = rx.try_recv() {
+            match m {
+                media::Msg::Info(i) => {
+                    evs.extend(media::events(last, &i));
+                    *last = i;
+                }
+                media::Msg::Art(a) => {
+                    evs.push(MediaEvent::Thumbnail { primary: a.primary, secondary: a.secondary });
+                    art = Some(a);
+                }
+            }
+        }
+        if let Some(a) = art {
+            let old = self.media_art.take();
+            for &(ti, prev) in &self.media_tex {
+                if let Some(src) = if prev { old.as_ref() } else { Some(&a) } {
+                    swap_image(gpu, &mut self.texs[ti], src.w, src.h, &src.rgba);
+                }
+            }
+            self.media_art = Some(a);
+            self.target_gen = self.target_gen.wrapping_add(1);
+        }
+        evs
     }
 
     pub fn load_video(&mut self, gpu: &Gpu, path: &Path, fps: f32) -> R<()> {
@@ -1644,6 +1684,12 @@ impl Renderer {
         if let Some(&i) = cache.get(name) {
             return Some(i);
         }
+        if let Some(k) = name.strip_prefix("$media") {
+            let i = self.upload_rgba_tex(gpu, 1, 1, &[0; 4]).ok()?;
+            self.media_tex.push((i, k == "PreviousThumbnail"));
+            cache.insert(name.into(), i);
+            return Some(i);
+        }
         let path = scene::tex_path(name);
         let loaded = match assets.read(&path) {
             None => Err("file not found".into()),
@@ -1741,6 +1787,9 @@ impl Renderer {
         self.audio = None;
         self.scripts = None;
         self.sound_cmds.clear();
+        self.media = None;
+        self.media_tex.clear();
+        self.media_art = None;
         self.meta_state.clear();
         self.draws_by_id.clear();
         self.last_time = 0.0;
@@ -1842,14 +1891,7 @@ impl Renderer {
                                 if tr.current != *new_txt {
                                     tr.current = new_txt.clone();
                                     let (nw, nh, rgba) = text::rasterize(tr.font.as_ref(), &tr.spec, &tr.current);
-                                    if let Ok(new_img) = Texture::upload(gpu, vk::Format::R8G8B8A8_UNORM, nw, nh, &rgba_mips(nw, nh, &rgba).iter().map(Vec::as_slice).collect::<Vec<_>>()) {
-                                        let gt = &mut self.texs[tr.tex_idx];
-                                        if let Some(old_img) = gt.images.first_mut() {
-                                            let prev = std::mem::replace(old_img, new_img);
-                                            destroy_tex(gpu, prev);
-                                        }
-                                        gt.size = [nw as f32, nh as f32];
-                                        gt.res = [nw as f32, nh as f32, nw as f32, nh as f32];
+                                    if swap_image(gpu, &mut self.texs[tr.tex_idx], nw, nh, &rgba) {
                                         *base_size = [nw as f32, nh as f32];
                                         if let Some(p0) = passes.first_mut() {
                                             p0.desc_gen = u64::MAX;
@@ -2147,7 +2189,11 @@ impl Renderer {
         let pointer = self.pointer.map_or([0.5, 0.5], |p| pointer_uv(p, rect));
         let (pointer_last, pointer_state) = (std::mem::replace(&mut self.pointer_last, pointer), [self.pointer_down as u8 as f32]);
         let audio_sp = self.audio.as_mut().map(|a| a.update(dt).clone());
+        let media_evs = self.poll_media(gpu);
         if let Some(mut rt) = self.scripts.take() {
+            for e in &media_evs {
+                rt.media(e);
+            }
             if let Some(ref sp) = audio_sp {
                 rt.set_audio(sp);
             }
@@ -2785,6 +2831,16 @@ unsafe fn free_passes(d: &ash::Device, passes: Vec<ShaderPass>) {
             }
         }
     }
+}
+
+fn swap_image(gpu: &Gpu, gt: &mut GpuTex, w: u32, h: u32, rgba: &[u8]) -> bool {
+    let Ok(new_img) = Texture::upload(gpu, vk::Format::R8G8B8A8_UNORM, w, h, &rgba_mips(w, h, rgba).iter().map(Vec::as_slice).collect::<Vec<_>>()) else { return false };
+    if let Some(old_img) = gt.images.first_mut() {
+        destroy_tex(gpu, std::mem::replace(old_img, new_img));
+    }
+    gt.size = [w as f32, h as f32];
+    gt.res = [w as f32, h as f32, w as f32, h as f32];
+    true
 }
 
 fn destroy_tex(gpu: &Gpu, t: Texture) {

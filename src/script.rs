@@ -1,6 +1,7 @@
 //! Lazy QuickJS SceneScript runtime (`rquickjs`) for dynamic WE properties, time-of-day, and text.
 
 use crate::audio::Spectrum;
+use crate::media::MediaEvent;
 use crate::scene::{Assets, Scene, ScriptTarget, ScriptVal};
 use rquickjs::{Array, Context, Object, Runtime, Value};
 use std::collections::HashSet;
@@ -56,6 +57,7 @@ pub struct ScriptRuntime {
     ctx: Context,
     has_audio: bool,
     pub cursor_ids: HashSet<i64>,
+    pub uses_media: bool,
 }
 
 const PRELUDE_JS: &str = r#"
@@ -300,6 +302,12 @@ globalThis.__cursor = function(wx, wy, sx, sy, down, evs) {
     }
   }
 };
+globalThis.__media = function(name, ev) {
+  for (const s of globalThis.__scripts) {
+    const f = s.mod._media[name];
+    if (f) { try { f(ev); } catch(_) {} }
+  }
+};
 globalThis.__tickAll = function(time, dt) {
   globalThis.engine.runtime = time;
   globalThis.engine.frametime = dt;
@@ -482,6 +490,7 @@ impl ScriptRuntime {
 
         let mut has_audio = false;
         let mut cursor_ids = HashSet::new();
+        let mut uses_media = false;
         ctx.with(|ctx| -> Result<(), String> {
             let eval_str = |code: &str, tag: &str| -> Result<(), String> {
                 ctx.eval::<Value, _>(code).map(|_| ()).map_err(|e| format!("{tag}: {e}"))
@@ -610,6 +619,10 @@ impl ScriptRuntime {
       _on: {{ cursorEnter: typeof cursorEnter === 'function' && cursorEnter, cursorLeave: typeof cursorLeave === 'function' && cursorLeave,
         cursorMove: typeof cursorMove === 'function' && cursorMove, cursorDown: typeof cursorDown === 'function' && cursorDown,
         cursorUp: typeof cursorUp === 'function' && cursorUp, cursorClick: typeof cursorClick === 'function' && cursorClick }},
+      _media: {{ mediaPlaybackChanged: typeof mediaPlaybackChanged === 'function' && mediaPlaybackChanged,
+        mediaPropertiesChanged: typeof mediaPropertiesChanged === 'function' && mediaPropertiesChanged,
+        mediaTimelineChanged: typeof mediaTimelineChanged === 'function' && mediaTimelineChanged,
+        mediaThumbnailChanged: typeof mediaThumbnailChanged === 'function' && mediaThumbnailChanged }},
       _sp: (typeof scriptProperties !== 'undefined') ? scriptProperties : (__sp || {{}})
     }};
   }})(__layer, __layer, globalThis.__seedProps);
@@ -627,10 +640,23 @@ impl ScriptRuntime {
                 .unwrap_or_default()
                 .into_iter()
                 .collect();
+            uses_media = ctx.eval::<bool, _>("__scripts.some(s => Object.values(s.mod._media).some(Boolean))").unwrap_or(false);
             Ok(())
         })?;
 
-        Ok(ScriptRuntime { _rt: rt, ctx, has_audio, cursor_ids })
+        Ok(ScriptRuntime { _rt: rt, ctx, has_audio, cursor_ids, uses_media })
+    }
+
+    pub fn media(&mut self, ev: &MediaEvent) {
+        let js = |s: &str| serde_json::to_string(s).unwrap_or_default();
+        let v3 = |c: &[f32; 3]| format!("new Vec3({}, {}, {})", c[0], c[1], c[2]);
+        let (name, obj) = match ev {
+            MediaEvent::Playback(s) => ("mediaPlaybackChanged", format!("{{ state: {s} }}")),
+            MediaEvent::Properties { title, artist, album } => ("mediaPropertiesChanged", format!("{{ title: {}, artist: {}, albumTitle: {} }}", js(title), js(artist), js(album))),
+            MediaEvent::Timeline { position, duration } => ("mediaTimelineChanged", format!("{{ position: {position}, duration: {duration} }}")),
+            MediaEvent::Thumbnail { primary, secondary } => ("mediaThumbnailChanged", format!("{{ hasThumbnail: true, primaryColor: {}, secondaryColor: {} }}", v3(primary), v3(secondary))),
+        };
+        let _ = self.ctx.with(|ctx| ctx.eval::<Value, _>(format!("__media('{name}', {obj});")).map(|_| ()));
     }
 
     pub fn cursor(&mut self, world: [f32; 2], screen: [f32; 2], down: bool, events: &[(&str, i64, [f32; 2])]) {
@@ -849,6 +875,16 @@ mod tests {
         let rt = ScriptRuntime::new(&sc, &a).expect("2955378002");
         let on: bool = rt.ctx.with(|ctx| ctx.eval("shared.enablePlayer === true")).unwrap();
         assert!(on, "applyUserProperties threw because init had not defined shared.playTrack yet");
+    }
+
+    #[test]
+    fn media_events_reach_persona_player() {
+        let Some((sc, a)) = load_ws("2955378002") else { return };
+        let mut rt = ScriptRuntime::new(&sc, &a).expect("2955378002");
+        assert!(rt.uses_media);
+        rt.media(&MediaEvent::Playback(1));
+        let on: bool = rt.ctx.with(|ctx| ctx.eval("shared.mediaSesPlaying === true && shared.mediaState === MediaPlaybackEvent.PLAYBACK_PLAYING")).unwrap();
+        assert!(on);
     }
 
     #[test]

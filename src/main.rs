@@ -2,6 +2,7 @@ mod audio;
 mod ctl;
 mod engine;
 mod mdl;
+mod media;
 mod particles;
 mod pkg;
 mod render;
