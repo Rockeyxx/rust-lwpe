@@ -178,6 +178,8 @@ impl Engine {
         self.kill_web();
         self.drop_sound();
         let (kind, file, _) = crate::ctl::project_meta(dir);
+        let overrides = crate::ctl::load_wallpaper_props(dir);
+        (self.renderer.scaling, self.renderer.edge) = crate::ctl::scaling(&overrides);
         match kind.as_str() {
             "video" => {
                 let path = dir.join(&file);
@@ -202,7 +204,6 @@ impl Engine {
             }
             _ => {
                 let assets = Assets::open(dir, global_assets.map(Path::to_owned))?;
-                let overrides = crate::ctl::load_wallpaper_props(dir);
                 let sc = scene::load_with_props(&assets, &overrides)?;
                 let out = [self.sc.extent.width as f32, self.sc.extent.height as f32];
                 self.renderer.load(&self.gpu, &sc, &assets, out, self.fps)?;

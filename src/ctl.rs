@@ -2,6 +2,7 @@
 //! the CLI sends. The CLI process exits after each command.
 
 use crate::engine::{Engine, Fullscreen};
+use crate::render::Scaling;
 use crate::vk::R;
 use crate::wl::LayerLevel;
 use serde_json::{Value, json};
@@ -143,6 +144,15 @@ pub fn load_wallpaper_props(dir: &Path) -> HashMap<String, Value> {
         return HashMap::new();
     };
     map.into_iter().collect()
+}
+
+pub fn scaling(props: &HashMap<String, Value>) -> (Scaling, bool) {
+    let mode = match props.get("_scaling").and_then(Value::as_str) {
+        Some("fit") => Scaling::Fit,
+        Some("stretch") => Scaling::Stretch,
+        _ => Scaling::Fill,
+    };
+    (mode, props.get("_bars").and_then(Value::as_str) == Some("edge"))
 }
 
 pub struct Item {
@@ -405,6 +415,15 @@ mod tests {
             assert_eq!(load_settings_from(&p).fullscreen, want, "{json}");
         }
         let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn scaling_reads_wallpaper_keys_and_defaults_to_fill_black() {
+        let props = |j: Value| j.as_object().unwrap().clone().into_iter().collect::<HashMap<_, _>>();
+        assert_eq!(scaling(&HashMap::new()), (Scaling::Fill, false));
+        assert_eq!(scaling(&props(json!({"_scaling": "fit", "_bars": "edge"}))), (Scaling::Fit, true));
+        assert_eq!(scaling(&props(json!({"_scaling": "stretch"}))), (Scaling::Stretch, false));
+        assert_eq!(scaling(&props(json!({"_scaling": "zoom", "_bars": 1}))), (Scaling::Fill, false));
     }
 
     #[test]
