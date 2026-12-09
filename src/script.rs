@@ -683,7 +683,7 @@ impl ScriptRuntime {
             let _ = ctx.eval::<Value, _>(code);
             let cmds: Vec<f64> = ctx.eval("__soundCmds.splice(0).flat()").unwrap_or_default();
             out.sounds = cmds
-                .chunks_exact(3)
+                .as_chunks::<3>().0.iter()
                 .map(|c| (c[0] as i64, match c[1] as u8 { 0 => SoundCmd::Play((c[2] >= 0.0).then_some(c[2] as f32)), 1 => SoundCmd::Pause, _ => SoundCmd::Stop }))
                 .collect();
 
