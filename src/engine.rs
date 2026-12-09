@@ -29,6 +29,15 @@ fn descendants(pid: i32) -> Vec<i32> {
     kids.iter().flat_map(|&k| std::iter::once(k).chain(descendants(k))).collect()
 }
 
+fn group(pid: i32) -> Option<i32> {
+    std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?.rsplit(')').next()?.split_whitespace().nth(2)?.parse().ok()
+}
+
+fn wallpaper_procs(pid: i32) -> Vec<i32> {
+    let g = group(pid);
+    descendants(pid).into_iter().filter(|&p| group(p) == g).collect()
+}
+
 fn signal_all(pids: &[i32], sig: i32) {
     for &p in pids {
         unsafe { kill(p, sig) };
@@ -51,6 +60,7 @@ pub struct Engine {
     layer_level: LayerLevel,
     fps: f32,
     web_child: Option<std::process::Child>,
+    web_muted: bool,
     muted: bool,
     rules: Rules,
     volume: f32,
@@ -94,6 +104,7 @@ impl Engine {
                 layer_level,
                 fps: 30.0,
                 web_child: None,
+                web_muted: false,
                 muted: true,
                 volume: 0.5,
                 rules: Rules { focused: Action::Run, maximized: Action::Run, fullscreen: Action::Run, audio: Action::Run },
@@ -129,7 +140,7 @@ impl Engine {
     }
 
     fn set_paused(&mut self, paused: bool) {
-        let me = descendants(std::process::id() as i32);
+        let me = wallpaper_procs(std::process::id() as i32);
         if paused {
             self.paused_at.get_or_insert_with(Instant::now);
             signal_all(&me, SIGSTOP);
@@ -146,13 +157,11 @@ impl Engine {
         self.tracks.clear();
     }
 
-    fn update_sound(&mut self, mute: bool) {
+    fn update_sound(&mut self, mute: bool) -> bool {
         if self.sound.is_none() {
             self.sound = crate::sound::Player::start(&self.tracks, self.volume, &self.sound_on);
         }
-        if let Some(p) = &self.sound {
-            p.set_muted(mute);
-        }
+        self.sound.as_ref().is_some_and(|p| !p.set_muted(mute) && mute)
     }
 
     fn sync_sound(&mut self) {
@@ -220,6 +229,7 @@ impl Engine {
                 let props_file = crate::shader::cache_dir("web").map(|d| d.join(format!("{id}.json"))).filter(|f| {
                     !overrides.is_empty() && std::fs::create_dir_all(f.parent().unwrap_or(f)).is_ok() && std::fs::write(f, serde_json::to_vec(&overrides).unwrap_or_default()).is_ok()
                 });
+                self.web_muted = false;
                 self.web_child = Some(crate::web::spawn(&path, self.output.as_deref(), self.layer_level, props_file.as_deref())?);
                 eprintln!("rust-lwpe: loaded web {} ({file}) in {:?}", dir.display(), t0.elapsed());
                 self.dirty = false;
@@ -284,9 +294,20 @@ impl Engine {
             self.recreate()?;
         }
         let action = crate::ctl::action(self.rules, self.layer.state.window(), self.listener.as_ref().and_then(|l| l.loud()));
-        self.update_sound(action == Action::Mute);
+        let web_muted = self.muted || action >= Action::Mute;
+        if let Some(ch) = self.web_child.as_mut()
+            && web_muted != self.web_muted
+        {
+            crate::web::set_muted(ch, web_muted);
+            self.web_muted = web_muted;
+        }
+        let fading = self.update_sound(action >= Action::Mute);
         if action >= Action::Pause {
-            if action == Action::Stop { self.stop() } else { self.set_paused(true) }
+            match (fading, action) {
+                (true, _) => {}
+                (_, Action::Stop) => self.stop(),
+                _ => self.set_paused(true),
+            }
             return Ok(Some(Duration::from_millis(250)));
         }
         self.set_paused(false);
@@ -399,6 +420,17 @@ mod tests {
         std::thread::sleep(Duration::from_millis(100));
         assert!(pids.iter().all(|&p| state(p) != 'T'));
         signal_all(&pids, 9);
+        let _ = sh.wait();
+    }
+
+    #[test]
+    fn pausing_leaves_processes_in_their_own_group_alone() {
+        let mut sh = std::process::Command::new("bash").args(["-c", "sleep 30 & set -m; sleep 30 & wait"]).spawn().unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        let all = descendants(sh.id() as i32);
+        let frozen = wallpaper_procs(sh.id() as i32);
+        assert_eq!((all.len(), frozen.len()), (2, 1));
+        signal_all(&all, 9);
         let _ = sh.wait();
     }
 }

@@ -97,8 +97,8 @@ impl Player {
         }));
     }
 
-    pub fn set_muted(&self, muted: bool) {
-        self.mute.store(muted, Ordering::Relaxed);
+    pub fn set_muted(&self, muted: bool) -> bool {
+        self.mute.swap(muted, Ordering::Relaxed)
     }
 
     pub fn pause(&mut self, id: i64) {
@@ -169,7 +169,7 @@ impl Drop for Listener {
 }
 
 fn others_loud() -> bool {
-    let Ok(out) = Command::new("pactl").args(["-f", "json", "list", "sink-inputs"]).stderr(Stdio::null()).output() else { return false };
+    let Ok(out) = Command::new("pactl").args(["-f", "json", "list", "sink-inputs"]).process_group(0).stderr(Stdio::null()).output() else { return false };
     other_streams(&String::from_utf8_lossy(&out.stdout)).into_iter().any(|i| is_loud(&sample(i)))
 }
 
@@ -186,7 +186,8 @@ fn sample(index: u64) -> Vec<u8> {
         Command::new("parec")
             .args([format!("--monitor-stream={index}"), "--raw".into(), "--format=s16le".into(), "--channels=1".into(), "--rate=8000".into(), "--latency-msec=20".into()])
             .stdout(Stdio::piped())
-            .stderr(Stdio::null()),
+            .stderr(Stdio::null())
+            .process_group(0),
     )
     .spawn() else { return Vec::new() };
     thread::sleep(Duration::from_millis(300));

@@ -2,6 +2,7 @@
 
 use crate::vk::R;
 use crate::wl::LayerLevel;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
@@ -44,9 +45,15 @@ pub fn build_args(html: &Path, output: Option<&str>, layer: LayerLevel, props: O
 
 pub fn spawn(html: &Path, output: Option<&str>, layer: LayerLevel, props: Option<&Path>) -> R<Child> {
     let bin = helper_path().ok_or("rust-lwpe-web helper not built or found in PATH")?;
-    crate::sound::die_with_parent(Command::new(bin).args(build_args(html, output, layer, props)).stdin(Stdio::null()))
+    crate::sound::die_with_parent(Command::new(bin).args(build_args(html, output, layer, props)).stdin(Stdio::piped()))
         .spawn()
         .map_err(|e| format!("web helper spawn: {e}").into())
+}
+
+pub fn set_muted(child: &mut Child, muted: bool) {
+    if let Some(input) = child.stdin.as_mut() {
+        let _ = input.write_all(if muted { b"1" } else { b"0" });
+    }
 }
 
 #[cfg(test)]
@@ -58,6 +65,15 @@ mod tests {
         if Command::new("pkg-config").args(["--exists", "webkit2gtk-4.1", "gtk-layer-shell-0"]).status().is_ok_and(|s| s.success()) {
             assert!(helper_path().is_some(), "expected rust-lwpe-web helper to be compiled and locatable");
         }
+    }
+
+    #[test]
+    fn mute_changes_reach_the_helper_through_stdin() {
+        let mut child = Command::new("cat").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        set_muted(&mut child, true);
+        set_muted(&mut child, false);
+        drop(child.stdin.take());
+        assert_eq!(child.wait_with_output().unwrap().stdout, b"10");
     }
 
     #[test]
