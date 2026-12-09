@@ -273,6 +273,33 @@ pub fn pointer_uv(p: [f32; 2], r: vk::Rect2D) -> [f32; 2] {
     [(p[0] - r.offset.x as f32) / r.extent.width as f32, (p[1] - r.offset.y as f32) / r.extent.height as f32]
 }
 
+fn mip_count(w: u32, h: u32) -> u32 {
+    32 - w.max(h).max(1).leading_zeros()
+}
+
+fn rgba_mips(w: u32, h: u32, rgba: &[u8]) -> Vec<Vec<u8>> {
+    let mut out = vec![rgba.to_vec()];
+    for l in 1..mip_count(w, h) {
+        let (sw, sh, dw, dh) = ((w >> (l - 1)).max(1) as usize, (h >> (l - 1)).max(1) as usize, (w >> l).max(1) as usize, (h >> l).max(1) as usize);
+        let src = &out[l as usize - 1];
+        let mut dst = vec![0u8; dw * dh * 4];
+        for y in 0..dh {
+            for x in 0..dw {
+                for c in 0..4 {
+                    let at = |sx: usize, sy: usize| src[(sy.min(sh - 1) * sw + sx.min(sw - 1)) * 4 + c] as u32;
+                    dst[(y * dw + x) * 4 + c] = ((at(2 * x, 2 * y) + at(2 * x + 1, 2 * y) + at(2 * x, 2 * y + 1) + at(2 * x + 1, 2 * y + 1) + 2) / 4) as u8;
+                }
+            }
+        }
+        out.push(dst);
+    }
+    out
+}
+
+fn screen_footprint(mvp: Mat4, px: [f32; 2]) -> [f32; 2] {
+    [mvp.x_axis, mvp.y_axis].map(|c| (c.x * px[0] / 2.0).hypot(c.y * px[1] / 2.0))
+}
+
 #[derive(Default)]
 struct Cursor {
     hover: Option<i64>,
@@ -520,6 +547,8 @@ impl Renderer {
                         .mipmap_mode(if i & 1 == 0 { vk::SamplerMipmapMode::LINEAR } else { vk::SamplerMipmapMode::NEAREST })
                         .address_mode_u(mode)
                         .address_mode_v(mode)
+                        .anisotropy_enable(i & 1 == 0 && gpu.max_aniso > 1.0)
+                        .max_anisotropy(gpu.max_aniso)
                         .max_lod(vk::LOD_CLAMP_NONE),
                     None,
                 )?;
@@ -1028,7 +1057,7 @@ impl Renderer {
             Some((child, c))
         });
         let st = self.video_state(gpu, player)?;
-        let target = Texture::target(gpu, self.format, size[0], size[1])?;
+        let target = Texture::target(gpu, self.format, size[0], size[1], 1)?;
         let (w, h) = (size[0] as f32, size[1] as f32);
         let g = GpuTex {
             images: vec![target],
@@ -1585,7 +1614,8 @@ impl Renderer {
     }
 
     fn upload_rgba_tex(&mut self, gpu: &Gpu, w: u32, h: u32, rgba: &[u8]) -> R<usize> {
-        let img = Texture::upload(gpu, vk::Format::R8G8B8A8_UNORM, w, h, &[rgba])?;
+        let mips = rgba_mips(w, h, rgba);
+        let img = Texture::upload(gpu, vk::Format::R8G8B8A8_UNORM, w, h, &mips.iter().map(Vec::as_slice).collect::<Vec<_>>())?;
         let d = &gpu.device;
         let sl = [self.set_layout];
         let set = unsafe { d.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(self.pool).set_layouts(&sl))?[0] };
@@ -1803,7 +1833,7 @@ impl Renderer {
                                 if tr.current != *new_txt {
                                     tr.current = new_txt.clone();
                                     let (nw, nh, rgba) = text::rasterize(tr.font.as_ref(), &tr.spec, &tr.current);
-                                    if let Ok(new_img) = Texture::upload(gpu, vk::Format::R8G8B8A8_UNORM, nw, nh, &[&rgba]) {
+                                    if let Ok(new_img) = Texture::upload(gpu, vk::Format::R8G8B8A8_UNORM, nw, nh, &rgba_mips(nw, nh, &rgba).iter().map(Vec::as_slice).collect::<Vec<_>>()) {
                                         let gt = &mut self.texs[tr.tex_idx];
                                         if let Some(old_img) = gt.images.first_mut() {
                                             let prev = std::mem::replace(old_img, new_img);
@@ -1966,8 +1996,8 @@ impl Renderer {
             self.target_extent = (full, extent);
         }
         if self.needs_full_fb && self.scene_fb.is_none() {
-            self.scene_fb = Some(Texture::target(gpu, self.format, full.width, full.height)?);
-            self.full_fb = Some(Texture::target(gpu, self.format, extent.width, extent.height)?);
+            self.scene_fb = Some(Texture::target(gpu, self.format, full.width, full.height, 1)?);
+            self.full_fb = Some(Texture::target(gpu, self.format, extent.width, extent.height, 1)?);
         }
         let mut need_pp = vec![];
         let mut need_named = vec![];
@@ -1992,15 +2022,15 @@ impl Renderer {
         }
         for (rw, rh) in need_pp {
             if !self.pp_targets.contains_key(&(rw, rh)) {
-                let a = Texture::target(gpu, self.format, rw, rh)?;
-                let b = Texture::target(gpu, self.format, rw, rh)?;
+                let a = Texture::target(gpu, self.format, rw, rh, mip_count(rw, rh))?;
+                let b = Texture::target(gpu, self.format, rw, rh, mip_count(rw, rh))?;
                 self.pp_targets.insert((rw, rh), [a, b]);
             }
         }
         for (n, (rw, rh)) in need_named {
             let k = (n, rw, rh);
             if !self.named_targets.contains_key(&k) {
-                self.named_targets.insert(k, Texture::target(gpu, self.format, rw, rh)?);
+                self.named_targets.insert(k, Texture::target(gpu, self.format, rw, rh, 1)?);
             }
         }
         self.target_gen = self.target_gen.wrapping_add(1);
@@ -2017,7 +2047,7 @@ impl Renderer {
             destroy_tex(gpu, self.edge_strip.take()?);
         }
         if self.edge_strip.is_none() {
-            self.edge_strip = Texture::target(gpu, self.format, w, h).ok();
+            self.edge_strip = Texture::target(gpu, self.format, w, h, 1).ok();
         }
         self.edge_strip.as_ref().map(|t| t.image)
     }
@@ -2234,7 +2264,8 @@ impl Renderer {
                                         Some(TexRef::FullFb) => (self.full_fb.as_ref().map_or(self.dummy.view, |t| t.view), self.samplers[2]),
                                         Some(TexRef::Scratch(w, h, idx)) => {
                                             let (rw, rh) = res_dim(*w, *h);
-                                            (self.pp_targets[&(rw, rh)][*idx].view, self.samplers[2])
+                                            let t = &self.pp_targets[&(rw, rh)][*idx];
+                                            (if p.dst == PassDst::Scene { t.view } else { t.rt_view }, self.samplers[2])
                                         }
                                         Some(TexRef::Named(n, w, h)) => {
                                             let (rw, rh) = res_dim(*w, *h);
@@ -2332,6 +2363,14 @@ impl Renderer {
                             }
 
                             let vb = p.custom_vb.as_ref().map(|x| x.0).unwrap_or_else(|| if p.quad_ndc { self.quad_ndc.0 } else { self.quad_unit.0 });
+                            if let (PassDst::Scene, Some(TexRef::Scratch(w, h, idx))) = (&p.dst, &p.slots[0]) {
+                                let t = &self.pp_targets[&res_dim(*w, *h)][*idx];
+                                let f = screen_footprint(mvp, px).map(|v| v * if p.quad_ndc { 2.0 } else { 1.0 });
+                                if t.levels > 1 && (f[0] < t.width as f32 || f[1] < t.height as f32) {
+                                    end_scene(d, &mut in_scene_rp);
+                                    gen_mips(d, cb, t);
+                                }
+                            }
                             match &p.dst {
                                 PassDst::Scene => begin_scene(d, &mut scene_cleared, &mut in_scene_rp),
                                 PassDst::Scratch(w, h, idx) => {
@@ -2440,7 +2479,7 @@ impl Renderer {
 unsafe fn begin_offscreen(d: &ash::Device, cb: vk::CommandBuffer, tgt: &Texture, ext: vk::Extent2D) {
     gvk::barrier(d, cb, tgt.image, vk::ImageLayout::UNDEFINED, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, 1);
     let att = [vk::RenderingAttachmentInfo::default()
-        .image_view(tgt.view)
+        .image_view(tgt.rt_view)
         .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
         .load_op(vk::AttachmentLoadOp::CLEAR)
         .store_op(vk::AttachmentStoreOp::STORE)
@@ -2450,6 +2489,31 @@ unsafe fn begin_offscreen(d: &ash::Device, cb: vk::CommandBuffer, tgt: &Texture,
         d.cmd_begin_rendering(cb, &vk::RenderingInfo::default().render_area(area).layer_count(1).color_attachments(&att));
         d.cmd_set_viewport(cb, 0, &[vk::Viewport { x: 0.0, y: 0.0, width: ext.width as f32, height: ext.height as f32, min_depth: 0.0, max_depth: 1.0 }]);
         d.cmd_set_scissor(cb, 0, &[area]);
+    }
+}
+
+unsafe fn gen_mips(d: &ash::Device, cb: vk::CommandBuffer, t: &Texture) {
+    let level = |l: u32, from, to| {
+        let b = [vk::ImageMemoryBarrier2::default()
+            .image(t.image)
+            .old_layout(from)
+            .new_layout(to)
+            .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+            .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+            .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+            .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)
+            .subresource_range(gvk::color_range(1).base_mip_level(l))];
+        unsafe { d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(&b)) };
+    };
+    let size = |l: u32| vk::Offset3D { x: (t.width >> l).max(1) as i32, y: (t.height >> l).max(1) as i32, z: 1 };
+    let sub = |l| vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).mip_level(l).layer_count(1);
+    for l in 1..t.levels {
+        level(l - 1, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
+        level(l, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+        let blit = [vk::ImageBlit::default().src_subresource(sub(l - 1)).src_offsets([vk::Offset3D::default(), size(l - 1)]).dst_subresource(sub(l)).dst_offsets([vk::Offset3D::default(), size(l)])];
+        unsafe { d.cmd_blit_image(cb, t.image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, t.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &blit, vk::Filter::LINEAR) };
+        level(l - 1, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        level(l, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
     }
 }
 
@@ -2714,6 +2778,9 @@ unsafe fn free_passes(d: &ash::Device, passes: Vec<ShaderPass>) {
 
 fn destroy_tex(gpu: &Gpu, t: Texture) {
     unsafe {
+        if t.rt_view != t.view {
+            gpu.device.destroy_image_view(t.rt_view, None);
+        }
         gpu.device.destroy_image_view(t.view, None);
         gpu.device.destroy_image(t.image, None);
         gpu.device.free_memory(t.mem, None);
@@ -2735,8 +2802,8 @@ fn upload_image(gpu: &Gpu, t: &tex::Tex, mips: &[tex::Mip]) -> R<(Texture, vk::F
     let tx = if t.fif >= 0 {
         let img = image::load_from_memory(&first.data)?.into_rgba8();
         let (w, h) = img.dimensions();
-        let bytes = img.into_raw();
-        Texture::upload(gpu, fmt, w, h, &[&bytes])?
+        let mips = rgba_mips(w, h, img.as_raw());
+        Texture::upload(gpu, fmt, w, h, &mips.iter().map(Vec::as_slice).collect::<Vec<_>>())?
     } else {
         check_mip_sizes(fmt, mips)?;
         let levels: Vec<&[u8]> = mips.iter().map(|m| m.data.as_slice()).collect();
@@ -2777,7 +2844,7 @@ fn check_mip_sizes(fmt: vk::Format, mips: &[tex::Mip]) -> R<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{EffectFailed, Scaling, cover, edge_blits, frame_uv, is_render_target, Cursor, cursor_events, cursor_world, layer_local, parallax_offset, parallax_step, persp_mvp, place, pointer_uv, retry_without_failing_effects, write_field_slice};
+    use super::{EffectFailed, Scaling, cover, edge_blits, frame_uv, is_render_target, mip_count, rgba_mips, screen_footprint, Cursor, cursor_events, cursor_world, layer_local, parallax_offset, parallax_step, persp_mvp, place, pointer_uv, retry_without_failing_effects, write_field_slice};
     use ash::vk;
     use crate::scene::Xform;
     use crate::shader::{UboField, UniformTy};
@@ -2823,6 +2890,25 @@ mod tests {
         let o = parallax_offset([1445.0, 307.0], [1240.0, 698.0], 0.5, [0.1, 0.2]);
         assert!((o[0] - 10.25).abs() < 1e-4 && (o[1] + 39.1).abs() < 1e-4, "{o:?}");
         assert_eq!(parallax_offset([1445.0, 307.0], [1240.0, 698.0], 0.5, [0.0, 0.0]), [0.0, 0.0]);
+    }
+
+    #[test]
+    fn rgba_mips_box_filter_down_to_one_pixel() {
+        let px = [[0, 0, 0, 0], [255, 255, 255, 255], [255, 0, 0, 255], [0, 0, 255, 255]].concat();
+        let m = rgba_mips(2, 2, &px);
+        assert_eq!(m.len(), 2);
+        assert_eq!(m[1], vec![128, 64, 128, 191]);
+        assert_eq!(rgba_mips(5, 3, &[9; 60]).iter().map(|l| l.len() / 4).collect::<Vec<_>>(), vec![15, 2, 1]);
+        assert_eq!(mip_count(2781, 1308), 12);
+        assert_eq!(mip_count(1, 1), 1);
+    }
+
+    #[test]
+    fn screen_footprint_measures_the_drawn_quad_in_pixels() {
+        let vp = cover([3840.0, 2160.0], [1920.0, 1080.0]);
+        let m = vp * Mat4::from_translation(Vec3::new(500.0, 400.0, 0.0)) * Mat4::from_rotation_z(0.3) * Mat4::from_scale(Vec3::new(540.0, 82.0, 1.0));
+        let f = screen_footprint(m, [1920.0, 1080.0]);
+        assert!((f[0] - 270.0).abs() < 0.01 && (f[1] - 41.0).abs() < 0.01, "{f:?}");
     }
 
     #[test]
