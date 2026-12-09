@@ -219,6 +219,7 @@ pub struct EffectSpec {
     pub effect_dir: String,
     pub fbos: Vec<EffectFbo>,
     pub passes: Vec<EffectPassSpec>,
+    pub visible: Option<bool>,
 }
 
 fn script_of(v: Option<&Value>) -> Option<(&str, Option<&Value>)> {
@@ -265,7 +266,8 @@ fn parse_anim_layers(obj: &Value, obj_id: i64, scripts: &mut Vec<ScriptBinding>)
 fn parse_effects_scripts(a: &Assets, obj: &Value, obj_id: i64, mut scripts: Option<&mut Vec<ScriptBinding>>) -> Vec<EffectSpec> {
     let mut out = vec![];
     for fx in obj.get("effects").and_then(Value::as_array).into_iter().flatten() {
-        if !b(fx.get("visible"), true) {
+        let visible = script_of(fx.get("visible")).map(|_| b(fx.get("visible"), true));
+        if visible.is_none() && !b(fx.get("visible"), true) {
             continue;
         }
         let fx_idx = out.len();
@@ -360,7 +362,10 @@ fn parse_effects_scripts(a: &Assets, obj: &Value, obj_id: i64, mut scripts: Opti
                 }
             }
         }
-        out.push(EffectSpec { effect_dir, fbos, passes });
+        if let Some(sc) = scripts.as_deref_mut() {
+            collect_script(sc, ScriptTarget::FxVisible { obj_id, fx_idx }, fx.get("visible"), ScriptVal::Num(visible.unwrap_or(true) as u8 as f32));
+        }
+        out.push(EffectSpec { effect_dir, fbos, passes, visible });
     }
     out
 }
@@ -458,6 +463,7 @@ pub enum ScriptTarget {
     Angles(i64),
     Text(i64),
     FxConst { obj_id: i64, fx_idx: usize, pass_idx: usize, name: String },
+    FxVisible { obj_id: i64, fx_idx: usize },
     AnimRate { obj_id: i64, anim_idx: usize },
     AnimBlend { obj_id: i64, anim_idx: usize },
 }

@@ -203,6 +203,7 @@ enum Draw {
         manual_tex_frame: Option<usize>,
         text_state: Option<TextRender>,
         snapshot_before: bool,
+        fx_hidden: Vec<bool>,
         passes: Vec<ShaderPass>,
     },
     Particles {
@@ -1275,7 +1276,7 @@ impl Renderer {
                 });
             }
         }
-        if img.color_blend > 0 {
+        if img.color_blend > 0 || img.effects.iter().any(|e| e.visible.is_some()) {
             if let Some(pm) = scene::material(assets, "materials/util/effectpassthrough.json") {
                 specs.push(Spec {
                     dir: None,
@@ -1619,6 +1620,7 @@ impl Renderer {
             manual_tex_frame: None,
             text_state,
             snapshot_before,
+            fx_hidden: img.effects.iter().map(|e| e.visible == Some(false)).collect(),
             passes: compiled_passes,
         });
         Ok(())
@@ -1986,6 +1988,16 @@ impl Renderer {
             }
         }
 
+        for &(id, fx, v) in &patch.fx_vis {
+            for &di in self.draws_by_id.get(&id).into_iter().flatten() {
+                if let Draw::ImageLayer { fx_hidden, .. } = &mut self.draws[di]
+                    && let Some(h) = fx_hidden.get_mut(fx)
+                {
+                    *h = !v;
+                }
+            }
+        }
+
         for ap in &patch.anims {
             if let Some(idxs) = self.draws_by_id.get(&ap.obj_id) {
                 for &di in idxs {
@@ -2284,7 +2296,7 @@ impl Renderer {
             for (di, dr) in self.draws.iter_mut().enumerate() {
                 let vp = par_vp.get(di).copied().unwrap_or(view_proj);
                 match dr {
-                    Draw::ImageLayer { world_visible, manual_tex_frame, snapshot_before, passes, .. } => {
+                    Draw::ImageLayer { world_visible, manual_tex_frame, snapshot_before, passes, fx_hidden, .. } => {
                         if !*world_visible {
                             continue;
                         }
@@ -2295,6 +2307,24 @@ impl Renderer {
                             }
                         }
                         for p in passes.iter_mut() {
+                            if p.fx_id.is_some_and(|(f, _)| fx_hidden.get(f) == Some(&true)) {
+                                let rt = |t: &TexRef| match t {
+                                    TexRef::Scratch(w, h, i) => Some(&self.pp_targets[&res_dim(*w, *h)][*i]),
+                                    TexRef::Named(n, w, h) => self.named_targets.get(&(n.clone(), res_dim(*w, *h).0, res_dim(*w, *h).1)),
+                                    TexRef::FullFb => self.full_fb.as_ref(),
+                                    TexRef::Asset(i) => self.texs[*i].images.first(),
+                                };
+                                let dst = match &p.dst {
+                                    PassDst::Scratch(w, h, i) => Some(TexRef::Scratch(*w, *h, *i)),
+                                    PassDst::Named(n, w, h) => Some(TexRef::Named(n.clone(), *w, *h)),
+                                    PassDst::Scene => None,
+                                };
+                                if let (Some(src), Some(dst)) = (p.slots[0].as_ref().and_then(rt), dst.as_ref().and_then(rt)) {
+                                    end_scene(d, &mut in_scene_rp);
+                                    gvk::blit(d, cb, src, dst);
+                                }
+                                continue;
+                            }
                             for v in &self.video_texs {
                                 if p.slots.iter().any(|s| *s == Some(TexRef::Asset(v.tex))) {
                                     v.st.player.drawn.store(video::now_ms(), Ordering::Relaxed);
