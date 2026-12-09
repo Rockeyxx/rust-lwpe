@@ -2,9 +2,9 @@
 
 use crate::audio::Spectrum;
 use crate::media::MediaEvent;
-use crate::scene::{Assets, Scene, ScriptTarget, ScriptVal};
+use crate::scene::{Assets, Layer, Scene, ScriptTarget, ScriptVal};
 use rquickjs::{Array, Context, Object, Runtime, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Debug)]
 pub struct LayerPatch {
@@ -107,8 +107,11 @@ globalThis.__watchId = function(id) {
 globalThis.__fxSlots = Object.create(null);
 globalThis.__fxList = [];
 globalThis.__fxvList = [];
-globalThis.__fxVis = (objId, fxIdx, v) => globalThis.__fxvList[globalThis.__fxvList.push({ objId, fxIdx, _v: v, dirty: false,
-  get visible() { return this._v; }, set visible(x) { if (typeof x === 'boolean' && x !== this._v) { this._v = x; this.dirty = true; } } }) - 1];
+globalThis.__fxByName = {};
+globalThis.__fxvByKey = {};
+globalThis.__fxVis = (objId, fxIdx, v) => globalThis.__fxvByKey[objId + ':' + fxIdx] || (globalThis.__fxvByKey[objId + ':' + fxIdx] = globalThis.__fxvList[globalThis.__fxvList.push({ objId, fxIdx, _v: v, dirty: false,
+  get visible() { return this._v; }, set visible(x) { if (typeof x === 'boolean' && x !== this._v) { this._v = x; this.dirty = true; } },
+  setShaderConstantValue() {}, getShaderConstantValue() { return 0; } }) - 1]);
 globalThis.__animSlots = Object.create(null);
 globalThis.__animList = [];
 globalThis.__scripts = [];
@@ -223,7 +226,10 @@ globalThis.__makeLayer = function(id, name, visible, alpha, c, o, s, a, sz, text
     __lastText: text,
     __texFrame: -1,
     __texPaused: false,
-    getEffect() { return { visible: true, setShaderConstantValue(){}, getShaderConstantValue(){ return 0; } }; },
+    getEffect(n) {
+      const e = (globalThis.__fxByName[l.id] || {})[n];
+      return e ? globalThis.__fxVis(l.id, e[0], e[1]) : { visible: true, setShaderConstantValue(){}, getShaderConstantValue(){ return 0; } };
+    },
     getTextureAnimation() {
       return {
         pause() { l.__texPaused = true; globalThis.__watchId(l.id); },
@@ -508,6 +514,17 @@ impl ScriptRuntime {
             eval_str(&mod_color, "WEColor")?;
             eval_str(&mod_vec, "WEVector")?;
             let uprops_json = serde_json::to_string(&sc.user_props).unwrap_or_else(|_| "{}".into());
+            let fx_names: HashMap<i64, HashMap<&str, (usize, bool)>> = sc
+                .layers
+                .iter()
+                .filter_map(|l| match l {
+                    Layer::Image(i) => Some((i.id, &i.effects)),
+                    Layer::Text(t) => Some((t.id, &t.effects)),
+                    _ => None,
+                })
+                .map(|(id, fx)| (id, fx.iter().enumerate().filter_map(|(k, e)| Some((e.name.as_str(), (k, e.visible?)))).collect()))
+                .collect();
+            eval_str(&format!("globalThis.__fxByName = {};", serde_json::to_string(&fx_names).unwrap_or_else(|_| "{}".into())), "fx names")?;
             eval_str(
                 &format!(
                     "engine.userProperties = Object.assign(Object.create(null), {uprops_json}); engine.canvasSize = new Vec2({}, {}); thisScene.fov = {}; thisScene.clearcolor = new Vec3({}, {}, {});",
@@ -908,6 +925,16 @@ mod tests {
         rt.media(&MediaEvent::Thumbnail { primary: [1.0; 3], secondary: [0.0; 3] });
         let p = rt.tick(0.1, 0.1);
         assert!(p.fx_vis.contains(&(460, 0, true)), "{:?}", p.fx_vis);
+    }
+
+    #[test]
+    fn get_effect_by_name_toggles_that_effect() {
+        let Some((sc, a)) = load_ws("3566437475") else { return };
+        let fx = sc.layers.iter().find_map(|l| match l { Layer::Image(i) if i.id == 1355 => i.effects.first().map(|e| (e.name.clone(), e.visible)), _ => None });
+        assert_eq!(fx, Some(("Shake_Glitch_3".into(), Some(true))));
+        let mut rt = ScriptRuntime::new(&sc, &a).expect("3566437475");
+        let seen: Vec<_> = (0..300).flat_map(|i| rt.tick(i as f32 * 0.1, 0.1).fx_vis).collect();
+        assert!(seen.contains(&(1355, 0, true)) && seen.contains(&(1355, 0, false)), "{seen:?}");
     }
 
     #[test]

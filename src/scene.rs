@@ -220,6 +220,7 @@ pub struct EffectSpec {
     pub fbos: Vec<EffectFbo>,
     pub passes: Vec<EffectPassSpec>,
     pub visible: Option<bool>,
+    pub name: String,
 }
 
 fn script_of(v: Option<&Value>) -> Option<(&str, Option<&Value>)> {
@@ -263,10 +264,12 @@ fn parse_anim_layers(obj: &Value, obj_id: i64, scripts: &mut Vec<ScriptBinding>)
         .collect()
 }
 
-fn parse_effects_scripts(a: &Assets, obj: &Value, obj_id: i64, mut scripts: Option<&mut Vec<ScriptBinding>>) -> Vec<EffectSpec> {
+fn parse_effects_scripts(a: &Assets, obj: &Value, obj_id: i64, scene_src: &str, mut scripts: Option<&mut Vec<ScriptBinding>>) -> Vec<EffectSpec> {
     let mut out = vec![];
     for fx in obj.get("effects").and_then(Value::as_array).into_iter().flatten() {
-        let visible = script_of(fx.get("visible")).map(|_| b(fx.get("visible"), true));
+        let name = fx.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+        let by_name = !name.is_empty() && [format!("getEffect('{name}')"), format!("getEffect(\\\"{name}\\\")")].iter().any(|p| scene_src.contains(p.as_str()));
+        let visible = (by_name || script_of(fx.get("visible")).is_some()).then(|| b(fx.get("visible"), true));
         if visible.is_none() && !b(fx.get("visible"), true) {
             continue;
         }
@@ -365,7 +368,7 @@ fn parse_effects_scripts(a: &Assets, obj: &Value, obj_id: i64, mut scripts: Opti
         if let Some(sc) = scripts.as_deref_mut() {
             collect_script(sc, ScriptTarget::FxVisible { obj_id, fx_idx }, fx.get("visible"), ScriptVal::Num(visible.unwrap_or(true) as u8 as f32));
         }
-        out.push(EffectSpec { effect_dir, fbos, passes, visible });
+        out.push(EffectSpec { effect_dir, fbos, passes, visible, name });
     }
     out
 }
@@ -706,6 +709,7 @@ pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>) -> Result
     for (k, v) in overrides {
         user_props.insert(k.clone(), v.clone());
     }
+    let scene_src = j.to_string();
     let g = j.get("general").cloned().unwrap_or(Value::Null);
     let ortho = g.get("orthogonalprojection");
     let width = f(ortho.and_then(|o| o.get("width")), 1920.0);
@@ -771,7 +775,7 @@ pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>) -> Result
             collect_script(&mut scripts, ScriptTarget::Origin(id), o.get("origin"), ScriptVal::Vec3(local_xf.origin));
             collect_script(&mut scripts, ScriptTarget::Scale(id), o.get("scale"), ScriptVal::Vec3(local_xf.scale));
             collect_script(&mut scripts, ScriptTarget::Angles(id), o.get("angles"), ScriptVal::Vec3(local_xf.angles));
-            let effects = parse_effects_scripts(a, o, id, Some(&mut scripts));
+            let effects = parse_effects_scripts(a, o, id, &scene_src, Some(&mut scripts));
             let anim_layers = parse_anim_layers(o, id, &mut scripts);
             layers.push(Layer::Image(Image {
                 id,
@@ -803,7 +807,7 @@ pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>) -> Result
             collect_script(&mut scripts, ScriptTarget::Scale(id), o.get("scale"), ScriptVal::Vec3(local_xf.scale));
             collect_script(&mut scripts, ScriptTarget::Angles(id), o.get("angles"), ScriptVal::Vec3(local_xf.angles));
             collect_script(&mut scripts, ScriptTarget::Text(id), o.get("text"), ScriptVal::Str);
-            let effects = parse_effects_scripts(a, o, id, Some(&mut scripts));
+            let effects = parse_effects_scripts(a, o, id, &scene_src, Some(&mut scripts));
             let halign = match o.get("horizontalalign").and_then(Value::as_str) {
                 Some("left") => HAlign::Left,
                 Some("right") => HAlign::Right,
