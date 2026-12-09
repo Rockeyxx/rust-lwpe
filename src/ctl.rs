@@ -182,6 +182,10 @@ pub fn load_wallpaper_props(dir: &Path) -> HashMap<String, Value> {
     map.into_iter().collect()
 }
 
+pub fn mouse(props: &HashMap<String, Value>) -> bool {
+    props.get("_mouse").and_then(Value::as_bool).unwrap_or(true)
+}
+
 pub fn scaling(props: &HashMap<String, Value>) -> (Scaling, bool) {
     let mode = match props.get("_scaling").and_then(Value::as_str) {
         Some("fit") => Scaling::Fit,
@@ -499,6 +503,14 @@ mod tests {
         assert_eq!(scaling(&props(json!({"_scaling": "fit", "_bars": "edge"}))), (Scaling::Fit, true));
         assert_eq!(scaling(&props(json!({"_scaling": "stretch"}))), (Scaling::Stretch, false));
         assert_eq!(scaling(&props(json!({"_scaling": "zoom", "_bars": 1}))), (Scaling::Fill, false));
+    }
+
+    #[test]
+    fn mouse_is_on_unless_the_wallpaper_turns_it_off() {
+        let props = |j: Value| j.as_object().unwrap().clone().into_iter().collect::<HashMap<_, _>>();
+        assert!(mouse(&HashMap::new()));
+        assert!(mouse(&props(json!({"_mouse": true}))));
+        assert!(!mouse(&props(json!({"_mouse": false}))));
     }
 
     #[test]

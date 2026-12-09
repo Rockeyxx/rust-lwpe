@@ -103,6 +103,10 @@ When a wallpaper and the screen have different shapes, the **Scaling** option at
 
 Web wallpapers lay themselves out, so they don't have this option. On a screen with the wallpaper's own shape, all three look the same. In tests on a 2560 x 1080 screen, Fit with edge pixels used the same memory and GPU memory as Fill.
 
+## Mouse
+
+Scenes that react to the mouse get the pointer position and the left button while the pointer is over bare desktop. Over a window, they keep the last position. The **Mouse** option in each scene's options (on by default) turns this off for that wallpaper. With **Fix for KDE**, the wallpaper never takes mouse input, so desktop icons and clicks keep working.
+
 ## Fullscreen apps
 
 The setting **When a fullscreen app is focused** (`fullscreen` in `settings.json`) decides what the wallpaper does while a fullscreen window has focus:
@@ -125,7 +129,7 @@ Plasma 6 supports `wlr-layer-shell`, but its own desktop can cover the backgroun
 | `RUST_LWPE_ASSETS` | `steamapps/common/wallpaper_engine/assets` in the same library |
 | `RUST_LWPE_GPU=discrete` | use the discrete GPU instead of the integrated one |
 
-Saved settings live in `~/.config/rust-lwpe/settings.json` (`fix_for_kde`, `fps`, `output`, `discrete_gpu`, `wallpaper_engine`, `muted`, `volume`, `auto_mute`, `mute_fullscreen`, `fullscreen`); command-line flags override them. A wallpaper's changed options live in `~/.config/rust-lwpe/wallpapers/<id>.json` and apply the next time it plays. The same file holds `_scaling` (`"fill"`, `"fit"` or `"stretch"`) and `_bars` (`"black"` or `"edge"`).
+Saved settings live in `~/.config/rust-lwpe/settings.json` (`fix_for_kde`, `fps`, `output`, `discrete_gpu`, `wallpaper_engine`, `muted`, `volume`, `auto_mute`, `mute_fullscreen`, `fullscreen`); command-line flags override them. A wallpaper's changed options live in `~/.config/rust-lwpe/wallpapers/<id>.json` and apply the next time it plays. The same file holds `_scaling` (`"fill"`, `"fit"` or `"stretch"`), `_bars` (`"black"` or `"edge"`) and `_mouse` (`false` turns the mouse off).
 
 By default only the boot GPU's Vulkan driver is loaded and implicit Vulkan layers are off. Setting `VK_LOADER_DRIVERS_SELECT` or `VK_LOADER_LAYERS_DISABLE` yourself overrides that.
 

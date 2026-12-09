@@ -243,12 +243,15 @@ pub fn parse_props(project: &Value) -> Vec<Prop> {
     props.into_iter().map(|(_, p)| p).collect()
 }
 
-pub fn layout_props() -> Vec<Prop> {
+pub fn layout_props(scene: bool) -> Vec<Prop> {
     let combo = |opts: &[(&str, &str)]| Kind::Combo(opts.iter().map(|(l, v)| (l.to_string(), Value::from(*v))).collect());
-    vec![
+    let mouse = Prop { key: "_mouse".into(), label: "Mouse".into(), kind: Kind::Bool, default: true.into(), condition: None };
+    let mut props = vec![
         Prop { key: "_scaling".into(), label: "Scaling".into(), kind: combo(&[("Fill (crop)", "fill"), ("Fit (bars)", "fit"), ("Stretch", "stretch")]), default: "fill".into(), condition: None },
         Prop { key: "_bars".into(), label: "Bars".into(), kind: combo(&[("Black", "black"), ("Edge pixels", "edge")]), default: "black".into(), condition: Some("_scaling == 'fit'".into()) },
-    ]
+    ];
+    props.extend(scene.then_some(mouse));
+    props
 }
 
 pub fn condition_holds(cond: &str, values: &HashMap<String, Value>) -> bool {
@@ -568,8 +571,9 @@ mod tests {
 
     #[test]
     fn layout_props_save_only_when_changed_and_bars_show_only_for_fit() {
-        let props = layout_props();
+        let props = layout_props(true);
         let mut vals = merged_values(&props, &json!({"_scaling": "fit"}));
+        assert_eq!(vals["_mouse"], json!(true));
         assert_eq!(vals["_bars"], json!("black"));
         assert!(condition_holds(props[1].condition.as_deref().unwrap(), &vals));
         vals.insert("_bars".into(), json!("edge"));
@@ -577,6 +581,9 @@ mod tests {
         vals.insert("_scaling".into(), json!("fill"));
         assert!(!condition_holds(props[1].condition.as_deref().unwrap(), &vals));
         assert_eq!(overrides(&props, &merged_values(&props, &Value::Null)), json!({}));
+        vals.insert("_mouse".into(), json!(false));
+        assert_eq!(overrides(&props, &vals)["_mouse"], json!(false));
+        assert!(layout_props(false).iter().all(|p| p.key != "_mouse"));
     }
 
     #[test]

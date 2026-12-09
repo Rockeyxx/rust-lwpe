@@ -98,6 +98,9 @@ struct DynUbo {
     audio32_r: Option<UboField>,
     audio64_l: Option<UboField>,
     audio64_r: Option<UboField>,
+    pointer: Option<UboField>,
+    pointer_last: Option<UboField>,
+    pointer_state: Option<UboField>,
 }
 
 impl DynUbo {
@@ -251,6 +254,10 @@ pub fn place(mode: Scaling, scene: [f32; 2], out: [f32; 2]) -> ([f32; 2], vk::Re
     }
 }
 
+pub fn pointer_uv(p: [f32; 2], r: vk::Rect2D) -> [f32; 2] {
+    [(p[0] - r.offset.x as f32) / r.extent.width as f32, (p[1] - r.offset.y as f32) / r.extent.height as f32]
+}
+
 pub fn edge_blits(full: vk::Extent2D, r: vk::Rect2D) -> Vec<([i32; 4], [i32; 4])> {
     let (x0, y0) = (r.offset.x, r.offset.y);
     let (x1, y1) = (x0 + r.extent.width as i32, y0 + r.extent.height as i32);
@@ -344,6 +351,10 @@ pub struct Renderer {
     pub scaling: Scaling,
     pub edge: bool,
     pub animated: bool,
+    pub uses_pointer: bool,
+    pub pointer: Option<[f32; 2]>,
+    pub pointer_down: bool,
+    pointer_last: [f32; 2],
     scripts: Option<ScriptRuntime>,
     audio: Option<AudioMonitor>,
     video: Option<VideoState>,
@@ -494,6 +505,10 @@ impl Renderer {
                 scaling: Scaling::Fill,
                 edge: false,
                 animated: false,
+                uses_pointer: false,
+                pointer: None,
+                pointer_down: false,
+                pointer_last: [0.5, 0.5],
                 scripts: None,
                 audio: None,
                 video: None,
@@ -691,6 +706,7 @@ impl Renderer {
         self.scene_size = [sc.width, sc.height];
         self.fov = sc.fov;
         self.animated = false;
+        self.uses_pointer = false;
         self.needs_full_fb = false;
         self.last_time = 0.0;
         self.scripts = if sc.scripts.is_empty() { None } else { self.animated = true; ScriptRuntime::new(sc, assets).ok() };
@@ -1357,10 +1373,14 @@ impl Renderer {
                 audio32_r: find_f("g_AudioSpectrum32Right"),
                 audio64_l: find_f("g_AudioSpectrum64Left"),
                 audio64_r: find_f("g_AudioSpectrum64Right"),
+                pointer: find_f("g_PointerPosition"),
+                pointer_last: find_f("g_PointerPositionLast"),
+                pointer_state: find_f("g_PointerState"),
             };
             if dyn_f.time.is_some() {
                 self.animated = true;
             }
+            self.uses_pointer |= dyn_f.pointer.is_some() || dyn_f.pointer_last.is_some() || dyn_f.pointer_state.is_some();
             let res_fields: Vec<_> = (0..FX_SLOTS).filter_map(|i| find_f(&format!("g_Texture{i}Resolution")).map(|f| (i, Some(f)))).collect();
             let fx_fields: Vec<_> = sh
                 .params
@@ -1985,6 +2005,8 @@ impl Renderer {
         let (out_sz, rect) = place(self.scaling, self.scene_size, [full.width as f32, full.height as f32]);
         let extent = rect.extent;
         let px = [extent.width as f32, extent.height as f32];
+        let pointer = self.pointer.map_or([0.5, 0.5], |p| pointer_uv(p, rect));
+        let (pointer_last, pointer_state) = (std::mem::replace(&mut self.pointer_last, pointer), [self.pointer_down as u8 as f32]);
         let _ = self.ensure_targets(gpu, full, extent);
         let strip = self.strip(gpu, full, rect);
         self.update_video_texs(gpu, cb);
@@ -2131,6 +2153,9 @@ impl Renderer {
                                 wr(dst_slice, &p.dyn_f.vp, &view_proj.to_cols_array());
                                 wr(dst_slice, &p.dyn_f.time, &[time]);
                                 wr(dst_slice, &p.dyn_f.daytime, &[0.5]);
+                                wr(dst_slice, &p.dyn_f.pointer, &pointer);
+                                wr(dst_slice, &p.dyn_f.pointer_last, &pointer_last);
+                                wr(dst_slice, &p.dyn_f.pointer_state, &pointer_state);
                                 if let Some(ref sp) = audio_sp {
                                     wr(dst_slice, &p.dyn_f.audio16_l, &sp.l16);
                                     wr(dst_slice, &p.dyn_f.audio16_r, &sp.r16);
@@ -2335,8 +2360,6 @@ fn write_static_uniforms(
     sh.write_f32(buf, "g_LightSkylightColor", &[0.3, 0.3, 0.3]);
     sh.write_f32(buf, "g_EyePosition", &[0.0, 0.0, 1000.0]);
     sh.write_f32(buf, "g_TextureReductionScale", &[1.0]);
-    sh.write_f32(buf, "g_PointerPosition", &[0.5, 0.5]);
-    sh.write_f32(buf, "g_PointerPositionLast", &[0.5, 0.5]);
     let ident3 = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
     let ident4 = Mat4::IDENTITY.to_cols_array();
     sh.write_f32(buf, "g_NormalModelMatrix", &ident3);
@@ -2620,7 +2643,7 @@ fn check_mip_sizes(fmt: vk::Format, mips: &[tex::Mip]) -> R<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{EffectFailed, Scaling, cover, edge_blits, frame_uv, is_render_target, persp_mvp, place, retry_without_failing_effects, write_field_slice};
+    use super::{EffectFailed, Scaling, cover, edge_blits, frame_uv, is_render_target, persp_mvp, place, pointer_uv, retry_without_failing_effects, write_field_slice};
     use ash::vk;
     use crate::scene::Xform;
     use crate::shader::{UboField, UniformTy};
@@ -2648,6 +2671,13 @@ mod tests {
         assert_eq!(place(Scaling::Fit, scene, wide), ([1920.0, 1080.0], rect(320, 0, 1920, 1080)));
         assert_eq!(place(Scaling::Fit, scene, tall), ([1080.0, 608.0], rect(0, 656, 1080, 608)));
         assert_eq!(place(Scaling::Fit, scene, scene), (scene, rect(0, 0, 1920, 1080)));
+    }
+
+    #[test]
+    fn pointer_maps_into_the_drawn_rect_with_y_from_the_top() {
+        assert_eq!(pointer_uv([960.0, 270.0], rect(0, 0, 1920, 1080)), [0.5, 0.25]);
+        assert_eq!(pointer_uv([320.0, 1080.0], rect(320, 0, 1920, 1080)), [0.0, 1.0]);
+        assert_eq!(pointer_uv([0.0, 0.0], rect(320, 0, 1920, 1080)), [-320.0 / 1920.0, 0.0]);
     }
 
     #[test]

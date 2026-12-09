@@ -180,6 +180,7 @@ impl Engine {
         let (kind, file, _) = crate::ctl::project_meta(dir);
         let overrides = crate::ctl::load_wallpaper_props(dir);
         (self.renderer.scaling, self.renderer.edge) = crate::ctl::scaling(&overrides);
+        self.layer.set_mouse(kind != "video" && kind != "web" && crate::ctl::mouse(&overrides));
         match kind.as_str() {
             "video" => {
                 let path = dir.join(&file);
@@ -231,6 +232,7 @@ impl Engine {
         self.kill_web();
         self.drop_sound();
         self.renderer.unload(&self.gpu);
+        self.layer.set_mouse(false);
         self.current = None;
         self.stopped = false;
         self.dirty = true;
@@ -250,6 +252,10 @@ impl Engine {
         self.layer.queue.dispatch_pending(&mut self.layer.state)?;
         if self.layer.state.closed {
             return Ok(None);
+        }
+        if std::mem::take(&mut self.layer.state.pointer_moved) {
+            (self.renderer.pointer, self.renderer.pointer_down) = (self.layer.state.pointer, self.layer.state.pointer_down);
+            self.dirty |= self.renderer.uses_pointer;
         }
         if let Some((w, h)) = self.layer.state.configured
             && (w, h) != (self.sc.extent.width, self.sc.extent.height)

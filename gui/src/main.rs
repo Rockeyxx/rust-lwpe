@@ -295,7 +295,7 @@ impl App {
         let Some(item) = self.items.iter().find(|i| i.id == id) else { return };
         self.props = model::parse_props(&model::read_json(&item.path.join("project.json")));
         if item.kind != "web" {
-            self.props.splice(0..0, model::layout_props());
+            self.props.splice(0..0, model::layout_props(item.kind == "scene"));
         }
         self.values = model::merged_values(&self.props, &model::read_json(&model::props_path(id)));
         self.selected = Some(id.to_string());
@@ -676,6 +676,7 @@ esac
         for (id, want) in [("rust_lwpe_s", Some("_scaling")), ("rust_lwpe_v", Some("_scaling")), ("rust_lwpe_w", None)] {
             app.select(id);
             assert_eq!(app.props.first().map(|p| p.key.as_str()), want, "{id}");
+            assert_eq!(app.props.iter().any(|p| p.key == "_mouse"), id == "rust_lwpe_s", "{id}");
         }
     }
 
