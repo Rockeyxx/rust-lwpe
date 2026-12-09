@@ -491,6 +491,7 @@ pub struct LayerMeta {
     pub xform: Xform,
     pub size: [f32; 2],
     pub text: Option<String>,
+    pub depth: [f32; 2],
 }
 
 #[derive(Clone, Debug)]
@@ -528,6 +529,7 @@ pub struct Scene {
     /// Object kinds rust-lwpe does not draw yet, for the log: (kind, name).
     pub skipped: Vec<(&'static str, String)>,
     pub sounds: Vec<Sound>,
+    pub parallax: Option<[f32; 3]>,
 }
 
 fn prop_matches(val: &Value, cond: &Value) -> bool {
@@ -683,6 +685,10 @@ pub fn load(a: &Assets) -> Result<Scene, String> {
     load_with_props(a, &HashMap::new())
 }
 
+fn parallax(g: &Value) -> Option<[f32; 3]> {
+    b(g.get("cameraparallax"), false).then(|| [f(g.get("cameraparallaxamount"), 0.5), f(g.get("cameraparallaxdelay"), 0.1), f(g.get("cameraparallaxmouseinfluence"), 0.5)])
+}
+
 pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>) -> Result<Scene, String> {
     let mut j = a.json(&a.scene_file).ok_or_else(|| format!("{} missing or not JSON", a.scene_file))?;
     if !overrides.is_empty() {
@@ -729,6 +735,7 @@ pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>) -> Result
             xform: local_xf,
             size: obj_size,
             text: obj_text.clone(),
+            depth: vec(o.get("parallaxDepth"), [0.0; 2]),
         });
 
         let has_vis_script = script_of(o.get("visible")).is_some();
@@ -885,13 +892,21 @@ pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>) -> Result
             skipped.push(("model", name));
         }
     }
-    Ok(Scene { width, height, fov, clear, layers, all_layers, scripts, user_props, skipped, sounds })
+    Ok(Scene { width, height, fov, clear, layers, all_layers, scripts, user_props, skipped, sounds, parallax: parallax(&g) })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn camera_parallax_reads_amount_delay_influence_only_when_on() {
+        let g = json!({"cameraparallax": true, "cameraparallaxamount": 0.5, "cameraparallaxdelay": 0.1, "cameraparallaxmouseinfluence": 0.25});
+        assert_eq!(parallax(&g), Some([0.5, 0.1, 0.25]));
+        assert_eq!(parallax(&json!({"cameraparallax": {"user": "p", "value": false}, "cameraparallaxamount": 0.5})), None);
+        assert_eq!(parallax(&Value::Null), None);
+    }
 
     #[test]
     fn sound_objects_parse_and_silent_ones_are_left_out() {

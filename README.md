@@ -105,7 +105,7 @@ Web wallpapers lay themselves out, so they don't have this option. On a screen w
 
 ## Mouse
 
-Scenes that react to the mouse get the pointer position and the left button while the pointer is over bare desktop. Over a window, they keep the last position. The **Mouse** option in each scene's options (on by default) turns this off for that wallpaper. With **Fix for KDE**, the wallpaper never takes mouse input, so desktop icons and clicks keep working.
+Scenes that react to the mouse get the pointer position and the left button while the pointer is over bare desktop, and scenes with camera parallax shift their layers by depth as the pointer moves. Over a window, they keep the last position. The **Mouse** option in each scene's options (on by default) turns this off for that wallpaper. With **Fix for KDE**, the wallpaper never takes mouse input, so desktop icons and clicks keep working.
 
 ## Fullscreen apps
 
