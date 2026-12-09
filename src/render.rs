@@ -1892,9 +1892,18 @@ impl Renderer {
                                     tr.current = new_txt.clone();
                                     let (nw, nh, rgba) = text::rasterize(tr.font.as_ref(), &tr.spec, &tr.current);
                                     if swap_image(gpu, &mut self.texs[tr.tex_idx], nw, nh, &rgba) {
+                                        let old = base_size.map(|v| v.round().max(1.0) as u32);
                                         *base_size = [nw as f32, nh as f32];
-                                        if let Some(p0) = passes.first_mut() {
-                                            p0.desc_gen = u64::MAX;
+                                        for p in passes.iter_mut() {
+                                            if let PassDst::Scratch(w, h, _) | PassDst::Named(_, w, h) = &mut p.dst {
+                                                refit(w, h, old, [nw, nh]);
+                                            }
+                                            for t in p.slots.iter_mut().flatten() {
+                                                if let TexRef::Scratch(w, h, _) | TexRef::Named(_, w, h) = t {
+                                                    refit(w, h, old, [nw, nh]);
+                                                }
+                                            }
+                                            p.desc_gen = u64::MAX;
                                         }
                                     }
                                 }
@@ -2833,6 +2842,14 @@ unsafe fn free_passes(d: &ash::Device, passes: Vec<ShaderPass>) {
     }
 }
 
+fn refit(w: &mut u32, h: &mut u32, old: [u32; 2], new: [u32; 2]) {
+    if *w == 0 {
+        return;
+    }
+    let s = (old[0] / *w).max(1);
+    (*w, *h) = ((new[0] / s).max(1), (new[1] / s).max(1));
+}
+
 fn swap_image(gpu: &Gpu, gt: &mut GpuTex, w: u32, h: u32, rgba: &[u8]) -> bool {
     let Ok(new_img) = Texture::upload(gpu, vk::Format::R8G8B8A8_UNORM, w, h, &rgba_mips(w, h, rgba).iter().map(Vec::as_slice).collect::<Vec<_>>()) else { return false };
     if let Some(old_img) = gt.images.first_mut() {
@@ -2911,7 +2928,7 @@ fn check_mip_sizes(fmt: vk::Format, mips: &[tex::Mip]) -> R<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{EffectFailed, Scaling, cover, edge_blits, frame_uv, is_render_target, mip_count, rgba_mips, screen_footprint, Cursor, cursor_events, cursor_world, layer_local, parallax_offset, parallax_step, persp_mvp, place, pointer_uv, retry_without_failing_effects, write_field_slice};
+    use super::{EffectFailed, Scaling, cover, edge_blits, frame_uv, is_render_target, mip_count, rgba_mips, screen_footprint, Cursor, cursor_events, cursor_world, layer_local, parallax_offset, parallax_step, persp_mvp, place, pointer_uv, refit, retry_without_failing_effects, write_field_slice};
     use ash::vk;
     use crate::scene::Xform;
     use crate::shader::{UboField, UniformTy};
@@ -2957,6 +2974,16 @@ mod tests {
         let o = parallax_offset([1445.0, 307.0], [1240.0, 698.0], 0.5, [0.1, 0.2]);
         assert!((o[0] - 10.25).abs() < 1e-4 && (o[1] + 39.1).abs() < 1e-4, "{o:?}");
         assert_eq!(parallax_offset([1445.0, 307.0], [1240.0, 698.0], 0.5, [0.0, 0.0]), [0.0, 0.0]);
+    }
+
+    #[test]
+    fn refit_keeps_each_target_scale_when_text_resizes() {
+        let (mut w, mut h) = (4, 4);
+        refit(&mut w, &mut h, [4, 4], [872, 302]);
+        assert_eq!((w, h), (872, 302));
+        let (mut w, mut h) = (436, 91);
+        refit(&mut w, &mut h, [872, 182], [872, 302]);
+        assert_eq!((w, h), (436, 151));
     }
 
     #[test]
