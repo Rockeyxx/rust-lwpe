@@ -54,6 +54,42 @@ fn socket_path() -> PathBuf {
     std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("rust-lwpe.sock")
 }
 
+pub fn autostart_file() -> PathBuf {
+    config_dir().with_file_name("autostart").join("rust-lwpe.desktop")
+}
+
+fn launcher() -> PathBuf {
+    std::env::var_os("APPIMAGE").map(PathBuf::from).or_else(|| std::env::current_exe().ok()).unwrap_or_else(|| "rust-lwpe".into())
+}
+
+fn autostart_entry(exe: &Path) -> String {
+    let q = exe.display().to_string().replace('\\', r"\\\\").replace('"', r#"\\""#).replace('`', r"\\`").replace('$', r"\\$");
+    format!("[Desktop Entry]\nType=Application\nName=rust-lwpe\nComment=Wallpaper Engine daemon\nExec=\"{q}\" daemon\nNoDisplay=true\n")
+}
+
+fn refresh_autostart(file: &Path, exe: &Path) {
+    if std::fs::read_to_string(file).is_ok_and(|cur| cur != autostart_entry(exe)) {
+        let _ = std::fs::write(file, autostart_entry(exe));
+    }
+}
+
+pub fn autostart(arg: Option<&str>) -> R<()> {
+    let file = autostart_file();
+    match arg {
+        Some("on") => {
+            std::fs::create_dir_all(file.parent().unwrap())?;
+            std::fs::write(&file, autostart_entry(&launcher()))?;
+        }
+        Some("off") => match std::fs::remove_file(&file) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        },
+        None => println!("{}", if file.exists() { "on" } else { "off" }),
+        Some(a) => return Err(format!("autostart takes on or off, not {a:?}").into()),
+    }
+    Ok(())
+}
+
 fn state_file() -> PathBuf {
     std::env::var_os("XDG_STATE_HOME").map(PathBuf::from).unwrap_or_else(|| home().join(".local/state")).join("rust-lwpe/current")
 }
@@ -286,6 +322,7 @@ pub fn daemon(output: Option<&str>, fps: f32, layer: LayerLevel, sound: &Setting
     }
     let _ = std::fs::remove_file(&path);
     let listener = UnixListener::bind(&path)?;
+    refresh_autostart(&autostart_file(), &launcher());
     listener.set_nonblocking(true)?;
     let assets = assets();
     let mut eng = Engine::new(output, layer)?;
@@ -365,6 +402,27 @@ mod tests {
         drop(first);
         assert!(instance_lock(&path).is_ok());
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn autostart_entry_quotes_the_launcher_path() {
+        let e = autostart_entry(Path::new("/home/u/My Apps/rust-lwpe.AppImage"));
+        assert!(e.starts_with("[Desktop Entry]\n"));
+        assert!(e.contains("\nExec=\"/home/u/My Apps/rust-lwpe.AppImage\" daemon\n"));
+        assert!(autostart_entry(Path::new("/a$b/x")).contains("Exec=\"/a\\\\$b/x\" daemon"));
+    }
+
+    #[test]
+    fn refresh_autostart_follows_the_launcher_only_when_enabled() {
+        let dir = std::env::temp_dir().join(format!("rust-lwpe-autostart-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("rust-lwpe.desktop");
+        refresh_autostart(&file, Path::new("/new/rust-lwpe.AppImage"));
+        assert!(!file.exists());
+        std::fs::write(&file, autostart_entry(Path::new("/old/rust-lwpe.AppImage"))).unwrap();
+        refresh_autostart(&file, Path::new("/new/rust-lwpe.AppImage"));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), autostart_entry(Path::new("/new/rust-lwpe.AppImage")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -25,6 +25,7 @@ const USAGE: &str = "usage: rust-lwpe <command>
   stop                          tell the daemon to show nothing
   status [--json]               what the daemon is playing, its memory
   quit                          stop the daemon
+  autostart [on|off]            start the daemon at login (no argument: show on/off)
   daemon [--output NAME] [--fps N] [--layer background|bottom]   run the background service
   run <id|folder> [--output NAME] [--fps N] [--layer background|bottom]   play in the foreground (testing)
   inspect <scene.pkg>           print a package index and texture headers
@@ -62,6 +63,7 @@ fn main() {
         (Some(c @ ("stop" | "status" | "quit")), _) => ctl::send(c, json),
         (Some("daemon"), _) => ctl::daemon(output.as_deref(), fps, layer, &settings),
         (Some("run"), Some(id)) => run(id, output.as_deref(), fps, layer, &settings),
+        (Some("autostart"), a) => ctl::autostart(a),
         (Some("inspect"), Some(p)) => inspect(std::path::Path::new(p)),
         (Some("spike"), _) => spike(output.as_deref(), layer),
         _ => {

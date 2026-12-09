@@ -32,6 +32,7 @@ rust-lwpe play <workshop-id>
 | `rust-lwpe stop` | show nothing |
 | `rust-lwpe status [--json]` | what is playing and the daemon's memory |
 | `rust-lwpe quit` | stop the daemon |
+| `rust-lwpe autostart [on\|off]` | start the daemon at login; without an argument, print `on` or `off` |
 | `rust-lwpe daemon [--output NAME] [--fps N] [--layer background\|bottom]` | the background service |
 | `rust-lwpe run <id or folder> [--output NAME] [--fps N] [--layer background\|bottom]` | play in the foreground, for testing |
 
@@ -58,6 +59,10 @@ The AppImage on the [releases page](https://github.com/Rockeyxx/rust-lwpe/releas
 podman build -t rust-lwpe-appimage -f contrib/appimage.Containerfile contrib
 podman run --rm -v "$PWD":/src -w /src rust-lwpe-appimage sh contrib/build-appimage.sh
 ```
+
+## Start at login
+
+`rust-lwpe autostart on`, or **Start at login** in the app's settings, writes `~/.config/autostart/rust-lwpe.desktop`, which starts the daemon when you log in. It points at the AppImage when you run the AppImage, otherwise at the `rust-lwpe` binary. Each time the daemon starts, it updates the file to its own path, so after you update or move the AppImage, open the new one once. `rust-lwpe autostart off` removes the file. Use this or the systemd unit from Getting started, not both.
 
 ## Wallpaper Engine folder
 

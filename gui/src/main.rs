@@ -397,7 +397,10 @@ impl App {
         }
         let mut open = true;
         let mut save = false;
+        let mut autostart = model::config_dir().with_file_name("autostart").join("rust-lwpe.desktop").exists();
+        let mut autostart_changed = false;
         egui::Window::new("Settings").open(&mut open).collapsible(false).resizable(false).anchor(egui::Align2::RIGHT_TOP, [-8.0, 32.0]).show(ctx, |ui| {
+            autostart_changed = ui.checkbox(&mut autostart, "Start at login").changed();
             ui.checkbox(&mut self.settings.fix_for_kde, "Fix for KDE");
             ui.label(egui::RichText::new("Draws on the bottom layer so Plasma's desktop does not hide the wallpaper. Covers desktop icons.").small().weak());
             ui.add(egui::Slider::new(&mut self.settings.fps, 1.0..=144.0).step_by(1.0).text("FPS"));
@@ -438,6 +441,10 @@ impl App {
             ui.label(egui::RichText::new("Saving restarts the wallpaper if it is running.").small().weak());
             save = ui.button("Save").clicked();
         });
+        if autostart_changed {
+            let r = self.cli(&["autostart", if autostart { "on" } else { "off" }]).map(drop);
+            self.report(r);
+        }
         if save {
             match self.save_settings() {
                 Ok(()) => self.reload(ctx),
