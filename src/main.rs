@@ -97,9 +97,11 @@ fn run(id: &str, output: Option<&str>, fps: f32, layer: wl::LayerLevel, sound: &
 
 /// Step 2 floor: clear the background layer once, then sleep on the Wayland socket.
 fn spike(output: Option<&str>, level: wl::LayerLevel) -> R<()> {
-    let mut layer = wl::Layer::new(output, level)?;
-    let (w, h) = layer.state.configured.unwrap();
-    let (gpu, surface) = vk::Gpu::new(layer.display_ptr(), layer.surface_ptr())?;
+    let mut wl = wl::Wl::connect(level)?;
+    let id = wl.pick(output)?;
+    let screen = wl.surface(id)?.ok_or("layer surface closed by compositor")?;
+    let (w, h) = wl.configured(&screen).unwrap();
+    let (gpu, surface) = vk::Gpu::new(wl.display_ptr(), screen.ptr())?;
     eprintln!("gpu: {} surface {w}x{h}", gpu.name);
     let sc = vk::Swapchain::new(&gpu, surface, w, h)?;
     let d = &gpu.device;
@@ -125,8 +127,8 @@ fn spike(output: Option<&str>, level: wl::LayerLevel) -> R<()> {
         gpu.swap_fn.queue_present(gpu.queue, &ffi::PresentInfoKHR::default().wait_semaphores(&sigs).swapchains(&scs).image_indices(&idxs))?;
         d.queue_wait_idle(gpu.queue)?;
     }
-    while !layer.state.closed {
-        layer.queue.blocking_dispatch(&mut layer.state)?;
+    while wl.state.outputs.get(&id).is_some_and(|o| !o.closed) {
+        wl.queue.blocking_dispatch(&mut wl.state)?;
     }
     Ok(())
 }

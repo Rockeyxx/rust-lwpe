@@ -5,7 +5,7 @@ use crate::scene::{self, Assets};
 use crate::ctl::{Action, Rules};
 use crate::script::SoundCmd;
 use crate::vk::{Gpu, R, Swapchain};
-use crate::wl::{Layer, LayerLevel};
+use crate::wl::{LayerLevel, Surface, Wl};
 use ash::vk;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -42,7 +42,8 @@ fn freeze(pids: &[i32], on: bool) -> Vec<i32> {
 }
 
 pub struct Engine {
-    layer: Layer,
+    wl: Wl,
+    screen: Surface,
     gpu: Gpu,
     surface: vk::SurfaceKHR,
     sc: Swapchain,
@@ -77,9 +78,11 @@ pub struct Engine {
 
 impl Engine {
     pub fn new(output: Option<&str>, layer_level: LayerLevel) -> R<Self> {
-        let layer = Layer::new(output, layer_level)?;
-        let (w, h) = layer.state.configured.unwrap();
-        let (gpu, surface) = Gpu::new(layer.display_ptr(), layer.surface_ptr())?;
+        let mut wl = Wl::connect(layer_level)?;
+        let id = wl.pick(output)?;
+        let screen = wl.surface(id)?.ok_or("layer surface closed by compositor")?;
+        let (w, h) = wl.configured(&screen).unwrap();
+        let (gpu, surface) = Gpu::new(wl.display_ptr(), screen.ptr())?;
         eprintln!("rust-lwpe: gpu {} ({}) surface {w}x{h}", gpu.name, layer_level.as_str());
         let sc = Swapchain::new(&gpu, surface, w, h)?;
         let renderer = Renderer::new(&gpu, sc.format)?;
@@ -90,7 +93,8 @@ impl Engine {
             let acquired = d.create_semaphore(&vk::SemaphoreCreateInfo::default(), None)?;
             let rendered = sc.images.iter().map(|_| d.create_semaphore(&vk::SemaphoreCreateInfo::default(), None)).collect::<Result<_, _>>()?;
             Ok(Engine {
-                layer,
+                wl,
+                screen,
                 gpu,
                 surface,
                 sc,
@@ -200,7 +204,7 @@ impl Engine {
         if let Some(mut child) = self.web_child.take() {
             let _ = child.kill();
             let _ = child.wait();
-            let _ = self.layer.show();
+            let _ = self.wl.show(&self.screen);
         }
     }
 
@@ -221,7 +225,7 @@ impl Engine {
         self.rate = crate::ctl::rate(&overrides);
         (self.renderer.scaling, self.renderer.edge, self.renderer.align) = crate::ctl::scaling(&overrides);
         self.renderer.grade = crate::ctl::grade(&overrides, global_assets);
-        self.layer.set_mouse(kind != "video" && kind != "web" && crate::ctl::mouse(&overrides));
+        self.wl.set_mouse(&self.screen, kind != "video" && kind != "web" && crate::ctl::mouse(&overrides));
         let custom = crate::ctl::custom_sound(&overrides);
         match kind.as_str() {
             "video" => {
@@ -243,7 +247,7 @@ impl Engine {
                     return Err(format!("web file missing: {}", path.display()).into());
                 }
                 self.renderer.unload(&self.gpu);
-                self.layer.hide();
+                self.wl.hide(&self.screen);
                 let id = dir.file_name().unwrap_or_default().to_string_lossy().into_owned();
                 let props_file = crate::shader::cache_dir("web").map(|d| d.join(format!("{id}.json"))).filter(|f| {
                     !overrides.is_empty() && std::fs::create_dir_all(f.parent().unwrap_or(f)).is_ok() && std::fs::write(f, serde_json::to_vec(&overrides).unwrap_or_default()).is_ok()
@@ -285,7 +289,7 @@ impl Engine {
         self.kill_web();
         self.drop_sound();
         self.renderer.unload(&self.gpu);
-        self.layer.set_mouse(false);
+        self.wl.set_mouse(&self.screen, false);
         self.current = None;
         self.stopped = false;
         self.dirty = true;
@@ -294,23 +298,23 @@ impl Engine {
     /// Handle Wayland events and draw if needed. Returns how long the caller may sleep,
     /// or None when the compositor closed the surface.
     pub fn tick(&mut self, fps: f32) -> R<Option<Duration>> {
-        self.layer.conn.flush()?;
-        if let Some(guard) = self.layer.queue.prepare_read() {
+        self.wl.conn.flush()?;
+        if let Some(guard) = self.wl.queue.prepare_read() {
             match guard.read() {
                 Ok(_) => {}
                 Err(wayland_client::backend::WaylandError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {}
                 Err(e) => return Err(e.into()),
             }
         }
-        self.layer.queue.dispatch_pending(&mut self.layer.state)?;
-        if self.layer.state.closed {
+        self.wl.queue.dispatch_pending(&mut self.wl.state)?;
+        if self.wl.state.outputs.get(&self.screen.id).is_none_or(|o| o.closed) {
             return Ok(None);
         }
-        if std::mem::take(&mut self.layer.state.pointer_moved) {
-            (self.renderer.pointer, self.renderer.pointer_down) = (self.layer.state.pointer, self.layer.state.pointer_down);
+        if std::mem::take(&mut self.wl.state.pointer_moved) {
+            (self.renderer.pointer, self.renderer.pointer_down) = (self.wl.state.pointer, self.wl.state.pointer_down);
             self.dirty |= self.renderer.uses_pointer;
         }
-        if let Some((w, h)) = self.layer.state.configured
+        if let Some((w, h)) = self.wl.configured(&self.screen)
             && (w, h) != (self.sc.extent.width, self.sc.extent.height)
             && w > 0
         {
@@ -320,7 +324,7 @@ impl Engine {
             self.battery = (Some(Instant::now()), crate::ctl::on_battery(std::path::Path::new("/sys/class/power_supply")));
         }
         let battery = self.rules.battery != Action::Run && self.battery.1;
-        let action = crate::ctl::action(self.rules, self.layer.state.window(), self.listener.as_ref().and_then(|l| l.loud()), battery);
+        let action = crate::ctl::action(self.rules, self.wl.state.window(None), self.listener.as_ref().and_then(|l| l.loud()), battery);
         let web_muted = self.muted || action >= Action::Mute;
         if let Some(ch) = self.web_child.as_mut()
             && web_muted != self.web_muted
@@ -354,7 +358,7 @@ impl Engine {
             return Ok(Some(Duration::from_millis(250)));
         }
         let animated = self.renderer.animated;
-        if (animated || self.dirty) && self.layer.state.frame_done {
+        if (animated || self.dirty) && self.wl.frame_done(&self.screen) {
             let now = Instant::now();
             let dt = (now - self.last).as_secs_f32().min(0.25);
             self.last = now;
@@ -371,7 +375,7 @@ impl Engine {
     fn recreate(&mut self) -> R<()> {
         unsafe { self.gpu.device.device_wait_idle()? };
         self.sc.destroy(&self.gpu);
-        let (w, h) = self.layer.state.configured.unwrap();
+        let (w, h) = self.wl.configured(&self.screen).unwrap();
         self.sc = Swapchain::new(&self.gpu, self.surface, w, h)?;
         self.dirty = true;
         Ok(())
@@ -398,7 +402,7 @@ impl Engine {
                 &[vk::SubmitInfo::default().wait_semaphores(&waits).wait_dst_stage_mask(&stages).command_buffers(&cbs).signal_semaphores(&sigs)],
                 self.fence,
             )?;
-            self.layer.request_frame();
+            self.wl.request_frame(&self.screen);
             let (scs, idxs) = ([self.sc.swapchain], [idx]);
             match self.gpu.swap_fn.queue_present(self.gpu.queue, &vk::PresentInfoKHR::default().wait_semaphores(&sigs).swapchains(&scs).image_indices(&idxs)) {
                 Ok(_) | Err(vk::Result::ERROR_OUT_OF_DATE_KHR) | Err(vk::Result::SUBOPTIMAL_KHR) => {}
