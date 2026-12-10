@@ -28,15 +28,15 @@ rust-lwpe play <workshop-id>
 | Command | Does |
 |---|---|
 | `rust-lwpe list [--json]` | list Workshop items; `-` marks items missing a file or helper |
-| `rust-lwpe play <id or folder>` | play a scene, video, or web wallpaper |
-| `rust-lwpe stop` | show nothing |
-| `rust-lwpe status [--json]` | what is playing and the daemon's memory |
+| `rust-lwpe play <id or folder> [--output NAME]` | play a scene, video, or web wallpaper, on the first screen or on screen NAME |
+| `rust-lwpe stop [--output NAME]` | show nothing on the first screen or on screen NAME |
+| `rust-lwpe status [--json]` | what each screen shows and the daemon's memory |
 | `rust-lwpe quit` | stop the daemon |
 | `rust-lwpe autostart [on\|off]` | start the daemon at login; without an argument, print `on` or `off` |
 | `rust-lwpe daemon [--output NAME] [--fps N] [--layer background\|bottom]` | the background service |
 | `rust-lwpe run <id or folder> [--output NAME] [--fps N] [--layer background\|bottom]` | play in the foreground, for testing |
 
-The last played wallpaper comes back when the daemon restarts.
+Each screen's last played wallpaper comes back when the daemon restarts.
 
 ## Desktop app
 
@@ -96,6 +96,20 @@ A video larger than the screen plays straight away while a smaller copy is made 
 
 Like Wallpaper Engine, a video stops decoding when its layer has not been drawn for 30 frames, and its own sound stays silent.
 
+## Multiple monitors
+
+With more than one screen connected, **Settings > Displays** lists each screen with one of three modes:
+
+- **Own wallpaper**: the screen plays its own wallpaper. Pick it in **Play on** above **Set as wallpaper**, or pass `--output NAME` to `play`.
+- **Duplicate**: the screen mirrors another screen. A mirror of a different shape is cropped to fill it, around the centre, and a mirror of a different size is scaled, so it can look a little softer.
+- **Extend**: one wallpaper spans this screen and the screen it extends, laid out as the screens are placed on your desktop. The picture covers the box around both screens, so parts of it that fall in a gap or beside a smaller screen are not shown.
+
+The first time a screen is plugged in, it duplicates the first screen, the leftmost one (then the topmost). Each screen's mode and its wallpaper are saved for that monitor by make and model, so unplugging it and plugging it back restores both. Two monitors of the same make and model are told apart by their connector name, such as `DP-1`.
+
+A mirrored or extended group draws its wallpaper once and copies it to each screen. The copy costs one extra image the size of the picture in GPU memory, about 8 MB for a 1080p mirror. Web wallpapers draw themselves, so a web wallpaper runs one browser helper on each screen of its group, each taking 100 MB or more; Extend then shows the whole page on each screen, and only the helper on the screen the others follow plays sound.
+
+`play` and `stop` without `--output` act on the first screen. `--output` with a screen that duplicates or extends another fails and names the screen it follows; set it to **Own wallpaper** first. **Only this screen** in the settings (`output` in `settings.json`, or `daemon --output NAME`) limits rust-lwpe to one screen. Multiple monitors were tested in a headless Sway session with two virtual screens: own wallpapers, mirrors, Extend, unplugging and plugging in screens, and per-screen playback rules.
+
 ## Screen shape
 
 When a wallpaper and the screen have different shapes, the **Scaling** option at the top of each scene or video wallpaper's options decides what you see:
@@ -141,6 +155,8 @@ The choices are:
 - **Pause** (`"pause"`) keeps everything in memory but stops it: no frames are drawn, and the wallpaper's processes are frozen. When the situation ends, everything continues from where it stopped, including a sound track mid-way through.
 - **Stop (free memory)** (`"stop"`) unloads the wallpaper, so its memory, its GPU memory and its video, sound, audio capture and web helper processes are all freed. When the situation ends, the wallpaper loads again and starts over; the scenes, videos and web wallpapers tried so far took 0.1 to 0.8 seconds. In one test, the 8K video scene 3648491942 went from 470 MB of memory and 260 MB of GPU memory to 19 MB and none, and Persona (2955378002) freed 1.8 GB of GPU memory.
 
+With more than one screen, **Apply to** (`playback_screens`) sets where the window rules look. **Each screen** (`"each"`, the default) applies them per screen, so a fullscreen game on one screen stops only the wallpaper there; a mirrored or extended group pauses or stops only when every screen in it would. **All screens** (`"all"`) applies a window on any screen to every wallpaper.
+
 When several situations apply at once, the strongest choice wins, in the order above. For audio, every 2 seconds rust-lwpe listens to the other apps' audio streams for a moment, and the situation lasts until 5 seconds after they go quiet. A stream that is open but silent, such as an idle voice chat, does not count.
 
 A laptop counts as on battery when its charger is unplugged; rust-lwpe checks every 5 seconds, and only when this rule is not **Keep running**. The window situations need `wlr-foreign-toplevel-management` (Hyprland, Sway) or Plasma's window management protocol (KDE Plasma 6); on other compositors they do nothing. Settings saved by earlier versions keep their meaning: the old fullscreen choice and its mute option become **Other app fullscreen**, and turning off the old automatic mute becomes **Keep running** for audio.
@@ -157,7 +173,7 @@ Plasma 6 supports `wlr-layer-shell`, but its own desktop can cover the backgroun
 | `RUST_LWPE_ASSETS` | `steamapps/common/wallpaper_engine/assets` in the same library |
 | `RUST_LWPE_GPU=discrete` | use the discrete GPU instead of the integrated one |
 
-Saved settings live in `~/.config/rust-lwpe/settings.json` (`fix_for_kde`, `fps`, `output`, `discrete_gpu`, `wallpaper_engine`, `muted` and the five `playback_` keys); command-line flags override them. A wallpaper's changed options live in `~/.config/rust-lwpe/wallpapers/<id>.json` and apply the next time it plays. The same file holds `_scaling` (`"fill"`, `"fit"`, `"stretch"`, `"center"` or `"free"`), `_position`, `_x` and `_y` (0 to 100), `_zoom` (0 to 200), `_bars` (`"black"` or `"edge"`), `_mouse` (`false` turns the mouse off), `_volume` (0 to 100), `_rate` (a scene's **Playback rate**, 10 to 200, 100 by default), `_flip`, `_color`, `_brightness`, `_contrast`, `_saturation` and `_hue` (0 to 100), `_filter` (a filter's file name, such as `"lutx32_amber"`), `_filter_amount` (0 to 100) and `_sound` (the custom sound's full path).
+Saved settings live in `~/.config/rust-lwpe/settings.json` (`fix_for_kde`, `fps`, `output`, `discrete_gpu`, `wallpaper_engine`, `muted`, the five `playback_` keys, `playback_screens`, and `displays`, which maps a monitor's make and model to `{"mode": "own"}`, `{"mode": "duplicate", "of": "<make> <model>"}` or `{"mode": "extend", "of": "<make> <model>"}`); command-line flags override them. The wallpaper each monitor plays is kept in `~/.local/state/rust-lwpe/screens.json`. A wallpaper's changed options live in `~/.config/rust-lwpe/wallpapers/<id>.json` and apply the next time it plays. The same file holds `_scaling` (`"fill"`, `"fit"`, `"stretch"`, `"center"` or `"free"`), `_position`, `_x` and `_y` (0 to 100), `_zoom` (0 to 200), `_bars` (`"black"` or `"edge"`), `_mouse` (`false` turns the mouse off), `_volume` (0 to 100), `_rate` (a scene's **Playback rate**, 10 to 200, 100 by default), `_flip`, `_color`, `_brightness`, `_contrast`, `_saturation` and `_hue` (0 to 100), `_filter` (a filter's file name, such as `"lutx32_amber"`), `_filter_amount` (0 to 100) and `_sound` (the custom sound's full path).
 
 By default only the boot GPU's Vulkan driver is loaded and implicit Vulkan layers are off. Setting `VK_LOADER_DRIVERS_SELECT` or `VK_LOADER_LAYERS_DISABLE` yourself overrides that.
 

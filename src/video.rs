@@ -175,6 +175,10 @@ pub fn probe_size(path: &Path) -> R<(u32, u32)> {
 }
 
 impl VideoPlayer {
+    pub fn pid(&self) -> Option<i32> {
+        self.child.lock().ok()?.as_ref().map(|c| c.id() as i32)
+    }
+
     pub fn open(path: &Path, fps: f32) -> R<Self> {
         let (w, h) = probe_size(path)?;
         let even_w = w + (w & 1);

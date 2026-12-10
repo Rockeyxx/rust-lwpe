@@ -1,11 +1,12 @@
-//! One output, one wallpaper: Wayland layer + Vulkan swapchain + renderer + frame pacing.
+//! Every screen on one Wayland connection and one Vulkan device; each group of screens shows one wallpaper.
 
 use crate::render::Renderer;
 use crate::scene::{self, Assets};
 use crate::ctl::{Action, Rules};
 use crate::script::SoundCmd;
-use crate::vk::{Gpu, R, Swapchain};
-use crate::wl::{Layer, LayerLevel};
+use crate::screens::{self, Group, Mode, ScreenInfo};
+use crate::vk::{Gpu, R, Swapchain, Texture};
+use crate::wl::{LayerLevel, Surface, Wl};
 use ash::vk;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -29,127 +30,133 @@ fn descendants(pid: i32) -> Vec<i32> {
     kids.iter().flat_map(|&k| std::iter::once(k).chain(descendants(k))).collect()
 }
 
-fn group(pid: i32) -> Option<i32> {
-    std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?.rsplit(')').next()?.split_whitespace().nth(2)?.parse().ok()
-}
-
-fn wallpaper_procs(pid: i32) -> Vec<i32> {
-    let g = group(pid);
-    descendants(pid).into_iter().filter(|&p| group(p) == g).collect()
-}
-
 fn signal_all(pids: &[i32], sig: i32) {
     for &p in pids {
         unsafe { kill(p, sig) };
     }
 }
 
-pub struct Engine {
-    layer: Layer,
-    gpu: Gpu,
+fn freeze(pids: &[i32], on: bool) -> Vec<i32> {
+    let all: Vec<i32> = pids.iter().flat_map(|&p| std::iter::once(p).chain(descendants(p))).collect();
+    signal_all(&all, if on { SIGSTOP } else { SIGCONT });
+    all
+}
+
+struct Screen {
+    surface: Surface,
+    vk_surface: vk::SurfaceKHR,
     sc: Swapchain,
-    renderer: Renderer,
     cb: vk::CommandBuffer,
     fence: vk::Fence,
     acquired: vk::Semaphore,
     rendered: Vec<vk::Semaphore>,
-    start: Instant,
-    last: Instant,
-    dirty: bool,
-    output: Option<String>,
-    layer_level: LayerLevel,
-    fps: f32,
-    web_child: Option<std::process::Child>,
-    web_muted: bool,
-    muted: bool,
-    rules: Rules,
-    volume: f32,
-    rate: f32,
-    paused_at: Option<Instant>,
-    loaded: Option<(PathBuf, Option<PathBuf>)>,
-    stopped: bool,
-    tracks: Vec<crate::sound::Track>,
-    sound: Option<crate::sound::Player>,
-    sound_on: HashMap<i64, Option<f32>>,
-    listener: Option<crate::sound::Listener>,
-    battery: (Option<Instant>, bool),
-    pub current: Option<String>,
 }
 
-impl Engine {
-    pub fn new(output: Option<&str>, layer_level: LayerLevel) -> R<Self> {
-        let layer = Layer::new(output, layer_level)?;
-        let (w, h) = layer.state.configured.unwrap();
-        let gpu = Gpu::new(layer.display_ptr(), layer.surface_ptr())?;
-        eprintln!("rust-lwpe: gpu {} ({}) surface {w}x{h}", gpu.name, layer_level.as_str());
-        let sc = Swapchain::new(&gpu, w, h)?;
-        let renderer = Renderer::new(&gpu, sc.format)?;
+impl Screen {
+    fn new(gpu: &Gpu, surface: Surface, vk_surface: vk::SurfaceKHR, (w, h): (u32, u32)) -> R<Self> {
+        let sc = Swapchain::new(gpu, vk_surface, w, h)?;
         let d = &gpu.device;
         unsafe {
             let cb = d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(gpu.pool).command_buffer_count(1))?[0];
             let fence = d.create_fence(&vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED), None)?;
             let acquired = d.create_semaphore(&vk::SemaphoreCreateInfo::default(), None)?;
-            let rendered = sc.images.iter().map(|_| d.create_semaphore(&vk::SemaphoreCreateInfo::default(), None)).collect::<Result<_, _>>()?;
-            Ok(Engine {
-                layer,
-                gpu,
-                sc,
-                renderer,
-                cb,
-                fence,
-                acquired,
-                rendered,
-                start: Instant::now(),
-                last: Instant::now(),
-                dirty: true,
-                output: output.map(str::to_string),
-                layer_level,
-                fps: 30.0,
-                web_child: None,
-                web_muted: false,
-                muted: true,
-                volume: 0.5,
-                rate: 1.0,
-                rules: Rules { focused: Action::Run, maximized: Action::Run, fullscreen: Action::Run, audio: Action::Run, battery: Action::Run },
-                paused_at: None,
-                loaded: None,
-                stopped: false,
-                tracks: Vec::new(),
-                sound: None,
-                sound_on: HashMap::new(),
-                listener: None,
-                battery: (None, false),
-                current: None,
-            })
+            let rendered = semaphores(gpu, sc.images.len())?;
+            Ok(Screen { surface, vk_surface, sc, cb, fence, acquired, rendered })
         }
     }
 
-    pub fn set_fps(&mut self, fps: f32) {
-        self.fps = fps;
-    }
-
-    pub fn set_sound(&mut self, muted: bool, rules: Rules) {
-        (self.muted, self.rules) = (muted, rules);
-        let listen = rules.audio > Action::Mute || (rules.audio == Action::Mute && !muted);
-        self.listener = listen.then(crate::sound::Listener::start);
-    }
-
-    fn stop(&mut self) {
-        if !self.stopped && self.current.is_some() {
-            self.kill_web();
-            self.drop_sound();
-            self.renderer.unload(&self.gpu);
-            self.stopped = true;
+    fn recreate(&mut self, gpu: &Gpu, (w, h): (u32, u32)) -> R<()> {
+        unsafe { gpu.device.device_wait_idle()? };
+        self.sc.destroy(gpu);
+        self.sc = Swapchain::new(gpu, self.vk_surface, w, h)?;
+        if self.rendered.len() != self.sc.images.len() {
+            unsafe { self.rendered.drain(..).for_each(|s| gpu.device.destroy_semaphore(s, None)) };
+            self.rendered = semaphores(gpu, self.sc.images.len())?;
         }
+        Ok(())
+    }
+
+    fn destroy(self, gpu: &Gpu, wl: &mut Wl) {
+        let d = &gpu.device;
+        unsafe {
+            let _ = d.device_wait_idle();
+            self.sc.destroy(gpu);
+            d.destroy_fence(self.fence, None);
+            d.destroy_semaphore(self.acquired, None);
+            self.rendered.iter().for_each(|&s| d.destroy_semaphore(s, None));
+            d.free_command_buffers(gpu.pool, &[self.cb]);
+        }
+        gpu.destroy_surface(self.vk_surface);
+        wl.destroy(self.surface);
+    }
+
+    fn extent(&self) -> [u32; 2] {
+        [self.sc.extent.width, self.sc.extent.height]
+    }
+}
+
+fn semaphores(gpu: &Gpu, n: usize) -> R<Vec<vk::Semaphore>> {
+    Ok((0..n).map(|_| unsafe { gpu.device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None) }).collect::<Result<_, _>>()?)
+}
+
+/// What one group has loaded: today's single-screen engine state, per group.
+struct Wallpaper {
+    renderer: Renderer,
+    start: Instant,
+    last: Instant,
+    dirty: bool,
+    web: Vec<std::process::Child>,
+    web_muted: bool,
+    mouse: bool,
+    volume: f32,
+    rate: f32,
+    paused_at: Option<Instant>,
+    frozen: Vec<i32>,
+    loaded: Option<(PathBuf, Option<PathBuf>)>,
+    stopped: bool,
+    tracks: Vec<crate::sound::Track>,
+    sound: Option<crate::sound::Player>,
+    sound_on: HashMap<i64, Option<f32>>,
+    current: Option<String>,
+}
+
+impl Wallpaper {
+    fn new(renderer: Renderer) -> Self {
+        let now = Instant::now();
+        Wallpaper {
+            renderer,
+            start: now,
+            last: now,
+            dirty: true,
+            web: Vec::new(),
+            web_muted: false,
+            mouse: false,
+            volume: 0.5,
+            rate: 1.0,
+            paused_at: None,
+            frozen: Vec::new(),
+            loaded: None,
+            stopped: false,
+            tracks: Vec::new(),
+            sound: None,
+            sound_on: HashMap::new(),
+            current: None,
+        }
+    }
+
+    fn pids(&self) -> Vec<i32> {
+        let web = self.web.iter().map(|c| c.id() as i32);
+        self.renderer.pids().into_iter().chain(self.sound.iter().flat_map(crate::sound::Player::pids)).chain(web).collect()
     }
 
     fn set_paused(&mut self, paused: bool) {
-        let me = wallpaper_procs(std::process::id() as i32);
         if paused {
-            self.paused_at.get_or_insert_with(Instant::now);
-            signal_all(&me, SIGSTOP);
+            if self.paused_at.is_none() {
+                self.paused_at = Some(Instant::now());
+                self.frozen = freeze(&self.pids(), true);
+            }
         } else if let Some(t) = self.paused_at.take() {
-            signal_all(&me, SIGCONT);
+            freeze(&std::mem::take(&mut self.frozen), false);
             self.start += t.elapsed();
             self.last = Instant::now();
         }
@@ -188,33 +195,267 @@ impl Engine {
             self.renderer.sounds_ended(&ended);
         }
     }
+}
 
-    fn kill_web(&mut self) {
-        if let Some(mut child) = self.web_child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = self.layer.show();
+struct GroupRun {
+    group: Group,
+    w: Wallpaper,
+    picture: Option<Texture>,
+}
+
+pub struct Engine {
+    wl: Wl,
+    gpu: Option<Gpu>,
+    screens: HashMap<u32, Screen>,
+    groups: Vec<GroupRun>,
+    spare: Vec<Renderer>,
+    only_output: Option<String>,
+    displays: HashMap<String, Mode>,
+    playback_each: bool,
+    layer_level: LayerLevel,
+    fps: f32,
+    muted: bool,
+    rules: Rules,
+    listener: Option<crate::sound::Listener>,
+    battery: (Option<Instant>, bool),
+    assets: Option<PathBuf>,
+    /// Monitor key -> wallpaper id, as saved in screens.json.
+    pub saved: HashMap<String, String>,
+}
+
+/// Which group plays a command aimed at screen `name` (None: the first screen), or the error to show.
+fn target(infos: &[ScreenInfo], groups: &[Group], name: Option<&str>) -> Result<usize, String> {
+    let id = match name {
+        Some(n) => infos.iter().find(|s| s.name == n).map(|s| s.id).ok_or_else(|| {
+            let names: Vec<_> = infos.iter().map(|s| s.name.as_str()).collect();
+            format!("screen {n} not connected (have {names:?})")
+        })?,
+        None => screens::first(infos).map(|i| infos[i].id).ok_or("no screens connected")?,
+    };
+    let gi = groups.iter().position(|g| g.members.iter().any(|m| m.0 == id)).ok_or("no screens connected")?;
+    if name.is_some() && groups[gi].members[0].0 != id {
+        let anchor = infos.iter().find(|s| s.id == groups[gi].members[0].0).map(|s| s.name.as_str()).unwrap_or("?");
+        return Err(format!("screen {} follows {anchor}; set it to Own in Displays", name.unwrap_or_default()));
+    }
+    Ok(gi)
+}
+
+/// The size a group's wallpaper is drawn at: its picture, or the lone screen's swapchain.
+fn out_size(g: &Group, screens: &HashMap<u32, Screen>) -> [f32; 2] {
+    let size = if g.shared { g.picture } else { screens.get(&g.members[0].0).map(Screen::extent).unwrap_or(g.picture) };
+    [size[0] as f32, size[1] as f32]
+}
+
+/// Pointer position on a member's surface, in its group's picture.
+fn to_picture(p: [f32; 2], rect: [f32; 4], surface: [u32; 2]) -> [f32; 2] {
+    [rect[0] + p[0] * rect[2] / surface[0].max(1) as f32, rect[1] + p[1] * rect[3] / surface[1].max(1) as f32]
+}
+
+impl Engine {
+    pub fn new(only_output: Option<&str>, layer_level: LayerLevel, displays: &serde_json::Value, playback_each: bool) -> R<Self> {
+        let wl = Wl::connect(layer_level)?;
+        let mut eng = Engine {
+            wl,
+            gpu: None,
+            screens: HashMap::new(),
+            groups: Vec::new(),
+            spare: Vec::new(),
+            only_output: only_output.map(str::to_string),
+            displays: screens::parse_displays(displays),
+            playback_each,
+            layer_level,
+            fps: 30.0,
+            muted: true,
+            rules: Rules { focused: Action::Run, maximized: Action::Run, fullscreen: Action::Run, audio: Action::Run, battery: Action::Run },
+            listener: None,
+            battery: (None, false),
+            assets: None,
+            saved: HashMap::new(),
+        };
+        eng.wl.state.changed = false;
+        eng.sync_screens()?;
+        Ok(eng)
+    }
+
+    pub fn set_fps(&mut self, fps: f32) {
+        self.fps = fps;
+    }
+
+    pub fn set_sound(&mut self, muted: bool, rules: Rules) {
+        (self.muted, self.rules) = (muted, rules);
+        let listen = rules.audio > Action::Mute || (rules.audio == Action::Mute && !muted);
+        self.listener = listen.then(crate::sound::Listener::start);
+    }
+
+    pub fn infos(&self) -> Vec<ScreenInfo> {
+        self.wl.state.ready().into_iter().filter(|s| self.screens.contains_key(&s.id)).collect()
+    }
+
+    /// Bring screens and groups in line with the connected outputs.
+    fn sync_screens(&mut self) -> R<()> {
+        let gone: Vec<u32> = self.screens.keys().copied().filter(|id| self.wl.state.outputs.get(id).is_none_or(|o| o.closed)).collect();
+        for id in gone {
+            if let (Some(sc), Some(gpu)) = (self.screens.remove(&id), self.gpu.as_ref()) {
+                sc.destroy(gpu, &mut self.wl);
+            }
+            eprintln!("rust-lwpe: screen {id} removed");
+        }
+        self.wl.state.outputs.retain(|_, o| {
+            if o.closed {
+                o.wl.release();
+            }
+            !o.closed
+        });
+        for info in self.wl.state.ready() {
+            if self.screens.contains_key(&info.id) || self.only_output.as_ref().is_some_and(|n| *n != info.name) {
+                continue;
+            }
+            let Some(surface) = self.wl.surface(info.id)? else { continue };
+            let size = self.wl.configured(&surface).unwrap_or((1, 1));
+            let vk_surface = match &self.gpu {
+                Some(gpu) => gpu.surface(self.wl.display_ptr(), surface.ptr())?,
+                None => {
+                    let (gpu, vs) = Gpu::new(self.wl.display_ptr(), surface.ptr())?;
+                    eprintln!("rust-lwpe: gpu {} ({})", gpu.name, self.layer_level.as_str());
+                    self.gpu = Some(gpu);
+                    vs
+                }
+            };
+            let gpu = self.gpu.as_ref().unwrap();
+            self.screens.insert(info.id, Screen::new(gpu, surface, vk_surface, size)?);
+            eprintln!("rust-lwpe: screen {} ({}) {}x{} at {:?}", info.name, screens::plain_key(&info), size.0, size.1, info.pos);
+        }
+        self.regroup()
+    }
+
+    fn regroup(&mut self) -> R<()> {
+        let infos = self.infos();
+        let mut fresh = screens::resolve(&infos, &self.displays);
+        let mut old = std::mem::take(&mut self.groups);
+        let mut kept: Vec<Option<GroupRun>> = fresh.iter().map(|g| old.iter().position(|o| o.group.members[0].0 == g.members[0].0).map(|i| old.remove(i))).collect();
+        for run in old {
+            self.drop_group(run);
+        }
+        for (run, g) in kept.iter_mut().zip(&fresh) {
+            if run.is_none() {
+                *run = Some(self.new_group(g.clone())?);
+            }
+        }
+        for (run, g) in kept.into_iter().zip(fresh.drain(..)) {
+            let mut run = run.unwrap();
+            let fresh = run.w.current.is_none() && run.w.loaded.is_none();
+            let resized = out_size(&run.group, &self.screens) != out_size(&g, &self.screens);
+            let moved = run.group.members.iter().map(|m| m.0).ne(g.members.iter().map(|m| m.0));
+            let web = !run.w.web.is_empty();
+            run.group = g;
+            self.groups.push(run);
+            let gi = self.groups.len() - 1;
+            self.fit_picture(gi)?;
+            let mouse = self.groups[gi].w.mouse;
+            for &(id, _) in &self.groups[gi].group.members {
+                if let Some(sc) = self.screens.get(&id) {
+                    self.wl.set_mouse(&sc.surface, mouse);
+                }
+            }
+            self.groups[gi].w.dirty = true;
+            if fresh {
+                self.restore(gi);
+            } else if (resized || (web && moved))
+                && let Some((dir, assets)) = self.groups[gi].w.loaded.clone()
+                && let Err(e) = self.load_group(gi, &dir, assets.as_deref())
+            {
+                eprintln!("rust-lwpe: could not reload {}: {e}", dir.display());
+            }
+        }
+        Ok(())
+    }
+
+    fn new_group(&mut self, group: Group) -> R<GroupRun> {
+        let gpu = self.gpu.as_ref().ok_or("no gpu")?;
+        let format = self.screens.get(&group.members[0].0).map(|s| s.sc.format).ok_or("anchor screen missing")?;
+        let renderer = match self.spare.iter().position(|r| r.format() == format) {
+            Some(i) => self.spare.swap_remove(i),
+            None => Renderer::new(gpu, format)?,
+        };
+        Ok(GroupRun { group, w: Wallpaper::new(renderer), picture: None })
+    }
+
+    fn drop_group(&mut self, mut run: GroupRun) {
+        let gpu = self.gpu.as_ref().expect("gpu");
+        run.w.set_paused(false);
+        kill_web(&mut run, &mut self.wl, &self.screens);
+        run.w.drop_sound();
+        run.w.renderer.unload(gpu);
+        if let Some(t) = run.picture.take() {
+            crate::render::destroy_tex(gpu, t);
+        }
+        self.spare.push(run.w.renderer);
+    }
+
+    /// Shared groups draw into an offscreen picture; a single screen draws straight into its swapchain.
+    fn fit_picture(&mut self, gi: usize) -> R<()> {
+        let gpu = self.gpu.as_ref().expect("gpu");
+        let run = &mut self.groups[gi];
+        let want = run.group.shared.then_some(run.group.picture);
+        if run.picture.as_ref().map(|t| [t.width, t.height]) != want {
+            if let Some(t) = run.picture.take() {
+                unsafe { gpu.device.device_wait_idle()? };
+                crate::render::destroy_tex(gpu, t);
+            }
+            if let Some([w, h]) = want {
+                run.picture = Some(Texture::target(gpu, run.w.renderer.format(), w, h, 1)?);
+            }
+        }
+        run.w.renderer.final_layout = if run.picture.is_some() { vk::ImageLayout::TRANSFER_SRC_OPTIMAL } else { vk::ImageLayout::PRESENT_SRC_KHR };
+        Ok(())
+    }
+
+    fn restore(&mut self, gi: usize) {
+        let g = &self.groups[gi].group;
+        let Some(info) = self.infos().into_iter().find(|s| s.id == g.members[0].0) else { return };
+        let Some(id) = screens::lookup(&self.saved, &g.anchor_key, &info).cloned() else { return };
+        let assets = self.assets.clone();
+        if let Err(e) = crate::ctl::resolve(&id).and_then(|d| self.load_group(gi, &d, assets.as_deref())) {
+            eprintln!("rust-lwpe: could not restore {id}: {e}");
         }
     }
 
-    /// Load a wallpaper folder (Workshop item). Textures go to the GPU; CPU copies are dropped.
-    pub fn screen(&self) -> [u32; 2] {
-        [self.sc.extent.width, self.sc.extent.height]
+    /// Play what screens.json says on every group that shows nothing yet.
+    pub fn restore_all(&mut self, assets: Option<&Path>) {
+        self.assets = assets.map(Path::to_owned);
+        for gi in 0..self.groups.len() {
+            if self.groups[gi].w.current.is_none() {
+                self.restore(gi);
+            }
+        }
     }
 
-    pub fn load(&mut self, dir: &Path, global_assets: Option<&Path>) -> R<()> {
+    fn out_size(&self, gi: usize) -> [f32; 2] {
+        out_size(&self.groups[gi].group, &self.screens)
+    }
+
+    fn load_group(&mut self, gi: usize, dir: &Path, global_assets: Option<&Path>) -> R<()> {
         let t0 = Instant::now();
-        self.set_paused(false);
-        self.kill_web();
-        self.drop_sound();
+        let out = self.out_size(gi);
+        let (muted, fps, level) = (self.muted, self.fps, self.layer_level);
+        let gpu = self.gpu.as_ref().ok_or("no gpu")?;
+        let run = &mut self.groups[gi];
+        run.w.set_paused(false);
+        kill_web(run, &mut self.wl, &self.screens);
+        run.w.drop_sound();
+        let w = &mut run.w;
         let (kind, file, _) = crate::ctl::project_meta(dir);
         let content = crate::ctl::content_dir(dir);
         let overrides = crate::ctl::load_wallpaper_props(dir);
-        self.volume = crate::ctl::volume(&overrides);
-        self.rate = crate::ctl::rate(&overrides);
-        (self.renderer.scaling, self.renderer.edge, self.renderer.align) = crate::ctl::scaling(&overrides);
-        self.renderer.grade = crate::ctl::grade(&overrides, global_assets);
-        self.layer.set_mouse(kind != "video" && kind != "web" && crate::ctl::mouse(&overrides));
+        w.volume = crate::ctl::volume(&overrides);
+        w.rate = crate::ctl::rate(&overrides);
+        (w.renderer.scaling, w.renderer.edge, w.renderer.align) = crate::ctl::scaling(&overrides);
+        w.renderer.grade = crate::ctl::grade(&overrides, global_assets);
+        w.mouse = kind != "video" && kind != "web" && crate::ctl::mouse(&overrides);
+        let members: Vec<&Screen> = run.group.members.iter().filter_map(|m| self.screens.get(&m.0)).collect();
+        for sc in &members {
+            self.wl.set_mouse(&sc.surface, w.mouse);
+        }
         let custom = crate::ctl::custom_sound(&overrides);
         match kind.as_str() {
             "video" => {
@@ -222,200 +463,367 @@ impl Engine {
                 if !path.is_file() {
                     return Err(format!("video file missing: {}", path.display()).into());
                 }
-                self.renderer.load_video(&self.gpu, &path, self.fps)?;
-                self.renderer.load_grade(&self.gpu)?;
-                if !self.muted {
-                    self.tracks = crate::sound::video_track(&path);
+                w.renderer.load_video(gpu, &path, fps)?;
+                w.renderer.load_grade(gpu)?;
+                if !muted {
+                    w.tracks = crate::sound::video_track(&path);
                 }
                 eprintln!("rust-lwpe: loaded video {} ({file}) in {:?}", dir.display(), t0.elapsed());
-                self.dirty = true;
+                w.dirty = true;
             }
             "web" => {
                 let path = content.join(&file);
                 if !path.is_file() {
                     return Err(format!("web file missing: {}", path.display()).into());
                 }
-                self.renderer.unload(&self.gpu);
-                self.layer.hide();
+                w.renderer.unload(gpu);
                 let id = dir.file_name().unwrap_or_default().to_string_lossy().into_owned();
                 let props_file = crate::shader::cache_dir("web").map(|d| d.join(format!("{id}.json"))).filter(|f| {
                     !overrides.is_empty() && std::fs::create_dir_all(f.parent().unwrap_or(f)).is_ok() && std::fs::write(f, serde_json::to_vec(&overrides).unwrap_or_default()).is_ok()
                 });
-                self.web_muted = false;
-                self.web_child = Some(crate::web::spawn(&path, self.output.as_deref(), self.layer_level, props_file.as_deref(), if custom.is_some() { 0.0 } else { self.volume }, &self.renderer.grade)?);
+                w.web_muted = false;
+                for (k, sc) in members.iter().enumerate() {
+                    self.wl.hide(&sc.surface);
+                    let name = self.wl.state.outputs.get(&sc.surface.id).map(|o| o.info.name.clone());
+                    let volume = if custom.is_some() || k > 0 { 0.0 } else { w.volume };
+                    w.web.push(crate::web::spawn(&path, name.as_deref(), level, props_file.as_deref(), volume, &w.renderer.grade)?);
+                }
                 eprintln!("rust-lwpe: loaded web {} ({file}) in {:?}", dir.display(), t0.elapsed());
-                self.dirty = false;
+                w.dirty = false;
             }
             _ => {
                 let assets = Assets::open(&content, global_assets.map(Path::to_owned))?;
                 let sc = scene::load_with_props(&assets, &overrides)?;
-                let out = [self.sc.extent.width as f32, self.sc.extent.height as f32];
-                self.renderer.load(&self.gpu, &sc, &assets, out, self.fps)?;
-                self.renderer.load_grade(&self.gpu)?;
-                if !self.muted {
-                    self.tracks = crate::sound::tracks(&sc.sounds, &assets);
+                w.renderer.load(gpu, &sc, &assets, out, fps)?;
+                w.renderer.load_grade(gpu)?;
+                if !muted {
+                    w.tracks = crate::sound::tracks(&sc.sounds, &assets);
                 }
-                for n in &self.renderer.notes {
+                for n in &w.renderer.notes {
                     eprintln!("rust-lwpe: {n}");
                 }
                 eprintln!("rust-lwpe: loaded {} ({} layers) in {:?}", dir.display(), sc.layers.len(), t0.elapsed());
-                self.dirty = true;
+                w.dirty = true;
             }
         }
-        if let Some(path) = custom.filter(|_| !self.muted) {
-            self.tracks = crate::sound::video_track(&path);
+        if let Some(path) = custom.filter(|_| !muted) {
+            w.tracks = crate::sound::video_track(&path);
         }
-        self.start = Instant::now();
-        self.last = self.start;
-        self.current = Some(dir.file_name().unwrap_or_default().to_string_lossy().into_owned());
-        self.loaded = Some((dir.to_owned(), global_assets.map(Path::to_owned)));
-        self.stopped = false;
+        w.start = Instant::now();
+        w.last = w.start;
+        w.current = Some(dir.file_name().unwrap_or_default().to_string_lossy().into_owned());
+        w.loaded = Some((dir.to_owned(), global_assets.map(Path::to_owned)));
+        w.stopped = false;
         Ok(())
     }
 
-    pub fn unload(&mut self) {
-        self.set_paused(false);
-        self.kill_web();
-        self.drop_sound();
-        self.renderer.unload(&self.gpu);
-        self.layer.set_mouse(false);
-        self.current = None;
-        self.stopped = false;
-        self.dirty = true;
+    fn target(&self, name: Option<&str>) -> R<usize> {
+        let groups: Vec<Group> = self.groups.iter().map(|g| g.group.clone()).collect();
+        Ok(target(&self.infos(), &groups, name)?)
     }
 
-    /// Handle Wayland events and draw if needed. Returns how long the caller may sleep,
-    /// or None when the compositor closed the surface.
-    pub fn tick(&mut self, fps: f32) -> R<Option<Duration>> {
-        self.layer.conn.flush()?;
-        if let Some(guard) = self.layer.queue.prepare_read() {
+    /// Play a wallpaper folder on screen `name` (None: the first screen). Returns the monitor key it is saved under.
+    pub fn load(&mut self, name: Option<&str>, dir: &Path, global_assets: Option<&Path>) -> R<String> {
+        let gi = self.target(name)?;
+        self.load_group(gi, dir, global_assets)?;
+        let key = self.forget(gi);
+        if let Some(id) = self.groups[gi].w.current.clone() {
+            self.saved.insert(key.clone(), id);
+        }
+        Ok(key)
+    }
+
+    pub fn unload(&mut self, name: Option<&str>) -> R<String> {
+        let gi = self.target(name)?;
+        let gpu = self.gpu.as_ref().expect("gpu");
+        let run = &mut self.groups[gi];
+        run.w.set_paused(false);
+        kill_web(run, &mut self.wl, &self.screens);
+        run.w.drop_sound();
+        run.w.renderer.unload(gpu);
+        run.w.mouse = false;
+        for m in &run.group.members {
+            if let Some(sc) = self.screens.get(&m.0) {
+                self.wl.set_mouse(&sc.surface, false);
+            }
+        }
+        (run.w.current, run.w.loaded, run.w.stopped, run.w.dirty) = (None, None, false, true);
+        Ok(self.forget(gi))
+    }
+
+    /// Drop what screens.json holds for a group's anchor under its key or its connector-suffixed key.
+    fn forget(&mut self, gi: usize) -> String {
+        let key = self.groups[gi].group.anchor_key.clone();
+        self.saved.remove(&key);
+        if let Some(s) = self.infos().into_iter().find(|s| s.id == self.groups[gi].group.members[0].0) {
+            self.saved.remove(&format!("{} ({})", screens::plain_key(&s), s.name));
+        }
+        key
+    }
+
+    /// One entry per screen for `status`.
+    pub fn status(&self) -> Vec<serde_json::Value> {
+        let infos = self.infos();
+        let keys = screens::keys(&infos);
+        let first = screens::first(&infos);
+        let name = |id: u32| infos.iter().find(|s| s.id == id).map(|s| s.name.clone());
+        infos
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let mode = screens::lookup(&self.displays, &keys[i], s).cloned();
+                let mode = mode.unwrap_or(if Some(i) == first { Mode::Own } else { Mode::Duplicate(first.map(|f| keys[f].clone()).unwrap_or_default()) });
+                let (mode, of) = match mode {
+                    Mode::Own => ("own", None),
+                    Mode::Duplicate(o) => ("duplicate", Some(o)),
+                    Mode::Extend(o) => ("extend", Some(o)),
+                };
+                let g = self.groups.iter().find(|g| g.group.members.iter().any(|m| m.0 == s.id));
+                serde_json::json!({
+                    "name": s.name,
+                    "key": keys[i],
+                    "mode": mode,
+                    "of": of,
+                    "anchor": g.and_then(|g| name(g.group.members[0].0)),
+                    "playing": g.and_then(|g| g.w.current.clone()),
+                    "size": s.size,
+                    "position": s.pos,
+                })
+            })
+            .collect()
+    }
+
+    /// The first screen's wallpaper and size, for older front ends.
+    pub fn first(&self) -> (Option<String>, [u32; 2]) {
+        let infos = self.infos();
+        let Some(f) = screens::first(&infos).map(|i| infos[i].id) else { return (None, [0, 0]) };
+        let playing = self.groups.iter().find(|g| g.group.members.iter().any(|m| m.0 == f)).and_then(|g| g.w.current.clone());
+        (playing, self.screens.get(&f).map(Screen::extent).unwrap_or_default())
+    }
+
+    fn stop_group(&mut self, gi: usize) {
+        let gpu = self.gpu.as_ref().expect("gpu");
+        let run = &mut self.groups[gi];
+        if !run.w.stopped && run.w.current.is_some() {
+            kill_web(run, &mut self.wl, &self.screens);
+            run.w.drop_sound();
+            run.w.renderer.unload(gpu);
+            run.w.stopped = true;
+        }
+    }
+
+    fn dispatch(&mut self) -> R<()> {
+        self.wl.conn.flush()?;
+        if let Some(guard) = self.wl.queue.prepare_read() {
             match guard.read() {
                 Ok(_) => {}
                 Err(wayland_client::backend::WaylandError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {}
                 Err(e) => return Err(e.into()),
             }
         }
-        self.layer.queue.dispatch_pending(&mut self.layer.state)?;
-        if self.layer.state.closed {
-            return Ok(None);
+        self.wl.queue.dispatch_pending(&mut self.wl.state)?;
+        if std::mem::take(&mut self.wl.state.changed) {
+            self.sync_screens()?;
         }
-        if std::mem::take(&mut self.layer.state.pointer_moved) {
-            (self.renderer.pointer, self.renderer.pointer_down) = (self.layer.state.pointer, self.layer.state.pointer_down);
-            self.dirty |= self.renderer.uses_pointer;
-        }
-        if let Some((w, h)) = self.layer.state.configured
-            && (w, h) != (self.sc.extent.width, self.sc.extent.height)
-            && w > 0
-        {
-            self.recreate()?;
-        }
-        if self.rules.battery != Action::Run && self.battery.0.is_none_or(|t| t.elapsed() >= Duration::from_secs(5)) {
-            self.battery = (Some(Instant::now()), crate::ctl::on_battery(std::path::Path::new("/sys/class/power_supply")));
-        }
-        let battery = self.rules.battery != Action::Run && self.battery.1;
-        let action = crate::ctl::action(self.rules, self.layer.state.window(), self.listener.as_ref().and_then(|l| l.loud()), battery);
-        let web_muted = self.muted || action >= Action::Mute;
-        if let Some(ch) = self.web_child.as_mut()
-            && web_muted != self.web_muted
-        {
-            crate::web::set_muted(ch, web_muted);
-            self.web_muted = web_muted;
-        }
-        let fading = self.update_sound(action >= Action::Mute);
-        if action >= Action::Pause {
-            match (fading, action) {
-                (true, _) => {}
-                (_, Action::Stop) => self.stop(),
-                _ => self.set_paused(true),
-            }
-            return Ok(Some(Duration::from_millis(250)));
-        }
-        self.set_paused(false);
-        if self.stopped
-            && let Some((dir, assets)) = self.loaded.clone()
-            && let Err(e) = self.load(&dir, assets.as_deref())
-        {
-            eprintln!("rust-lwpe: could not restart {}: {e}", dir.display());
-            self.stopped = false;
-        }
-        let frame = Duration::from_secs_f32(1.0 / fps.max(1.0));
-        if let Some(ref mut ch) = self.web_child {
-            if let Ok(Some(st)) = ch.try_wait() {
-                eprintln!("rust-lwpe: web helper exited unexpectedly ({st})");
-                self.web_child = None;
-            }
-            return Ok(Some(Duration::from_millis(250)));
-        }
-        let animated = self.renderer.animated;
-        if (animated || self.dirty) && self.layer.state.frame_done {
-            let now = Instant::now();
-            let dt = (now - self.last).as_secs_f32().min(0.25);
-            self.last = now;
-            if animated {
-                self.renderer.update(dt * self.rate);
-            }
-            self.draw()?;
-            self.sync_sound();
-            self.dirty = false;
-        }
-        Ok(Some(if animated { frame } else { Duration::from_millis(250) }))
-    }
-
-    fn recreate(&mut self) -> R<()> {
-        let d = &self.gpu.device;
-        unsafe {
-            d.device_wait_idle()?;
-            for &v in &self.sc.views {
-                d.destroy_image_view(v, None);
-            }
-            self.gpu.swap_fn.destroy_swapchain(self.sc.swapchain, None);
-        }
-        let (w, h) = self.layer.state.configured.unwrap();
-        self.sc = Swapchain::new(&self.gpu, w, h)?;
-        self.dirty = true;
         Ok(())
     }
 
-    fn draw(&mut self) -> R<()> {
-        let d = &self.gpu.device;
+    /// Handle Wayland events, then run and draw every group. Returns how long the caller may sleep.
+    pub fn tick(&mut self, fps: f32) -> R<Duration> {
+        self.dispatch()?;
+        let Some(gpu) = self.gpu.as_ref() else { return Ok(Duration::from_millis(250)) };
+        for (&id, sc) in self.screens.iter_mut() {
+            if let Some(size) = self.wl.configured(&sc.surface)
+                && [size.0, size.1] != sc.extent()
+                && size.0 > 0
+            {
+                sc.recreate(gpu, size)?;
+                self.groups.iter_mut().filter(|g| g.group.members.iter().any(|m| m.0 == id)).for_each(|g| g.w.dirty = true);
+            }
+        }
+        if std::mem::take(&mut self.wl.state.pointer_moved)
+            && let (Some(on), Some(p)) = (self.wl.state.pointer_on, self.wl.state.pointer)
+            && let Some(sc) = self.screens.get(&on)
+            && let Some(g) = self.groups.iter_mut().find(|g| g.group.members.iter().any(|m| m.0 == on))
+        {
+            let rect = g.group.members.iter().find(|m| m.0 == on).map(|m| m.1).unwrap_or_default();
+            let p = if g.group.shared { to_picture(p, rect, sc.extent()) } else { p };
+            (g.w.renderer.pointer, g.w.renderer.pointer_down) = (Some(p), self.wl.state.pointer_down);
+            g.w.dirty |= g.w.renderer.uses_pointer;
+        }
+        if self.rules.battery != Action::Run && self.battery.0.is_none_or(|t| t.elapsed() >= Duration::from_secs(5)) {
+            self.battery = (Some(Instant::now()), crate::ctl::on_battery(Path::new("/sys/class/power_supply")));
+        }
+        let battery = self.rules.battery != Action::Run && self.battery.1;
+        let loud = self.listener.as_ref().and_then(|l| l.loud());
+        let mut sleep = Duration::from_millis(250);
+        for gi in 0..self.groups.len() {
+            let action = self.groups[gi]
+                .group
+                .members
+                .iter()
+                .map(|m| crate::ctl::action(self.rules, self.wl.state.window(self.playback_each.then_some(m.0)), loud, battery))
+                .min()
+                .unwrap_or(Action::Run);
+            sleep = sleep.min(self.tick_group(gi, action, fps)?);
+        }
+        Ok(sleep)
+    }
+
+    fn tick_group(&mut self, gi: usize, action: Action, fps: f32) -> R<Duration> {
+        let idle = Duration::from_millis(250);
+        let w = &mut self.groups[gi].w;
+        let web_muted = self.muted || action >= Action::Mute;
+        if let Some(ch) = w.web.first_mut()
+            && web_muted != w.web_muted
+        {
+            crate::web::set_muted(ch, web_muted);
+            w.web_muted = web_muted;
+        }
+        let fading = w.update_sound(action >= Action::Mute);
+        if action >= Action::Pause {
+            match (fading, action) {
+                (true, _) => {}
+                (_, Action::Stop) => self.stop_group(gi),
+                _ => w.set_paused(true),
+            }
+            return Ok(idle);
+        }
+        w.set_paused(false);
+        if w.stopped
+            && let Some((dir, assets)) = w.loaded.clone()
+            && let Err(e) = self.load_group(gi, &dir, assets.as_deref())
+        {
+            eprintln!("rust-lwpe: could not restart {}: {e}", dir.display());
+            self.groups[gi].w.stopped = false;
+        }
+        let w = &mut self.groups[gi].w;
+        if !w.web.is_empty() {
+            w.web.retain_mut(|ch| match ch.try_wait() {
+                Ok(Some(st)) => {
+                    eprintln!("rust-lwpe: web helper exited unexpectedly ({st})");
+                    false
+                }
+                _ => true,
+            });
+            return Ok(idle);
+        }
+        let animated = w.renderer.animated;
+        let ready = self.groups[gi].group.members.iter().any(|m| self.screens.get(&m.0).is_some_and(|sc| self.wl.frame_done(&sc.surface)));
+        let w = &mut self.groups[gi].w;
+        if (animated || w.dirty) && ready {
+            let now = Instant::now();
+            let dt = (now - w.last).as_secs_f32().min(0.25);
+            w.last = now;
+            if animated {
+                w.renderer.update(dt * w.rate);
+            }
+            self.draw(gi)?;
+            let w = &mut self.groups[gi].w;
+            w.sync_sound();
+            w.dirty = false;
+        }
+        Ok(if animated { Duration::from_secs_f32(1.0 / fps.max(1.0)) } else { idle })
+    }
+
+    fn draw(&mut self, gi: usize) -> R<()> {
+        let gpu = self.gpu.as_ref().expect("gpu");
+        let d = &gpu.device;
+        let run = &mut self.groups[gi];
+        let Some(anchor) = self.screens.get(&run.group.members[0].0) else { return Ok(()) };
+        let time = run.w.start.elapsed().as_secs_f32() * run.w.rate;
         unsafe {
-            d.wait_for_fences(&[self.fence], true, u64::MAX)?;
-            let idx = match self.gpu.swap_fn.acquire_next_image(self.sc.swapchain, u64::MAX, self.acquired, vk::Fence::null()) {
-                Ok((i, _)) => i,
-                Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => return self.recreate(),
-                Err(e) => return Err(e.into()),
+            d.wait_for_fences(&[anchor.fence], true, u64::MAX)?;
+            let mut targets = Vec::new();
+            let acquire = |sc: &Screen| match gpu.swap_fn.acquire_next_image(sc.sc.swapchain, u64::MAX, sc.acquired, vk::Fence::null()) {
+                Ok((i, _)) => Some(i),
+                Err(e) => {
+                    if e != vk::Result::ERROR_OUT_OF_DATE_KHR {
+                        eprintln!("rust-lwpe: acquire failed: {e}");
+                    }
+                    None
+                }
             };
-            d.reset_fences(&[self.fence])?;
-            d.reset_command_buffer(self.cb, vk::CommandBufferResetFlags::empty())?;
-            d.begin_command_buffer(self.cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))?;
-            let i = idx as usize;
-            self.renderer.record(&self.gpu, self.cb, self.sc.images[i], self.sc.views[i], self.sc.extent, self.start.elapsed().as_secs_f32() * self.rate);
-            d.end_command_buffer(self.cb)?;
-            let (waits, stages, cbs, sigs) = ([self.acquired], [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT], [self.cb], [self.rendered[i]]);
-            d.queue_submit(
-                self.gpu.queue,
-                &[vk::SubmitInfo::default().wait_semaphores(&waits).wait_dst_stage_mask(&stages).command_buffers(&cbs).signal_semaphores(&sigs)],
-                self.fence,
-            )?;
-            self.layer.request_frame();
-            let (scs, idxs) = ([self.sc.swapchain], [idx]);
-            match self.gpu.swap_fn.queue_present(self.gpu.queue, &vk::PresentInfoKHR::default().wait_semaphores(&sigs).swapchains(&scs).image_indices(&idxs)) {
-                Ok(_) | Err(vk::Result::ERROR_OUT_OF_DATE_KHR) | Err(vk::Result::SUBOPTIMAL_KHR) => {}
-                Err(e) => return Err(e.into()),
+            match &run.picture {
+                None => match acquire(anchor) {
+                    Some(i) => targets.push((anchor, i)),
+                    None => return Ok(()),
+                },
+                Some(_) => {
+                    for &(id, _) in &run.group.members {
+                        if let Some(sc) = self.screens.get(&id).filter(|sc| self.wl.frame_done(&sc.surface))
+                            && let Some(i) = acquire(sc)
+                        {
+                            targets.push((sc, i));
+                        }
+                    }
+                }
+            }
+            d.reset_fences(&[anchor.fence])?;
+            d.reset_command_buffer(anchor.cb, vk::CommandBufferResetFlags::empty())?;
+            d.begin_command_buffer(anchor.cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))?;
+            match &run.picture {
+                None => {
+                    let (sc, i) = (targets[0].0, targets[0].1 as usize);
+                    run.w.renderer.record(gpu, anchor.cb, sc.sc.images[i], sc.sc.views[i], sc.sc.extent, time);
+                }
+                Some(pic) => {
+                    run.w.renderer.record(gpu, anchor.cb, pic.image, pic.rt_view, vk::Extent2D { width: pic.width, height: pic.height }, time);
+                    for &(sc, i) in &targets {
+                        let rect = run.group.members.iter().find(|m| m.0 == sc.surface.id).map(|m| m.1).unwrap_or_default();
+                        crate::vk::blit_to_swapchain(d, anchor.cb, pic.image, rect, sc.sc.images[i as usize], sc.sc.extent);
+                    }
+                }
+            }
+            d.end_command_buffer(anchor.cb)?;
+            let waits: Vec<_> = targets.iter().map(|t| t.0.acquired).collect();
+            let stage = if run.picture.is_some() { vk::PipelineStageFlags::TRANSFER } else { vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT };
+            let stages = vec![stage; waits.len()];
+            let sigs: Vec<_> = targets.iter().map(|t| t.0.rendered[t.1 as usize]).collect();
+            let cbs = [anchor.cb];
+            d.queue_submit(gpu.queue, &[vk::SubmitInfo::default().wait_semaphores(&waits).wait_dst_stage_mask(&stages).command_buffers(&cbs).signal_semaphores(&sigs)], anchor.fence)?;
+            for (sc, _) in &targets {
+                self.wl.request_frame(&sc.surface);
+            }
+            if !targets.is_empty() {
+                let scs: Vec<_> = targets.iter().map(|t| t.0.sc.swapchain).collect();
+                let idxs: Vec<_> = targets.iter().map(|t| t.1).collect();
+                match gpu.swap_fn.queue_present(gpu.queue, &vk::PresentInfoKHR::default().wait_semaphores(&sigs).swapchains(&scs).image_indices(&idxs)) {
+                    Ok(_) | Err(vk::Result::ERROR_OUT_OF_DATE_KHR) | Err(vk::Result::SUBOPTIMAL_KHR) => {}
+                    Err(e) => return Err(e.into()),
+                }
             }
             // A swapchain image the compositor hasn't released yet stays ours; wait here so the
-            // single command buffer and acquire semaphore are free for the next frame.
-            d.wait_for_fences(&[self.fence], true, u64::MAX)?;
+            // command buffer and acquire semaphores are free for the next frame.
+            d.wait_for_fences(&[anchor.fence], true, u64::MAX)?;
         }
         Ok(())
     }
 }
 
+fn kill_web(run: &mut GroupRun, wl: &mut Wl, screens: &HashMap<u32, Screen>) {
+    if run.w.web.is_empty() {
+        return;
+    }
+    for mut child in run.w.web.drain(..) {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    for m in &run.group.members {
+        if let Some(sc) = screens.get(&m.0).filter(|sc| wl.state.outputs.get(&sc.surface.id).is_some_and(|o| !o.closed)) {
+            let _ = wl.show(&sc.surface);
+        }
+    }
+}
+
 impl Drop for Engine {
     fn drop(&mut self) {
-        self.set_paused(false);
-        self.kill_web();
-        self.renderer.unload(&self.gpu);
+        let Some(gpu) = self.gpu.as_ref() else { return };
+        for run in &mut self.groups {
+            run.w.set_paused(false);
+            kill_web(run, &mut self.wl, &self.screens);
+            run.w.renderer.unload(gpu);
+        }
     }
 }
 
@@ -425,6 +833,30 @@ mod tests {
 
     fn state(pid: i32) -> char {
         std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap().rsplit(')').next().unwrap().trim().chars().next().unwrap()
+    }
+
+    fn scr(id: u32, name: &str, x: i32) -> ScreenInfo {
+        ScreenInfo { id, name: name.into(), make: "Acme".into(), model: name.into(), pos: [x, 0], size: [1920, 1080] }
+    }
+
+    #[test]
+    fn commands_go_to_the_first_screen_or_a_named_anchor() {
+        let infos = [scr(7, "DP-1", 1920), scr(3, "eDP-1", 0), scr(9, "HDMI-A-1", 3840)];
+        let groups = [
+            Group { anchor_key: "Acme eDP-1".into(), members: vec![(3, [0.0; 4]), (7, [0.0; 4])], picture: [1920, 1080], shared: true },
+            Group { anchor_key: "Acme HDMI-A-1".into(), members: vec![(9, [0.0; 4])], picture: [1920, 1080], shared: false },
+        ];
+        assert_eq!(target(&infos, &groups, None), Ok(0));
+        assert_eq!(target(&infos, &groups, Some("HDMI-A-1")), Ok(1));
+        assert_eq!(target(&infos, &groups, Some("DP-1")), Err("screen DP-1 follows eDP-1; set it to Own in Displays".into()));
+        assert_eq!(target(&infos, &groups, Some("DP-9")), Err(r#"screen DP-9 not connected (have ["DP-1", "eDP-1", "HDMI-A-1"])"#.into()));
+        assert_eq!(target(&[], &[], None), Err("no screens connected".into()));
+    }
+
+    #[test]
+    fn the_pointer_maps_into_the_members_slice_of_the_picture() {
+        assert_eq!(to_picture([100.0, 50.0], [1920.0, 0.0, 2560.0, 1440.0], [2560, 1440]), [2020.0, 50.0]);
+        assert_eq!(to_picture([960.0, 540.0], [0.0, 135.0, 1920.0, 810.0], [2560, 1080]), [720.0, 540.0]);
     }
 
     #[test]
@@ -444,13 +876,20 @@ mod tests {
     }
 
     #[test]
-    fn pausing_leaves_processes_in_their_own_group_alone() {
-        let mut sh = std::process::Command::new("bash").args(["-c", "sleep 30 & set -m; sleep 30 & wait"]).spawn().unwrap();
+    fn freezing_one_list_leaves_other_processes_running() {
+        let mut a = std::process::Command::new("sh").args(["-c", "sleep 30 & wait"]).spawn().unwrap();
+        let mut b = std::process::Command::new("sleep").arg("30").spawn().unwrap();
         std::thread::sleep(Duration::from_millis(200));
-        let all = descendants(sh.id() as i32);
-        let frozen = wallpaper_procs(sh.id() as i32);
-        assert_eq!((all.len(), frozen.len()), (2, 1));
-        signal_all(&all, 9);
-        let _ = sh.wait();
+        let frozen = freeze(&[a.id() as i32], true);
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(frozen.len(), 2);
+        assert!(frozen.iter().all(|&p| state(p) == 'T'));
+        assert_ne!(state(b.id() as i32), 'T');
+        freeze(&frozen, false);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(frozen.iter().all(|&p| state(p) != 'T'));
+        signal_all(&frozen, 9);
+        let _ = b.kill();
+        let _ = (a.wait(), b.wait());
     }
 }

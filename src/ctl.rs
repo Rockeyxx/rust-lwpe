@@ -112,6 +112,30 @@ fn state_file() -> PathBuf {
     std::env::var_os("XDG_STATE_HOME").map(PathBuf::from).unwrap_or_else(|| home().join(".local/state")).join("rust-lwpe/current")
 }
 
+fn screens_file() -> PathBuf {
+    state_file().with_file_name("screens.json")
+}
+
+/// Monitor key -> wallpaper id. Without screens.json, the old `current` wallpaper becomes the first screen's.
+pub fn load_screens(file: &Path, current: &Path, first_key: Option<&str>) -> HashMap<String, String> {
+    if let Ok(b) = std::fs::read(file) {
+        return serde_json::from_slice(&b).unwrap_or_default();
+    }
+    let mut m = HashMap::new();
+    if let (Some(k), Ok(id)) = (first_key, std::fs::read_to_string(current))
+        && !id.trim().is_empty()
+    {
+        m.insert(k.to_string(), id.trim().to_string());
+        save_screens(file, &m);
+    }
+    m
+}
+
+pub fn save_screens(file: &Path, m: &HashMap<String, String>) {
+    let _ = std::fs::create_dir_all(file.parent().unwrap_or(file));
+    let _ = std::fs::write(file, serde_json::to_vec(m).unwrap_or_default());
+}
+
 pub fn config_dir() -> PathBuf {
     std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| home().join(".config")).join("rust-lwpe")
 }
@@ -125,6 +149,8 @@ pub struct Settings {
     pub wallpaper_engine: Option<PathBuf>,
     pub muted: bool,
     pub rules: Rules,
+    pub displays: Value,
+    pub playback_each: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -162,7 +188,7 @@ fn parse_action(v: Option<&Value>) -> Option<Action> {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { fix_for_kde: false, fps: 30.0, output: None, discrete_gpu: false, wallpaper_engine: None, muted: true, rules: Rules::default() }
+        Self { fix_for_kde: false, fps: 30.0, output: None, discrete_gpu: false, wallpaper_engine: None, muted: true, rules: Rules::default(), displays: Value::Null, playback_each: true }
     }
 }
 
@@ -201,6 +227,8 @@ pub fn load_settings_from(path: &Path) -> Settings {
         discrete_gpu: v.get("discrete_gpu").and_then(Value::as_bool).unwrap_or(false),
         wallpaper_engine: v.get("wallpaper_engine").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(PathBuf::from),
         muted: v.get("muted").and_then(Value::as_bool).unwrap_or(true),
+        displays: v.get("displays").cloned().unwrap_or(Value::Null),
+        playback_each: v.get("playback_screens").and_then(Value::as_str) != Some("all"),
         rules: {
             let flag = |k: &str| v.get(k).and_then(Value::as_bool).unwrap_or(true);
             let play = if flag("mute_fullscreen") { Action::Mute } else { Action::Run };
@@ -432,16 +460,30 @@ pub fn send(cmd: &str, as_json: bool) -> R<()> {
     } else if let Some(e) = v.get("error") {
         return Err(e.as_str().unwrap_or("error").into());
     } else if cmd == "status" {
-        let layer = v["layer"].as_str().unwrap_or("?");
-        match v.get("playing").and_then(Value::as_str) {
-            Some(id) => println!("playing {id} on {} ({layer})  rss {} kB  private_dirty {} kB", v["output"].as_str().unwrap_or("default screen"), v["rss_kb"], v["private_dirty_kb"]),
-            None => println!("idle ({layer})  rss {} kB  private_dirty {} kB", v["rss_kb"], v["private_dirty_kb"]),
-        }
+        status_lines(&v).iter().for_each(|l| println!("{l}"));
     }
     if v.get("error").is_some() {
         std::process::exit(1);
     }
     Ok(())
+}
+
+fn status_lines(v: &Value) -> Vec<String> {
+    let layer = v["layer"].as_str().unwrap_or("?");
+    let mut out = vec![match v.get("playing").and_then(Value::as_str) {
+        Some(id) => format!("playing {id} on {} ({layer})  rss {} kB  private_dirty {} kB", v["output"].as_str().unwrap_or("default screen"), v["rss_kb"], v["private_dirty_kb"]),
+        None => format!("idle ({layer})  rss {} kB  private_dirty {} kB", v["rss_kb"], v["private_dirty_kb"]),
+    }];
+    for s in v.get("screens").and_then(Value::as_array).into_iter().flatten() {
+        let (name, key) = (s["name"].as_str().unwrap_or("?"), s["key"].as_str().unwrap_or(""));
+        let what = match (s["anchor"].as_str(), s["playing"].as_str()) {
+            (Some(a), _) if a != name => format!("shows {a}"),
+            (_, Some(id)) => format!("playing {id}"),
+            _ => "idle".into(),
+        };
+        out.push(format!("  {name} ({key}): {what}"));
+    }
+    out
 }
 
 fn instance_lock(path: &Path) -> R<std::fs::File> {
@@ -461,20 +503,17 @@ pub fn daemon(output: Option<&str>, fps: f32, layer: LayerLevel, sound: &Setting
     refresh_autostart(&autostart_file(), &launcher());
     listener.set_nonblocking(true)?;
     let assets = assets();
-    let mut eng = Engine::new(output, layer)?;
+    let mut eng = Engine::new(output, layer, &sound.displays, sound.playback_each)?;
     eng.set_fps(fps);
     eng.set_sound(sound.muted, sound.rules);
-    if let Ok(id) = std::fs::read_to_string(state_file())
-        && let Err(e) = resolve(id.trim()).and_then(|d| eng.load(&d, assets.as_deref())) {
-            eprintln!("rust-lwpe: could not restore {}: {e}", id.trim());
-        }
+    let infos = eng.infos();
+    let first_key = crate::screens::first(&infos).map(|i| crate::screens::keys(&infos)[i].clone());
+    eng.saved = load_screens(&screens_file(), &state_file(), first_key.as_deref());
+    eng.restore_all(assets.as_deref());
     catch_term();
     let mut quit = false;
     while !quit && !TERM.load(Ordering::Relaxed) {
-        let Some(sleep) = eng.tick(fps)? else {
-            eprintln!("rust-lwpe: compositor closed the surface");
-            break;
-        };
+        let sleep = eng.tick(fps)?;
         while let Ok((s, _)) = listener.accept() {
             let reply = handle(&mut eng, s.try_clone()?, assets.as_deref(), output, fps, layer, &mut quit);
             let mut s = s;
@@ -494,32 +533,33 @@ fn handle(eng: &mut Engine, s: UnixStream, assets: Option<&Path>, output: Option
         return json!({"error": "could not read command"});
     }
     let mut it = line.split_whitespace();
-    match (it.next(), it.next()) {
-        (Some("play"), Some(arg)) => match resolve(arg).and_then(|d| eng.load(&d, assets)) {
-            Ok(()) => {
-                let f = state_file();
-                let _ = std::fs::create_dir_all(f.parent().unwrap());
-                let _ = std::fs::write(f, arg);
+    match (it.next(), it.next(), it.next()) {
+        (Some("play"), Some(arg), name) => match resolve(arg).and_then(|d| eng.load(name, &d, assets)) {
+            Ok(_) => {
+                save_screens(&screens_file(), &eng.saved);
                 json!({"ok": true, "playing": arg})
             }
             Err(e) => json!({"error": e.to_string()}),
         },
-        (Some("stop"), None) => {
-            eng.unload();
-            let _ = std::fs::remove_file(state_file());
-            json!({"ok": true})
-        }
-        (Some("status"), None) => json!({
-            "playing": eng.current,
+        (Some("stop"), name, None) => match eng.unload(name) {
+            Ok(_) => {
+                save_screens(&screens_file(), &eng.saved);
+                json!({"ok": true})
+            }
+            Err(e) => json!({"error": e.to_string()}),
+        },
+        (Some("status"), None, None) => json!({
+            "playing": eng.first().0,
             "output": output,
-            "screen": eng.screen(),
+            "screen": eng.first().1,
+            "screens": eng.status(),
             "fps": fps,
             "layer": layer.as_str(),
             "pid": std::process::id(),
             "rss_kb": mem_kb("VmRSS:", "status"),
             "private_dirty_kb": mem_kb("Private_Dirty:", "smaps_rollup"),
         }),
-        (Some("quit"), None) => {
+        (Some("quit"), None, None) => {
             *quit = true;
             json!({"ok": true})
         }
@@ -602,6 +642,42 @@ mod tests {
     }
 
     #[test]
+    fn screens_file_round_trips_and_migrates_current_once() {
+        let d = std::env::temp_dir().join(format!("rust_lwpe_screens_{}", std::process::id()));
+        let (file, current) = (d.join("screens.json"), d.join("current"));
+        let _ = std::fs::remove_dir_all(&d);
+        assert!(load_screens(&file, &current, Some("Acme X")).is_empty());
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(&current, "42\n").unwrap();
+        assert!(load_screens(&file, &current, None).is_empty());
+        let m = load_screens(&file, &current, Some("Acme X"));
+        assert_eq!(m, HashMap::from([("Acme X".to_string(), "42".to_string())]));
+        assert!(file.is_file() && current.is_file());
+        let mut m = load_screens(&file, &current, Some("Other"));
+        assert_eq!(m.get("Acme X").map(String::as_str), Some("42"));
+        m.remove("Acme X");
+        m.insert("Acme Y".into(), "7".into());
+        save_screens(&file, &m);
+        assert_eq!(load_screens(&file, &current, Some("Acme X")), m);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn status_prints_one_line_per_screen() {
+        let v = json!({"playing": "42", "output": null, "layer": "background", "rss_kb": 1, "private_dirty_kb": 2, "screens": [
+            {"name": "eDP-1", "key": "Acme A", "anchor": "eDP-1", "playing": "42"},
+            {"name": "DP-1", "key": "Acme B", "anchor": "eDP-1", "playing": "42"},
+            {"name": "DP-2", "key": "Acme C", "anchor": "DP-2", "playing": null},
+        ]});
+        assert_eq!(status_lines(&v), [
+            "playing 42 on default screen (background)  rss 1 kB  private_dirty 2 kB",
+            "  eDP-1 (Acme A): playing 42",
+            "  DP-1 (Acme B): shows eDP-1",
+            "  DP-2 (Acme C): idle",
+        ]);
+    }
+
+    #[test]
     fn settings_load_parses_fix_for_kde_and_clamps_fps() {
         let p = std::env::temp_dir().join("rust_lwpe_settings_test.json");
         std::fs::write(&p, r#"{"fix_for_kde":true,"fps":999,"output":"  DP-1  ","discrete_gpu":true,"wallpaper_engine":" /g/wallpaper_engine "}"#).unwrap();
@@ -613,6 +689,13 @@ mod tests {
         assert_eq!(s.output.as_deref(), Some("DP-1"));
         assert!(s.discrete_gpu);
         assert_eq!(s.wallpaper_engine, Some(PathBuf::from("/g/wallpaper_engine")));
+        assert!(s.playback_each);
+        assert_eq!(s.displays, Value::Null);
+        std::fs::write(&p, r#"{"playback_screens":"all","displays":{"Acme X":{"mode":"own"}}}"#).unwrap();
+        let s = load_settings_from(&p);
+        let _ = std::fs::remove_file(&p);
+        assert!(!s.playback_each);
+        assert_eq!(s.displays["Acme X"]["mode"], "own");
     }
 
     #[test]

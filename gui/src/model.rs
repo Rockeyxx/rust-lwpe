@@ -39,12 +39,62 @@ pub fn parse_items(json: &str) -> Vec<Item> {
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
+pub struct ScreenStatus {
+    pub name: String,
+    pub key: String,
+    pub mode: String,
+    pub of: String,
+    pub anchor: String,
+    pub playing: Option<String>,
+    pub size: Option<[f64; 2]>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Status {
     pub running: bool,
     pub playing: Option<String>,
     pub rss_kb: u64,
     pub layer: String,
     pub screen: Option<[f64; 2]>,
+    pub screens: Vec<ScreenStatus>,
+}
+
+fn size(v: Option<&Value>) -> Option<[f64; 2]> {
+    v.and_then(|s| Some([s.get(0)?.as_f64()?, s.get(1)?.as_f64()?])).filter(|[w, h]| *w > 0.0 && *h > 0.0)
+}
+
+impl Status {
+    /// Screens that show their own wallpaper (the ones Play on can pick).
+    pub fn own_screens(&self) -> Vec<&str> {
+        self.screens.iter().filter(|s| s.anchor == s.name).map(|s| s.name.as_str()).collect()
+    }
+
+    pub fn own_playing(&self, id: &str) -> Vec<&str> {
+        self.screens.iter().filter(|s| s.anchor == s.name && s.playing.as_deref() == Some(id)).map(|s| s.name.as_str()).collect()
+    }
+
+    pub fn plays(&self, id: &str) -> bool {
+        self.playing.as_deref() == Some(id) || self.screens.iter().any(|s| s.playing.as_deref() == Some(id))
+    }
+
+    pub fn size_of(&self, screen: Option<&str>) -> Option<[f64; 2]> {
+        screen.and_then(|n| self.screens.iter().find(|s| s.name == n)).map_or(self.screen, |s| s.size)
+    }
+}
+
+/// A screen's mode and the monitor it follows: as edited in settings, else as the daemon reports it.
+pub fn display_mode(displays: &Value, s: &ScreenStatus) -> (String, String) {
+    let saved = &displays[&s.key];
+    let mode = saved["mode"].as_str().unwrap_or(&s.mode).to_string();
+    let of = saved["of"].as_str().unwrap_or(&s.of).to_string();
+    (mode, of)
+}
+
+pub fn set_display(displays: &mut Value, key: &str, mode: &str, of: &str) {
+    if !displays.is_object() {
+        *displays = json!({});
+    }
+    displays[key] = if mode == "own" { json!({"mode": mode}) } else { json!({"mode": mode, "of": of}) };
 }
 
 pub fn parse_status(json: Option<&str>) -> Status {
@@ -56,7 +106,17 @@ pub fn parse_status(json: Option<&str>) -> Status {
         playing: v.get("playing").and_then(Value::as_str).map(str::to_string),
         rss_kb: v.get("rss_kb").and_then(Value::as_u64).unwrap_or(0),
         layer: v.get("layer").and_then(Value::as_str).unwrap_or("").to_string(),
-        screen: v.get("screen").and_then(|s| Some([s.get(0)?.as_f64()?, s.get(1)?.as_f64()?])).filter(|[w, h]| *w > 0.0 && *h > 0.0),
+        screen: size(v.get("screen")),
+        screens: v
+            .get("screens")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .map(|s| {
+                let text = |k: &str| s.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+                ScreenStatus { name: text("name"), key: text("key"), mode: text("mode"), of: text("of"), anchor: text("anchor"), playing: s.get("playing").and_then(Value::as_str).map(str::to_string), size: size(s.get("size")) }
+            })
+            .collect(),
     }
 }
 
@@ -76,13 +136,15 @@ pub struct Settings {
     pub wallpaper_engine: String,
     pub muted: bool,
     pub playback: [String; 5],
+    pub playback_screens: String,
+    pub displays: Value,
 }
 
 pub const PLAYBACK_KEYS: [&str; 5] = ["playback_focused", "playback_maximized", "playback_fullscreen", "playback_audio", "playback_battery"];
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { fix_for_kde: false, fps: 30.0, output: String::new(), discrete_gpu: false, wallpaper_engine: String::new(), muted: true, playback: ["play", "pause", "stop", "mute", "play"].map(String::from) }
+        Self { fix_for_kde: false, fps: 30.0, output: String::new(), discrete_gpu: false, wallpaper_engine: String::new(), muted: true, playback: ["play", "pause", "stop", "mute", "play"].map(String::from), playback_screens: "each".into(), displays: Value::Null }
     }
 }
 
@@ -96,6 +158,8 @@ impl Settings {
             discrete_gpu: v.get("discrete_gpu").and_then(Value::as_bool).unwrap_or(d.discrete_gpu),
             wallpaper_engine: v.get("wallpaper_engine").and_then(Value::as_str).unwrap_or("").to_string(),
             muted: v.get("muted").and_then(Value::as_bool).unwrap_or(d.muted),
+            playback_screens: if v.get("playback_screens").and_then(Value::as_str) == Some("all") { "all".into() } else { d.playback_screens.clone() },
+            displays: v.get("displays").filter(|d| d.is_object()).cloned().unwrap_or(Value::Null),
             playback: {
                 let flag = |k: &str| v.get(k).and_then(Value::as_bool).unwrap_or(true);
                 let play = if flag("mute_fullscreen") { "mute" } else { "play" };
@@ -134,6 +198,8 @@ impl Settings {
             "playback_fullscreen": self.playback[2],
             "playback_audio": self.playback[3],
             "playback_battery": self.playback[4],
+            "playback_screens": self.playback_screens,
+            "displays": self.displays,
         })
     }
 }
@@ -537,6 +603,34 @@ mod tests {
     }
 
     #[test]
+    fn status_lists_each_screen_and_which_own_screens_play_a_wallpaper() {
+        let s = parse_status(Some(r#"{"playing":"42","screen":[1920,1080],"screens":[
+            {"name":"eDP-1","key":"Acme A","mode":"own","of":null,"anchor":"eDP-1","playing":"42","size":[1920,1080]},
+            {"name":"DP-1","key":"Acme B","mode":"duplicate","of":"Acme A","anchor":"eDP-1","playing":"42","size":[2560,1080]},
+            {"name":"DP-2","key":"Acme C","mode":"own","of":null,"anchor":"DP-2","playing":"42","size":[1280,1024]}]}"#));
+        assert_eq!(s.screens.len(), 3);
+        assert_eq!(s.screens[1], ScreenStatus { name: "DP-1".into(), key: "Acme B".into(), mode: "duplicate".into(), of: "Acme A".into(), anchor: "eDP-1".into(), playing: Some("42".into()), size: Some([2560.0, 1080.0]) });
+        assert_eq!(s.own_screens(), ["eDP-1", "DP-2"]);
+        assert_eq!(s.own_playing("42"), ["eDP-1", "DP-2"]);
+        assert!(s.own_playing("7").is_empty());
+        assert!(s.plays("42") && !s.plays("7"));
+        assert_eq!(s.size_of(Some("DP-2")), Some([1280.0, 1024.0]));
+        assert_eq!(s.size_of(None), Some([1920.0, 1080.0]));
+        assert!(parse_status(Some(r#"{"playing":null}"#)).screens.is_empty());
+    }
+
+    #[test]
+    fn display_mode_comes_from_settings_then_status_and_saves_per_monitor() {
+        let scr = ScreenStatus { name: "DP-1".into(), key: "Acme B".into(), mode: "duplicate".into(), of: "Acme A".into(), ..Default::default() };
+        let mut d = Value::Null;
+        assert_eq!(display_mode(&d, &scr), ("duplicate".to_string(), "Acme A".to_string()));
+        set_display(&mut d, "Acme B", "extend", "Acme A");
+        assert_eq!(display_mode(&d, &scr), ("extend".to_string(), "Acme A".to_string()));
+        set_display(&mut d, "Acme B", "own", "Acme A");
+        assert_eq!(d, json!({"Acme B": {"mode": "own"}}));
+    }
+
+    #[test]
     fn position_shows_only_when_wallpaper_and_screen_shapes_differ_or_are_unknown() {
         let hd = Some(1920.0 / 1080.0);
         assert!(!shapes_differ(hd, Some([1920.0, 1080.0])));
@@ -568,7 +662,7 @@ mod tests {
     #[test]
     fn settings_round_trip_matches_cli_schema() {
         let we = "/drive2/SteamLibrary/steamapps/common/wallpaper_engine";
-        let s = Settings { fix_for_kde: true, fps: 60.0, output: " DP-1 ".into(), discrete_gpu: true, wallpaper_engine: we.into(), muted: false, playback: ["pause".into(), "play".into(), "mute".into(), "stop".into(), "pause".into()] };
+        let s = Settings { fix_for_kde: true, fps: 60.0, output: " DP-1 ".into(), discrete_gpu: true, wallpaper_engine: we.into(), muted: false, playback: ["pause".into(), "play".into(), "mute".into(), "stop".into(), "pause".into()], ..Settings::default() };
         let j = s.to_json();
         assert_eq!(j["output"], "DP-1");
         assert_eq!(j["fix_for_kde"], true);
@@ -590,6 +684,11 @@ mod tests {
         assert_eq!(pb(json!({"fullscreen": "pause", "playback_fullscreen": "play"}))[2], "play");
         assert_eq!(pb(json!({"playback_fullscreen": "bogus"}))[2], "stop");
         assert_eq!(Settings::from_json(&Value::Null), d);
+        assert_eq!((d.playback_screens.as_str(), &d.displays), ("each", &Value::Null));
+        let multi = Settings { playback_screens: "all".into(), displays: json!({"Acme B": {"mode": "own"}}), ..d };
+        let j = multi.to_json();
+        assert_eq!((&j["playback_screens"], &j["displays"]["Acme B"]["mode"]), (&json!("all"), &json!("own")));
+        assert_eq!(Settings::from_json(&j), multi);
     }
 
     #[test]
