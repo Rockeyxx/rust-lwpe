@@ -754,6 +754,12 @@ float lwpe_dot(vec4 a, vec4 b) { return dot(a, b); }
 float lwpe_dot(vec4 a, vec3 b) { return dot(a.xyz, b); }
 float lwpe_dot(vec3 a, vec4 b) { return dot(a, b.xyz); }
 #define dot lwpe_dot
+vec2 max(float a, vec2 b) { return max(b, a); }
+vec3 max(float a, vec3 b) { return max(b, a); }
+vec4 max(float a, vec4 b) { return max(b, a); }
+vec2 min(float a, vec2 b) { return min(b, a); }
+vec3 min(float a, vec3 b) { return min(b, a); }
+vec4 min(float a, vec4 b) { return min(b, a); }
 ";
 
 fn emit_stage(
@@ -1318,6 +1324,15 @@ mod tests {
     #[test]
     fn compiles_hlsl_mixed_size_mix_and_return_truncation() {
         compile_glsl("frag", &frag("vec3 f(vec3 c) {\n vec4 col = vec4(0.);\n col = vec4(mix(c, col, 0.5), 1.);\n return col;\n}\nvoid main() { o = vec4(f(vec3(1.)), 1.); }"), "t").unwrap();
+    }
+
+    #[test]
+    fn compiles_hlsl_scalar_first_max_min() {
+        // effects/nitro: `max(0, albedo.rgb)`; GLSL only has max(vecN, float)
+        compile_glsl("frag", &frag("void main() {\n vec3 c = vec3(0.5);\n o = vec4(max(0, c.rgb), 1.);\n o.xy = min(1, max(0.0, o.xy));\n}"), "t").unwrap();
+        if let Some(a) = we_assets() {
+            compile_shader(&a, Some("effects/nitro"), "effects/nitro", &[], &[0, 1], 0, 0).unwrap();
+        }
     }
 
     #[test]

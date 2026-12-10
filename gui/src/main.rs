@@ -475,6 +475,19 @@ impl App {
         let mut action: Option<Result<(), String>> = None;
         let mut pick = None;
         egui::SidePanel::right("details").default_width(340.0).show(ctx, |ui| {
+            // pinned so a long options list can't push Apply out of view
+            if !self.props.is_empty() {
+                egui::TopBottomPanel::bottom("details_actions").show_inside(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        if ui.button("Apply").clicked() {
+                            action = Some(self.save_props(false));
+                        }
+                        if ui.button("Reset to defaults").clicked() {
+                            action = Some(self.save_props(true));
+                        }
+                    });
+                });
+            }
             egui::ScrollArea::vertical().show(ui, |ui| {
                 if let Some(t) = self.thumbs.get(&item.id) {
                     let w = ui.available_width();
@@ -513,14 +526,6 @@ impl App {
                             pick = Some((p.key.clone(), p.label.clone(), p.kind == Kind::Dir));
                         }
                         ui.end_row();
-                    }
-                });
-                ui.horizontal(|ui| {
-                    if ui.button("Apply").clicked() {
-                        action = Some(self.save_props(false));
-                    }
-                    if ui.button("Reset to defaults").clicked() {
-                        action = Some(self.save_props(true));
                     }
                 });
             });

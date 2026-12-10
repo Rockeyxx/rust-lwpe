@@ -432,9 +432,10 @@ pub fn send(cmd: &str, as_json: bool) -> R<()> {
     } else if let Some(e) = v.get("error") {
         return Err(e.as_str().unwrap_or("error").into());
     } else if cmd == "status" {
+        let layer = v["layer"].as_str().unwrap_or("?");
         match v.get("playing").and_then(Value::as_str) {
-            Some(id) => println!("playing {id} on {} ({})  rss {} kB  private_dirty {} kB", v["output"], v["layer"], v["rss_kb"], v["private_dirty_kb"]),
-            None => println!("idle ({})  rss {} kB  private_dirty {} kB", v["layer"], v["rss_kb"], v["private_dirty_kb"]),
+            Some(id) => println!("playing {id} on {} ({layer})  rss {} kB  private_dirty {} kB", v["output"].as_str().unwrap_or("default screen"), v["rss_kb"], v["private_dirty_kb"]),
+            None => println!("idle ({layer})  rss {} kB  private_dirty {} kB", v["rss_kb"], v["private_dirty_kb"]),
         }
     }
     if v.get("error").is_some() {
