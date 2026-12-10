@@ -54,10 +54,16 @@ fn spawn_thumbs(items: Vec<(String, PathBuf)>, ctx: egui::Context) -> Receiver<(
     rx
 }
 
-fn spawn_pick(ctx: egui::Context, title: String, folder: bool) -> Receiver<Option<PathBuf>> {
+/// `file_type` None picks a folder.
+fn spawn_pick(ctx: egui::Context, title: String, file_type: Option<String>) -> Receiver<Option<PathBuf>> {
     let (tx, rx) = channel();
     std::thread::spawn(move || {
-        let d = rfd::FileDialog::new().set_title(title);
+        let mut d = rfd::FileDialog::new().set_title(title);
+        if let Some(t) = &file_type {
+            let (name, exts) = model::file_filter(t);
+            d = d.add_filter(name, &exts).add_filter("All files", &["*"]);
+        }
+        let folder = file_type.is_none();
         let _ = tx.send(if folder { d.pick_folder() } else { d.pick_file() });
         ctx.request_repaint();
     });
@@ -115,7 +121,7 @@ fn prop_editor(ui: &mut egui::Ui, p: &Prop, v: &mut Value) -> egui::Response {
             }
             r
         }
-        Kind::File | Kind::Dir => {
+        Kind::File(_) | Kind::Dir => {
             let path = v.as_str().unwrap_or("").to_string();
             let name = path.rsplit('/').find(|s| !s.is_empty()).unwrap_or("None");
             ui.horizontal(|ui| {
@@ -500,7 +506,7 @@ impl App {
             ui.horizontal(|ui| {
                 ui.label("Wallpaper Engine folder");
                 if ui.add_enabled(self.pick.is_none(), egui::Button::new("Browse…")).clicked() {
-                    self.pick = Some(spawn_pick(ctx.clone(), "Wallpaper Engine folder".into(), true));
+                    self.pick = Some(spawn_pick(ctx.clone(), "Wallpaper Engine folder".into(), None));
                 }
                 if ui.add_enabled(!self.settings.wallpaper_engine.is_empty(), egui::Button::new("Clear")).clicked() {
                     self.settings.wallpaper_engine.clear();
@@ -653,16 +659,16 @@ impl App {
                         }
                         let l = ui.add(egui::Label::new(&p.label).wrap());
                         let v = self.values.entry(p.key.clone()).or_insert_with(|| p.default.clone());
-                        if prop_editor(ui, p, v).labelled_by(l.id).clicked() && matches!(p.kind, Kind::File | Kind::Dir) {
-                            pick = Some((p.key.clone(), p.label.clone(), p.kind == Kind::Dir));
+                        if prop_editor(ui, p, v).labelled_by(l.id).clicked() && matches!(p.kind, Kind::File(_) | Kind::Dir) {
+                            pick = Some((p.key.clone(), p.label.clone(), match &p.kind { Kind::File(t) => Some(t.clone()), _ => None }));
                         }
                         ui.end_row();
                     }
                 });
             });
         });
-        if let Some((key, title, folder)) = pick.filter(|_| self.prop_pick.is_none()) {
-            self.prop_pick = Some((key, spawn_pick(ctx.clone(), title, folder)));
+        if let Some((key, title, file_type)) = pick.filter(|_| self.prop_pick.is_none()) {
+            self.prop_pick = Some((key, spawn_pick(ctx.clone(), title, file_type)));
         }
         if let Some(r) = action {
             self.report(r);
