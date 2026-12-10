@@ -463,7 +463,7 @@ impl Engine {
                 if !path.is_file() {
                     return Err(format!("video file missing: {}", path.display()).into());
                 }
-                w.renderer.load_video(gpu, &path, fps)?;
+                w.renderer.load_video(gpu, &path, fps, w.rate)?;
                 w.renderer.load_grade(gpu)?;
                 if !muted {
                     w.tracks = crate::sound::video_track(&path);
