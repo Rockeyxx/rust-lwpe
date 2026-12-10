@@ -387,7 +387,7 @@ pub fn layout_props(kind: &str, sound: bool, mouse: bool, particles: bool, audio
     props.extend((kind == "scene" && audio).then(|| prop("_audio", "Audio reactive", Kind::Bool, true.into(), None)));
     props.push(prop("_sound", "Custom sound", Kind::File, "".into(), None));
     props.push(prop("_volume", "Volume", Kind::Slider { min: 0.0, max: 100.0, step: 1.0 }, 50.into(), (!sound).then_some("_sound != ''")));
-    props.extend((kind == "scene").then(|| prop("_rate", "Playback rate", Kind::Slider { min: 10.0, max: 200.0, step: 1.0 }, 100.into(), None)));
+    props.extend((kind == "scene" || kind == "video").then(|| prop("_rate", "Playback rate", Kind::Slider { min: 10.0, max: 200.0, step: 1.0 }, 100.into(), None)));
     props.push(prop("_flip", "Flip", Kind::Bool, false.into(), None));
     props.push(prop("_color", "Color", Kind::Bool, false.into(), None));
     for (key, label) in [("_brightness", "Brightness"), ("_contrast", "Contrast"), ("_saturation", "Saturation"), ("_hue", "Hue")] {
@@ -805,7 +805,7 @@ mod tests {
         assert_eq!(vals["_volume"], json!(50));
         assert!(props.iter().any(|p| p.key == "_rate" && p.default == json!(100)));
         assert!(layout_props("scene", false, true, false, false, true, true).iter().all(|p| p.key != "_volume" || p.condition.as_deref() == Some("_sound != ''")));
-        assert!(layout_props("video", true, false, false, false, true, true).iter().all(|p| p.key != "_rate"));
+        assert!(layout_props("video", true, false, false, false, true, true).iter().any(|p| p.key == "_rate"));
         assert!(layout_props("scene", true, false, false, false, true, true).iter().all(|p| p.key != "_mouse"));
         assert!(layout_props("scene", false, false, true, false, true, true).iter().any(|p| p.key == "_particles" && p.default == json!(true)));
         assert!(layout_props("scene", false, false, false, false, true, true).iter().all(|p| p.key != "_particles"));

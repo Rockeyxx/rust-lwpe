@@ -84,6 +84,15 @@ pub fn texture_args(input: &str, size: [u32; 2], fps: f32, seek: f32, hw: bool) 
     a
 }
 
+/// `setpts` goes first so `fps` still caps the retimed stream.
+pub fn wallpaper_vf([w, h]: [u32; 2], fps: f32, rate: f32) -> String {
+    let mut vf = if rate == 1.0 { format!("fps={fps}") } else { format!("setpts=PTS/{rate},fps={fps}") };
+    if w & 1 == 1 || h & 1 == 1 {
+        vf += &format!(",pad={}:{}", w + (w & 1), h + (h & 1));
+    }
+    vf
+}
+
 pub fn wallpaper_args(path: &Path, vf: &str) -> Vec<String> {
     let mut a: Vec<String> = ["-nostdin", "-loglevel", "error", "-threads", "1", "-filter_threads", "1", "-stream_loop", "-1", "-i"].map(String::from).into();
     a.push(path.display().to_string());
@@ -179,18 +188,10 @@ impl VideoPlayer {
         self.child.lock().ok()?.as_ref().map(|c| c.id() as i32)
     }
 
-    pub fn open(path: &Path, fps: f32) -> R<Self> {
+    pub fn open(path: &Path, fps: f32, rate: f32) -> R<Self> {
         let (w, h) = probe_size(path)?;
-        let even_w = w + (w & 1);
-        let even_h = h + (h & 1);
         let fps_cap = fps.clamp(1.0, 60.0);
-        let vf = if even_w == w && even_h == h {
-            format!("fps={fps_cap}")
-        } else {
-            format!("fps={fps_cap},pad={even_w}:{even_h}")
-        };
-
-        Self::start(&wallpaper_args(path, &vf), even_w, even_h, fps_cap)
+        Self::start(&wallpaper_args(path, &wallpaper_vf([w, h], fps_cap, rate)), w + (w & 1), h + (h & 1), fps_cap)
     }
 
     pub fn open_texture(args: &[String], size: [u32; 2], fps: f32) -> R<Self> {
@@ -316,6 +317,13 @@ mod tests {
         assert_eq!(screen_size([7680, 2160], 1.0), [4096, 1152]);
         assert_eq!(screen_size([580, 326], 2.0), [580, 326]);
         assert_eq!(screen_size([581, 327], 1.0), [582, 328]);
+    }
+
+    #[test]
+    fn playback_rate_retimes_frames_before_the_fps_cap() {
+        assert_eq!(wallpaper_vf([1920, 1080], 30.0, 1.0), "fps=30");
+        assert_eq!(wallpaper_vf([1920, 1080], 30.0, 2.0), "setpts=PTS/2,fps=30");
+        assert_eq!(wallpaper_vf([1919, 1080], 30.0, 0.25), "setpts=PTS/0.25,fps=30,pad=1920:1080");
     }
 
     #[test]
