@@ -120,6 +120,15 @@ pub fn probe(input: &str) -> R<(u32, u32, f32)> {
     }
 }
 
+pub fn has_audio(path: &Path) -> bool {
+    Command::new("ffprobe")
+        .args(["-v", "error", "-select_streams", "a", "-show_entries", "stream=index", "-of", "csv=p=0"])
+        .arg(path)
+        .stdin(Stdio::null())
+        .output()
+        .is_ok_and(|o| o.status.success() && !o.stdout.trim_ascii().is_empty())
+}
+
 pub fn probe_size(path: &Path) -> R<(u32, u32)> {
     let out = Command::new("ffprobe")
         .args([
@@ -307,6 +316,29 @@ mod tests {
     fn video_cache_name_tracks_wallpaper_texture_size_and_mtime() {
         let p = cache_path(Path::new("/w/3648491942"), "materials/1月18日.tex", [3840, 1080], 1700000000).unwrap();
         assert!(p.ends_with("rust-lwpe/video/3648491942-materials_1月18日_tex-3840x1080-1700000000.mp4"), "{}", p.display());
+    }
+
+    #[test]
+    fn has_audio_sees_only_real_sound_tracks() {
+        if !available() {
+            return;
+        }
+        let dir = std::env::temp_dir().join("rust_lwpe_has_audio");
+        std::fs::create_dir_all(&dir).unwrap();
+        let make = |name: &str, audio: bool| {
+            let out = dir.join(name);
+            let mut c = Command::new("ffmpeg");
+            c.args(["-nostdin", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=c=black:s=16x16:d=0.2"]);
+            if audio {
+                c.args(["-f", "lavfi", "-i", "sine=d=0.2"]);
+            }
+            assert!(c.arg(&out).status().unwrap().success());
+            out
+        };
+        assert!(has_audio(&make("a.mp4", true)));
+        assert!(!has_audio(&make("s.mp4", false)));
+        assert!(!has_audio(&dir.join("missing.mp4")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
