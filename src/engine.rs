@@ -481,12 +481,13 @@ impl Engine {
                 let props_file = crate::shader::cache_dir("web").map(|d| d.join(format!("{id}.json"))).filter(|f| {
                     !overrides.is_empty() && std::fs::create_dir_all(f.parent().unwrap_or(f)).is_ok() && std::fs::write(f, serde_json::to_vec(&overrides).unwrap_or_default()).is_ok()
                 });
+                let dirs = crate::web::dir_props(&content, &overrides);
                 w.web_muted = false;
                 for (k, sc) in members.iter().enumerate() {
                     self.wl.hide(&sc.surface);
                     let name = self.wl.state.outputs.get(&sc.surface.id).map(|o| o.info.name.clone());
                     let volume = if custom.is_some() || k > 0 { 0.0 } else { w.volume };
-                    w.web.push(crate::web::spawn(&path, name.as_deref(), level, props_file.as_deref(), volume, &w.renderer.grade)?);
+                    w.web.push(crate::web::spawn(&path, name.as_deref(), level, props_file.as_deref(), volume, &w.renderer.grade, &dirs)?);
                 }
                 eprintln!("rust-lwpe: loaded web {} ({file}) in {:?}", dir.display(), t0.elapsed());
                 w.dirty = false;

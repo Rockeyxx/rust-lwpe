@@ -335,7 +335,7 @@ pub struct Item {
     pub dir: PathBuf,
 }
 
-fn read_project(dir: &Path) -> Value {
+pub(crate) fn read_project(dir: &Path) -> Value {
     std::fs::read(dir.join("project.json"))
         .ok()
         .and_then(|b| serde_json::from_slice(b.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&b)).ok())
