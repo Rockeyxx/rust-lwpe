@@ -141,11 +141,12 @@ pub struct Rules {
     pub maximized: Action,
     pub fullscreen: Action,
     pub audio: Action,
+    pub battery: Action,
 }
 
 impl Default for Rules {
     fn default() -> Self {
-        Self { focused: Action::Run, maximized: Action::Pause, fullscreen: Action::Stop, audio: Action::Mute }
+        Self { focused: Action::Run, maximized: Action::Pause, fullscreen: Action::Stop, audio: Action::Mute, battery: Action::Run }
     }
 }
 
@@ -171,13 +172,19 @@ impl Settings {
     }
 }
 
-pub fn action(rules: Rules, window: [bool; 3], loud: Option<bool>) -> Action {
+pub fn action(rules: Rules, window: [bool; 3], loud: Option<bool>, battery: bool) -> Action {
     let audio = match loud {
         Some(true) => rules.audio,
         None if rules.audio == Action::Mute => Action::Mute,
         _ => Action::Run,
     };
-    [(window[0], rules.focused), (window[1], rules.maximized), (window[2], rules.fullscreen)].into_iter().filter(|w| w.0).map(|w| w.1).fold(audio, Action::max)
+    [(window[0], rules.focused), (window[1], rules.maximized), (window[2], rules.fullscreen), (battery, rules.battery)].into_iter().filter(|w| w.0).map(|w| w.1).fold(audio, Action::max)
+}
+
+pub fn on_battery(power_supply: &Path) -> bool {
+    let read = |p: PathBuf| std::fs::read_to_string(p).unwrap_or_default();
+    let mains: Vec<String> = std::fs::read_dir(power_supply).into_iter().flatten().flatten().filter(|e| read(e.path().join("type")).trim() == "Mains").map(|e| read(e.path().join("online"))).collect();
+    !mains.is_empty() && mains.iter().all(|o| o.trim() == "0")
 }
 
 pub fn load_settings_from(path: &Path) -> Settings {
@@ -210,6 +217,7 @@ pub fn load_settings_from(path: &Path) -> Settings {
                 maximized: parse_action(v.get("playback_maximized")).unwrap_or(d.maximized),
                 fullscreen: parse_action(v.get("playback_fullscreen")).or(old_fullscreen).unwrap_or(d.fullscreen),
                 audio: parse_action(v.get("playback_audio")).unwrap_or(if flag("auto_mute") { d.audio } else { Action::Run }),
+                battery: parse_action(v.get("playback_battery")).unwrap_or(d.battery),
             }
         },
     }
@@ -583,16 +591,17 @@ mod tests {
     #[test]
     fn sound_is_muted_by_default_and_playback_rules_read_old_keys() {
         assert!(Settings::default().muted);
-        assert_eq!(Settings::default().rules, Rules { focused: Action::Run, maximized: Action::Pause, fullscreen: Action::Stop, audio: Action::Mute });
+        assert_eq!(Settings::default().rules, Rules { focused: Action::Run, maximized: Action::Pause, fullscreen: Action::Stop, audio: Action::Mute, battery: Action::Run });
         let p = std::env::temp_dir().join("rust_lwpe_settings_rules_test.json");
         for (json, want) in [
-            (r#"{"playback_focused":"pause","playback_maximized":"play","playback_fullscreen":"mute","playback_audio":"stop","fullscreen":"stop"}"#, Rules { focused: Action::Pause, maximized: Action::Run, fullscreen: Action::Mute, audio: Action::Stop }),
+            (r#"{"playback_focused":"pause","playback_maximized":"play","playback_fullscreen":"mute","playback_audio":"stop","fullscreen":"stop"}"#, Rules { focused: Action::Pause, maximized: Action::Run, fullscreen: Action::Mute, audio: Action::Stop, battery: Action::Run }),
             (r#"{"fullscreen":"play","mute_fullscreen":true,"auto_mute":false}"#, Rules { fullscreen: Action::Mute, audio: Action::Run, ..Rules::default() }),
             (r#"{"fullscreen":"play","mute_fullscreen":false}"#, Rules { fullscreen: Action::Run, ..Rules::default() }),
             (r#"{"pause_fullscreen":false}"#, Rules { fullscreen: Action::Mute, ..Rules::default() }),
             (r#"{"fullscreen":"pause","pause_fullscreen":false}"#, Rules { fullscreen: Action::Pause, ..Rules::default() }),
             (r#"{"playback_fullscreen":"play"}"#, Rules { fullscreen: Action::Run, ..Rules::default() }),
             (r#"{"playback_fullscreen":"bogus","playback_audio":"bogus"}"#, Rules::default()),
+            (r#"{"playback_battery":"pause"}"#, Rules { battery: Action::Pause, ..Rules::default() }),
         ] {
             std::fs::write(&p, json).unwrap();
             assert_eq!(load_settings_from(&p).rules, want, "{json}");
@@ -603,14 +612,38 @@ mod tests {
     #[test]
     fn the_strongest_matching_rule_wins() {
         let r = Rules::default();
-        assert_eq!(action(r, [false; 3], Some(false)), Action::Run);
-        assert_eq!(action(r, [true, false, false], Some(false)), Action::Run);
-        assert_eq!(action(r, [true, true, false], Some(false)), Action::Pause);
-        assert_eq!(action(r, [true, true, true], Some(true)), Action::Stop);
-        assert_eq!(action(r, [true, false, false], Some(true)), Action::Mute);
-        assert_eq!(action(r, [false; 3], None), Action::Mute);
-        assert_eq!(action(Rules { audio: Action::Pause, ..r }, [false; 3], None), Action::Run);
-        assert_eq!(action(Rules { audio: Action::Pause, ..r }, [false; 3], Some(true)), Action::Pause);
+        assert_eq!(action(r, [false; 3], Some(false), false), Action::Run);
+        assert_eq!(action(r, [true, false, false], Some(false), false), Action::Run);
+        assert_eq!(action(r, [true, true, false], Some(false), false), Action::Pause);
+        assert_eq!(action(r, [true, true, true], Some(true), false), Action::Stop);
+        assert_eq!(action(r, [true, false, false], Some(true), false), Action::Mute);
+        assert_eq!(action(r, [false; 3], None, false), Action::Mute);
+        assert_eq!(action(Rules { audio: Action::Pause, ..r }, [false; 3], None, false), Action::Run);
+        assert_eq!(action(Rules { audio: Action::Pause, ..r }, [false; 3], Some(true), false), Action::Pause);
+        assert_eq!(action(r, [false; 3], Some(false), true), Action::Run);
+        assert_eq!(action(Rules { battery: Action::Pause, ..r }, [false; 3], Some(false), true), Action::Pause);
+        assert_eq!(action(Rules { battery: Action::Pause, ..r }, [true, true, true], Some(false), true), Action::Stop);
+        assert_eq!(action(Rules { battery: Action::Stop, ..r }, [false; 3], Some(false), false), Action::Run);
+    }
+
+    #[test]
+    fn on_battery_means_mains_power_is_present_and_off() {
+        let root = std::env::temp_dir().join("rust_lwpe_power_test");
+        let _ = std::fs::remove_dir_all(&root);
+        let supply = |name: &str, kind: &str, online: &str| {
+            let d = root.join(name);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("type"), format!("{kind}\n")).unwrap();
+            std::fs::write(d.join("online"), format!("{online}\n")).unwrap();
+        };
+        supply("hidpp_battery_0", "Battery", "0");
+        assert!(!on_battery(&root));
+        supply("ACAD", "Mains", "1");
+        supply("ucsi-source-psy-USBC000:001", "USB", "0");
+        assert!(!on_battery(&root));
+        supply("ACAD", "Mains", "0");
+        assert!(on_battery(&root));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

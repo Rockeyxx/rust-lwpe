@@ -62,14 +62,14 @@ pub struct Settings {
     pub discrete_gpu: bool,
     pub wallpaper_engine: String,
     pub muted: bool,
-    pub playback: [String; 4],
+    pub playback: [String; 5],
 }
 
-pub const PLAYBACK_KEYS: [&str; 4] = ["playback_focused", "playback_maximized", "playback_fullscreen", "playback_audio"];
+pub const PLAYBACK_KEYS: [&str; 5] = ["playback_focused", "playback_maximized", "playback_fullscreen", "playback_audio", "playback_battery"];
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { fix_for_kde: false, fps: 30.0, output: String::new(), discrete_gpu: false, wallpaper_engine: String::new(), muted: true, playback: ["play", "pause", "stop", "mute"].map(String::from) }
+        Self { fix_for_kde: false, fps: 30.0, output: String::new(), discrete_gpu: false, wallpaper_engine: String::new(), muted: true, playback: ["play", "pause", "stop", "mute", "play"].map(String::from) }
     }
 }
 
@@ -96,6 +96,7 @@ impl Settings {
                         _ => None,
                     },
                     (!flag("auto_mute")).then_some("play"),
+                    None,
                 ];
                 std::array::from_fn(|i| {
                     let new = v.get(PLAYBACK_KEYS[i]).and_then(Value::as_str).filter(|m| ["play", "mute", "pause", "stop"].contains(m));
@@ -119,6 +120,7 @@ impl Settings {
             "playback_maximized": self.playback[1],
             "playback_fullscreen": self.playback[2],
             "playback_audio": self.playback[3],
+            "playback_battery": self.playback[4],
         })
     }
 }
@@ -492,12 +494,13 @@ mod tests {
     #[test]
     fn settings_round_trip_matches_cli_schema() {
         let we = "/drive2/SteamLibrary/steamapps/common/wallpaper_engine";
-        let s = Settings { fix_for_kde: true, fps: 60.0, output: " DP-1 ".into(), discrete_gpu: true, wallpaper_engine: we.into(), muted: false, playback: ["pause".into(), "play".into(), "mute".into(), "stop".into()] };
+        let s = Settings { fix_for_kde: true, fps: 60.0, output: " DP-1 ".into(), discrete_gpu: true, wallpaper_engine: we.into(), muted: false, playback: ["pause".into(), "play".into(), "mute".into(), "stop".into(), "pause".into()] };
         let j = s.to_json();
         assert_eq!(j["output"], "DP-1");
         assert_eq!(j["fix_for_kde"], true);
         assert_eq!(j["wallpaper_engine"], we);
         assert_eq!((&j["playback_focused"], &j["playback_maximized"], &j["playback_fullscreen"], &j["playback_audio"]), (&json!("pause"), &json!("play"), &json!("mute"), &json!("stop")));
+        assert_eq!(j["playback_battery"], "pause");
         assert!(j.get("fullscreen").is_none() && j.get("volume").is_none() && j.get("auto_mute").is_none());
         assert_eq!(Settings::from_json(&j).fps, 60.0);
         assert_eq!(Settings::from_json(&j).wallpaper_engine, we);
@@ -505,9 +508,9 @@ mod tests {
         assert_eq!(Settings::default().to_json()["wallpaper_engine"], Value::Null);
         assert_eq!(Settings::from_json(&j), Settings { output: "DP-1".into(), ..s });
         let d = Settings::default();
-        assert!(d.muted && d.playback == ["play", "pause", "stop", "mute"]);
+        assert!(d.muted && d.playback == ["play", "pause", "stop", "mute", "play"]);
         let pb = |v: Value| Settings::from_json(&v).playback;
-        assert_eq!(pb(json!({"fullscreen": "play", "auto_mute": false}))[2..], ["mute", "play"]);
+        assert_eq!(pb(json!({"fullscreen": "play", "auto_mute": false}))[2..4], ["mute", "play"]);
         assert_eq!(pb(json!({"fullscreen": "play", "mute_fullscreen": false}))[2], "play");
         assert_eq!(pb(json!({"pause_fullscreen": false}))[2], "mute");
         assert_eq!(pb(json!({"fullscreen": "pause", "playback_fullscreen": "play"}))[2], "play");

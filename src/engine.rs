@@ -72,6 +72,7 @@ pub struct Engine {
     sound: Option<crate::sound::Player>,
     sound_on: HashMap<i64, Option<f32>>,
     listener: Option<crate::sound::Listener>,
+    battery: (Option<Instant>, bool),
     pub current: Option<String>,
 }
 
@@ -109,7 +110,7 @@ impl Engine {
                 muted: true,
                 volume: 0.5,
                 rate: 1.0,
-                rules: Rules { focused: Action::Run, maximized: Action::Run, fullscreen: Action::Run, audio: Action::Run },
+                rules: Rules { focused: Action::Run, maximized: Action::Run, fullscreen: Action::Run, audio: Action::Run, battery: Action::Run },
                 paused_at: None,
                 loaded: None,
                 stopped: false,
@@ -117,6 +118,7 @@ impl Engine {
                 sound: None,
                 sound_on: HashMap::new(),
                 listener: None,
+                battery: (None, false),
                 current: None,
             })
         }
@@ -296,7 +298,11 @@ impl Engine {
         {
             self.recreate()?;
         }
-        let action = crate::ctl::action(self.rules, self.layer.state.window(), self.listener.as_ref().and_then(|l| l.loud()));
+        if self.rules.battery != Action::Run && self.battery.0.is_none_or(|t| t.elapsed() >= Duration::from_secs(5)) {
+            self.battery = (Some(Instant::now()), crate::ctl::on_battery(std::path::Path::new("/sys/class/power_supply")));
+        }
+        let battery = self.rules.battery != Action::Run && self.battery.1;
+        let action = crate::ctl::action(self.rules, self.layer.state.window(), self.listener.as_ref().and_then(|l| l.loud()), battery);
         let web_muted = self.muted || action >= Action::Mute;
         if let Some(ch) = self.web_child.as_mut()
             && web_muted != self.web_muted

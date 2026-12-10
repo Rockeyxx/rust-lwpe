@@ -414,7 +414,7 @@ impl App {
             ui.label("Playback");
             let names = [("play", "Keep running"), ("mute", "Mute"), ("pause", "Pause"), ("stop", "Stop (free memory)")];
             egui::Grid::new("playback").num_columns(2).show(ui, |ui| {
-                for (i, what) in ["Other app focused", "Other app maximized", "Other app fullscreen", "Other app playing audio"].into_iter().enumerate() {
+                for (i, what) in ["Other app focused", "Other app maximized", "Other app fullscreen", "Other app playing audio", "Laptop on battery"].into_iter().enumerate() {
                     let l = ui.label(what);
                     let cur = &mut self.settings.playback[i];
                     egui::ComboBox::from_id_salt(model::PLAYBACK_KEYS[i])
