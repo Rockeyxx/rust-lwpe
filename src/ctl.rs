@@ -230,6 +230,10 @@ pub fn volume(props: &HashMap<String, Value>) -> f32 {
     (props.get("_volume").and_then(Value::as_f64).unwrap_or(50.0) as f32 / 100.0).clamp(0.0, 1.0)
 }
 
+pub fn rate(props: &HashMap<String, Value>) -> f32 {
+    (props.get("_rate").and_then(Value::as_f64).unwrap_or(100.0) as f32 / 100.0).clamp(0.1, 2.0)
+}
+
 pub fn mouse(props: &HashMap<String, Value>) -> bool {
     props.get("_mouse").and_then(Value::as_bool).unwrap_or(true)
 }
@@ -288,6 +292,14 @@ impl Item {
             _ => false,
         }
     }
+
+    pub fn uses(&self) -> (bool, bool) {
+        match self.kind.as_str() {
+            "scene" => crate::scene::Assets::open(&content_dir(&self.dir), None).map_or((false, false), |a| crate::scene::uses(&a)),
+            "video" => (true, false),
+            _ => (false, false),
+        }
+    }
 }
 
 pub fn items() -> Vec<Item> {
@@ -328,7 +340,10 @@ pub fn list(as_json: bool) {
     if as_json {
         let v: Vec<Value> = items
             .iter()
-            .map(|i| json!({"id": i.id, "type": i.kind, "title": i.title, "supported": i.supported(), "path": i.dir}))
+            .map(|i| {
+                let (sound, mouse) = i.uses();
+                json!({"id": i.id, "type": i.kind, "title": i.title, "supported": i.supported(), "path": i.dir, "sound": sound, "mouse": mouse})
+            })
             .collect();
         println!("{}", Value::Array(v));
         return;
@@ -594,6 +609,35 @@ mod tests {
         assert_eq!(volume(&props(json!({"_volume": 80}))), 0.8);
         assert_eq!(volume(&props(json!({"_volume": 150}))), 1.0);
         assert_eq!(volume(&props(json!({"_volume": -3}))), 0.0);
+    }
+
+    #[test]
+    fn playback_rate_is_a_percent_between_10_and_200() {
+        let props = |j: Value| j.as_object().unwrap().clone().into_iter().collect::<HashMap<_, _>>();
+        assert_eq!(rate(&HashMap::new()), 1.0);
+        assert_eq!(rate(&props(json!({"_rate": 200}))), 2.0);
+        assert_eq!(rate(&props(json!({"_rate": 5}))), 0.1);
+        assert_eq!(rate(&props(json!({"_rate": 900}))), 2.0);
+    }
+
+    #[test]
+    fn options_follow_what_each_wallpaper_uses() {
+        let ws = std::env::temp_dir().join("rust_lwpe_uses_ws");
+        let item = |id: &str, kind: &str, scene: Option<&str>| {
+            let dir = ws.join(id);
+            std::fs::create_dir_all(&dir).unwrap();
+            if let Some(s) = scene {
+                std::fs::write(dir.join("scene.json"), s).unwrap();
+            }
+            Item { id: id.into(), kind: kind.into(), file: String::new(), title: String::new(), dir }.uses()
+        };
+        assert_eq!(item("1", "scene", Some(r#"{"objects":[{"id":1},{"id":2,"sound":["sounds/a.mp3"]}]}"#)), (true, false));
+        assert_eq!(item("2", "scene", Some("\u{feff}{\"general\":{\"cameraparallax\":true},\"objects\":[{\"id\":1,\"sound\":[]}]}")), (false, true));
+        assert_eq!(item("3", "scene", Some(r#"{"objects":[{"id":1,"script":"export function cursorClick(e) {}"}]}"#)), (false, true));
+        assert_eq!(item("4", "scene", None), (false, false));
+        assert_eq!(item("5", "video", None), (true, false));
+        assert_eq!(item("6", "web", None), (false, false));
+        let _ = std::fs::remove_dir_all(&ws);
     }
 
     #[test]

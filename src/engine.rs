@@ -64,6 +64,7 @@ pub struct Engine {
     muted: bool,
     rules: Rules,
     volume: f32,
+    rate: f32,
     paused_at: Option<Instant>,
     loaded: Option<(PathBuf, Option<PathBuf>)>,
     stopped: bool,
@@ -107,6 +108,7 @@ impl Engine {
                 web_muted: false,
                 muted: true,
                 volume: 0.5,
+                rate: 1.0,
                 rules: Rules { focused: Action::Run, maximized: Action::Run, fullscreen: Action::Run, audio: Action::Run },
                 paused_at: None,
                 loaded: None,
@@ -203,6 +205,7 @@ impl Engine {
         let content = crate::ctl::content_dir(dir);
         let overrides = crate::ctl::load_wallpaper_props(dir);
         self.volume = crate::ctl::volume(&overrides);
+        self.rate = crate::ctl::rate(&overrides);
         (self.renderer.scaling, self.renderer.edge) = crate::ctl::scaling(&overrides);
         self.layer.set_mouse(kind != "video" && kind != "web" && crate::ctl::mouse(&overrides));
         match kind.as_str() {
@@ -332,7 +335,7 @@ impl Engine {
             let dt = (now - self.last).as_secs_f32().min(0.25);
             self.last = now;
             if animated {
-                self.renderer.update(dt);
+                self.renderer.update(dt * self.rate);
             }
             self.draw()?;
             self.sync_sound();
@@ -369,7 +372,7 @@ impl Engine {
             d.reset_command_buffer(self.cb, vk::CommandBufferResetFlags::empty())?;
             d.begin_command_buffer(self.cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))?;
             let i = idx as usize;
-            self.renderer.record(&self.gpu, self.cb, self.sc.images[i], self.sc.views[i], self.sc.extent, self.start.elapsed().as_secs_f32());
+            self.renderer.record(&self.gpu, self.cb, self.sc.images[i], self.sc.views[i], self.sc.extent, self.start.elapsed().as_secs_f32() * self.rate);
             d.end_command_buffer(self.cb)?;
             let (waits, stages, cbs, sigs) = ([self.acquired], [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT], [self.cb], [self.rendered[i]]);
             d.queue_submit(

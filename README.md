@@ -78,7 +78,7 @@ A Steam library on another drive is not found automatically. In the app, open **
 
 ## Sound
 
-Wallpaper sound starts muted. Turn off **Mute all wallpapers** in the app's settings to hear it. While that is on, no audio process runs. Each scene and video wallpaper then has its own **Volume** (0 to 100, 50 by default) in its options, as in Wallpaper Engine. Video wallpapers play their sound track, and scene wallpapers play their sound layers. Web wallpapers play their own sound through WebKit, which needs GStreamer's PulseAudio plugin (`gst-plugins-good` on Arch); **Mute all wallpapers** and the playback rules mute them too, and their volume is set in the wallpaper's own options.
+Wallpaper sound starts muted. Turn off **Mute all wallpapers** in the app's settings to hear it. While that is on, no audio process runs. Each video wallpaper and each scene with sound then has its own **Volume** (0 to 100, 50 by default) in its options, as in Wallpaper Engine. Sounds fade in over half a second, so a click at the very start of a sound file is not heard. Video wallpapers play their sound track, and scene wallpapers play their sound layers. Web wallpapers play their own sound through WebKit, which needs GStreamer's PulseAudio plugin (`gst-plugins-good` on Arch); **Mute all wallpapers** and the playback rules mute them too, and their volume is set in the wallpaper's own options.
 
 Scene scripts can start, pause and stop sounds, so music players built into wallpapers work: a paused song resumes where it stopped, and the next song starts when one ends. A volume a script sets applies the next time that sound starts.
 
@@ -106,7 +106,7 @@ Web wallpapers lay themselves out, so they don't have this option. On a screen w
 
 ## Mouse
 
-Scenes that react to the mouse get the pointer position and the left button while the pointer is over bare desktop, scenes with camera parallax shift their layers by depth as the pointer moves, and scene scripts get hover, press, release, click and drag events on their layers, so buttons and sliders work. Over a window, they keep the last position. The **Mouse** option in each scene's options (on by default) turns this off for that wallpaper. With **Fix for KDE**, the wallpaper never takes mouse input, so desktop icons and clicks keep working.
+Scenes that react to the mouse get the pointer position and the left button while the pointer is over bare desktop, scenes with camera parallax shift their layers by depth as the pointer moves, and scene scripts get hover, press, release, click and drag events on their layers, so buttons and sliders work. Over a window, they keep the last position. The **Mouse** option (on by default) turns this off for that wallpaper; it shows only for scenes that use the mouse. With **Fix for KDE**, the wallpaper never takes mouse input, so desktop icons and clicks keep working.
 
 ## Playback rules
 
@@ -142,7 +142,7 @@ Plasma 6 supports `wlr-layer-shell`, but its own desktop can cover the backgroun
 | `RUST_LWPE_ASSETS` | `steamapps/common/wallpaper_engine/assets` in the same library |
 | `RUST_LWPE_GPU=discrete` | use the discrete GPU instead of the integrated one |
 
-Saved settings live in `~/.config/rust-lwpe/settings.json` (`fix_for_kde`, `fps`, `output`, `discrete_gpu`, `wallpaper_engine`, `muted` and the four `playback_` keys); command-line flags override them. A wallpaper's changed options live in `~/.config/rust-lwpe/wallpapers/<id>.json` and apply the next time it plays. The same file holds `_scaling` (`"fill"`, `"fit"` or `"stretch"`), `_bars` (`"black"` or `"edge"`), `_mouse` (`false` turns the mouse off) and `_volume` (0 to 100).
+Saved settings live in `~/.config/rust-lwpe/settings.json` (`fix_for_kde`, `fps`, `output`, `discrete_gpu`, `wallpaper_engine`, `muted` and the four `playback_` keys); command-line flags override them. A wallpaper's changed options live in `~/.config/rust-lwpe/wallpapers/<id>.json` and apply the next time it plays. The same file holds `_scaling` (`"fill"`, `"fit"` or `"stretch"`), `_bars` (`"black"` or `"edge"`), `_mouse` (`false` turns the mouse off), `_volume` (0 to 100) and `_rate` (a scene's **Playback rate**, 10 to 200, 100 by default).
 
 By default only the boot GPU's Vulkan driver is loaded and implicit Vulkan layers are off. Setting `VK_LOADER_DRIVERS_SELECT` or `VK_LOADER_LAYERS_DISABLE` yourself overrides that.
 
