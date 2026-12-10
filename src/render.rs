@@ -1071,7 +1071,7 @@ impl Renderer {
         }
         let uses_audio = self.draws.iter().any(|d| matches!(d, Draw::ImageLayer { passes, .. } if passes.iter().any(|p| p.dyn_f.has_audio())))
             || self.scripts.as_ref().is_some_and(ScriptRuntime::has_audio_buffers);
-        if uses_audio {
+        if uses_audio && crate::ctl::audio(&sc.user_props) {
             self.animated = true;
             self.audio = Some(AudioMonitor::start());
         }
