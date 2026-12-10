@@ -4,6 +4,7 @@ use std::error::Error;
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{wl_callback, wl_compositor, wl_output, wl_pointer, wl_region, wl_registry, wl_seat, wl_surface};
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
+use wayland_protocols_plasma::plasma_window_management::client::{org_kde_plasma_window as pwin, org_kde_plasma_window_management as pwins};
 use wayland_protocols_wlr::foreign_toplevel::v1::client::{zwlr_foreign_toplevel_handle_v1 as top, zwlr_foreign_toplevel_manager_v1 as tops};
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1 as shell, zwlr_layer_surface_v1 as lsurf};
 
@@ -43,6 +44,7 @@ pub struct State {
     pub closed: bool,
     pub frame_done: bool,
     toplevels: Vec<(top::ZwlrForeignToplevelHandleV1, [bool; 3])>,
+    plasma: Vec<(pwin::OrgKdePlasmaWindow, [bool; 3])>,
     wl_pointer: Option<wl_pointer::WlPointer>,
     pub pointer: Option<[f32; 2]>,
     pub pointer_down: bool,
@@ -51,7 +53,7 @@ pub struct State {
 
 impl State {
     pub fn window(&self) -> [bool; 3] {
-        self.toplevels.iter().fold([false; 3], |a, t| [a[0] | t.1[0], a[1] | t.1[1], a[2] | t.1[2]])
+        self.toplevels.iter().map(|t| t.1).chain(self.plasma.iter().map(|t| t.1)).fold([false; 3], |a, t| [a[0] | t[0], a[1] | t[1], a[2] | t[2]])
     }
 }
 
@@ -59,6 +61,11 @@ fn window_state(states: &[u8]) -> [bool; 3] {
     let has = |v: top::State| states.as_chunks::<4>().0.iter().any(|b| u32::from_ne_bytes(*b) == v as u32);
     let focused = has(top::State::Activated);
     [focused, focused && has(top::State::Maximized), focused && has(top::State::Fullscreen)]
+}
+
+fn plasma_state(flags: u32) -> [bool; 3] {
+    let focused = flags & 0x1 != 0;
+    [focused, focused && flags & 0x4 != 0, focused && flags & 0x8 != 0]
 }
 
 pub struct Layer {
@@ -79,9 +86,10 @@ impl Layer {
         let qh = queue.handle();
         let compositor: wl_compositor::WlCompositor = globals.bind(&qh, 4..=6, ())?;
         let shell: shell::ZwlrLayerShellV1 = globals.bind(&qh, 1..=4, ())?;
-        let _tops: Option<tops::ZwlrForeignToplevelManagerV1> = globals.bind(&qh, 1..=3, ()).ok();
+        let tops: Option<tops::ZwlrForeignToplevelManagerV1> = globals.bind(&qh, 1..=3, ()).ok();
+        let _pwins: Option<pwins::OrgKdePlasmaWindowManagement> = if tops.is_none() { globals.bind(&qh, 1..=16, ()).ok() } else { None };
         let _seat: Option<wl_seat::WlSeat> = globals.bind(&qh, 1..=5, ()).ok();
-        let mut state = State { outputs: vec![], configured: None, closed: false, frame_done: true, toplevels: vec![], wl_pointer: None, pointer: None, pointer_down: false, pointer_moved: false };
+        let mut state = State { outputs: vec![], configured: None, closed: false, frame_done: true, toplevels: vec![], plasma: vec![], wl_pointer: None, pointer: None, pointer_down: false, pointer_moved: false };
         for g in globals.contents().clone_list() {
             if g.interface == "wl_output" && g.version >= 4 {
                 let o: wl_output::WlOutput = globals.registry().bind(g.name, 4, &qh, ());
@@ -225,6 +233,37 @@ impl Dispatch<top::ZwlrForeignToplevelHandleV1, ()> for State {
         }
     }
 }
+
+impl Dispatch<pwins::OrgKdePlasmaWindowManagement, ()> for State {
+    fn event(s: &mut Self, m: &pwins::OrgKdePlasmaWindowManagement, e: pwins::Event, _: &(), _: &Connection, qh: &QueueHandle<Self>) {
+        let w = match e {
+            pwins::Event::Window { id } => m.get_window(id, qh, ()),
+            pwins::Event::WindowWithUuid { uuid, .. } => m.get_window_by_uuid(uuid, qh, ()),
+            _ => return,
+        };
+        s.plasma.push((w, [false; 3]));
+    }
+}
+
+impl Dispatch<pwin::OrgKdePlasmaWindow, ()> for State {
+    fn event(s: &mut Self, w: &pwin::OrgKdePlasmaWindow, e: pwin::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        match e {
+            pwin::Event::Unmapped => {
+                if w.version() >= 4 {
+                    w.destroy();
+                }
+                s.plasma.retain(|t| &t.0 != w);
+            }
+            pwin::Event::StateChanged { flags } => {
+                if let Some(t) = s.plasma.iter_mut().find(|t| &t.0 == w) {
+                    t.1 = plasma_state(flags);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 impl Dispatch<wl_seat::WlSeat, ()> for State {
     fn event(s: &mut Self, seat: &wl_seat::WlSeat, e: wl_seat::Event, _: &(), _: &Connection, qh: &QueueHandle<Self>) {
         if let wl_seat::Event::Capabilities { capabilities: WEnum::Value(c) } = e
@@ -271,5 +310,13 @@ mod tests {
         assert_eq!(window_state(&st(&[3])), [false; 3]);
         assert_eq!(window_state(&st(&[0, 2])), [true, true, false]);
         assert_eq!(window_state(&[]), [false; 3]);
+    }
+
+    #[test]
+    fn only_the_active_plasma_window_counts() {
+        assert_eq!(plasma_state(0x1 | 0x8), [true, false, true]);
+        assert_eq!(plasma_state(0x8 | 0x4), [false; 3]);
+        assert_eq!(plasma_state(0x1 | 0x4 | 0x100), [true, true, false]);
+        assert_eq!(plasma_state(0), [false; 3]);
     }
 }
