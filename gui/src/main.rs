@@ -343,7 +343,7 @@ impl App {
         let Some(item) = self.items.iter().find(|i| i.id == id) else { return };
         self.props = model::wallpaper_props(&item.path);
         let position = model::shapes_differ(item.aspect, self.status.size_of(self.play_on.as_deref()));
-        self.props.splice(0..0, model::layout_props(&item.kind, item.sound, item.mouse, item.particles, position, item.align));
+        self.props.splice(0..0, model::layout_props(&item.kind, item.sound, item.mouse, item.particles, item.audio, position, item.align));
         self.values = model::merged_values(&self.props, &model::read_json(&model::props_path(id)));
         self.selected = Some(id.to_string());
     }
@@ -803,7 +803,7 @@ esac
     fn toggle_starts_daemon_plays_selection_and_stops_it() {
         let (dir, cli) = fake_cli("toggle");
         let mut app = App::with_cli(cli);
-        app.items = vec![Item { id: "42".into(), kind: "scene".into(), title: "T".into(), supported: true, path: dir.clone(), sound: true, mouse: true, particles: false, aspect: None, align: true }];
+        app.items = vec![Item { id: "42".into(), kind: "scene".into(), title: "T".into(), supported: true, path: dir.clone(), sound: true, mouse: true, particles: false, audio: false, aspect: None, align: true }];
         app.selected = Some("42".into());
         let ctx = egui::Context::default();
         assert_eq!(app.toggle(&ctx), Ok(()));
@@ -826,7 +826,7 @@ esac
         let screens = r#"[{"name":"eDP-1","key":"A","mode":"own","anchor":"eDP-1","playing":"42"},{"name":"DP-1","key":"B","mode":"duplicate","of":"A","anchor":"eDP-1","playing":"42"},{"name":"DP-2","key":"C","mode":"own","anchor":"DP-2","playing":"42"}]"#;
         std::fs::write(dir.join("screens"), screens).unwrap();
         let mut app = App::with_cli(cli);
-        app.items = vec![Item { id: "42".into(), kind: "scene".into(), title: "T".into(), supported: true, path: dir.clone(), sound: true, mouse: true, particles: false, aspect: None, align: true }];
+        app.items = vec![Item { id: "42".into(), kind: "scene".into(), title: "T".into(), supported: true, path: dir.clone(), sound: true, mouse: true, particles: false, audio: false, aspect: None, align: true }];
         app.play_on = Some("DP-2".into());
         let ctx = egui::Context::default();
         assert_eq!(app.play(&ctx, "42"), Ok(()));
@@ -845,7 +845,7 @@ esac
     #[test]
     fn scaling_options_show_for_scenes_and_videos_but_not_web() {
         let mut app = App::with_cli(PathBuf::from("/nonexistent"));
-        let item = |id: &str, kind: &str| Item { id: id.into(), kind: kind.into(), title: "T".into(), supported: true, path: "/nonexistent".into(), sound: true, mouse: true, particles: false, aspect: None, align: true };
+        let item = |id: &str, kind: &str| Item { id: id.into(), kind: kind.into(), title: "T".into(), supported: true, path: "/nonexistent".into(), sound: true, mouse: true, particles: false, audio: false, aspect: None, align: true };
         app.items = vec![item("rust_lwpe_s", "scene"), item("rust_lwpe_v", "video"), item("rust_lwpe_w", "web")];
         for (id, want) in [("rust_lwpe_s", Some("_scaling")), ("rust_lwpe_v", Some("_scaling")), ("rust_lwpe_w", Some("_sound"))] {
             app.select(id);

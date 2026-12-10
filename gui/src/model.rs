@@ -12,6 +12,7 @@ pub struct Item {
     pub sound: bool,
     pub mouse: bool,
     pub particles: bool,
+    pub audio: bool,
     pub aspect: Option<f64>,
     pub align: bool,
 }
@@ -33,6 +34,7 @@ pub fn parse_items(json: &str) -> Vec<Item> {
                 sound: v.get("sound").and_then(Value::as_bool).unwrap_or(true),
                 mouse: v.get("mouse").and_then(Value::as_bool).unwrap_or(true),
                 particles: v.get("particles").and_then(Value::as_bool).unwrap_or(false),
+                audio: v.get("audio").and_then(Value::as_bool).unwrap_or(false),
                 aspect: v.get("aspect").and_then(Value::as_f64),
                 align: v.get("align").and_then(Value::as_bool).unwrap_or(true),
             })
@@ -364,7 +366,7 @@ const LUT_FILTERS: [(&str, &str); 25] = [
     ("Vibrant Darkness", "lutx32_adventure"),
 ];
 
-pub fn layout_props(kind: &str, sound: bool, mouse: bool, particles: bool, position: bool, align: bool) -> Vec<Prop> {
+pub fn layout_props(kind: &str, sound: bool, mouse: bool, particles: bool, audio: bool, position: bool, align: bool) -> Vec<Prop> {
     let combo = |opts: &[(&str, &str)]| Kind::Combo(opts.iter().map(|(l, v)| (l.to_string(), Value::from(*v))).collect());
     let prop = |key: &str, label: &str, kind: Kind, default: Value, cond: Option<&str>| Prop { key: key.into(), label: label.into(), kind, default, condition: cond.map(Into::into) };
     let slider = |key: &str, label: &str, max: f64, default: i32, cond: &str| prop(key, label, Kind::Slider { min: 0.0, max, step: 1.0 }, default.into(), Some(cond));
@@ -382,6 +384,7 @@ pub fn layout_props(kind: &str, sound: bool, mouse: bool, particles: bool, posit
     }
     props.extend((kind == "scene" && mouse).then(|| prop("_mouse", "Mouse", Kind::Bool, true.into(), None)));
     props.extend((kind == "scene" && particles).then(|| prop("_particles", "Particles", Kind::Bool, true.into(), None)));
+    props.extend((kind == "scene" && audio).then(|| prop("_audio", "Audio reactive", Kind::Bool, true.into(), None)));
     props.push(prop("_sound", "Custom sound", Kind::File, "".into(), None));
     props.push(prop("_volume", "Volume", Kind::Slider { min: 0.0, max: 100.0, step: 1.0 }, 50.into(), (!sound).then_some("_sound != ''")));
     props.extend((kind == "scene").then(|| prop("_rate", "Playback rate", Kind::Slider { min: 10.0, max: 200.0, step: 1.0 }, 100.into(), None)));
@@ -582,13 +585,13 @@ mod tests {
     fn items_parse_cli_list_json_and_skip_rows_without_id() {
         let items = parse_items(
             r#"[{"id":"1","type":"scene","title":"Rain","supported":true,"path":"/w/1"},
-                {"id":"2","type":"video","title":"","supported":false,"path":"/w/2","sound":true,"mouse":false,"particles":true,"aspect":1.5},
+                {"id":"2","type":"video","title":"","supported":false,"path":"/w/2","sound":true,"mouse":false,"particles":true,"audio":true,"aspect":1.5},
                 {"type":"web"}]"#,
         );
         assert_eq!(items.len(), 2);
-        assert_eq!(items[0], Item { id: "1".into(), kind: "scene".into(), title: "Rain".into(), supported: true, path: "/w/1".into(), sound: true, mouse: true, particles: false, aspect: None, align: true });
+        assert_eq!(items[0], Item { id: "1".into(), kind: "scene".into(), title: "Rain".into(), supported: true, path: "/w/1".into(), sound: true, mouse: true, particles: false, audio: false, aspect: None, align: true });
         assert_eq!(items[1].title, "2");
-        assert!(!items[1].supported && items[1].sound && !items[1].mouse && items[1].particles && items[1].aspect == Some(1.5));
+        assert!(!items[1].supported && items[1].sound && !items[1].mouse && items[1].particles && items[1].audio && items[1].aspect == Some(1.5));
         assert!(parse_items("not json").is_empty());
     }
 
@@ -640,9 +643,9 @@ mod tests {
         assert!(!shapes_differ(hd, Some([3840.0, 2160.0])));
         assert!(shapes_differ(hd, Some([2560.0, 1080.0])));
         assert!(shapes_differ(None, Some([1920.0, 1080.0])) && shapes_differ(hd, None));
-        assert!(layout_props("scene", false, false, false, false, true).iter().all(|p| p.key != "_position"));
-        assert!(layout_props("scene", false, false, false, true, true).iter().any(|p| p.key == "_position"));
-        let flat = layout_props("scene", false, false, false, true, false);
+        assert!(layout_props("scene", false, false, false, false, false, true).iter().all(|p| p.key != "_position"));
+        assert!(layout_props("scene", false, false, false, false, true, true).iter().any(|p| p.key == "_position"));
+        let flat = layout_props("scene", false, false, false, false, true, false);
         assert!(flat.iter().all(|p| !["_scaling", "_bars", "_position", "_x", "_y", "_zoom"].contains(&p.key.as_str())));
         assert!(["_flip", "_color", "_filter"].iter().all(|k| flat.iter().any(|p| p.key == *k)));
         assert!(parse_items(r#"[{"id":"1","type":"scene"}]"#)[0].align && !parse_items(r#"[{"id":"1","type":"scene","align":false}]"#)[0].align);
@@ -651,7 +654,7 @@ mod tests {
     #[test]
     fn custom_sound_option_shows_volume_once_a_file_is_set() {
         for kind in ["scene", "video", "web"] {
-            let props = layout_props(kind, false, false, false, true, true);
+            let props = layout_props(kind, false, false, false, false, true, true);
             let sound = props.iter().find(|p| p.key == "_sound").unwrap();
             assert_eq!((&sound.kind, &sound.default), (&Kind::File, &json!("")));
             let vol = props.iter().find(|p| p.key == "_volume").unwrap();
@@ -659,7 +662,7 @@ mod tests {
             assert!(!condition_holds(vol.condition.as_deref().unwrap(), &vals(Value::Null)));
             assert!(condition_holds(vol.condition.as_deref().unwrap(), &vals(json!({"_sound": "/m/a.mp3"}))));
         }
-        assert_eq!(layout_props("video", true, false, false, true, true).iter().find(|p| p.key == "_volume").unwrap().condition, None);
+        assert_eq!(layout_props("video", true, false, false, false, true, true).iter().find(|p| p.key == "_volume").unwrap().condition, None);
     }
 
     #[test]
@@ -785,7 +788,7 @@ mod tests {
 
     #[test]
     fn layout_props_save_only_when_changed_and_bars_show_only_for_fit() {
-        let props = layout_props("scene", true, true, false, true, true);
+        let props = layout_props("scene", true, true, false, false, true, true);
         let mut vals = merged_values(&props, &json!({"_scaling": "fit"}));
         assert_eq!(vals["_mouse"], json!(true));
         assert_eq!(vals["_bars"], json!("black"));
@@ -797,26 +800,29 @@ mod tests {
         assert_eq!(overrides(&props, &merged_values(&props, &Value::Null)), json!({}));
         vals.insert("_mouse".into(), json!(false));
         assert_eq!(overrides(&props, &vals)["_mouse"], json!(false));
-        assert!(layout_props("video", true, false, false, true, true).iter().all(|p| p.key != "_mouse"));
-        assert!(layout_props("video", true, false, false, true, true).iter().any(|p| p.key == "_volume" && p.default == json!(50)));
+        assert!(layout_props("video", true, false, false, false, true, true).iter().all(|p| p.key != "_mouse"));
+        assert!(layout_props("video", true, false, false, false, true, true).iter().any(|p| p.key == "_volume" && p.default == json!(50)));
         assert_eq!(vals["_volume"], json!(50));
         assert!(props.iter().any(|p| p.key == "_rate" && p.default == json!(100)));
-        assert!(layout_props("scene", false, true, false, true, true).iter().all(|p| p.key != "_volume" || p.condition.as_deref() == Some("_sound != ''")));
-        assert!(layout_props("video", true, false, false, true, true).iter().all(|p| p.key != "_rate"));
-        assert!(layout_props("scene", true, false, false, true, true).iter().all(|p| p.key != "_mouse"));
-        assert!(layout_props("scene", false, false, true, true, true).iter().any(|p| p.key == "_particles" && p.default == json!(true)));
-        assert!(layout_props("scene", false, false, false, true, true).iter().all(|p| p.key != "_particles"));
+        assert!(layout_props("scene", false, true, false, false, true, true).iter().all(|p| p.key != "_volume" || p.condition.as_deref() == Some("_sound != ''")));
+        assert!(layout_props("video", true, false, false, false, true, true).iter().all(|p| p.key != "_rate"));
+        assert!(layout_props("scene", true, false, false, false, true, true).iter().all(|p| p.key != "_mouse"));
+        assert!(layout_props("scene", false, false, true, false, true, true).iter().any(|p| p.key == "_particles" && p.default == json!(true)));
+        assert!(layout_props("scene", false, false, false, false, true, true).iter().all(|p| p.key != "_particles"));
+        assert!(layout_props("scene", false, false, false, true, true, true).iter().any(|p| p.key == "_audio" && p.default == json!(true)));
+        assert!(layout_props("scene", false, false, false, false, true, true).iter().all(|p| p.key != "_audio"));
+        assert!(layout_props("video", false, false, false, true, true, true).iter().all(|p| p.key != "_audio"));
     }
 
     #[test]
     fn layout_props_show_wallpaper_engine_alignment_colour_and_filter_options() {
-        let keys = |kind, sound| layout_props(kind, sound, false, false, true, true).into_iter().map(|p| p.key).collect::<Vec<_>>();
+        let keys = |kind, sound| layout_props(kind, sound, false, false, false, true, true).into_iter().map(|p| p.key).collect::<Vec<_>>();
         for k in ["_position", "_x", "_y", "_zoom", "_flip", "_color", "_brightness", "_contrast", "_saturation", "_hue", "_filter", "_filter_amount"] {
             assert!(keys("scene", false).contains(&k.to_string()) && keys("video", false).contains(&k.to_string()), "{k}");
         }
         let web = keys("web", true);
         assert_eq!(web, ["_sound", "_volume", "_flip", "_color", "_brightness", "_contrast", "_saturation", "_hue"]);
-        let props = layout_props("video", false, false, false, true, true);
+        let props = layout_props("video", false, false, false, false, true, true);
         let cond = |key: &str| props.iter().find(|p| p.key == key).unwrap().condition.clone().unwrap();
         let holds = |key: &str, v: Value| condition_holds(&cond(key), &merged_values(&props, &v));
         assert!(holds("_position", Value::Null) && !holds("_position", json!({"_scaling": "center"})));

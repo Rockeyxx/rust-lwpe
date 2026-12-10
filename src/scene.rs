@@ -697,16 +697,24 @@ pub fn load(a: &Assets) -> Result<Scene, String> {
     load_with_props(a, &HashMap::new())
 }
 
-pub fn uses(a: &Assets) -> (bool, bool, Option<f32>, bool) {
-    let Some(raw) = a.read(&a.scene_file) else { return (false, false, None, false) };
+pub fn uses(a: &Assets) -> (bool, bool, Option<f32>, bool, bool) {
+    let Some(raw) = a.read(&a.scene_file) else { return (false, false, None, false, false) };
     let text = String::from_utf8_lossy(raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&raw)).into_owned();
-    let Ok(j) = serde_json::from_str::<Value>(&text) else { return (false, false, None, false) };
+    let Ok(j) = serde_json::from_str::<Value>(&text) else { return (false, false, None, false, false) };
     let aspect = j["general"].get("orthogonalprojection").filter(|o| o.is_object()).map(|o| f(o.get("width"), 1920.0) / f(o.get("height"), 1080.0));
     let sound = j["objects"].as_array().is_some_and(|o| o.iter().any(|o| parse_sound(o).is_some()));
     let particles = j["objects"].as_array().is_some_and(|o| o.iter().any(|o| o.get("particle").is_some()));
     let mut shaders = a.pkg.iter().flat_map(|p| &p.entries).filter(|e| e.name.ends_with(".frag") || e.name.ends_with(".vert"));
-    let mouse = parallax(&j["general"]).is_some() || text.contains("cursor") || shaders.any(|e| a.read(&e.name).is_some_and(|b| b.windows(9).any(|w| w == b"g_Pointer")));
-    (sound, mouse, aspect, particles)
+    let mouse = parallax(&j["general"]).is_some() || text.contains("cursor") || shaders.clone().any(|e| a.read(&e.name).is_some_and(|b| b.windows(9).any(|w| w == b"g_Pointer")));
+    // shortcut: only packaged shaders are scanned, so an audio effect from WE's shared assets/ is missed; scan referenced effects if that shows up.
+    let audio = text.contains("registerAudioBuffers") || shaders.any(|e| a.read(&e.name).is_some_and(|b| shader_reads_audio(&b, &text)));
+    (sound, mouse, aspect, particles, audio)
+}
+
+/// WE's shared effects (shake, pulse) read audio only behind `#if AUDIOPROCESSING`, which the scene turns on per pass.
+fn shader_reads_audio(src: &[u8], scene: &str) -> bool {
+    let has = |s: &[u8], pat: &[u8]| s.windows(pat.len()).any(|w| w == pat);
+    has(src, b"g_AudioSpectrum") && (!has(src, b"AUDIOPROCESSING") || scene.match_indices("\"AUDIOPROCESSING\"").any(|(i, m)| scene[i + m.len()..].trim_start().trim_start_matches(':').trim_start().starts_with(|c: char| c.is_ascii_digit() && c != '0')))
 }
 
 fn parallax(g: &Value) -> Option<[f32; 3]> {
@@ -932,6 +940,16 @@ mod tests {
         let p = json!({"textures": [null, "cover", "cover"], "usertextures": [null, {"name": "$mediaPreviousThumbnail", "type": "system"}, {"name": "$mediaThumbnail", "type": "system"}]});
         assert_eq!(pass_textures(&p), ["", "$mediaPreviousThumbnail", "$mediaThumbnail"]);
         assert_eq!(pass_textures(&json!({"textures": ["a"], "usertextures": [{"name": "$unknown", "type": "system"}]})), ["a"]);
+    }
+
+    #[test]
+    fn audio_counts_only_when_the_shader_reads_it_unconditionally_or_the_combo_is_on() {
+        let gated = b"#if AUDIOPROCESSING\nuniform float g_AudioSpectrum16Left[16];\n#endif";
+        assert!(shader_reads_audio(b"uniform float g_AudioSpectrum64Left[64];", r#"{}"#));
+        assert!(!shader_reads_audio(gated, r#"{"combos":{"AUDIOPROCESSING":0}}"#));
+        assert!(!shader_reads_audio(gated, r#"{"effects":[{"file":"effects/shake/effect.json"}]}"#));
+        assert!(shader_reads_audio(gated, r#"{"combos":{"AUDIOPROCESSING" : 3}}"#));
+        assert!(!shader_reads_audio(b"uniform vec2 g_Pointer;", "{}"));
     }
 
     #[test]
