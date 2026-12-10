@@ -369,15 +369,15 @@ impl Item {
         }
     }
 
-    pub fn uses(&self) -> (bool, bool, Option<f32>) {
+    pub fn uses(&self) -> (bool, bool, Option<f32>, bool) {
         match self.kind.as_str() {
-            "scene" => crate::scene::Assets::open(&content_dir(&self.dir), None).map_or((false, false, None), |a| crate::scene::uses(&a)),
+            "scene" => crate::scene::Assets::open(&content_dir(&self.dir), None).map_or((false, false, None, false), |a| crate::scene::uses(&a)),
             "video" => {
                 let (audio, size) = crate::video::streams(&content_dir(&self.dir).join(&self.file));
-                (audio, false, size.map(|[w, h]| w as f32 / h as f32))
+                (audio, false, size.map(|[w, h]| w as f32 / h as f32), false)
             }
-            "web" => (true, false, None),
-            _ => (false, false, None),
+            "web" => (true, false, None, false),
+            _ => (false, false, None, false),
         }
     }
 }
@@ -421,8 +421,8 @@ pub fn list(as_json: bool) {
         let v: Vec<Value> = items
             .iter()
             .map(|i| {
-                let (sound, mouse, aspect) = i.uses();
-                json!({"id": i.id, "type": i.kind, "title": i.title, "supported": i.supported(), "path": i.dir, "sound": sound, "mouse": mouse, "aspect": aspect, "align": i.kind != "scene" || aspect.is_some()})
+                let (sound, mouse, aspect, particles) = i.uses();
+                json!({"id": i.id, "type": i.kind, "title": i.title, "supported": i.supported(), "path": i.dir, "sound": sound, "mouse": mouse, "particles": particles, "aspect": aspect, "align": i.kind != "scene" || aspect.is_some()})
             })
             .collect();
         println!("{}", Value::Array(v));
@@ -807,13 +807,14 @@ mod tests {
             }
             Item { id: id.into(), kind: kind.into(), file: String::new(), title: String::new(), dir }.uses()
         };
-        assert_eq!(item("1", "scene", Some(r#"{"objects":[{"id":1},{"id":2,"sound":["sounds/a.mp3"]}]}"#)), (true, false, None));
-        assert_eq!(item("2", "scene", Some("\u{feff}{\"general\":{\"cameraparallax\":true},\"objects\":[{\"id\":1,\"sound\":[]}]}")), (false, true, None));
-        assert_eq!(item("3", "scene", Some(r#"{"objects":[{"id":1,"script":"export function cursorClick(e) {}"}]}"#)), (false, true, None));
-        assert_eq!(item("7", "scene", Some(r#"{"general":{"orthogonalprojection":{"width":1000,"height":500}},"objects":[]}"#)), (false, false, Some(2.0)));
-        assert_eq!(item("4", "scene", None), (false, false, None));
-        assert_eq!(item("5", "video", None), (false, false, None));
-        assert_eq!(item("6", "web", None), (true, false, None));
+        assert_eq!(item("1", "scene", Some(r#"{"objects":[{"id":1},{"id":2,"sound":["sounds/a.mp3"]}]}"#)), (true, false, None, false));
+        assert_eq!(item("2", "scene", Some("\u{feff}{\"general\":{\"cameraparallax\":true},\"objects\":[{\"id\":1,\"sound\":[]}]}")), (false, true, None, false));
+        assert_eq!(item("3", "scene", Some(r#"{"objects":[{"id":1,"script":"export function cursorClick(e) {}"}]}"#)), (false, true, None, false));
+        assert_eq!(item("7", "scene", Some(r#"{"general":{"orthogonalprojection":{"width":1000,"height":500}},"objects":[]}"#)), (false, false, Some(2.0), false));
+        assert_eq!(item("8", "scene", Some(r#"{"objects":[{"id":1,"particle":"particles/snow.json"}]}"#)), (false, false, None, true));
+        assert_eq!(item("4", "scene", None), (false, false, None, false));
+        assert_eq!(item("5", "video", None), (false, false, None, false));
+        assert_eq!(item("6", "web", None), (true, false, None, false));
         let _ = std::fs::remove_dir_all(&ws);
     }
 

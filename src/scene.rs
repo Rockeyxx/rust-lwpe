@@ -697,15 +697,16 @@ pub fn load(a: &Assets) -> Result<Scene, String> {
     load_with_props(a, &HashMap::new())
 }
 
-pub fn uses(a: &Assets) -> (bool, bool, Option<f32>) {
-    let Some(raw) = a.read(&a.scene_file) else { return (false, false, None) };
+pub fn uses(a: &Assets) -> (bool, bool, Option<f32>, bool) {
+    let Some(raw) = a.read(&a.scene_file) else { return (false, false, None, false) };
     let text = String::from_utf8_lossy(raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&raw)).into_owned();
-    let Ok(j) = serde_json::from_str::<Value>(&text) else { return (false, false, None) };
+    let Ok(j) = serde_json::from_str::<Value>(&text) else { return (false, false, None, false) };
     let aspect = j["general"].get("orthogonalprojection").filter(|o| o.is_object()).map(|o| f(o.get("width"), 1920.0) / f(o.get("height"), 1080.0));
     let sound = j["objects"].as_array().is_some_and(|o| o.iter().any(|o| parse_sound(o).is_some()));
+    let particles = j["objects"].as_array().is_some_and(|o| o.iter().any(|o| o.get("particle").is_some()));
     let mut shaders = a.pkg.iter().flat_map(|p| &p.entries).filter(|e| e.name.ends_with(".frag") || e.name.ends_with(".vert"));
     let mouse = parallax(&j["general"]).is_some() || text.contains("cursor") || shaders.any(|e| a.read(&e.name).is_some_and(|b| b.windows(9).any(|w| w == b"g_Pointer")));
-    (sound, mouse, aspect)
+    (sound, mouse, aspect, particles)
 }
 
 fn parallax(g: &Value) -> Option<[f32; 3]> {
@@ -738,6 +739,7 @@ pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>) -> Result
     let mut all_layers = vec![];
     let mut scripts = vec![];
     let mut skipped = vec![];
+    let particles = overrides.get("_particles").and_then(Value::as_bool).unwrap_or(true);
     let mut sounds = vec![];
     for o in objs {
         let name = o.get("name").and_then(Value::as_str).unwrap_or("").to_string();
@@ -869,6 +871,9 @@ pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>) -> Result
                 text: txt,
             }));
         } else if let Some(p) = o.get("particle").and_then(Value::as_str) {
+            if !particles {
+                continue;
+            }
             let Some(sys) = a.json(p) else {
                 skipped.push(("particle (file missing)", name));
                 continue;
@@ -927,6 +932,19 @@ mod tests {
         let p = json!({"textures": [null, "cover", "cover"], "usertextures": [null, {"name": "$mediaPreviousThumbnail", "type": "system"}, {"name": "$mediaThumbnail", "type": "system"}]});
         assert_eq!(pass_textures(&p), ["", "$mediaPreviousThumbnail", "$mediaThumbnail"]);
         assert_eq!(pass_textures(&json!({"textures": ["a"], "usertextures": [{"name": "$unknown", "type": "system"}]})), ["a"]);
+    }
+
+    #[test]
+    fn particles_off_skips_particle_objects_quietly() {
+        let dir = std::env::temp_dir().join("rust_lwpe_particles_off");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("scene.json"), r#"{"objects":[{"id":1,"name":"snow","particle":"particles/snow.json"}]}"#).unwrap();
+        let a = Assets::open(&dir, None).unwrap();
+        assert!(uses(&a).3);
+        assert_eq!(load(&a).unwrap().skipped, [("particle (file missing)", "snow".to_string())]);
+        let off = HashMap::from([("_particles".to_string(), json!(false))]);
+        assert!(load_with_props(&a, &off).unwrap().skipped.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
