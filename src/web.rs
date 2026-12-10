@@ -29,8 +29,27 @@ pub fn helper_path() -> Option<PathBuf> {
         .filter(|p| p.is_file())
 }
 
-pub fn build_args(html: &Path, output: Option<&str>, layer: LayerLevel, props: Option<&Path>) -> Vec<String> {
+pub fn volume_js(v: f32) -> String {
+    format!(
+        r#"(function(V){{
+var d=Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype,"volume");
+Object.defineProperty(HTMLMediaElement.prototype,"volume",{{configurable:true,get:function(){{return this.__lwpeV===undefined?1:this.__lwpeV}},set:function(x){{if(!(x>=0&&x<=1))return d.set.call(this,x);d.set.call(this,x*V);this.__lwpeV=x}}}});
+var fix=function(m){{if(m.__lwpeV===undefined)m.volume=1}};
+var play=HTMLMediaElement.prototype.play;
+HTMLMediaElement.prototype.play=function(){{fix(this);return play.apply(this,arguments)}};
+document.addEventListener("play",function(e){{if(e.target instanceof HTMLMediaElement)fix(e.target)}},true);
+var A=window.AudioContext||window.webkitAudioContext,B=window.BaseAudioContext||A,dd=B&&Object.getOwnPropertyDescriptor(B.prototype,"destination");
+if(dd)Object.defineProperty(B.prototype,"destination",{{configurable:true,get:function(){{var r=dd.get.call(this);if(!(this instanceof A))return r;if(!this.__lwpeG){{var g=this.createGain();g.gain.value=V;g.connect(r);g.maxChannelCount=r.maxChannelCount;this.__lwpeG=g}}return this.__lwpeG}}}});
+}})({v});"#
+    )
+}
+
+pub fn build_args(html: &Path, output: Option<&str>, layer: LayerLevel, props: Option<&Path>, volume: f32) -> Vec<String> {
     let mut args = vec!["--layer".to_string(), layer.as_str().to_string()];
+    if volume < 1.0 {
+        args.push("--script".to_string());
+        args.push(volume_js(volume));
+    }
     if let Some(out) = output {
         args.push("--output".to_string());
         args.push(out.to_string());
@@ -43,9 +62,9 @@ pub fn build_args(html: &Path, output: Option<&str>, layer: LayerLevel, props: O
     args
 }
 
-pub fn spawn(html: &Path, output: Option<&str>, layer: LayerLevel, props: Option<&Path>) -> R<Child> {
+pub fn spawn(html: &Path, output: Option<&str>, layer: LayerLevel, props: Option<&Path>, volume: f32) -> R<Child> {
     let bin = helper_path().ok_or("rust-lwpe-web helper not built or found in PATH")?;
-    crate::sound::die_with_parent(Command::new(bin).args(build_args(html, output, layer, props)).stdin(Stdio::piped()))
+    crate::sound::die_with_parent(Command::new(bin).args(build_args(html, output, layer, props, volume)).stdin(Stdio::piped()))
         .spawn()
         .map_err(|e| format!("web helper spawn: {e}").into())
 }
@@ -78,7 +97,39 @@ mod tests {
 
     #[test]
     fn build_args_includes_layer_and_output() {
-        let a = build_args(Path::new("/tmp/index.html"), Some("DP-1"), LayerLevel::Bottom, Some(Path::new("/tmp/p.json")));
+        let a = build_args(Path::new("/tmp/index.html"), Some("DP-1"), LayerLevel::Bottom, Some(Path::new("/tmp/p.json")), 1.0);
         assert_eq!(a, vec!["--layer", "bottom", "--output", "DP-1", "--props", "/tmp/p.json", "/tmp/index.html"]);
+        let a = build_args(Path::new("/tmp/index.html"), None, LayerLevel::Bottom, None, 0.5);
+        assert_eq!(a[..3], ["--layer", "bottom", "--script"]);
+        assert_eq!(a[3], volume_js(0.5));
+    }
+
+    #[test]
+    fn volume_script_scales_media_elements_and_web_audio() {
+        let rt = rquickjs::Runtime::new().unwrap();
+        let ctx = rquickjs::Context::full(&rt).unwrap();
+        ctx.with(|c| {
+            c.eval::<(), _>(
+                r#"var window = globalThis, listeners = {};
+                var document = { addEventListener: function(t, f) { listeners[t] = f; } };
+                function HTMLMediaElement() {}
+                Object.defineProperty(HTMLMediaElement.prototype, "volume", { configurable: true, get: function() { return this.real === undefined ? 1 : this.real; }, set: function(x) { if (x < 0 || x > 1) throw new RangeError(); this.real = x; } });
+                HTMLMediaElement.prototype.play = function() { return "played"; };
+                function BaseAudioContext() {}
+                Object.defineProperty(BaseAudioContext.prototype, "destination", { configurable: true, get: function() { return this.dest || (this.dest = { maxChannelCount: 6 }); } });
+                BaseAudioContext.prototype.createGain = function() { return { gain: { value: 1 }, connect: function(d) { this.to = d; } }; };
+                function AudioContext() {}
+                AudioContext.prototype = Object.create(BaseAudioContext.prototype);"#,
+            )
+            .unwrap();
+            c.eval::<(), _>(volume_js(0.5)).unwrap();
+            let check = |js: &str| assert!(c.eval::<bool, _>(js).unwrap(), "{js}");
+            check("var m = new HTMLMediaElement(); m.play() === 'played' && m.real === 0.5 && m.volume === 1");
+            check("m.volume = 0.4; m.real === 0.2 && m.volume === 0.4");
+            check("try { m.volume = 2; false } catch (e) { e instanceof RangeError }");
+            check("var t = new HTMLMediaElement(); listeners.play({ target: t }); t.real === 0.5");
+            check("var a = new AudioContext(), g = a.destination; g === a.destination && g.gain.value === 0.5 && g.to === a.dest && g.maxChannelCount === 6");
+            check("var o = new BaseAudioContext(); o.destination === o.dest");
+        });
     }
 }

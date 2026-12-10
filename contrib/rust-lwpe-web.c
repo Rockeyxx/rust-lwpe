@@ -60,6 +60,7 @@ int main(int argc, char **argv) {
     const char *output = NULL;
     const char *html_path = NULL;
     const char *props_path = NULL;
+    const char *extra_js = NULL;
     GtkLayerShellLayer layer = GTK_LAYER_SHELL_LAYER_BACKGROUND;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--output") == 0 && i + 1 < argc) {
@@ -71,6 +72,8 @@ int main(int argc, char **argv) {
             } else if (strcmp(lvl, "background") == 0) {
                 layer = GTK_LAYER_SHELL_LAYER_BACKGROUND;
             }
+        } else if (strcmp(argv[i], "--script") == 0 && i + 1 < argc) {
+            extra_js = argv[++i];
         } else if (strcmp(argv[i], "--props") == 0 && i + 1 < argc) {
             props_path = argv[++i];
         } else {
@@ -102,6 +105,12 @@ int main(int argc, char **argv) {
         PRELUDE, WEBKIT_USER_CONTENT_INJECT_TOP_FRAME, WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START, NULL, NULL);
     webkit_user_content_manager_add_script(ucm, script);
     webkit_user_script_unref(script);
+    if (extra_js) {
+        script = webkit_user_script_new(
+            extra_js, WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES, WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START, NULL, NULL);
+        webkit_user_content_manager_add_script(ucm, script);
+        webkit_user_script_unref(script);
+    }
 
     WebKitWebsitePolicies *policies = webkit_website_policies_new_with_policies("autoplay", WEBKIT_AUTOPLAY_ALLOW, NULL);
     WebKitWebView *wv = WEBKIT_WEB_VIEW(g_object_new(WEBKIT_TYPE_WEB_VIEW, "user-content-manager", ucm, "website-policies", policies, NULL));
@@ -110,6 +119,7 @@ int main(int argc, char **argv) {
     webkit_settings_set_allow_file_access_from_file_urls(st, TRUE);
     webkit_settings_set_allow_universal_access_from_file_urls(st, TRUE);
     webkit_settings_set_enable_webgl(st, TRUE);
+    webkit_settings_set_enable_webaudio(st, TRUE);
     webkit_settings_set_media_playback_requires_user_gesture(st, FALSE);
     const GdkRGBA black = {0, 0, 0, 1};
     webkit_web_view_set_background_color(wv, &black);

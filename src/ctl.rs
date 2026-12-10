@@ -315,6 +315,7 @@ impl Item {
         match self.kind.as_str() {
             "scene" => crate::scene::Assets::open(&content_dir(&self.dir), None).map_or((false, false), |a| crate::scene::uses(&a)),
             "video" => (crate::video::has_audio(&content_dir(&self.dir).join(&self.file)), false),
+            "web" => (true, false),
             _ => (false, false),
         }
     }
@@ -668,7 +669,7 @@ mod tests {
         assert_eq!(item("3", "scene", Some(r#"{"objects":[{"id":1,"script":"export function cursorClick(e) {}"}]}"#)), (false, true));
         assert_eq!(item("4", "scene", None), (false, false));
         assert_eq!(item("5", "video", None), (false, false));
-        assert_eq!(item("6", "web", None), (false, false));
+        assert_eq!(item("6", "web", None), (true, false));
         let _ = std::fs::remove_dir_all(&ws);
     }
 
