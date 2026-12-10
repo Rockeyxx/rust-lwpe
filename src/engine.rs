@@ -29,19 +29,16 @@ fn descendants(pid: i32) -> Vec<i32> {
     kids.iter().flat_map(|&k| std::iter::once(k).chain(descendants(k))).collect()
 }
 
-fn group(pid: i32) -> Option<i32> {
-    std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?.rsplit(')').next()?.split_whitespace().nth(2)?.parse().ok()
-}
-
-fn wallpaper_procs(pid: i32) -> Vec<i32> {
-    let g = group(pid);
-    descendants(pid).into_iter().filter(|&p| group(p) == g).collect()
-}
-
 fn signal_all(pids: &[i32], sig: i32) {
     for &p in pids {
         unsafe { kill(p, sig) };
     }
+}
+
+fn freeze(pids: &[i32], on: bool) -> Vec<i32> {
+    let all: Vec<i32> = pids.iter().flat_map(|&p| std::iter::once(p).chain(descendants(p))).collect();
+    signal_all(&all, if on { SIGSTOP } else { SIGCONT });
+    all
 }
 
 pub struct Engine {
@@ -66,6 +63,7 @@ pub struct Engine {
     volume: f32,
     rate: f32,
     paused_at: Option<Instant>,
+    frozen: Vec<i32>,
     loaded: Option<(PathBuf, Option<PathBuf>)>,
     stopped: bool,
     tracks: Vec<crate::sound::Track>,
@@ -112,6 +110,7 @@ impl Engine {
                 rate: 1.0,
                 rules: Rules { focused: Action::Run, maximized: Action::Run, fullscreen: Action::Run, audio: Action::Run, battery: Action::Run },
                 paused_at: None,
+                frozen: Vec::new(),
                 loaded: None,
                 stopped: false,
                 tracks: Vec::new(),
@@ -143,13 +142,19 @@ impl Engine {
         }
     }
 
+    fn pids(&self) -> Vec<i32> {
+        let web = self.web_child.iter().map(|c| c.id() as i32);
+        self.renderer.pids().into_iter().chain(self.sound.iter().flat_map(crate::sound::Player::pids)).chain(web).collect()
+    }
+
     fn set_paused(&mut self, paused: bool) {
-        let me = wallpaper_procs(std::process::id() as i32);
         if paused {
-            self.paused_at.get_or_insert_with(Instant::now);
-            signal_all(&me, SIGSTOP);
+            if self.paused_at.is_none() {
+                self.paused_at = Some(Instant::now());
+                self.frozen = freeze(&self.pids(), true);
+            }
         } else if let Some(t) = self.paused_at.take() {
-            signal_all(&me, SIGCONT);
+            freeze(&std::mem::take(&mut self.frozen), false);
             self.start += t.elapsed();
             self.last = Instant::now();
         }
@@ -444,13 +449,20 @@ mod tests {
     }
 
     #[test]
-    fn pausing_leaves_processes_in_their_own_group_alone() {
-        let mut sh = std::process::Command::new("bash").args(["-c", "sleep 30 & set -m; sleep 30 & wait"]).spawn().unwrap();
+    fn freezing_one_list_leaves_other_processes_running() {
+        let mut a = std::process::Command::new("sh").args(["-c", "sleep 30 & wait"]).spawn().unwrap();
+        let mut b = std::process::Command::new("sleep").arg("30").spawn().unwrap();
         std::thread::sleep(Duration::from_millis(200));
-        let all = descendants(sh.id() as i32);
-        let frozen = wallpaper_procs(sh.id() as i32);
-        assert_eq!((all.len(), frozen.len()), (2, 1));
-        signal_all(&all, 9);
-        let _ = sh.wait();
+        let frozen = freeze(&[a.id() as i32], true);
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(frozen.len(), 2);
+        assert!(frozen.iter().all(|&p| state(p) == 'T'));
+        assert_ne!(state(b.id() as i32), 'T');
+        freeze(&frozen, false);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(frozen.iter().all(|&p| state(p) != 'T'));
+        signal_all(&frozen, 9);
+        let _ = b.kill();
+        let _ = (a.wait(), b.wait());
     }
 }

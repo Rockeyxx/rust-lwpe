@@ -1852,6 +1852,12 @@ impl Renderer {
         Some(self.texs.len() - 1)
     }
 
+    pub fn pids(&self) -> Vec<i32> {
+        let players = self.video.iter().chain(self.video_texs.iter().map(|v| &v.st)).filter_map(|v| v.player.pid());
+        let converts = self.video_texs.iter().filter_map(|v| v.convert.as_ref().map(|c| c.0.id() as i32));
+        players.chain(converts).chain(self.audio.iter().filter_map(AudioMonitor::pid)).collect()
+    }
+
     pub fn unload(&mut self, gpu: &Gpu) {
         let d = &gpu.device;
         unsafe {

@@ -34,6 +34,10 @@ pub struct AudioMonitor {
 }
 
 impl AudioMonitor {
+    pub fn pid(&self) -> Option<i32> {
+        self.child.lock().ok()?.as_ref().map(|c| c.id() as i32)
+    }
+
     /// Start background capture from the default sink monitor via `parec`.
     /// Falls back silently to zeros if `parec` or PulseAudio/PipeWire is unavailable.
     pub fn start() -> Self {

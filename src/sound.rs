@@ -5,7 +5,7 @@ use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -14,6 +14,7 @@ pub struct Player {
     master: f32,
     chans: HashMap<i64, Chan>,
     mute: Arc<AtomicBool>,
+    pids: Arc<Mutex<Vec<i32>>>,
 }
 
 struct Chan {
@@ -72,7 +73,7 @@ impl Player {
                 (t.0.id, c)
             })
             .collect();
-        let mut p = Player { master, chans, mute: Arc::default() };
+        let mut p = Player { master, chans, mute: Arc::default(), pids: Arc::default() };
         for (s, _) in tracks {
             match on.get(&s.id) {
                 Some(&v) => p.play(s.id, v),
@@ -89,12 +90,16 @@ impl Player {
         c.halt();
         (c.stop, c.done, c.started) = (Arc::default(), Arc::default(), Instant::now());
         let (stop, done, (s, files), offset) = (Arc::clone(&c.stop), Arc::clone(&c.done), c.track.clone(), c.offset);
-        let mute = Arc::clone(&self.mute);
+        let (mute, pids) = (Arc::clone(&self.mute), Arc::clone(&self.pids));
         let vol = volume.unwrap_or(s.volume) * master;
         c.thread = Some(thread::spawn(move || {
-            play(&s, &files, vol, &stop, &mute, offset);
+            play(&s, &files, vol, &stop, &mute, offset, &pids);
             done.store(true, Ordering::Relaxed);
         }));
+    }
+
+    pub fn pids(&self) -> Vec<i32> {
+        self.pids.lock().map(|v| v.clone()).unwrap_or_default()
     }
 
     pub fn set_muted(&self, muted: bool) -> bool {
@@ -237,7 +242,7 @@ fn ffmpeg_args(file: &Path, volume: f32, looped: bool, offset: f32) -> Vec<Strin
     a
 }
 
-fn play(s: &Sound, files: &[PathBuf], volume: f32, stop: &AtomicBool, mute: &AtomicBool, mut offset: f32) {
+fn play(s: &Sound, files: &[PathBuf], volume: f32, stop: &AtomicBool, mute: &AtomicBool, mut offset: f32, pids: &Mutex<Vec<i32>>) {
     let mut seed = Instant::now().elapsed().subsec_nanos() as u64 ^ std::process::id() as u64;
     let mut rand = move || {
         seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
@@ -247,7 +252,7 @@ fn play(s: &Sound, files: &[PathBuf], volume: f32, stop: &AtomicBool, mute: &Ato
     while !stop.load(Ordering::Relaxed) {
         let looped = s.mode == "loop" && files.len() == 1;
         let file = if s.mode == "random" { &files[(rand() * files.len() as f32) as usize % files.len()] } else { &files[i % files.len()] };
-        if !run_once(file, volume, looped, std::mem::take(&mut offset), stop, mute) || s.mode == "single" {
+        if !run_once(file, volume, looped, std::mem::take(&mut offset), stop, mute, pids) || s.mode == "single" {
             return;
         }
         i += 1;
@@ -294,9 +299,30 @@ pub(crate) fn die_with_parent(cmd: &mut Command) -> &mut Command {
     unsafe { cmd.pre_exec(|| if prctl(1, 9u64) == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }) }
 }
 
-fn run_once(file: &Path, volume: f32, looped: bool, offset: f32, stop: &AtomicBool, mute: &AtomicBool) -> bool {
+struct Pids<'a>(&'a Mutex<Vec<i32>>, Vec<i32>);
+
+impl Pids<'_> {
+    fn add(&mut self, c: &Child) {
+        self.1.push(c.id() as i32);
+        if let Ok(mut v) = self.0.lock() {
+            v.push(c.id() as i32);
+        }
+    }
+}
+
+impl Drop for Pids<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut v) = self.0.lock() {
+            v.retain(|p| !self.1.contains(p));
+        }
+    }
+}
+
+fn run_once(file: &Path, volume: f32, looped: bool, offset: f32, stop: &AtomicBool, mute: &AtomicBool, pids: &Mutex<Vec<i32>>) -> bool {
     let spawn = |cmd: &mut Command| die_with_parent(cmd.stderr(Stdio::null())).spawn().ok();
+    let mut mine = Pids(pids, Vec::new());
     let Some(mut dec) = spawn(Command::new("ffmpeg").args(ffmpeg_args(file, volume, looped, offset)).stdin(Stdio::null()).stdout(Stdio::piped())) else { return false };
+    mine.add(&dec);
     let Some(mut pcm) = dec.stdout.take() else { return end(&mut [dec]) };
     let Some(mut sink) = spawn(
         Command::new("pacat")
@@ -304,6 +330,7 @@ fn run_once(file: &Path, volume: f32, looped: bool, offset: f32, stop: &AtomicBo
             .stdin(Stdio::piped())
             .stdout(Stdio::null()),
     ) else { return end(&mut [dec]) };
+    mine.add(&sink);
     let Some(mut out) = sink.stdin.take() else { return end(&mut [dec, sink]) };
     unsafe { fcntl(out.as_raw_fd(), 1031, 4096) };
     let (mut buf, mut gain, mut eof) = ([0u8; 1920], 0.0f32, false);
@@ -343,6 +370,20 @@ fn end(procs: &mut [Child]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spawned_processes_are_listed_until_their_run_ends() {
+        let all = Mutex::new(Vec::new());
+        let mut child = Command::new("sleep").arg("5").spawn().unwrap();
+        {
+            let mut mine = Pids(&all, Vec::new());
+            mine.add(&child);
+            assert_eq!(*all.lock().unwrap(), [child.id() as i32]);
+        }
+        assert!(all.lock().unwrap().is_empty());
+        let _ = child.kill();
+        let _ = child.wait();
+    }
 
     #[test]
     fn fades_in_slowly_enough_to_hide_a_click_and_out_in_ten_milliseconds() {
