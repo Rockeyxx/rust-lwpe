@@ -5,7 +5,7 @@ use model::{Item, Kind, Prop, Settings, Status};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{Duration, Instant};
@@ -126,9 +126,19 @@ fn prop_editor(ui: &mut egui::Ui, p: &Prop, v: &mut Value) -> egui::Response {
 
 fn load_fallback_fonts(ctx: &egui::Context, items: &[Item]) {
     let mut files: Vec<(String, u32)> = vec![];
-    for c in model::rare_chars(items.iter().map(|i| i.title.as_str())) {
-        let Ok(out) = Command::new("fc-list").args(["-f", "%{file}|%{index}\n", &format!(":charset={:x}", c as u32)]).output() else { return };
-        if let Some(f) = model::pick_font(&String::from_utf8_lossy(&out.stdout)).filter(|f| !files.contains(f)) {
+    for chars in model::rare_chars(items.iter().map(|i| i.title.as_str())) {
+        // A font that has one sample char can miss the rest (a Korean font with a few Hanja), so ask for one with all of them first.
+        // shortcut: if no font has them all, falls back to the first char's font, upgrade to per-char coverage if titles still show boxes.
+        let all = chars.iter().map(|c| format!("{:x}", *c as u32)).collect::<Vec<_>>().join(" ");
+        let mut found = None;
+        for set in [all, format!("{:x}", chars[0] as u32)] {
+            let Ok(out) = Command::new("fc-list").args(["-f", "%{file}|%{index}\n", &format!(":charset={set}")]).output() else { return };
+            found = model::pick_font(&String::from_utf8_lossy(&out.stdout));
+            if found.is_some() {
+                break;
+            }
+        }
+        if let Some(f) = found.filter(|f| !files.contains(f)) {
             files.push(f);
         }
     }
@@ -149,8 +159,18 @@ fn load_fallback_fonts(ctx: &egui::Context, items: &[Item]) {
     ctx.set_fonts(fonts);
 }
 
+fn run_cli(cli: &Path, args: &[&str]) -> Result<String, String> {
+    let out = Command::new(cli).args(args).output().map_err(|e| format!("cannot run {}: {e}", cli.display()))?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().trim_start_matches("rust-lwpe: ").to_string())
+    }
+}
+
 struct App {
     cli: PathBuf,
+    pending: Option<Receiver<Result<(), String>>>,
     items: Vec<Item>,
     status: Status,
     settings: Settings,
@@ -179,6 +199,7 @@ impl App {
     fn with_cli(cli: PathBuf) -> Self {
         Self {
             cli,
+            pending: None,
             items: vec![],
             status: Status::default(),
             settings: Settings::from_json(&model::read_json(&model::config_dir().join("settings.json"))),
@@ -199,12 +220,18 @@ impl App {
     }
 
     fn cli(&self, args: &[&str]) -> Result<String, String> {
-        let out = Command::new(&self.cli).args(args).output().map_err(|e| format!("cannot run {}: {e}", self.cli.display()))?;
-        if out.status.success() {
-            Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-        } else {
-            Err(String::from_utf8_lossy(&out.stderr).trim().trim_start_matches("rust-lwpe: ").to_string())
-        }
+        run_cli(&self.cli, args)
+    }
+
+    /// Loading a wallpaper can take seconds, so `play` runs off the UI thread; `update` picks up the result.
+    fn cli_bg(&mut self, ctx: &egui::Context, args: Vec<String>) {
+        let (tx, rx) = channel();
+        let (cli, ctx) = (self.cli.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(run_cli(&cli, &args.iter().map(String::as_str).collect::<Vec<_>>()).map(drop));
+            ctx.request_repaint();
+        });
+        self.pending = Some(rx);
     }
 
     fn report(&mut self, r: Result<(), String>) {
@@ -276,20 +303,19 @@ impl App {
         Err("daemon did not stop".into())
     }
 
-    fn play(&mut self, id: &str) -> Result<(), String> {
+    fn play(&mut self, ctx: &egui::Context, id: &str) -> Result<(), String> {
         self.start()?;
-        self.cli(&["play", id])?;
-        self.refresh_status();
+        self.cli_bg(ctx, vec!["play".into(), id.into()]);
         Ok(())
     }
 
-    fn toggle(&mut self) -> Result<(), String> {
+    fn toggle(&mut self, ctx: &egui::Context) -> Result<(), String> {
         if self.status.running {
             return self.stop();
         }
         self.start()?;
         match self.selected.clone() {
-            Some(id) if self.status.playing.is_none() => self.play(&id),
+            Some(id) if self.status.playing.is_none() => self.play(ctx, &id),
             _ => Ok(()),
         }
     }
@@ -303,7 +329,7 @@ impl App {
         self.selected = Some(id.to_string());
     }
 
-    fn save_props(&mut self, reset: bool) -> Result<(), String> {
+    fn save_props(&mut self, ctx: &egui::Context, reset: bool) -> Result<(), String> {
         let Some(id) = self.selected.clone() else { return Ok(()) };
         let path = model::props_path(&id);
         let ov = if reset { Value::Null } else { model::overrides(&self.props, &self.values) };
@@ -314,7 +340,7 @@ impl App {
         }
         self.select(&id);
         if self.status.playing.as_deref() == Some(id.as_str()) {
-            self.cli(&["play", &id])?;
+            self.cli_bg(ctx, vec!["play".into(), id]);
         }
         Ok(())
     }
@@ -338,7 +364,7 @@ impl App {
             ui.horizontal(|ui| {
                 let label = if self.status.running { "Stop wallpaper" } else { "Start wallpaper" };
                 if ui.button(label).clicked() {
-                    let r = self.toggle();
+                    let r = self.toggle(ctx);
                     self.report(r);
                 }
                 ui.separator();
@@ -370,6 +396,11 @@ impl App {
                     (true, Some(id)) => format!("Playing {}  ·  {} MB  ·  {} layer", self.title_of(id), s.rss_kb / 1024, s.layer),
                 };
                 ui.label(text);
+                if self.pending.is_some() {
+                    ui.separator();
+                    ui.spinner();
+                    ui.label("Loading…");
+                }
                 if !self.message.is_empty() {
                     ui.separator();
                     ui.colored_label(ui.visuals().warn_fg_color, &self.message);
@@ -480,10 +511,10 @@ impl App {
                 egui::TopBottomPanel::bottom("details_actions").show_inside(ui, |ui| {
                     ui.horizontal(|ui| {
                         if ui.button("Apply").clicked() {
-                            action = Some(self.save_props(false));
+                            action = Some(self.save_props(ctx, false));
                         }
                         if ui.button("Reset to defaults").clicked() {
-                            action = Some(self.save_props(true));
+                            action = Some(self.save_props(ctx, true));
                         }
                     });
                 });
@@ -499,7 +530,7 @@ impl App {
                 let playing = self.status.playing.as_deref() == Some(item.id.as_str());
                 let label = if playing { "Current wallpaper" } else { "Set as wallpaper" };
                 if ui.add_enabled(item.supported && !playing, egui::Button::new(label)).clicked() {
-                    action = Some(self.play(&item.id));
+                    action = Some(self.play(ctx, &item.id));
                 }
                 if !item.supported {
                     ui.label("Not supported: missing file or helper.");
@@ -596,7 +627,7 @@ impl App {
         if let Some((id, play)) = clicked {
             self.select(&id);
             if play {
-                let r = self.play(&id);
+                let r = self.play(ctx, &id);
                 self.report(r);
             }
         }
@@ -608,6 +639,15 @@ impl eframe::App for App {
         while let Ok((id, img)) = self.rx.try_recv() {
             let t = ctx.load_texture(&id, img, egui::TextureOptions::LINEAR);
             self.thumbs.insert(id, t);
+        }
+        match self.pending.as_ref().map(Receiver::try_recv) {
+            Some(Ok(r)) => {
+                self.pending = None;
+                self.report(r);
+                self.refresh_status();
+            }
+            Some(Err(TryRecvError::Disconnected)) => self.pending = None,
+            _ => {}
         }
         if self.polled.elapsed() >= Duration::from_secs(2) {
             self.children.retain_mut(|c| matches!(c.try_wait(), Ok(None)));
@@ -665,10 +705,13 @@ esac
         let mut app = App::with_cli(cli);
         app.items = vec![Item { id: "42".into(), kind: "scene".into(), title: "T".into(), supported: true, path: dir.clone(), sound: true, mouse: true, aspect: None, align: true }];
         app.selected = Some("42".into());
-        assert_eq!(app.toggle(), Ok(()));
+        let ctx = egui::Context::default();
+        assert_eq!(app.toggle(&ctx), Ok(()));
+        assert_eq!(app.pending.take().unwrap().recv().unwrap(), Ok(()));
+        app.refresh_status();
         assert!(app.status.running);
         assert_eq!(app.status.playing.as_deref(), Some("42"));
-        assert_eq!(app.toggle(), Ok(()));
+        assert_eq!(app.toggle(&ctx), Ok(()));
         assert!(!app.status.running);
         let log = std::fs::read_to_string(dir.join("log")).unwrap();
         assert!(log.lines().any(|l| l == "daemon"));
@@ -693,8 +736,15 @@ esac
     fn play_reuses_running_daemon_and_reports_cli_errors() {
         let (dir, cli) = fake_cli("play");
         let mut app = App::with_cli(cli);
-        assert_eq!(app.play("7"), Ok(()));
-        assert_eq!(app.play("8"), Ok(()));
+        let ctx = egui::Context::default();
+        let play = |app: &mut App, id| {
+            assert_eq!(app.play(&ctx, id), Ok(()));
+            let r = app.pending.take().expect("play runs in the background").recv().unwrap();
+            app.refresh_status();
+            r
+        };
+        assert_eq!(play(&mut app, "7"), Ok(()));
+        assert_eq!(play(&mut app, "8"), Ok(()));
         let log = std::fs::read_to_string(dir.join("log")).unwrap();
         assert_eq!(log.lines().filter(|l| *l == "daemon").count(), 1);
         assert_eq!(app.status.playing.as_deref(), Some("8"));

@@ -467,8 +467,8 @@ pub fn overrides(props: &[Prop], values: &HashMap<String, Value>) -> Value {
     Value::Object(m)
 }
 
-pub fn rare_chars<'a>(titles: impl Iterator<Item = &'a str>) -> Vec<char> {
-    let mut blocks = std::collections::BTreeMap::new();
+pub fn rare_chars<'a>(titles: impl Iterator<Item = &'a str>) -> Vec<Vec<char>> {
+    let mut blocks = std::collections::BTreeMap::<u32, Vec<char>>::new();
     for c in titles.flat_map(str::chars) {
         let u = c as u32;
         let key = match u {
@@ -477,7 +477,10 @@ pub fn rare_chars<'a>(titles: impl Iterator<Item = &'a str>) -> Vec<char> {
             0x2000..=0x2bff | 0..=0x24f => continue,
             _ => u >> 8,
         };
-        blocks.entry(key).or_insert(c);
+        let b = blocks.entry(key).or_default();
+        if !b.contains(&c) {
+            b.push(c);
+        }
     }
     blocks.into_values().collect()
 }
@@ -754,9 +757,10 @@ mod tests {
     }
 
     #[test]
-    fn rare_chars_sample_one_char_per_block_and_skip_latin_and_symbols() {
-        let titles = ["DS", "May The 4ᵗʰ Be", "산나비(Sanabi)", "音频可视化", "Elden Ring — Moon", "Café"];
-        assert_eq!(rare_chars(titles.into_iter()), vec!['ʰ', 'ᵗ', '音', '산']);
+    fn rare_chars_group_distinct_chars_per_block_and_skip_latin_and_symbols() {
+        let titles = ["DS", "May The 4ᵗʰ Be", "산나비(Sanabi)", "音频可视化", "【壁纸】音", "Elden Ring — Moon", "Café"];
+        let groups = vec![vec!['ʰ'], vec!['ᵗ'], vec!['音', '频', '可', '视', '化', '【', '壁', '纸', '】'], vec!['산', '나', '비']];
+        assert_eq!(rare_chars(titles.into_iter()), groups);
         assert!(rare_chars(["Plain title"].into_iter()).is_empty());
     }
 
