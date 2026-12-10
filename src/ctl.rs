@@ -394,7 +394,7 @@ pub fn list(as_json: bool) {
             .iter()
             .map(|i| {
                 let (sound, mouse, aspect) = i.uses();
-                json!({"id": i.id, "type": i.kind, "title": i.title, "supported": i.supported(), "path": i.dir, "sound": sound, "mouse": mouse, "aspect": aspect})
+                json!({"id": i.id, "type": i.kind, "title": i.title, "supported": i.supported(), "path": i.dir, "sound": sound, "mouse": mouse, "aspect": aspect, "align": i.kind != "scene" || aspect.is_some()})
             })
             .collect();
         println!("{}", Value::Array(v));
@@ -723,10 +723,9 @@ mod tests {
             }
             Item { id: id.into(), kind: kind.into(), file: String::new(), title: String::new(), dir }.uses()
         };
-        let hd = Some(1920.0 / 1080.0);
-        assert_eq!(item("1", "scene", Some(r#"{"objects":[{"id":1},{"id":2,"sound":["sounds/a.mp3"]}]}"#)), (true, false, hd));
-        assert_eq!(item("2", "scene", Some("\u{feff}{\"general\":{\"cameraparallax\":true},\"objects\":[{\"id\":1,\"sound\":[]}]}")), (false, true, hd));
-        assert_eq!(item("3", "scene", Some(r#"{"objects":[{"id":1,"script":"export function cursorClick(e) {}"}]}"#)), (false, true, hd));
+        assert_eq!(item("1", "scene", Some(r#"{"objects":[{"id":1},{"id":2,"sound":["sounds/a.mp3"]}]}"#)), (true, false, None));
+        assert_eq!(item("2", "scene", Some("\u{feff}{\"general\":{\"cameraparallax\":true},\"objects\":[{\"id\":1,\"sound\":[]}]}")), (false, true, None));
+        assert_eq!(item("3", "scene", Some(r#"{"objects":[{"id":1,"script":"export function cursorClick(e) {}"}]}"#)), (false, true, None));
         assert_eq!(item("7", "scene", Some(r#"{"general":{"orthogonalprojection":{"width":1000,"height":500}},"objects":[]}"#)), (false, false, Some(2.0)));
         assert_eq!(item("4", "scene", None), (false, false, None));
         assert_eq!(item("5", "video", None), (false, false, None));
