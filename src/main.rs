@@ -7,6 +7,7 @@ mod particles;
 mod pkg;
 mod render;
 mod scene;
+mod screens;
 mod script;
 mod shader;
 mod sound;
