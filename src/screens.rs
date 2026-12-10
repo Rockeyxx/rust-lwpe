@@ -54,8 +54,10 @@ pub fn keys(s: &[ScreenInfo]) -> Vec<String> {
     s.iter().zip(&plain).map(|(x, p)| if plain.iter().filter(|q| *q == p).count() > 1 { format!("{p} ({})", x.name) } else { p.clone() }).collect()
 }
 
-pub fn lookup<'a, T>(map: &'a HashMap<String, T>, key: &str, plain: &str) -> Option<&'a T> {
-    map.get(key).or_else(|| map.get(plain))
+/// A saved entry for screen `s` known as `key` now: that key, else its plain key, else the plain key with its connector (saved while a twin was plugged in).
+pub fn lookup<'a, T>(map: &'a HashMap<String, T>, key: &str, s: &ScreenInfo) -> Option<&'a T> {
+    let plain = plain_key(s);
+    map.get(key).or_else(|| map.get(&plain)).or_else(|| map.get(&format!("{plain} ({})", s.name)))
 }
 
 pub fn first(s: &[ScreenInfo]) -> Option<usize> {
@@ -78,7 +80,7 @@ pub fn resolve(s: &[ScreenInfo], displays: &HashMap<String, Mode>) -> Vec<Group>
     let keys = keys(s);
     let plain: Vec<String> = s.iter().map(plain_key).collect();
     let mode: Vec<Mode> = (0..s.len())
-        .map(|i| lookup(displays, &keys[i], &plain[i]).cloned().unwrap_or(if i == f { Mode::Own } else { Mode::Duplicate(keys[f].clone()) }))
+        .map(|i| lookup(displays, &keys[i], &s[i]).cloned().unwrap_or(if i == f { Mode::Own } else { Mode::Duplicate(keys[f].clone()) }))
         .collect();
     let target = |of: &str| (0..s.len()).find(|&j| keys[j] == of).or_else(|| (0..s.len()).find(|&j| plain[j] == of));
     let link = |i: usize| match &mode[i] {
@@ -155,11 +157,13 @@ mod tests {
     }
 
     #[test]
-    fn lookup_prefers_the_suffixed_key_then_the_plain_one() {
-        let m: HashMap<String, i32> = [("Acme X1".to_string(), 1), ("Acme X1 (DP-2)".to_string(), 2)].into();
-        assert_eq!(lookup(&m, "Acme X1 (DP-2)", "Acme X1"), Some(&2));
-        assert_eq!(lookup(&m, "Acme X1 (DP-1)", "Acme X1"), Some(&1));
-        assert_eq!(lookup(&m, "Other", "Other"), None);
+    fn lookup_tries_the_key_then_plain_then_plain_with_connector() {
+        let m: HashMap<String, i32> = [("Acme X1".to_string(), 1), ("Acme X1 (DP-2)".to_string(), 2), ("Acme X2 (DP-3)".to_string(), 3)].into();
+        let x1 = |name: &str| scr(0, name, "X1", [0, 0], [1, 1]);
+        assert_eq!(lookup(&m, "Acme X1 (DP-2)", &x1("DP-2")), Some(&2));
+        assert_eq!(lookup(&m, "Acme X1 (DP-1)", &x1("DP-1")), Some(&1));
+        assert_eq!(lookup(&m, "Acme X2", &scr(0, "DP-3", "X2", [0, 0], [1, 1])), Some(&3));
+        assert_eq!(lookup(&m, "Acme X2", &scr(0, "DP-4", "X2", [0, 0], [1, 1])), None);
     }
 
     #[test]

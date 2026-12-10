@@ -23,8 +23,8 @@ use vk::R;
 
 const USAGE: &str = "usage: rust-lwpe <command>
   list [--json]                 Workshop items (no daemon needed)
-  play <id|folder>              tell the daemon to play a wallpaper
-  stop                          tell the daemon to show nothing
+  play <id|folder> [--output NAME]   tell the daemon to play a wallpaper (on one screen)
+  stop [--output NAME]          tell the daemon to show nothing (on one screen)
   status [--json]               what the daemon is playing, its memory
   quit                          stop the daemon
   autostart [on|off]            start the daemon at login (no argument: show on/off)
@@ -61,8 +61,9 @@ fn main() {
             ctl::list(json);
             Ok(())
         }
-        (Some("play"), Some(id)) => ctl::send(&format!("play {id}"), json),
-        (Some(c @ ("stop" | "status" | "quit")), _) => ctl::send(c, json),
+        (Some("play"), Some(id)) => ctl::send(format!("play {id} {}", opt(&args, "--output").unwrap_or_default()).trim_end(), json),
+        (Some("stop"), _) => ctl::send(format!("stop {}", opt(&args, "--output").unwrap_or_default()).trim_end(), json),
+        (Some(c @ ("status" | "quit")), _) => ctl::send(c, json),
         (Some("daemon"), _) => ctl::daemon(output.as_deref(), fps, layer, &settings),
         (Some("run"), Some(id)) => run(id, output.as_deref(), fps, layer, &settings),
         (Some("autostart"), a) => ctl::autostart(a),
@@ -85,14 +86,13 @@ fn opt(args: &[String], name: &str) -> Option<String> {
 
 fn run(id: &str, output: Option<&str>, fps: f32, layer: wl::LayerLevel, sound: &ctl::Settings) -> R<()> {
     let dir = ctl::resolve(id)?;
-    let mut eng = engine::Engine::new(output, layer)?;
+    let mut eng = engine::Engine::new(output, layer, &sound.displays, sound.playback_each)?;
     eng.set_fps(fps);
     eng.set_sound(sound.muted, sound.rules);
-    eng.load(&dir, ctl::assets().as_deref())?;
-    while let Some(sleep) = eng.tick(fps)? {
-        std::thread::sleep(sleep);
+    eng.load(None, &dir, ctl::assets().as_deref())?;
+    loop {
+        std::thread::sleep(eng.tick(fps)?);
     }
-    Ok(())
 }
 
 /// Step 2 floor: clear the background layer once, then sleep on the Wayland socket.

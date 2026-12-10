@@ -178,7 +178,7 @@ impl Wl {
     pub fn surface(&mut self, id: u32) -> Result<Option<Surface>, Box<dyn Error>> {
         let qh = self.queue.handle();
         let Some(o) = self.state.outputs.get_mut(&id) else { return Ok(None) };
-        (o.configured, o.closed, o.frame_done) = (None, false, true);
+        (o.configured, o.frame_done) = (None, true);
         let wl = self.compositor.create_surface(&qh, id);
         let region = self.compositor.create_region(&qh, ());
         wl.set_input_region(Some(&region));

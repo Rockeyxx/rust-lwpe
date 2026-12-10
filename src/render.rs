@@ -434,9 +434,9 @@ fn viewport(r: vk::Rect2D) -> vk::Viewport {
     vk::Viewport { x: r.offset.x as f32, y: r.offset.y as f32, width: r.extent.width as f32, height: r.extent.height as f32, min_depth: 0.0, max_depth: 1.0 }
 }
 
-unsafe fn present(d: &ash::Device, cb: vk::CommandBuffer, img: vk::Image, from: vk::ImageLayout, full: vk::Extent2D, r: vk::Rect2D, strip: Option<vk::Image>) {
+unsafe fn present(d: &ash::Device, cb: vk::CommandBuffer, img: vk::Image, [from, to]: [vk::ImageLayout; 2], full: vk::Extent2D, r: vk::Rect2D, strip: Option<vk::Image>) {
     let (Some(s), blits) = (strip, edge_blits(full, r)) else {
-        return gvk::barrier(d, cb, img, from, vk::ImageLayout::PRESENT_SRC_KHR, 1);
+        return gvk::barrier(d, cb, img, from, to, 1);
     };
     let sub = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
     let off = |x: i32, y: i32, z: i32| vk::Offset3D { x, y, z };
@@ -463,10 +463,11 @@ unsafe fn present(d: &ash::Device, cb: vk::CommandBuffer, img: vk::Image, from: 
     gvk::barrier(d, cb, s, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, 1);
     gvk::barrier(d, cb, img, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::ImageLayout::TRANSFER_DST_OPTIMAL, 1);
     unsafe { d.cmd_blit_image(cb, s, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, img, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &regions, vk::Filter::NEAREST) };
-    gvk::barrier(d, cb, img, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::PRESENT_SRC_KHR, 1);
+    gvk::barrier(d, cb, img, vk::ImageLayout::TRANSFER_DST_OPTIMAL, to, 1);
 }
 
 pub struct Renderer {
+    pub final_layout: vk::ImageLayout,
     format: vk::Format,
     layout: vk::PipelineLayout,
     set_layout: vk::DescriptorSetLayout,
@@ -638,6 +639,7 @@ impl Renderer {
             let dummy = Texture::upload(gpu, vk::Format::R8G8B8A8_UNORM, 1, 1, &[&[255, 255, 255, 255]])?;
 
             Ok(Renderer {
+                final_layout: vk::ImageLayout::PRESENT_SRC_KHR,
                 format,
                 layout,
                 set_layout,
@@ -1852,6 +1854,10 @@ impl Renderer {
         Some(self.texs.len() - 1)
     }
 
+    pub fn format(&self) -> vk::Format {
+        self.format
+    }
+
     pub fn pids(&self) -> Vec<i32> {
         let players = self.video.iter().chain(self.video_texs.iter().map(|v| &v.st)).filter_map(|v| v.player.pid());
         let converts = self.video_texs.iter().filter_map(|v| v.convert.as_ref().map(|c| c.0.id() as i32));
@@ -2310,6 +2316,7 @@ impl Renderer {
     }
 
     pub fn record(&mut self, gpu: &Gpu, cb: vk::CommandBuffer, swap_image: vk::Image, swap_view: vk::ImageView, extent: vk::Extent2D, time: f32) {
+        let to = self.final_layout;
         let dt = (time - self.last_time).clamp(0.0, 0.25);
         self.last_time = time;
         if let Some((w, h)) = self.video.as_ref().map(|v| (v.player.width as f32, v.player.height as f32)) {
@@ -2341,7 +2348,7 @@ impl Renderer {
                 d.cmd_bind_vertex_buffers(cb, 0, &[self.quad_ndc.0], &[0]);
                 d.cmd_draw(cb, 6, 1, 0, 0);
                 d.cmd_end_rendering(cb);
-                present(d, cb, swap_image, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, extent, r, strip);
+                present(d, cb, swap_image, [vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, to], extent, r, strip);
             }
             return;
         }
@@ -2720,16 +2727,16 @@ impl Renderer {
                 d.cmd_bind_vertex_buffers(cb, 0, &[self.quad_ndc.0], &[0]);
                 d.cmd_draw(cb, 6, 1, 0, 0);
                 d.cmd_end_rendering(cb);
-                present(d, cb, swap_image, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, full, rect, strip);
+                present(d, cb, swap_image, [vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, to], full, rect, strip);
             } else if self.needs_full_fb && scene_img != swap_image {
                 gvk::barrier(d, cb, scene_img, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, 1);
                 gvk::barrier(d, cb, swap_image, vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL, 1);
                 let sub = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
                 let region = [vk::ImageCopy::default().src_subresource(sub).dst_subresource(sub).extent(vk::Extent3D { width: full.width, height: full.height, depth: 1 })];
                 d.cmd_copy_image(cb, scene_img, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, swap_image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &region);
-                present(d, cb, swap_image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, full, rect, strip);
+                present(d, cb, swap_image, [vk::ImageLayout::TRANSFER_DST_OPTIMAL, to], full, rect, strip);
             } else {
-                present(d, cb, swap_image, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, full, rect, strip);
+                present(d, cb, swap_image, [vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, to], full, rect, strip);
             }
         }
     }
@@ -3053,7 +3060,7 @@ fn swap_image(gpu: &Gpu, gt: &mut GpuTex, w: u32, h: u32, rgba: &[u8]) -> bool {
     true
 }
 
-fn destroy_tex(gpu: &Gpu, t: Texture) {
+pub(crate) fn destroy_tex(gpu: &Gpu, t: Texture) {
     unsafe {
         if t.rt_view != t.view {
             gpu.device.destroy_image_view(t.rt_view, None);
