@@ -16,7 +16,7 @@ pub struct Gpu {
     pub pool: vk::CommandPool,
     pub surface_fn: khr::surface::Instance,
     pub swap_fn: khr::swapchain::Device,
-    pub surface: vk::SurfaceKHR,
+    wl_fn: khr::wayland_surface::Instance,
     pub name: String,
     pub ubo_align: u64,
     pub max_aniso: f32,
@@ -24,7 +24,7 @@ pub struct Gpu {
 
 impl Gpu {
     /// Picks the integrated GPU unless `RUST_LWPE_GPU=discrete`.
-    pub fn new(display: *mut std::ffi::c_void, wl_surface: *mut std::ffi::c_void) -> R<Self> {
+    pub fn new(display: *mut std::ffi::c_void, wl_surface: *mut std::ffi::c_void) -> R<(Self, vk::SurfaceKHR)> {
         limit_loader();
         let entry = unsafe { ash::Entry::load()? };
         let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3);
@@ -33,12 +33,8 @@ impl Gpu {
             entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app).enabled_extension_names(&exts), None)?
         };
         let surface_fn = khr::surface::Instance::new(&entry, &instance);
-        let surface = unsafe {
-            khr::wayland_surface::Instance::new(&entry, &instance).create_wayland_surface(
-                &vk::WaylandSurfaceCreateInfoKHR::default().display(display as _).surface(wl_surface as _),
-                None,
-            )?
-        };
+        let wl_fn = khr::wayland_surface::Instance::new(&entry, &instance);
+        let surface = unsafe { wl_fn.create_wayland_surface(&vk::WaylandSurfaceCreateInfoKHR::default().display(display as _).surface(wl_surface as _), None)? };
         let want = if std::env::var("RUST_LWPE_GPU").as_deref() == Ok("discrete") {
             vk::PhysicalDeviceType::DISCRETE_GPU
         } else {
@@ -86,7 +82,15 @@ impl Gpu {
             )?
         };
         let swap_fn = khr::swapchain::Device::new(&instance, &device);
-        Ok(Gpu { _entry: entry, _instance: instance, pdev, device, queue, mem, pool, surface_fn, swap_fn, surface, name, ubo_align, max_aniso })
+        Ok((Gpu { _entry: entry, _instance: instance, pdev, device, queue, mem, pool, surface_fn, swap_fn, wl_fn, name, ubo_align, max_aniso }, surface))
+    }
+
+    pub fn surface(&self, display: *mut std::ffi::c_void, wl_surface: *mut std::ffi::c_void) -> R<vk::SurfaceKHR> {
+        Ok(unsafe { self.wl_fn.create_wayland_surface(&vk::WaylandSurfaceCreateInfoKHR::default().display(display as _).surface(wl_surface as _), None)? })
+    }
+
+    pub fn destroy_surface(&self, surface: vk::SurfaceKHR) {
+        unsafe { self.surface_fn.destroy_surface(surface, None) };
     }
 
     pub fn mem_type(&self, bits: u32, flags: vk::MemoryPropertyFlags) -> R<u32> {
@@ -299,6 +303,18 @@ pub fn blit(d: &ash::Device, cb: vk::CommandBuffer, src: &Texture, dst: &Texture
     barrier(d, cb, dst.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, ro, 1);
 }
 
+pub fn blit_to_swapchain(d: &ash::Device, cb: vk::CommandBuffer, src: vk::Image, rect: [f32; 4], dst: vk::Image, size: vk::Extent2D) {
+    let sub = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
+    let at = |x: f32, y: f32| vk::Offset3D { x: x.round() as i32, y: y.round() as i32, z: 0 };
+    let mut to = vk::Offset3D { x: size.width as i32, y: size.height as i32, z: 1 };
+    let mut src_end = at(rect[0] + rect[2], rect[1] + rect[3]);
+    (src_end.z, to.z) = (1, 1);
+    let r = [vk::ImageBlit::default().src_subresource(sub).src_offsets([at(rect[0], rect[1]), src_end]).dst_subresource(sub).dst_offsets([vk::Offset3D::default(), to])];
+    barrier(d, cb, dst, vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL, 1);
+    unsafe { d.cmd_blit_image(cb, src, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &r, vk::Filter::LINEAR) };
+    barrier(d, cb, dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::PRESENT_SRC_KHR, 1);
+}
+
 pub fn copy_image(
     d: &ash::Device,
     cb: vk::CommandBuffer,
@@ -330,11 +346,11 @@ pub struct Swapchain {
 }
 
 impl Swapchain {
-    pub fn new(gpu: &Gpu, width: u32, height: u32) -> R<Self> {
+    pub fn new(gpu: &Gpu, surface: vk::SurfaceKHR, width: u32, height: u32) -> R<Self> {
         let d = &gpu.device;
         unsafe {
-            let caps = gpu.surface_fn.get_physical_device_surface_capabilities(gpu.pdev, gpu.surface)?;
-            let formats = gpu.surface_fn.get_physical_device_surface_formats(gpu.pdev, gpu.surface)?;
+            let caps = gpu.surface_fn.get_physical_device_surface_capabilities(gpu.pdev, surface)?;
+            let formats = gpu.surface_fn.get_physical_device_surface_formats(gpu.pdev, surface)?;
             let format = formats
                 .iter()
                 .find(|f| f.format == vk::Format::B8G8R8A8_UNORM)
@@ -349,7 +365,7 @@ impl Swapchain {
             let count = caps.min_image_count.max(2).min(if caps.max_image_count == 0 { u32::MAX } else { caps.max_image_count });
             let swapchain = gpu.swap_fn.create_swapchain(
                 &vk::SwapchainCreateInfoKHR::default()
-                    .surface(gpu.surface)
+                    .surface(surface)
                     .min_image_count(count)
                     .image_format(format.format)
                     .image_color_space(format.color_space)
@@ -373,6 +389,15 @@ impl Swapchain {
                 })
                 .collect::<Result<_, _>>()?;
             Ok(Swapchain { swapchain, images, views, format: format.format, extent })
+        }
+    }
+
+    pub fn destroy(&self, gpu: &Gpu) {
+        unsafe {
+            for &v in &self.views {
+                gpu.device.destroy_image_view(v, None);
+            }
+            gpu.swap_fn.destroy_swapchain(self.swapchain, None);
         }
     }
 }

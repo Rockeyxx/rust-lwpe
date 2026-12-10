@@ -44,6 +44,7 @@ fn freeze(pids: &[i32], on: bool) -> Vec<i32> {
 pub struct Engine {
     layer: Layer,
     gpu: Gpu,
+    surface: vk::SurfaceKHR,
     sc: Swapchain,
     renderer: Renderer,
     cb: vk::CommandBuffer,
@@ -78,9 +79,9 @@ impl Engine {
     pub fn new(output: Option<&str>, layer_level: LayerLevel) -> R<Self> {
         let layer = Layer::new(output, layer_level)?;
         let (w, h) = layer.state.configured.unwrap();
-        let gpu = Gpu::new(layer.display_ptr(), layer.surface_ptr())?;
+        let (gpu, surface) = Gpu::new(layer.display_ptr(), layer.surface_ptr())?;
         eprintln!("rust-lwpe: gpu {} ({}) surface {w}x{h}", gpu.name, layer_level.as_str());
-        let sc = Swapchain::new(&gpu, w, h)?;
+        let sc = Swapchain::new(&gpu, surface, w, h)?;
         let renderer = Renderer::new(&gpu, sc.format)?;
         let d = &gpu.device;
         unsafe {
@@ -91,6 +92,7 @@ impl Engine {
             Ok(Engine {
                 layer,
                 gpu,
+                surface,
                 sc,
                 renderer,
                 cb,
@@ -367,16 +369,10 @@ impl Engine {
     }
 
     fn recreate(&mut self) -> R<()> {
-        let d = &self.gpu.device;
-        unsafe {
-            d.device_wait_idle()?;
-            for &v in &self.sc.views {
-                d.destroy_image_view(v, None);
-            }
-            self.gpu.swap_fn.destroy_swapchain(self.sc.swapchain, None);
-        }
+        unsafe { self.gpu.device.device_wait_idle()? };
+        self.sc.destroy(&self.gpu);
         let (w, h) = self.layer.state.configured.unwrap();
-        self.sc = Swapchain::new(&self.gpu, w, h)?;
+        self.sc = Swapchain::new(&self.gpu, self.surface, w, h)?;
         self.dirty = true;
         Ok(())
     }

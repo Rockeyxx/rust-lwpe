@@ -99,9 +99,9 @@ fn run(id: &str, output: Option<&str>, fps: f32, layer: wl::LayerLevel, sound: &
 fn spike(output: Option<&str>, level: wl::LayerLevel) -> R<()> {
     let mut layer = wl::Layer::new(output, level)?;
     let (w, h) = layer.state.configured.unwrap();
-    let gpu = vk::Gpu::new(layer.display_ptr(), layer.surface_ptr())?;
+    let (gpu, surface) = vk::Gpu::new(layer.display_ptr(), layer.surface_ptr())?;
     eprintln!("gpu: {} surface {w}x{h}", gpu.name);
-    let sc = vk::Swapchain::new(&gpu, w, h)?;
+    let sc = vk::Swapchain::new(&gpu, surface, w, h)?;
     let d = &gpu.device;
     unsafe {
         let acquired = d.create_semaphore(&ffi::SemaphoreCreateInfo::default(), None)?;
