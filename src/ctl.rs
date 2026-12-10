@@ -256,6 +256,10 @@ pub fn volume(props: &HashMap<String, Value>) -> f32 {
     (props.get("_volume").and_then(Value::as_f64).unwrap_or(50.0) as f32 / 100.0).clamp(0.0, 1.0)
 }
 
+pub fn custom_sound(props: &HashMap<String, Value>) -> Option<PathBuf> {
+    props.get("_sound").and_then(Value::as_str).filter(|s| !s.is_empty()).map(PathBuf::from).filter(|p| p.is_file())
+}
+
 pub fn rate(props: &HashMap<String, Value>) -> f32 {
     (props.get("_rate").and_then(Value::as_f64).unwrap_or(100.0) as f32 / 100.0).clamp(0.1, 2.0)
 }
@@ -337,12 +341,15 @@ impl Item {
         }
     }
 
-    pub fn uses(&self) -> (bool, bool) {
+    pub fn uses(&self) -> (bool, bool, Option<f32>) {
         match self.kind.as_str() {
-            "scene" => crate::scene::Assets::open(&content_dir(&self.dir), None).map_or((false, false), |a| crate::scene::uses(&a)),
-            "video" => (crate::video::has_audio(&content_dir(&self.dir).join(&self.file)), false),
-            "web" => (true, false),
-            _ => (false, false),
+            "scene" => crate::scene::Assets::open(&content_dir(&self.dir), None).map_or((false, false, None), |a| crate::scene::uses(&a)),
+            "video" => {
+                let (audio, size) = crate::video::streams(&content_dir(&self.dir).join(&self.file));
+                (audio, false, size.map(|[w, h]| w as f32 / h as f32))
+            }
+            "web" => (true, false, None),
+            _ => (false, false, None),
         }
     }
 }
@@ -386,8 +393,8 @@ pub fn list(as_json: bool) {
         let v: Vec<Value> = items
             .iter()
             .map(|i| {
-                let (sound, mouse) = i.uses();
-                json!({"id": i.id, "type": i.kind, "title": i.title, "supported": i.supported(), "path": i.dir, "sound": sound, "mouse": mouse})
+                let (sound, mouse, aspect) = i.uses();
+                json!({"id": i.id, "type": i.kind, "title": i.title, "supported": i.supported(), "path": i.dir, "sound": sound, "mouse": mouse, "aspect": aspect})
             })
             .collect();
         println!("{}", Value::Array(v));
@@ -504,6 +511,7 @@ fn handle(eng: &mut Engine, s: UnixStream, assets: Option<&Path>, output: Option
         (Some("status"), None) => json!({
             "playing": eng.current,
             "output": output,
+            "screen": eng.screen(),
             "fps": fps,
             "layer": layer.as_str(),
             "pid": std::process::id(),
@@ -715,12 +723,14 @@ mod tests {
             }
             Item { id: id.into(), kind: kind.into(), file: String::new(), title: String::new(), dir }.uses()
         };
-        assert_eq!(item("1", "scene", Some(r#"{"objects":[{"id":1},{"id":2,"sound":["sounds/a.mp3"]}]}"#)), (true, false));
-        assert_eq!(item("2", "scene", Some("\u{feff}{\"general\":{\"cameraparallax\":true},\"objects\":[{\"id\":1,\"sound\":[]}]}")), (false, true));
-        assert_eq!(item("3", "scene", Some(r#"{"objects":[{"id":1,"script":"export function cursorClick(e) {}"}]}"#)), (false, true));
-        assert_eq!(item("4", "scene", None), (false, false));
-        assert_eq!(item("5", "video", None), (false, false));
-        assert_eq!(item("6", "web", None), (true, false));
+        let hd = Some(1920.0 / 1080.0);
+        assert_eq!(item("1", "scene", Some(r#"{"objects":[{"id":1},{"id":2,"sound":["sounds/a.mp3"]}]}"#)), (true, false, hd));
+        assert_eq!(item("2", "scene", Some("\u{feff}{\"general\":{\"cameraparallax\":true},\"objects\":[{\"id\":1,\"sound\":[]}]}")), (false, true, hd));
+        assert_eq!(item("3", "scene", Some(r#"{"objects":[{"id":1,"script":"export function cursorClick(e) {}"}]}"#)), (false, true, hd));
+        assert_eq!(item("7", "scene", Some(r#"{"general":{"orthogonalprojection":{"width":1000,"height":500}},"objects":[]}"#)), (false, false, Some(2.0)));
+        assert_eq!(item("4", "scene", None), (false, false, None));
+        assert_eq!(item("5", "video", None), (false, false, None));
+        assert_eq!(item("6", "web", None), (true, false, None));
         let _ = std::fs::remove_dir_all(&ws);
     }
 
@@ -735,6 +745,18 @@ mod tests {
         assert_eq!(scaling(&props(json!({"_scaling": "center", "_x": 0, "_y": 100}))), (Scaling::Center, false, Align { x: 0.0, y: 1.0, ..d }));
         assert_eq!(scaling(&props(json!({"_scaling": "free", "_zoom": 200, "_position": 25}))), (Scaling::Free, false, Align { zoom: 2.0, pos: 0.25, ..d }));
         assert_eq!(scaling(&props(json!({"_scaling": "free", "_zoom": 900, "_x": -5}))).2, Align { zoom: 2.0, x: 0.0, ..d });
+    }
+
+    #[test]
+    fn custom_sound_is_a_file_that_exists() {
+        let props = |j: Value| j.as_object().unwrap().clone().into_iter().collect::<HashMap<_, _>>();
+        let f = std::env::temp_dir().join("rust_lwpe_custom_sound.mp3");
+        std::fs::write(&f, b"x").unwrap();
+        assert_eq!(custom_sound(&props(json!({"_sound": f.to_str().unwrap()}))), Some(f.clone()));
+        assert_eq!(custom_sound(&props(json!({"_sound": ""}))), None);
+        assert_eq!(custom_sound(&props(json!({"_sound": "/nonexistent/a.mp3"}))), None);
+        assert_eq!(custom_sound(&props(json!({}))), None);
+        let _ = std::fs::remove_file(f);
     }
 
     #[test]
