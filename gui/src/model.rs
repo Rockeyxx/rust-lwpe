@@ -9,6 +9,8 @@ pub struct Item {
     pub title: String,
     pub supported: bool,
     pub path: PathBuf,
+    pub sound: bool,
+    pub mouse: bool,
 }
 
 pub fn parse_items(json: &str) -> Vec<Item> {
@@ -25,6 +27,8 @@ pub fn parse_items(json: &str) -> Vec<Item> {
                 kind: s("type"),
                 supported: v.get("supported").and_then(Value::as_bool).unwrap_or(false),
                 path: PathBuf::from(s("path")),
+                sound: v.get("sound").and_then(Value::as_bool).unwrap_or(true),
+                mouse: v.get("mouse").and_then(Value::as_bool).unwrap_or(true),
             })
         })
         .collect()
@@ -267,16 +271,18 @@ pub fn wallpaper_props(dir: &Path) -> Vec<Prop> {
     props
 }
 
-pub fn layout_props(kind: &str) -> Vec<Prop> {
+pub fn layout_props(kind: &str, sound: bool, mouse: bool) -> Vec<Prop> {
     let combo = |opts: &[(&str, &str)]| Kind::Combo(opts.iter().map(|(l, v)| (l.to_string(), Value::from(*v))).collect());
-    let mouse = Prop { key: "_mouse".into(), label: "Mouse".into(), kind: Kind::Bool, default: true.into(), condition: None };
+    let mouse_prop = Prop { key: "_mouse".into(), label: "Mouse".into(), kind: Kind::Bool, default: true.into(), condition: None };
     let mut props = vec![
         Prop { key: "_scaling".into(), label: "Scaling".into(), kind: combo(&[("Fill (crop)", "fill"), ("Fit (bars)", "fit"), ("Stretch", "stretch")]), default: "fill".into(), condition: None },
         Prop { key: "_bars".into(), label: "Bars".into(), kind: combo(&[("Black", "black"), ("Edge pixels", "edge")]), default: "black".into(), condition: Some("_scaling == 'fit'".into()) },
     ];
     let volume = Prop { key: "_volume".into(), label: "Volume".into(), kind: Kind::Slider { min: 0.0, max: 100.0, step: 1.0 }, default: 50.into(), condition: None };
-    props.extend((kind == "scene").then_some(mouse));
-    props.push(volume);
+    let rate = Prop { key: "_rate".into(), label: "Playback rate".into(), kind: Kind::Slider { min: 10.0, max: 200.0, step: 1.0 }, default: 100.into(), condition: None };
+    props.extend((kind == "scene" && mouse).then_some(mouse_prop));
+    props.extend(sound.then_some(volume));
+    props.extend((kind == "scene").then_some(rate));
     props
 }
 
@@ -461,13 +467,13 @@ mod tests {
     fn items_parse_cli_list_json_and_skip_rows_without_id() {
         let items = parse_items(
             r#"[{"id":"1","type":"scene","title":"Rain","supported":true,"path":"/w/1"},
-                {"id":"2","type":"video","title":"","supported":false,"path":"/w/2"},
+                {"id":"2","type":"video","title":"","supported":false,"path":"/w/2","sound":true,"mouse":false},
                 {"type":"web"}]"#,
         );
         assert_eq!(items.len(), 2);
-        assert_eq!(items[0], Item { id: "1".into(), kind: "scene".into(), title: "Rain".into(), supported: true, path: "/w/1".into() });
+        assert_eq!(items[0], Item { id: "1".into(), kind: "scene".into(), title: "Rain".into(), supported: true, path: "/w/1".into(), sound: true, mouse: true });
         assert_eq!(items[1].title, "2");
-        assert!(!items[1].supported);
+        assert!(!items[1].supported && items[1].sound && !items[1].mouse);
         assert!(parse_items("not json").is_empty());
     }
 
@@ -600,7 +606,7 @@ mod tests {
 
     #[test]
     fn layout_props_save_only_when_changed_and_bars_show_only_for_fit() {
-        let props = layout_props("scene");
+        let props = layout_props("scene", true, true);
         let mut vals = merged_values(&props, &json!({"_scaling": "fit"}));
         assert_eq!(vals["_mouse"], json!(true));
         assert_eq!(vals["_bars"], json!("black"));
@@ -612,9 +618,13 @@ mod tests {
         assert_eq!(overrides(&props, &merged_values(&props, &Value::Null)), json!({}));
         vals.insert("_mouse".into(), json!(false));
         assert_eq!(overrides(&props, &vals)["_mouse"], json!(false));
-        assert!(layout_props("video").iter().all(|p| p.key != "_mouse"));
-        assert!(layout_props("video").iter().any(|p| p.key == "_volume" && p.default == json!(50)));
+        assert!(layout_props("video", true, false).iter().all(|p| p.key != "_mouse"));
+        assert!(layout_props("video", true, false).iter().any(|p| p.key == "_volume" && p.default == json!(50)));
         assert_eq!(vals["_volume"], json!(50));
+        assert!(props.iter().any(|p| p.key == "_rate" && p.default == json!(100)));
+        assert!(layout_props("scene", false, true).iter().all(|p| p.key != "_volume"));
+        assert!(layout_props("video", true, false).iter().all(|p| p.key != "_rate"));
+        assert!(layout_props("scene", true, false).iter().all(|p| p.key != "_mouse"));
     }
 
     #[test]

@@ -696,6 +696,16 @@ pub fn load(a: &Assets) -> Result<Scene, String> {
     load_with_props(a, &HashMap::new())
 }
 
+pub fn uses(a: &Assets) -> (bool, bool) {
+    let Some(raw) = a.read(&a.scene_file) else { return (false, false) };
+    let text = String::from_utf8_lossy(raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&raw)).into_owned();
+    let Ok(j) = serde_json::from_str::<Value>(&text) else { return (false, false) };
+    let sound = j["objects"].as_array().is_some_and(|o| o.iter().any(|o| parse_sound(o).is_some()));
+    let mut shaders = a.pkg.iter().flat_map(|p| &p.entries).filter(|e| e.name.ends_with(".frag") || e.name.ends_with(".vert"));
+    let mouse = parallax(&j["general"]).is_some() || text.contains("cursor") || shaders.any(|e| a.read(&e.name).is_some_and(|b| b.windows(9).any(|w| w == b"g_Pointer")));
+    (sound, mouse)
+}
+
 fn parallax(g: &Value) -> Option<[f32; 3]> {
     b(g.get("cameraparallax"), false).then(|| [f(g.get("cameraparallaxamount"), 0.5), f(g.get("cameraparallaxdelay"), 0.1), f(g.get("cameraparallaxmouseinfluence"), 0.5)])
 }

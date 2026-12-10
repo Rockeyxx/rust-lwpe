@@ -262,13 +262,14 @@ unsafe extern "C" {
     fn fcntl(fd: i32, cmd: i32, ...) -> i32;
 }
 
-const FADE_FRAMES: f32 = 480.0;
+const FADE_IN_FRAMES: f32 = 24000.0;
+const FADE_OUT_FRAMES: f32 = 480.0;
 
 fn ramp(pcm: &mut [u8], gain: &mut f32, target: f32) {
     for frame in pcm.as_chunks_mut::<4>().0 {
         if *gain != target {
-            let step = if target > *gain { 1.0 } else { -1.0 };
-            *gain = (((*gain * FADE_FRAMES).round() + step) / FADE_FRAMES).clamp(target.min(*gain), target.max(*gain));
+            let (frames, step) = if target > *gain { (FADE_IN_FRAMES, 1.0) } else { (FADE_OUT_FRAMES, -1.0) };
+            *gain = (((*gain * frames).round() + step) / frames).clamp(target.min(*gain), target.max(*gain));
         }
         if *gain < 1.0 {
             for c in frame.as_chunks_mut::<2>().0 {
@@ -344,12 +345,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fades_ramp_over_ten_milliseconds_without_jumps() {
-        let mut pcm: Vec<u8> = std::iter::repeat_n(10000i16.to_le_bytes(), 1200 * 2).flatten().collect();
+    fn fades_in_slowly_enough_to_hide_a_click_and_out_in_ten_milliseconds() {
+        let mut pcm: Vec<u8> = std::iter::repeat_n(10000i16.to_le_bytes(), 30000 * 2).flatten().collect();
         let mut gain = 0.0;
         ramp(&mut pcm, &mut gain, 1.0);
         let l = |b: &[u8], i: usize| i16::from_le_bytes([b[i * 4], b[i * 4 + 1]]);
-        assert!(l(&pcm, 0).abs() < 50 && l(&pcm, 240) > 4000 && l(&pcm, 240) < 6000 && l(&pcm, 480) == 10000 && l(&pcm, 1199) == 10000);
+        assert!(l(&pcm, 0).abs() < 50 && l(&pcm, 2064) < 1000 && l(&pcm, 12000) > 4000 && l(&pcm, 12000) < 6000 && l(&pcm, 24000) == 10000 && l(&pcm, 29999) == 10000);
         assert_eq!(gain, 1.0);
         let mut pcm: Vec<u8> = std::iter::repeat_n(10000i16.to_le_bytes(), 1200 * 2).flatten().collect();
         ramp(&mut pcm, &mut gain, 0.0);
