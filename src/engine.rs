@@ -198,6 +198,10 @@ impl Engine {
     }
 
     /// Load a wallpaper folder (Workshop item). Textures go to the GPU; CPU copies are dropped.
+    pub fn screen(&self) -> [u32; 2] {
+        [self.sc.extent.width, self.sc.extent.height]
+    }
+
     pub fn load(&mut self, dir: &Path, global_assets: Option<&Path>) -> R<()> {
         let t0 = Instant::now();
         self.set_paused(false);
@@ -211,6 +215,7 @@ impl Engine {
         (self.renderer.scaling, self.renderer.edge, self.renderer.align) = crate::ctl::scaling(&overrides);
         self.renderer.grade = crate::ctl::grade(&overrides, global_assets);
         self.layer.set_mouse(kind != "video" && kind != "web" && crate::ctl::mouse(&overrides));
+        let custom = crate::ctl::custom_sound(&overrides);
         match kind.as_str() {
             "video" => {
                 let path = content.join(&file);
@@ -237,7 +242,7 @@ impl Engine {
                     !overrides.is_empty() && std::fs::create_dir_all(f.parent().unwrap_or(f)).is_ok() && std::fs::write(f, serde_json::to_vec(&overrides).unwrap_or_default()).is_ok()
                 });
                 self.web_muted = false;
-                self.web_child = Some(crate::web::spawn(&path, self.output.as_deref(), self.layer_level, props_file.as_deref(), self.volume, &self.renderer.grade)?);
+                self.web_child = Some(crate::web::spawn(&path, self.output.as_deref(), self.layer_level, props_file.as_deref(), if custom.is_some() { 0.0 } else { self.volume }, &self.renderer.grade)?);
                 eprintln!("rust-lwpe: loaded web {} ({file}) in {:?}", dir.display(), t0.elapsed());
                 self.dirty = false;
             }
@@ -256,6 +261,9 @@ impl Engine {
                 eprintln!("rust-lwpe: loaded {} ({} layers) in {:?}", dir.display(), sc.layers.len(), t0.elapsed());
                 self.dirty = true;
             }
+        }
+        if let Some(path) = custom.filter(|_| !self.muted) {
+            self.tracks = crate::sound::video_track(&path);
         }
         self.start = Instant::now();
         self.last = self.start;

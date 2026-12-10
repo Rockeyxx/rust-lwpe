@@ -121,12 +121,27 @@ pub fn probe(input: &str) -> R<(u32, u32, f32)> {
 }
 
 pub fn has_audio(path: &Path) -> bool {
+    streams(path).0
+}
+
+pub fn streams(path: &Path) -> (bool, Option<[u32; 2]>) {
     Command::new("ffprobe")
-        .args(["-v", "error", "-select_streams", "a", "-show_entries", "stream=index", "-of", "csv=p=0"])
+        .args(["-v", "error", "-show_entries", "stream=codec_type,width,height", "-of", "csv=p=0"])
         .arg(path)
         .stdin(Stdio::null())
         .output()
-        .is_ok_and(|o| o.status.success() && !o.stdout.trim_ascii().is_empty())
+        .ok()
+        .filter(|o| o.status.success())
+        .map_or((false, None), |o| parse_streams(&String::from_utf8_lossy(&o.stdout)))
+}
+
+fn parse_streams(out: &str) -> (bool, Option<[u32; 2]>) {
+    let audio = out.lines().any(|l| l.trim() == "audio" || l.starts_with("audio,"));
+    let size = out.lines().find_map(|l| match l.trim().split(',').collect::<Vec<_>>()[..] {
+        ["video", w, h] => Some([w.parse().ok()?, h.parse().ok()?]).filter(|s: &[u32; 2]| s[0] > 0 && s[1] > 0),
+        _ => None,
+    });
+    (audio, size)
 }
 
 pub fn probe_size(path: &Path) -> R<(u32, u32)> {
@@ -267,6 +282,14 @@ impl Drop for VideoPlayer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ffprobe_streams_give_audio_and_picture_size() {
+        assert_eq!(parse_streams("video,1920,1080\naudio\n"), (true, Some([1920, 1080])));
+        assert_eq!(parse_streams("video,1024,576\n"), (false, Some([1024, 576])));
+        assert_eq!(parse_streams("audio\n"), (true, None));
+        assert_eq!(parse_streams(""), (false, None));
+    }
 
     #[test]
     fn nv12_sizes_even_and_odd() {

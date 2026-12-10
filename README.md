@@ -80,6 +80,8 @@ A Steam library on another drive is not found automatically. In the app, open **
 
 Wallpaper sound starts muted. Turn off **Mute all wallpapers** in the app's settings to hear it. While that is on, no audio process runs. Each video wallpaper with a sound track, each scene with sound and each web wallpaper then has its own **Volume** (0 to 100, 50 by default) in its options, as in Wallpaper Engine. Sounds fade in over half a second, so a click at the very start of a sound file is not heard. Video wallpapers play their sound track, and scene wallpapers play their sound layers. Web wallpapers play their own sound through WebKit, including Web Audio, which needs GStreamer's PulseAudio plugin (`gst-plugins-good` on Arch); **Mute all wallpapers** and the playback rules mute them too.
 
+Any wallpaper can also play a sound of your choice: pick a file under **Custom sound** in its options, and **Clear** removes it. The file loops while the wallpaper plays, replaces the wallpaper's own sound, and gets a **Volume** option, even on a wallpaper that had no sound before. Any file `ffmpeg` can play works, including the sound track of a video.
+
 Scene scripts can start, pause and stop sounds, so music players built into wallpapers work: a paused song resumes where it stopped, and the next song starts when one ends. A volume a script sets applies the next time that sound starts.
 
 Wallpapers that show what you are playing get it from any MPRIS player, such as Spotify, a browser or mpv: the title, artist, play state, progress and album art. This needs `busctl` (part of systemd), and album art from the web needs `curl`. Wallpapers that don't use it never start the check.
@@ -104,7 +106,7 @@ When a wallpaper and the screen have different shapes, the **Scaling** option at
 - **Center** shows the wallpaper at its own size. **X** and **Y** move it across the screen.
 - **Free** shows it at a size set by **Zoom** (0 to 200, 100 by default), moved by **X** and **Y**.
 
-With Fill and Fit, **Position** (0 to 100, 50 by default) slides the wallpaper along the side that is cropped or barred. These sliders work as Wallpaper Engine's do, including their direction. Web wallpapers lay themselves out, so they don't have these options. On a screen with the wallpaper's own shape, Fill, Fit and Stretch look the same. In tests on a 2560 x 1080 screen, Fit with edge pixels used the same memory and GPU memory as Fill.
+With Fill and Fit, **Position** (0 to 100, 50 by default) slides the wallpaper along the side that is cropped or barred. As in Wallpaper Engine, it shows only when the wallpaper and the screen have different shapes, since otherwise nothing is cropped or barred; while rust-lwpe isn't running, the app can't tell the screen's shape and shows it anyway. These sliders work as Wallpaper Engine's do, including their direction. Web wallpapers lay themselves out, so they don't have these options. On a screen with the wallpaper's own shape, Fill, Fit and Stretch look the same. In tests on a 2560 x 1080 screen, Fit with edge pixels used the same memory and GPU memory as Fill.
 
 ## Flip, colour and image filter
 
@@ -155,7 +157,7 @@ Plasma 6 supports `wlr-layer-shell`, but its own desktop can cover the backgroun
 | `RUST_LWPE_ASSETS` | `steamapps/common/wallpaper_engine/assets` in the same library |
 | `RUST_LWPE_GPU=discrete` | use the discrete GPU instead of the integrated one |
 
-Saved settings live in `~/.config/rust-lwpe/settings.json` (`fix_for_kde`, `fps`, `output`, `discrete_gpu`, `wallpaper_engine`, `muted` and the five `playback_` keys); command-line flags override them. A wallpaper's changed options live in `~/.config/rust-lwpe/wallpapers/<id>.json` and apply the next time it plays. The same file holds `_scaling` (`"fill"`, `"fit"`, `"stretch"`, `"center"` or `"free"`), `_position`, `_x` and `_y` (0 to 100), `_zoom` (0 to 200), `_bars` (`"black"` or `"edge"`), `_mouse` (`false` turns the mouse off), `_volume` (0 to 100), `_rate` (a scene's **Playback rate**, 10 to 200, 100 by default), `_flip`, `_color`, `_brightness`, `_contrast`, `_saturation` and `_hue` (0 to 100), `_filter` (a filter's file name, such as `"lutx32_amber"`) and `_filter_amount` (0 to 100).
+Saved settings live in `~/.config/rust-lwpe/settings.json` (`fix_for_kde`, `fps`, `output`, `discrete_gpu`, `wallpaper_engine`, `muted` and the five `playback_` keys); command-line flags override them. A wallpaper's changed options live in `~/.config/rust-lwpe/wallpapers/<id>.json` and apply the next time it plays. The same file holds `_scaling` (`"fill"`, `"fit"`, `"stretch"`, `"center"` or `"free"`), `_position`, `_x` and `_y` (0 to 100), `_zoom` (0 to 200), `_bars` (`"black"` or `"edge"`), `_mouse` (`false` turns the mouse off), `_volume` (0 to 100), `_rate` (a scene's **Playback rate**, 10 to 200, 100 by default), `_flip`, `_color`, `_brightness`, `_contrast`, `_saturation` and `_hue` (0 to 100), `_filter` (a filter's file name, such as `"lutx32_amber"`), `_filter_amount` (0 to 100) and `_sound` (the custom sound's full path).
 
 By default only the boot GPU's Vulkan driver is loaded and implicit Vulkan layers are off. Setting `VK_LOADER_DRIVERS_SELECT` or `VK_LOADER_LAYERS_DISABLE` yourself overrides that.
 
