@@ -119,6 +119,7 @@ int main(int argc, char **argv) {
     webkit_settings_set_allow_file_access_from_file_urls(st, TRUE);
     webkit_settings_set_allow_universal_access_from_file_urls(st, TRUE);
     webkit_settings_set_enable_webgl(st, TRUE);
+    webkit_settings_set_enable_webaudio(st, TRUE);
     webkit_settings_set_media_playback_requires_user_gesture(st, FALSE);
     const GdkRGBA black = {0, 0, 0, 1};
     webkit_web_view_set_background_color(wv, &black);
