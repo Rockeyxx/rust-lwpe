@@ -242,20 +242,63 @@ pub enum Scaling {
     Fill,
     Fit,
     Stretch,
+    Center,
+    Free,
 }
 
-pub fn place(mode: Scaling, scene: [f32; 2], out: [f32; 2]) -> ([f32; 2], vk::Rect2D) {
-    let full = vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width: out[0] as u32, height: out[1] as u32 } };
-    match mode {
-        Scaling::Fill => (out, full),
-        Scaling::Stretch => (scene, full),
-        Scaling::Fit => {
-            let s = (out[0] / scene[0]).min(out[1] / scene[1]);
-            let (w, h) = ((scene[0] * s).round().min(out[0]), (scene[1] * s).round().min(out[1]));
-            let offset = vk::Offset2D { x: ((out[0] - w) / 2.0) as i32, y: ((out[1] - h) / 2.0) as i32 };
-            ([w, h], vk::Rect2D { offset, extent: vk::Extent2D { width: w as u32, height: h as u32 } })
-        }
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Align {
+    pub pos: f32,
+    pub x: f32,
+    pub y: f32,
+    pub zoom: f32,
+}
+
+impl Default for Align {
+    fn default() -> Self {
+        Self { pos: 0.5, x: 0.5, y: 0.5, zoom: 1.0 }
     }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Grade {
+    pub flip: bool,
+    pub color: Option<[f32; 4]>,
+    pub lut: Option<(PathBuf, f32)>,
+}
+
+pub fn image_rect(mode: Scaling, a: Align, img: [f32; 2], out: [f32; 2]) -> [f32; 4] {
+    let ([iw, ih], [sw, sh]) = (img, out);
+    let wider = sw / sh > iw / ih;
+    let bar_x = (sw - iw * sh / ih) / 2.0;
+    let bar_y = (sh - ih * sw / iw) / 2.0;
+    let [l, r, t, b] = match mode {
+        Scaling::Stretch => [0.0; 4],
+        Scaling::Fit if wider => [2.0 * (1.0 - a.pos) * bar_x, 2.0 * a.pos * bar_x, 0.0, 0.0],
+        Scaling::Fit => [0.0, 0.0, 2.0 * (1.0 - a.pos) * bar_y, 2.0 * a.pos * bar_y],
+        Scaling::Fill if !wider && sw / sh != iw / ih => [2.0 * a.pos * bar_x, 2.0 * (1.0 - a.pos) * bar_x, 0.0, 0.0],
+        Scaling::Fill => [0.0, 0.0, 2.0 * (1.0 - a.pos) * bar_y, 2.0 * a.pos * bar_y],
+        Scaling::Center => [a.x * (sw - iw), (1.0 - a.x) * (sw - iw), (1.0 - a.y) * (sh - ih), a.y * (sh - ih)],
+        Scaling::Free => {
+            let (w, h) = (iw + sw, ih + sh);
+            let [l, r, t, b] = [sw - a.x * w, sw - (1.0 - a.x) * w, sh - (1.0 - a.y) * h, sh - a.y * h];
+            let s = ((2.0 - a.zoom).powi(4) - 1.0).max(-0.99);
+            let (w0, h0) = ((sw - r - l) * s, (sh - b - t) * s);
+            [l - w0 * a.x, r - w0 * (1.0 - a.x), t - h0 * (1.0 - a.y), b - h0 * a.y]
+        }
+    };
+    [l, t, sw - r, sh - b]
+}
+
+pub fn place(mode: Scaling, a: Align, scene: [f32; 2], out: [f32; 2]) -> ([f32; 2], vk::Rect2D, Mat4) {
+    let [x0, y0, x1, y1] = image_rect(mode, a, scene, out);
+    let vx0 = x0.clamp(0.0, out[0] - 1.0).round();
+    let vy0 = y0.clamp(0.0, out[1] - 1.0).round();
+    let (vw, vh) = ((x1.min(out[0]).round() - vx0).max(1.0), (y1.min(out[1]).round() - vy0).max(1.0));
+    let rect = vk::Rect2D { offset: vk::Offset2D { x: vx0 as i32, y: vy0 as i32 }, extent: vk::Extent2D { width: vw as u32, height: vh as u32 } };
+    let (rw, rh) = (x1 - x0, y1 - y0);
+    let n = Mat4::from_translation(Vec3::new((x0 + x1 - 2.0 * vx0 - vw) / vw, (y0 + y1 - 2.0 * vy0 - vh) / vh, 0.0)) * Mat4::from_scale(Vec3::new(rw / vw, rh / vh, 1.0));
+    (if mode == Scaling::Stretch { scene } else { [rw, rh] }, rect, n)
 }
 
 fn parallax_step(cam: [f32; 2], pointer: [f32; 2], size: [f32; 2], [_, delay, influence]: [f32; 3], dt: f32) -> [f32; 2] {
@@ -343,8 +386,8 @@ fn cursor_events(c: &mut Cursor, hits: &[i64], down: bool, moved: bool) -> Vec<(
     ev
 }
 
-fn cursor_world(uv: [f32; 2], scene: [f32; 2], out: [f32; 2]) -> [f32; 2] {
-    let p = cover(scene, out).inverse().transform_point3(Vec3::new(uv[0] * 2.0 - 1.0, uv[1] * 2.0 - 1.0, 0.0));
+fn cursor_world(uv: [f32; 2], scene: [f32; 2], out: [f32; 2], n: Mat4) -> [f32; 2] {
+    let p = (n * cover(scene, out)).inverse().transform_point3(Vec3::new(uv[0] * 2.0 - 1.0, uv[1] * 2.0 - 1.0, 0.0));
     [p.x, p.y]
 }
 
@@ -444,6 +487,10 @@ pub struct Renderer {
     scene_size: [f32; 2],
     fov: f32,
     pub scaling: Scaling,
+    pub align: Align,
+    pub grade: Grade,
+    lut: Option<usize>,
+    post_set: vk::DescriptorSet,
     pub edge: bool,
     pub animated: bool,
     pub uses_pointer: bool,
@@ -610,6 +657,10 @@ impl Renderer {
                 scene_size: [1920.0, 1080.0],
                 fov: 50.0,
                 scaling: Scaling::Fill,
+                align: Align::default(),
+                grade: Grade::default(),
+                lut: None,
+                post_set: vk::DescriptorSet::null(),
                 edge: false,
                 animated: false,
                 uses_pointer: false,
@@ -1048,6 +1099,44 @@ impl Renderer {
         self.pool = unsafe { gpu.device.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(2).pool_sizes(&sizes), None)? };
         self.video = Some(self.video_state(gpu, player)?);
         self.animated = true;
+        Ok(())
+    }
+
+    fn post(&self) -> bool {
+        self.video.is_none() && (self.grade.color.is_some() || self.lut.is_some())
+    }
+
+    fn grade_push(&self, rgb: bool) -> ([f32; 4], [f32; 2]) {
+        let amount = self.lut.and(self.grade.lut.as_ref()).map_or(0.0, |l| l.1);
+        (self.grade.color.unwrap_or([1.0, 1.0, 1.0, 0.0]), [amount, (self.grade.color.is_some() as u8 | (rgb as u8) << 1) as f32])
+    }
+
+    fn write_set(&self, gpu: &Gpu, set: vk::DescriptorSet, binding: u32, view: vk::ImageView) {
+        let info = vk::DescriptorImageInfo::default().sampler(self.samplers[2]).image_view(view).image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        let w = vk::WriteDescriptorSet::default().dst_set(set).dst_binding(binding).descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(std::slice::from_ref(&info));
+        unsafe { gpu.device.update_descriptor_sets(&[w], &[]) };
+    }
+
+    pub fn load_grade(&mut self, gpu: &Gpu) -> R<()> {
+        if let Some((path, _)) = self.grade.lut.clone() {
+            match load_tex(gpu, std::fs::read(&path)?) {
+                Ok(t) => {
+                    self.texs.push(t);
+                    self.lut = Some(self.texs.len() - 1);
+                }
+                Err(e) => eprintln!("rust-lwpe: image filter {}: {e}", path.display()),
+            }
+        }
+        let lut_view = self.lut.map(|i| self.texs[i].images[0].view);
+        if let (Some(v), Some(view)) = (self.video.as_ref(), lut_view) {
+            self.write_set(gpu, v.desc_set, 2, view);
+        }
+        if self.post() {
+            self.post_set = unsafe { gpu.device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(self.pool).set_layouts(&[self.fx_set_layout]))?[0] };
+            for b in 0..FX_SLOTS as u32 {
+                self.write_set(gpu, self.post_set, b, if b == 2 { lut_view.unwrap_or(self.dummy.view) } else { self.dummy.view });
+            }
+        }
         Ok(())
     }
 
@@ -1783,6 +1872,7 @@ impl Renderer {
                 d.destroy_descriptor_pool(self.pool, None);
                 self.pool = vk::DescriptorPool::null();
             }
+            (self.lut, self.post_set) = (None, vk::DescriptorSet::null());
             for v in self.video.take().into_iter().chain(self.video_texs.drain(..).map(|mut v| {
                 if let Some((mut c, cache)) = v.convert.take() {
                     let _ = c.kill();
@@ -2050,7 +2140,7 @@ impl Renderer {
     }
 
     fn ensure_targets(&mut self, gpu: &Gpu, full: vk::Extent2D, extent: vk::Extent2D) -> R<()> {
-        if self.target_extent == (full, extent) && (!self.needs_full_fb || self.full_fb.is_some()) {
+        if self.target_extent == (full, extent) && (!self.needs_full_fb || self.full_fb.is_some()) && (!self.post() || self.scene_fb.is_some()) {
             // Also verify scratch / named dimensions used by current draws are allocated
             let mut missing = false;
             for dr in &self.draws {
@@ -2079,8 +2169,14 @@ impl Renderer {
             self.destroy_targets(gpu);
             self.target_extent = (full, extent);
         }
-        if self.needs_full_fb && self.scene_fb.is_none() {
-            self.scene_fb = Some(Texture::target(gpu, self.format, full.width, full.height, 1)?);
+        if (self.needs_full_fb || self.post()) && self.scene_fb.is_none() {
+            let fb = Texture::target(gpu, self.format, full.width, full.height, 1)?;
+            if self.post_set != vk::DescriptorSet::null() {
+                self.write_set(gpu, self.post_set, 0, fb.view);
+            }
+            self.scene_fb = Some(fb);
+        }
+        if self.needs_full_fb && self.full_fb.is_none() {
             self.full_fb = Some(Texture::target(gpu, self.format, extent.width, extent.height, 1)?);
         }
         let mut need_pp = vec![];
@@ -2185,7 +2281,9 @@ impl Renderer {
         let dt = (time - self.last_time).clamp(0.0, 0.25);
         self.last_time = time;
         if let Some((w, h)) = self.video.as_ref().map(|v| (v.player.width as f32, v.player.height as f32)) {
-            let (msz, r) = place(self.scaling, [w, h], [extent.width as f32, extent.height as f32]);
+            let (msz, r, n) = place(self.scaling, self.align, [w, h], [extent.width as f32, extent.height as f32]);
+            let (grade, mode) = self.grade_push(false);
+            let n = n * Mat4::from_scale(Vec3::new(if self.grade.flip { -1.0 } else { 1.0 }, 1.0, 1.0));
             let strip = self.strip(gpu, extent, r);
             let v = self.video.as_mut().expect("video");
             let d = &gpu.device;
@@ -2204,7 +2302,7 @@ impl Renderer {
                 d.cmd_set_viewport(cb, 0, &[viewport(r)]);
                 d.cmd_set_scissor(cb, 0, &[r]);
                 let sc = video::cover_ndc_scale([w, h], msz);
-                let push = Push { mvp: Mat4::from_scale(Vec3::new(sc[0], sc[1], 1.0)).to_cols_array(), uv: [0.0, 0.0, 1.0, 1.0], color: [1.0; 4], size: [1.0, 1.0], extra: [0.0; 2] };
+                let push = Push { mvp: (n * Mat4::from_scale(Vec3::new(sc[0], sc[1], 1.0))).to_cols_array(), uv: grade, color: [1.0; 4], size: [1.0, 1.0], extra: mode };
                 d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, self.video_pipe);
                 d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::GRAPHICS, self.refract_layout, 0, &[v.desc_set], &[]);
                 d.cmd_push_constants(cb, self.refract_layout, vk::ShaderStageFlags::VERTEX, 0, bytes(std::slice::from_ref(&push)));
@@ -2216,10 +2314,12 @@ impl Renderer {
             return;
         }
         let full = extent;
-        let (out_sz, rect) = place(self.scaling, self.scene_size, [full.width as f32, full.height as f32]);
+        let (out_sz, rect, place_n) = place(self.scaling, self.align, self.scene_size, [full.width as f32, full.height as f32]);
+        let place_n = place_n * Mat4::from_scale(Vec3::new(if self.grade.flip { -1.0 } else { 1.0 }, 1.0, 1.0));
         let extent = rect.extent;
         let px = [extent.width as f32, extent.height as f32];
-        let pointer = self.pointer.map_or([0.5, 0.5], |p| pointer_uv(p, rect));
+        let screen_pointer = self.pointer.map_or([0.5, 0.5], |p| pointer_uv(p, rect));
+        let pointer = if self.grade.flip { [1.0 - screen_pointer[0], screen_pointer[1]] } else { screen_pointer };
         let (pointer_last, pointer_state) = (std::mem::replace(&mut self.pointer_last, pointer), [self.pointer_down as u8 as f32]);
         let audio_sp = self.audio.as_mut().map(|a| a.update(dt).clone());
         let media_evs = self.poll_media(gpu);
@@ -2231,7 +2331,7 @@ impl Renderer {
                 rt.set_audio(sp);
             }
             if !rt.cursor_ids.is_empty() {
-                let world = cursor_world(pointer, self.scene_size, out_sz);
+                let world = cursor_world(screen_pointer, self.scene_size, out_sz, place_n);
                 let mut cursor = std::mem::take(&mut self.cursor);
                 let local = |id: i64, size: Option<[f32; 2]>| {
                     self.draws_by_id.get(&id)?.iter().find_map(|&di| self.hit_box(di)).and_then(|(m, s)| layer_local(world, m, size.unwrap_or(s)))
@@ -2258,7 +2358,7 @@ impl Renderer {
         let strip = self.strip(gpu, full, rect);
         self.update_video_texs(gpu, cb);
         let d = &gpu.device;
-        let view_proj = cover(self.scene_size, out_sz);
+        let view_proj = place_n * cover(self.scene_size, out_sz);
         let (scene_img, scene_view) = self.scene_fb.as_ref().map_or((swap_image, swap_view), |t| (t.image, t.view));
         let res_dim = |w: u32, h: u32| ((if w == 0 { extent.width } else { w }).max(1), (if h == 0 { extent.height } else { h }).max(1));
 
@@ -2544,7 +2644,7 @@ impl Renderer {
                                 }
                             }
                             begin_scene(d, &mut scene_cleared, &mut in_scene_rp);
-                            let m = particle_mvp(self.scene_size, out_sz, vp, self.fov, *flags, *xform);
+                            let m = particle_mvp(self.scene_size, out_sz, place_n, vp, self.fov, *flags, *xform);
                             let t0 = &self.texs[*tex];
                             let tn = &self.texs[*ni];
                             let push = Push { mvp: m.to_cols_array(), uv: t0.uv, color: [*overbright, *overbright, *overbright, 1.0], size: [1.0, 1.0], extra: [*refract_amount, tn.fmt_code as f32] };
@@ -2555,7 +2655,7 @@ impl Renderer {
                             d.cmd_draw(cb, 6, *count, 0, 0);
                         } else {
                             begin_scene(d, &mut scene_cleared, &mut in_scene_rp);
-                            let m = particle_mvp(self.scene_size, out_sz, vp, self.fov, *flags, *xform);
+                            let m = particle_mvp(self.scene_size, out_sz, place_n, vp, self.fov, *flags, *xform);
                             let t = &self.texs[*tex];
                             let push = Push { mvp: m.to_cols_array(), uv: t.uv, color: [*overbright, *overbright, *overbright, 1.0], size: [1.0, 1.0], extra: [0.0; 2] };
                             let bi = match blend { Blend::Opaque => 0, Blend::Translucent => 1, Blend::Additive => 2 };
@@ -2570,7 +2670,24 @@ impl Renderer {
             }
 
             end_scene(d, &mut in_scene_rp);
-            if self.needs_full_fb && scene_img != swap_image {
+            if self.post() && scene_img != swap_image {
+                gvk::barrier(d, cb, scene_img, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, 1);
+                gvk::barrier(d, cb, swap_image, vk::ImageLayout::UNDEFINED, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, 1);
+                let att = [vk::RenderingAttachmentInfo::default().image_view(swap_view).image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL).load_op(vk::AttachmentLoadOp::DONT_CARE).store_op(vk::AttachmentStoreOp::STORE)];
+                let area = vk::Rect2D { offset: vk::Offset2D::default(), extent: full };
+                d.cmd_begin_rendering(cb, &vk::RenderingInfo::default().render_area(area).layer_count(1).color_attachments(&att));
+                d.cmd_set_viewport(cb, 0, &[viewport(area)]);
+                d.cmd_set_scissor(cb, 0, &[area]);
+                let (grade, mode) = self.grade_push(true);
+                let push = Push { mvp: Mat4::IDENTITY.to_cols_array(), uv: grade, color: [1.0; 4], size: [1.0, 1.0], extra: mode };
+                d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, self.video_pipe);
+                d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::GRAPHICS, self.refract_layout, 0, &[self.post_set], &[]);
+                d.cmd_push_constants(cb, self.refract_layout, vk::ShaderStageFlags::VERTEX, 0, bytes(std::slice::from_ref(&push)));
+                d.cmd_bind_vertex_buffers(cb, 0, &[self.quad_ndc.0], &[0]);
+                d.cmd_draw(cb, 6, 1, 0, 0);
+                d.cmd_end_rendering(cb);
+                present(d, cb, swap_image, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, full, rect, strip);
+            } else if self.needs_full_fb && scene_img != swap_image {
                 gvk::barrier(d, cb, scene_img, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, 1);
                 gvk::barrier(d, cb, swap_image, vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL, 1);
                 let sub = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
@@ -2696,9 +2813,9 @@ fn write_static_uniforms(
     apply_consts(ov_c, buf);
 }
 
-fn particle_mvp(scene: [f32; 2], out: [f32; 2], view_proj: Mat4, fov: f32, flags: u32, x: Xform) -> Mat4 {
+fn particle_mvp(scene: [f32; 2], out: [f32; 2], n: Mat4, view_proj: Mat4, fov: f32, flags: u32, x: Xform) -> Mat4 {
     if flags & 4 != 0 {
-        persp_mvp(scene, out, fov, x)
+        n * persp_mvp(scene, out, fov, x)
     } else {
         let model = Mat4::from_translation(Vec3::from(x.origin)) * Mat4::from_rotation_z(x.angle) * Mat4::from_scale(Vec3::from(x.scale));
         view_proj * Mat4::from_scale(Vec3::new(1.0, 1.0, 0.0)) * model
@@ -2970,7 +3087,7 @@ fn check_mip_sizes(fmt: vk::Format, mips: &[tex::Mip]) -> R<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{EffectFailed, Scaling, cover, edge_blits, frame_uv, is_render_target, mip_count, scene_scratch, PassDst, TexRef, rgba_mips, screen_footprint, Cursor, cursor_events, cursor_world, layer_local, parallax_offset, parallax_step, persp_mvp, place, pointer_uv, refit, retry_without_failing_effects, write_field_slice};
+    use super::{Align, EffectFailed, Scaling, image_rect, cover, edge_blits, frame_uv, is_render_target, mip_count, scene_scratch, PassDst, TexRef, rgba_mips, screen_footprint, Cursor, cursor_events, cursor_world, layer_local, parallax_offset, parallax_step, persp_mvp, place, pointer_uv, refit, retry_without_failing_effects, write_field_slice};
     use ash::vk;
     use crate::scene::Xform;
     use crate::shader::{UboField, UniformTy};
@@ -2990,14 +3107,38 @@ mod tests {
     }
 
     #[test]
-    fn place_fills_fits_and_stretches() {
+    fn place_keeps_fill_fit_and_stretch_at_default_alignment() {
         let (scene, wide, tall) = ([1920.0, 1080.0], [2560.0, 1080.0], [1080.0, 1920.0]);
-        assert_eq!(place(Scaling::Fill, scene, wide), (wide, rect(0, 0, 2560, 1080)));
-        assert_eq!(place(Scaling::Fill, scene, tall), (tall, rect(0, 0, 1080, 1920)));
-        assert_eq!(place(Scaling::Stretch, scene, wide), (scene, rect(0, 0, 2560, 1080)));
-        assert_eq!(place(Scaling::Fit, scene, wide), ([1920.0, 1080.0], rect(320, 0, 1920, 1080)));
-        assert_eq!(place(Scaling::Fit, scene, tall), ([1080.0, 608.0], rect(0, 656, 1080, 608)));
-        assert_eq!(place(Scaling::Fit, scene, scene), (scene, rect(0, 0, 1920, 1080)));
+        for (mode, out, old_out, old_rect) in [
+            (Scaling::Fill, wide, wide, rect(0, 0, 2560, 1080)),
+            (Scaling::Fill, tall, tall, rect(0, 0, 1080, 1920)),
+            (Scaling::Stretch, wide, scene, rect(0, 0, 2560, 1080)),
+            (Scaling::Fit, wide, [1920.0, 1080.0], rect(320, 0, 1920, 1080)),
+            (Scaling::Fit, tall, [1080.0, 608.0], rect(0, 656, 1080, 608)),
+            (Scaling::Fit, scene, scene, rect(0, 0, 1920, 1080)),
+        ] {
+            let (o, r, n) = place(mode, Align::default(), scene, out);
+            assert_eq!(r, old_rect, "{mode:?} {out:?}");
+            let (new, old) = ((n * cover(scene, o)).to_cols_array(), cover(scene, old_out).to_cols_array());
+            assert!(new.iter().zip(old).all(|(a, b)| (a - b).abs() < 2e-3), "{mode:?} {out:?} {new:?} {old:?}");
+        }
+    }
+
+    #[test]
+    fn image_rect_follows_wallpaper_engine_alignment() {
+        let (scene, wide, tall) = ([1920.0, 1080.0], [2560.0, 1080.0], [1080.0, 1920.0]);
+        let a = |pos: f32, x: f32, y: f32, zoom: f32| Align { pos, x, y, zoom };
+        let close = |got: [f32; 4], want: [f32; 4]| assert!(got.iter().zip(want).all(|(g, w)| (g - w).abs() < 0.05), "{got:?} != {want:?}");
+        close(image_rect(Scaling::Fit, a(0.0, 0.5, 0.5, 1.0), scene, wide), [640.0, 0.0, 2560.0, 1080.0]);
+        close(image_rect(Scaling::Fit, a(1.0, 0.5, 0.5, 1.0), scene, wide), [0.0, 0.0, 1920.0, 1080.0]);
+        close(image_rect(Scaling::Fill, a(0.0, 0.5, 0.5, 1.0), scene, tall), [0.0, 0.0, 3413.33, 1920.0]);
+        close(image_rect(Scaling::Center, a(0.5, 0.0, 0.0, 1.0), scene, wide), [0.0, 0.0, 1920.0, 1080.0]);
+        close(image_rect(Scaling::Center, a(0.5, 0.0, 0.0, 1.0), scene, tall), [0.0, 840.0, 1920.0, 1920.0]);
+        close(image_rect(Scaling::Free, Align::default(), scene, wide), [320.0, 0.0, 2240.0, 1080.0]);
+        close(image_rect(Scaling::Free, a(0.5, 0.5, 0.5, 0.0), scene, wide), [-14080.0, -8100.0, 16640.0, 9180.0]);
+        close(image_rect(Scaling::Free, a(0.5, 0.0, 0.5, 1.0), scene, wide), [2560.0, 0.0, 4480.0, 1080.0]);
+        assert_eq!(place(Scaling::Free, a(0.5, 0.5, 0.5, 0.0), scene, wide).1, rect(0, 0, 2560, 1080));
+        assert_eq!(place(Scaling::Free, a(0.5, 0.0, 0.5, 1.0), scene, wide).1.extent.width, 1);
     }
 
     #[test]
@@ -3071,12 +3212,14 @@ mod tests {
 
     #[test]
     fn cursor_world_inverts_the_scene_projection() {
-        let w = cursor_world([0.0, 0.0], [1920.0, 1080.0], [1920.0, 1080.0]);
+        let w = cursor_world([0.0, 0.0], [1920.0, 1080.0], [1920.0, 1080.0], Mat4::IDENTITY);
         assert!((w[0]).abs() < 1e-3 && (w[1] - 1080.0).abs() < 1e-3, "{w:?}");
-        let w = cursor_world([0.5, 0.5], [1920.0, 1080.0], [1920.0, 1080.0]);
+        let w = cursor_world([0.5, 0.5], [1920.0, 1080.0], [1920.0, 1080.0], Mat4::IDENTITY);
         assert!((w[0] - 960.0).abs() < 1e-3 && (w[1] - 540.0).abs() < 1e-3, "{w:?}");
-        let w = cursor_world([0.0, 0.0], [1920.0, 1080.0], [2560.0, 1080.0]);
+        let w = cursor_world([0.0, 0.0], [1920.0, 1080.0], [2560.0, 1080.0], Mat4::IDENTITY);
         assert!((w[0]).abs() < 1e-3 && (w[1] - 945.0).abs() < 1e-3, "{w:?}");
+        let w = cursor_world([0.0, 0.5], [1920.0, 1080.0], [1920.0, 1080.0], Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0)));
+        assert!((w[0] - 1920.0).abs() < 1e-3 && (w[1] - 540.0).abs() < 1e-3, "{w:?}");
     }
 
     #[test]

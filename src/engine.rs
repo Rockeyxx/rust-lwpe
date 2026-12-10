@@ -72,6 +72,7 @@ pub struct Engine {
     sound: Option<crate::sound::Player>,
     sound_on: HashMap<i64, Option<f32>>,
     listener: Option<crate::sound::Listener>,
+    battery: (Option<Instant>, bool),
     pub current: Option<String>,
 }
 
@@ -109,7 +110,7 @@ impl Engine {
                 muted: true,
                 volume: 0.5,
                 rate: 1.0,
-                rules: Rules { focused: Action::Run, maximized: Action::Run, fullscreen: Action::Run, audio: Action::Run },
+                rules: Rules { focused: Action::Run, maximized: Action::Run, fullscreen: Action::Run, audio: Action::Run, battery: Action::Run },
                 paused_at: None,
                 loaded: None,
                 stopped: false,
@@ -117,6 +118,7 @@ impl Engine {
                 sound: None,
                 sound_on: HashMap::new(),
                 listener: None,
+                battery: (None, false),
                 current: None,
             })
         }
@@ -206,7 +208,8 @@ impl Engine {
         let overrides = crate::ctl::load_wallpaper_props(dir);
         self.volume = crate::ctl::volume(&overrides);
         self.rate = crate::ctl::rate(&overrides);
-        (self.renderer.scaling, self.renderer.edge) = crate::ctl::scaling(&overrides);
+        (self.renderer.scaling, self.renderer.edge, self.renderer.align) = crate::ctl::scaling(&overrides);
+        self.renderer.grade = crate::ctl::grade(&overrides, global_assets);
         self.layer.set_mouse(kind != "video" && kind != "web" && crate::ctl::mouse(&overrides));
         match kind.as_str() {
             "video" => {
@@ -215,6 +218,7 @@ impl Engine {
                     return Err(format!("video file missing: {}", path.display()).into());
                 }
                 self.renderer.load_video(&self.gpu, &path, self.fps)?;
+                self.renderer.load_grade(&self.gpu)?;
                 if !self.muted {
                     self.tracks = crate::sound::video_track(&path);
                 }
@@ -233,7 +237,7 @@ impl Engine {
                     !overrides.is_empty() && std::fs::create_dir_all(f.parent().unwrap_or(f)).is_ok() && std::fs::write(f, serde_json::to_vec(&overrides).unwrap_or_default()).is_ok()
                 });
                 self.web_muted = false;
-                self.web_child = Some(crate::web::spawn(&path, self.output.as_deref(), self.layer_level, props_file.as_deref(), self.volume)?);
+                self.web_child = Some(crate::web::spawn(&path, self.output.as_deref(), self.layer_level, props_file.as_deref(), self.volume, &self.renderer.grade)?);
                 eprintln!("rust-lwpe: loaded web {} ({file}) in {:?}", dir.display(), t0.elapsed());
                 self.dirty = false;
             }
@@ -242,6 +246,7 @@ impl Engine {
                 let sc = scene::load_with_props(&assets, &overrides)?;
                 let out = [self.sc.extent.width as f32, self.sc.extent.height as f32];
                 self.renderer.load(&self.gpu, &sc, &assets, out, self.fps)?;
+                self.renderer.load_grade(&self.gpu)?;
                 if !self.muted {
                     self.tracks = crate::sound::tracks(&sc.sounds, &assets);
                 }
@@ -296,7 +301,11 @@ impl Engine {
         {
             self.recreate()?;
         }
-        let action = crate::ctl::action(self.rules, self.layer.state.window(), self.listener.as_ref().and_then(|l| l.loud()));
+        if self.rules.battery != Action::Run && self.battery.0.is_none_or(|t| t.elapsed() >= Duration::from_secs(5)) {
+            self.battery = (Some(Instant::now()), crate::ctl::on_battery(std::path::Path::new("/sys/class/power_supply")));
+        }
+        let battery = self.rules.battery != Action::Run && self.battery.1;
+        let action = crate::ctl::action(self.rules, self.layer.state.window(), self.listener.as_ref().and_then(|l| l.loud()), battery);
         let web_muted = self.muted || action >= Action::Mute;
         if let Some(ch) = self.web_child.as_mut()
             && web_muted != self.web_muted

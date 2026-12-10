@@ -294,9 +294,7 @@ impl App {
     fn select(&mut self, id: &str) {
         let Some(item) = self.items.iter().find(|i| i.id == id) else { return };
         self.props = model::wallpaper_props(&item.path);
-        if item.kind != "web" {
-            self.props.splice(0..0, model::layout_props(&item.kind, item.sound, item.mouse));
-        }
+        self.props.splice(0..0, model::layout_props(&item.kind, item.sound, item.mouse));
         self.values = model::merged_values(&self.props, &model::read_json(&model::props_path(id)));
         self.selected = Some(id.to_string());
     }
@@ -414,7 +412,7 @@ impl App {
             ui.label("Playback");
             let names = [("play", "Keep running"), ("mute", "Mute"), ("pause", "Pause"), ("stop", "Stop (free memory)")];
             egui::Grid::new("playback").num_columns(2).show(ui, |ui| {
-                for (i, what) in ["Other app focused", "Other app maximized", "Other app fullscreen", "Other app playing audio"].into_iter().enumerate() {
+                for (i, what) in ["Other app focused", "Other app maximized", "Other app fullscreen", "Other app playing audio", "Laptop on battery"].into_iter().enumerate() {
                     let l = ui.label(what);
                     let cur = &mut self.settings.playback[i];
                     egui::ComboBox::from_id_salt(model::PLAYBACK_KEYS[i])
@@ -675,7 +673,7 @@ esac
         let mut app = App::with_cli(PathBuf::from("/nonexistent"));
         let item = |id: &str, kind: &str| Item { id: id.into(), kind: kind.into(), title: "T".into(), supported: true, path: "/nonexistent".into(), sound: true, mouse: true };
         app.items = vec![item("rust_lwpe_s", "scene"), item("rust_lwpe_v", "video"), item("rust_lwpe_w", "web")];
-        for (id, want) in [("rust_lwpe_s", Some("_scaling")), ("rust_lwpe_v", Some("_scaling")), ("rust_lwpe_w", None)] {
+        for (id, want) in [("rust_lwpe_s", Some("_scaling")), ("rust_lwpe_v", Some("_scaling")), ("rust_lwpe_w", Some("_volume"))] {
             app.select(id);
             assert_eq!(app.props.first().map(|p| p.key.as_str()), want, "{id}");
             assert_eq!(app.props.iter().any(|p| p.key == "_mouse"), id == "rust_lwpe_s", "{id}");

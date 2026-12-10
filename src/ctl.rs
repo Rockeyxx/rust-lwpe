@@ -2,7 +2,7 @@
 //! the CLI sends. The CLI process exits after each command.
 
 use crate::engine::Engine;
-use crate::render::Scaling;
+use crate::render::{Align, Grade, Scaling};
 use crate::vk::R;
 use crate::wl::LayerLevel;
 use serde_json::{Value, json};
@@ -141,11 +141,12 @@ pub struct Rules {
     pub maximized: Action,
     pub fullscreen: Action,
     pub audio: Action,
+    pub battery: Action,
 }
 
 impl Default for Rules {
     fn default() -> Self {
-        Self { focused: Action::Run, maximized: Action::Pause, fullscreen: Action::Stop, audio: Action::Mute }
+        Self { focused: Action::Run, maximized: Action::Pause, fullscreen: Action::Stop, audio: Action::Mute, battery: Action::Run }
     }
 }
 
@@ -171,13 +172,19 @@ impl Settings {
     }
 }
 
-pub fn action(rules: Rules, window: [bool; 3], loud: Option<bool>) -> Action {
+pub fn action(rules: Rules, window: [bool; 3], loud: Option<bool>, battery: bool) -> Action {
     let audio = match loud {
         Some(true) => rules.audio,
         None if rules.audio == Action::Mute => Action::Mute,
         _ => Action::Run,
     };
-    [(window[0], rules.focused), (window[1], rules.maximized), (window[2], rules.fullscreen)].into_iter().filter(|w| w.0).map(|w| w.1).fold(audio, Action::max)
+    [(window[0], rules.focused), (window[1], rules.maximized), (window[2], rules.fullscreen), (battery, rules.battery)].into_iter().filter(|w| w.0).map(|w| w.1).fold(audio, Action::max)
+}
+
+pub fn on_battery(power_supply: &Path) -> bool {
+    let read = |p: PathBuf| std::fs::read_to_string(p).unwrap_or_default();
+    let mains: Vec<String> = std::fs::read_dir(power_supply).into_iter().flatten().flatten().filter(|e| read(e.path().join("type")).trim() == "Mains").map(|e| read(e.path().join("online"))).collect();
+    !mains.is_empty() && mains.iter().all(|o| o.trim() == "0")
 }
 
 pub fn load_settings_from(path: &Path) -> Settings {
@@ -210,6 +217,7 @@ pub fn load_settings_from(path: &Path) -> Settings {
                 maximized: parse_action(v.get("playback_maximized")).unwrap_or(d.maximized),
                 fullscreen: parse_action(v.get("playback_fullscreen")).or(old_fullscreen).unwrap_or(d.fullscreen),
                 audio: parse_action(v.get("playback_audio")).unwrap_or(if flag("auto_mute") { d.audio } else { Action::Run }),
+                battery: parse_action(v.get("playback_battery")).unwrap_or(d.battery),
             }
         },
     }
@@ -256,13 +264,31 @@ pub fn mouse(props: &HashMap<String, Value>) -> bool {
     props.get("_mouse").and_then(Value::as_bool).unwrap_or(true)
 }
 
-pub fn scaling(props: &HashMap<String, Value>) -> (Scaling, bool) {
+pub fn scaling(props: &HashMap<String, Value>) -> (Scaling, bool, Align) {
     let mode = match props.get("_scaling").and_then(Value::as_str) {
         Some("fit") => Scaling::Fit,
         Some("stretch") => Scaling::Stretch,
+        Some("center") => Scaling::Center,
+        Some("free") => Scaling::Free,
         _ => Scaling::Fill,
     };
-    (mode, props.get("_bars").and_then(Value::as_str) == Some("edge"))
+    let pct = |k: &str, max: f64, d: f32| props.get(k).and_then(Value::as_f64).map_or(d, |v| (v.clamp(0.0, max) / 100.0) as f32);
+    let align = Align { pos: pct("_position", 100.0, 0.5), x: pct("_x", 100.0, 0.5), y: pct("_y", 100.0, 0.5), zoom: pct("_zoom", 200.0, 1.0) };
+    (mode, props.get("_bars").and_then(Value::as_str) == Some("edge"), align)
+}
+
+pub fn grade(props: &HashMap<String, Value>, assets: Option<&Path>) -> Grade {
+    let pct = |k: &str, d: f64| props.get(k).and_then(Value::as_f64).unwrap_or(d).clamp(0.0, 100.0) as f32;
+    let on = |k: &str| props.get(k).and_then(Value::as_bool).unwrap_or(false);
+    let color = on("_color").then(|| [pct("_brightness", 50.0) / 50.0, pct("_contrast", 50.0) / 50.0, pct("_saturation", 50.0) / 50.0, pct("_hue", 50.0) / 100.0 - 0.5]);
+    let lut = props
+        .get("_filter")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+        .and_then(|s| Some(assets?.join("materials/lut").join(format!("{s}.tex"))))
+        .filter(|p| p.is_file())
+        .map(|p| (p, pct("_filter_amount", 100.0) / 100.0));
+    Grade { flip: on("_flip"), color, lut }
 }
 
 pub struct Item {
@@ -583,16 +609,17 @@ mod tests {
     #[test]
     fn sound_is_muted_by_default_and_playback_rules_read_old_keys() {
         assert!(Settings::default().muted);
-        assert_eq!(Settings::default().rules, Rules { focused: Action::Run, maximized: Action::Pause, fullscreen: Action::Stop, audio: Action::Mute });
+        assert_eq!(Settings::default().rules, Rules { focused: Action::Run, maximized: Action::Pause, fullscreen: Action::Stop, audio: Action::Mute, battery: Action::Run });
         let p = std::env::temp_dir().join("rust_lwpe_settings_rules_test.json");
         for (json, want) in [
-            (r#"{"playback_focused":"pause","playback_maximized":"play","playback_fullscreen":"mute","playback_audio":"stop","fullscreen":"stop"}"#, Rules { focused: Action::Pause, maximized: Action::Run, fullscreen: Action::Mute, audio: Action::Stop }),
+            (r#"{"playback_focused":"pause","playback_maximized":"play","playback_fullscreen":"mute","playback_audio":"stop","fullscreen":"stop"}"#, Rules { focused: Action::Pause, maximized: Action::Run, fullscreen: Action::Mute, audio: Action::Stop, battery: Action::Run }),
             (r#"{"fullscreen":"play","mute_fullscreen":true,"auto_mute":false}"#, Rules { fullscreen: Action::Mute, audio: Action::Run, ..Rules::default() }),
             (r#"{"fullscreen":"play","mute_fullscreen":false}"#, Rules { fullscreen: Action::Run, ..Rules::default() }),
             (r#"{"pause_fullscreen":false}"#, Rules { fullscreen: Action::Mute, ..Rules::default() }),
             (r#"{"fullscreen":"pause","pause_fullscreen":false}"#, Rules { fullscreen: Action::Pause, ..Rules::default() }),
             (r#"{"playback_fullscreen":"play"}"#, Rules { fullscreen: Action::Run, ..Rules::default() }),
             (r#"{"playback_fullscreen":"bogus","playback_audio":"bogus"}"#, Rules::default()),
+            (r#"{"playback_battery":"pause"}"#, Rules { battery: Action::Pause, ..Rules::default() }),
         ] {
             std::fs::write(&p, json).unwrap();
             assert_eq!(load_settings_from(&p).rules, want, "{json}");
@@ -603,14 +630,38 @@ mod tests {
     #[test]
     fn the_strongest_matching_rule_wins() {
         let r = Rules::default();
-        assert_eq!(action(r, [false; 3], Some(false)), Action::Run);
-        assert_eq!(action(r, [true, false, false], Some(false)), Action::Run);
-        assert_eq!(action(r, [true, true, false], Some(false)), Action::Pause);
-        assert_eq!(action(r, [true, true, true], Some(true)), Action::Stop);
-        assert_eq!(action(r, [true, false, false], Some(true)), Action::Mute);
-        assert_eq!(action(r, [false; 3], None), Action::Mute);
-        assert_eq!(action(Rules { audio: Action::Pause, ..r }, [false; 3], None), Action::Run);
-        assert_eq!(action(Rules { audio: Action::Pause, ..r }, [false; 3], Some(true)), Action::Pause);
+        assert_eq!(action(r, [false; 3], Some(false), false), Action::Run);
+        assert_eq!(action(r, [true, false, false], Some(false), false), Action::Run);
+        assert_eq!(action(r, [true, true, false], Some(false), false), Action::Pause);
+        assert_eq!(action(r, [true, true, true], Some(true), false), Action::Stop);
+        assert_eq!(action(r, [true, false, false], Some(true), false), Action::Mute);
+        assert_eq!(action(r, [false; 3], None, false), Action::Mute);
+        assert_eq!(action(Rules { audio: Action::Pause, ..r }, [false; 3], None, false), Action::Run);
+        assert_eq!(action(Rules { audio: Action::Pause, ..r }, [false; 3], Some(true), false), Action::Pause);
+        assert_eq!(action(r, [false; 3], Some(false), true), Action::Run);
+        assert_eq!(action(Rules { battery: Action::Pause, ..r }, [false; 3], Some(false), true), Action::Pause);
+        assert_eq!(action(Rules { battery: Action::Pause, ..r }, [true, true, true], Some(false), true), Action::Stop);
+        assert_eq!(action(Rules { battery: Action::Stop, ..r }, [false; 3], Some(false), false), Action::Run);
+    }
+
+    #[test]
+    fn on_battery_means_mains_power_is_present_and_off() {
+        let root = std::env::temp_dir().join("rust_lwpe_power_test");
+        let _ = std::fs::remove_dir_all(&root);
+        let supply = |name: &str, kind: &str, online: &str| {
+            let d = root.join(name);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("type"), format!("{kind}\n")).unwrap();
+            std::fs::write(d.join("online"), format!("{online}\n")).unwrap();
+        };
+        supply("hidpp_battery_0", "Battery", "0");
+        assert!(!on_battery(&root));
+        supply("ACAD", "Mains", "1");
+        supply("ucsi-source-psy-USBC000:001", "USB", "0");
+        assert!(!on_battery(&root));
+        supply("ACAD", "Mains", "0");
+        assert!(on_battery(&root));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -676,10 +727,34 @@ mod tests {
     #[test]
     fn scaling_reads_wallpaper_keys_and_defaults_to_fill_black() {
         let props = |j: Value| j.as_object().unwrap().clone().into_iter().collect::<HashMap<_, _>>();
-        assert_eq!(scaling(&HashMap::new()), (Scaling::Fill, false));
-        assert_eq!(scaling(&props(json!({"_scaling": "fit", "_bars": "edge"}))), (Scaling::Fit, true));
-        assert_eq!(scaling(&props(json!({"_scaling": "stretch"}))), (Scaling::Stretch, false));
-        assert_eq!(scaling(&props(json!({"_scaling": "zoom", "_bars": 1}))), (Scaling::Fill, false));
+        let d = Align::default();
+        assert_eq!(scaling(&HashMap::new()), (Scaling::Fill, false, d));
+        assert_eq!(scaling(&props(json!({"_scaling": "fit", "_bars": "edge"}))), (Scaling::Fit, true, d));
+        assert_eq!(scaling(&props(json!({"_scaling": "stretch"}))), (Scaling::Stretch, false, d));
+        assert_eq!(scaling(&props(json!({"_scaling": "zoom", "_bars": 1}))), (Scaling::Fill, false, d));
+        assert_eq!(scaling(&props(json!({"_scaling": "center", "_x": 0, "_y": 100}))), (Scaling::Center, false, Align { x: 0.0, y: 1.0, ..d }));
+        assert_eq!(scaling(&props(json!({"_scaling": "free", "_zoom": 200, "_position": 25}))), (Scaling::Free, false, Align { zoom: 2.0, pos: 0.25, ..d }));
+        assert_eq!(scaling(&props(json!({"_scaling": "free", "_zoom": 900, "_x": -5}))).2, Align { zoom: 2.0, x: 0.0, ..d });
+    }
+
+    #[test]
+    fn grade_reads_flip_colour_and_filter_like_wallpaper_engine() {
+        let props = |j: Value| j.as_object().unwrap().clone().into_iter().collect::<HashMap<_, _>>();
+        let assets = std::env::temp_dir().join("rust_lwpe_grade_assets");
+        std::fs::create_dir_all(assets.join("materials/lut")).unwrap();
+        std::fs::write(assets.join("materials/lut/lutx32_amber.tex"), b"x").unwrap();
+        assert_eq!(grade(&HashMap::new(), Some(&assets)), Grade::default());
+        assert_eq!(grade(&props(json!({"_brightness": 100})), Some(&assets)).color, None);
+        let g = grade(&props(json!({"_flip": true, "_color": true, "_brightness": 100, "_contrast": 0, "_saturation": 25, "_hue": 75})), Some(&assets));
+        assert_eq!((g.flip, g.color), (true, Some([2.0, 0.0, 0.5, 0.25])));
+        assert_eq!(grade(&props(json!({"_color": true})), None).color, Some([1.0, 1.0, 1.0, 0.0]));
+        assert_eq!(grade(&props(json!({"_filter": "lutx32_amber", "_filter_amount": 40})), Some(&assets)).lut, Some((assets.join("materials/lut/lutx32_amber.tex"), 0.4)));
+        assert_eq!(grade(&props(json!({"_filter": "lutx32_amber"})), Some(&assets)).lut.map(|l| l.1), Some(1.0));
+        for bad in ["", "../lut/lutx32_amber", "missing"] {
+            assert_eq!(grade(&props(json!({"_filter": bad})), Some(&assets)).lut, None, "{bad}");
+        }
+        assert_eq!(grade(&props(json!({"_filter": "lutx32_amber"})), None).lut, None);
+        let _ = std::fs::remove_dir_all(&assets);
     }
 
     #[test]
