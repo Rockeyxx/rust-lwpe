@@ -88,6 +88,14 @@ Wallpapers that show what you are playing get it from any MPRIS player, such as 
 
 Sound fades in and out over 10 milliseconds, so starting, pausing and stopping it does not click. A muted wallpaper keeps playing silently, so a video's sound stays in step with its picture.
 
+Scenes that react to sound record what your system plays with `parec`. Their **Audio reactive** option (on by default) turns this off for that wallpaper: no recording process starts, and the scene reacts as if nothing were playing. It shows only for scenes that use sound this way.
+
+## Web wallpaper folders and files
+
+A web wallpaper option that takes a folder, such as a slideshow folder, gets the folder's files the way Wallpaper Engine sends them, subfolders included: images (png, apng, jpg, jpeg, bmp, gif, svg, webp), or videos (webm, ogv) when the option asks for videos. The folder is watched, so files you add, rename or delete reach the wallpaper while it runs.
+
+The file picker for a file option opens filtered to what the wallpaper asks for: images unless it asks for videos, and sound files for **Custom sound**. **All files** stays available as a second choice in the picker.
+
 ## Video in scenes
 
 Some scene wallpapers draw a video on one of their layers, such as 3648491942, whose main layer is an 8K (7680 x 2160) 60 fps video. These need `ffmpeg`. rust-lwpe decodes the video at the size it appears on screen, at most 4096 pixels wide.
@@ -136,6 +144,12 @@ Flip costs nothing. Color and the filter add one drawing pass to scenes, and onl
 
 Scenes that react to the mouse get the pointer position and the left button while the pointer is over bare desktop, scenes with camera parallax shift their layers by depth as the pointer moves, and scene scripts get hover, press, release, click and drag events on their layers, so buttons and sliders work. Over a window, they keep the last position. The **Mouse** option (on by default) turns this off for that wallpaper; it shows only for scenes that use the mouse. With **Fix for KDE**, the wallpaper never takes mouse input, so desktop icons and clicks keep working.
 
+## Particles and playback rate
+
+Scenes with particle systems, such as snow, dust or sparks, get a **Particles** option (on by default), as in Wallpaper Engine. Turned off, the scene skips its particle systems when it loads, so they are never simulated or drawn. Sleepy Anya (2818536820) loads 6 layers with particles and 3 without.
+
+**Playback rate** (10 to 200, 100 by default) speeds a scene or a video wallpaper up or slows it down. A video's own sound keeps its normal speed.
+
 ## Playback rules
 
 The **Playback** settings decide what the wallpaper does while another app needs the screen or the speakers, like Wallpaper Engine's playback settings. Each of these situations has its own choice:
@@ -173,7 +187,7 @@ Plasma 6 supports `wlr-layer-shell`, but its own desktop can cover the backgroun
 | `RUST_LWPE_ASSETS` | `steamapps/common/wallpaper_engine/assets` in the same library |
 | `RUST_LWPE_GPU=discrete` | use the discrete GPU instead of the integrated one |
 
-Saved settings live in `~/.config/rust-lwpe/settings.json` (`fix_for_kde`, `fps`, `output`, `discrete_gpu`, `wallpaper_engine`, `muted`, the five `playback_` keys, `playback_screens`, and `displays`, which maps a monitor's make and model to `{"mode": "own"}`, `{"mode": "duplicate", "of": "<make> <model>"}` or `{"mode": "extend", "of": "<make> <model>"}`); command-line flags override them. The wallpaper each monitor plays is kept in `~/.local/state/rust-lwpe/screens.json`. A wallpaper's changed options live in `~/.config/rust-lwpe/wallpapers/<id>.json` and apply the next time it plays. The same file holds `_scaling` (`"fill"`, `"fit"`, `"stretch"`, `"center"` or `"free"`), `_position`, `_x` and `_y` (0 to 100), `_zoom` (0 to 200), `_bars` (`"black"` or `"edge"`), `_mouse` (`false` turns the mouse off), `_volume` (0 to 100), `_rate` (a scene's **Playback rate**, 10 to 200, 100 by default), `_flip`, `_color`, `_brightness`, `_contrast`, `_saturation` and `_hue` (0 to 100), `_filter` (a filter's file name, such as `"lutx32_amber"`), `_filter_amount` (0 to 100) and `_sound` (the custom sound's full path).
+Saved settings live in `~/.config/rust-lwpe/settings.json` (`fix_for_kde`, `fps`, `output`, `discrete_gpu`, `wallpaper_engine`, `muted`, the five `playback_` keys, `playback_screens`, and `displays`, which maps a monitor's make and model to `{"mode": "own"}`, `{"mode": "duplicate", "of": "<make> <model>"}` or `{"mode": "extend", "of": "<make> <model>"}`); command-line flags override them. The wallpaper each monitor plays is kept in `~/.local/state/rust-lwpe/screens.json`. A wallpaper's changed options live in `~/.config/rust-lwpe/wallpapers/<id>.json` and apply the next time it plays. The same file holds `_scaling` (`"fill"`, `"fit"`, `"stretch"`, `"center"` or `"free"`), `_position`, `_x` and `_y` (0 to 100), `_zoom` (0 to 200), `_bars` (`"black"` or `"edge"`), `_mouse` (`false` turns the mouse off), `_particles` and `_audio` (`false` turns particles or audio reactivity off), `_volume` (0 to 100), `_rate` (a scene's or video's **Playback rate**, 10 to 200, 100 by default), `_flip`, `_color`, `_brightness`, `_contrast`, `_saturation` and `_hue` (0 to 100), `_filter` (a filter's file name, such as `"lutx32_amber"`), `_filter_amount` (0 to 100) and `_sound` (the custom sound's full path).
 
 By default only the boot GPU's Vulkan driver is loaded and implicit Vulkan layers are off. Setting `VK_LOADER_DRIVERS_SELECT` or `VK_LOADER_LAYERS_DISABLE` yourself overrides that.
 
