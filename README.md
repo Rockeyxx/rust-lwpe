@@ -101,8 +101,20 @@ When a wallpaper and the screen have different shapes, the **Scaling** option at
 - **Fill (crop)** (the default) covers the screen and crops what does not fit.
 - **Fit (bars)** shows the whole wallpaper and leaves bars at two edges. **Bars** sets what fills them: **Black** (the default) or **Edge pixels**, which stretch the wallpaper's outermost row or column across each bar, so a blue sky stays blue.
 - **Stretch** fills the screen exactly and distorts the wallpaper.
+- **Center** shows the wallpaper at its own size. **X** and **Y** move it across the screen.
+- **Free** shows it at a size set by **Zoom** (0 to 200, 100 by default), moved by **X** and **Y**.
 
-Web wallpapers lay themselves out, so they don't have this option. On a screen with the wallpaper's own shape, all three look the same. In tests on a 2560 x 1080 screen, Fit with edge pixels used the same memory and GPU memory as Fill.
+With Fill and Fit, **Position** (0 to 100, 50 by default) slides the wallpaper along the side that is cropped or barred. These sliders work as Wallpaper Engine's do, including their direction. Web wallpapers lay themselves out, so they don't have these options. On a screen with the wallpaper's own shape, Fill, Fit and Stretch look the same. In tests on a 2560 x 1080 screen, Fit with edge pixels used the same memory and GPU memory as Fill.
+
+## Flip, colour and image filter
+
+Each wallpaper's options also have these, as in Wallpaper Engine:
+
+- **Flip** mirrors the wallpaper left to right. On scenes the mouse is mirrored too, so hover and clicks still land on the right spot.
+- **Color**, when turned on, shows **Brightness**, **Contrast**, **Saturation** and **Hue** sliders (0 to 100, 50 by default, which leaves the picture unchanged).
+- **Image filter** (scenes and videos) applies one of Wallpaper Engine's 25 colour filters, such as Amber or Sepia Modern, at a **Filter strength** of 0 to 100. The filters are read from your Wallpaper Engine install, so a filter shows no change if that install can't be found.
+
+Flip costs nothing. Color and the filter add one drawing pass to scenes, and only while one of them is on; videos apply them while drawing each frame. On web wallpapers, Flip and Color use the browser's own CSS filters, which are close to Wallpaper Engine's but not identical.
 
 ## Mouse
 
@@ -110,7 +122,7 @@ Scenes that react to the mouse get the pointer position and the left button whil
 
 ## Playback rules
 
-The **Playback** settings decide what the wallpaper does while another app needs the screen or the speakers, like Wallpaper Engine's playback settings. Each of these four situations has its own choice:
+The **Playback** settings decide what the wallpaper does while another app needs the screen or the speakers, like Wallpaper Engine's playback settings. Each of these situations has its own choice:
 
 | Situation | Default | `settings.json` key |
 |---|---|---|
@@ -118,6 +130,7 @@ The **Playback** settings decide what the wallpaper does while another app needs
 | Other app maximized | Pause | `playback_maximized` |
 | Other app fullscreen | Stop | `playback_fullscreen` |
 | Other app playing audio | Mute | `playback_audio` |
+| Laptop on battery | Keep running | `playback_battery` |
 
 The choices are:
 
@@ -128,7 +141,7 @@ The choices are:
 
 When several situations apply at once, the strongest choice wins, in the order above. For audio, every 2 seconds rust-lwpe listens to the other apps' audio streams for a moment, and the situation lasts until 5 seconds after they go quiet. A stream that is open but silent, such as an idle voice chat, does not count.
 
-The window situations need `wlr-foreign-toplevel-management`, such as Hyprland or Sway offer, so they do nothing on Plasma. Settings saved by earlier versions keep their meaning: the old fullscreen choice and its mute option become **Other app fullscreen**, and turning off the old automatic mute becomes **Keep running** for audio.
+A laptop counts as on battery when its charger is unplugged; rust-lwpe checks every 5 seconds, and only when this rule is not **Keep running**. The window situations need `wlr-foreign-toplevel-management`, such as Hyprland or Sway offer, so they do nothing on Plasma. Settings saved by earlier versions keep their meaning: the old fullscreen choice and its mute option become **Other app fullscreen**, and turning off the old automatic mute becomes **Keep running** for audio.
 
 ## KDE Plasma
 
@@ -142,7 +155,7 @@ Plasma 6 supports `wlr-layer-shell`, but its own desktop can cover the backgroun
 | `RUST_LWPE_ASSETS` | `steamapps/common/wallpaper_engine/assets` in the same library |
 | `RUST_LWPE_GPU=discrete` | use the discrete GPU instead of the integrated one |
 
-Saved settings live in `~/.config/rust-lwpe/settings.json` (`fix_for_kde`, `fps`, `output`, `discrete_gpu`, `wallpaper_engine`, `muted` and the four `playback_` keys); command-line flags override them. A wallpaper's changed options live in `~/.config/rust-lwpe/wallpapers/<id>.json` and apply the next time it plays. The same file holds `_scaling` (`"fill"`, `"fit"` or `"stretch"`), `_bars` (`"black"` or `"edge"`), `_mouse` (`false` turns the mouse off), `_volume` (0 to 100) and `_rate` (a scene's **Playback rate**, 10 to 200, 100 by default).
+Saved settings live in `~/.config/rust-lwpe/settings.json` (`fix_for_kde`, `fps`, `output`, `discrete_gpu`, `wallpaper_engine`, `muted` and the five `playback_` keys); command-line flags override them. A wallpaper's changed options live in `~/.config/rust-lwpe/wallpapers/<id>.json` and apply the next time it plays. The same file holds `_scaling` (`"fill"`, `"fit"`, `"stretch"`, `"center"` or `"free"`), `_position`, `_x` and `_y` (0 to 100), `_zoom` (0 to 200), `_bars` (`"black"` or `"edge"`), `_mouse` (`false` turns the mouse off), `_volume` (0 to 100), `_rate` (a scene's **Playback rate**, 10 to 200, 100 by default), `_flip`, `_color`, `_brightness`, `_contrast`, `_saturation` and `_hue` (0 to 100), `_filter` (a filter's file name, such as `"lutx32_amber"`) and `_filter_amount` (0 to 100).
 
 By default only the boot GPU's Vulkan driver is loaded and implicit Vulkan layers are off. Setting `VK_LOADER_DRIVERS_SELECT` or `VK_LOADER_LAYERS_DISABLE` yourself overrides that.
 

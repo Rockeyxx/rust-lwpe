@@ -6,6 +6,7 @@ pub const FLAG_NO_INTERP: u32 = 1;
 pub const FLAG_CLAMP: u32 = 2;
 pub const FLAG_GIF: u32 = 4;
 pub const FLAG_VIDEO: u32 = 32;
+pub const FLAG_VOLUME: u32 = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Format {
@@ -124,6 +125,9 @@ pub fn parse_each(buf: &[u8], mut on_image: impl FnMut(&Tex, Vec<Mip>) -> io::Re
     };
     let flags = r.u32()?;
     let (tex_width, tex_height, width, height) = (r.u32()?, r.u32()?, r.u32()?, r.u32()?);
+    if flags & FLAG_VOLUME != 0 {
+        r.u32()?;
+    }
     r.u32()?; // unknown
     let container = r.magic()?;
     let image_count = r.u32()?;
@@ -159,6 +163,9 @@ pub fn parse_each(buf: &[u8], mut on_image: impl FnMut(&Tex, Vec<Mip>) -> io::Re
                 r.u32()?;
             }
             let (w, h) = (r.u32()?, r.u32()?);
+            if flags & FLAG_VOLUME != 0 {
+                r.u32()?;
+            }
             let (lz4, raw_size) = if ver >= 2 { (r.u32()? == 1, r.u32()?) } else { (false, 0) };
             let stored = r.u32()?;
             if flags & FLAG_VIDEO != 0 {
@@ -283,5 +290,20 @@ mod tests {
         b.extend(1u32.to_le_bytes());
         b.extend([1u32, 1, 0, 0, 999].iter().flat_map(|v| v.to_le_bytes()));
         assert!(parse(&b).is_err());
+    }
+}
+
+#[cfg(test)]
+mod lut_tests {
+    #[test]
+    fn wallpaper_engine_luts_are_a_png_strip_of_32_blue_slices() {
+        let Some(p) = crate::ctl::assets().map(|a| a.join("materials/lut/neutral.tex")).filter(|p| p.is_file()) else { return };
+        let t = super::parse(&std::fs::read(p).unwrap()).unwrap();
+        assert_eq!(t.fif, 13);
+        let img = image::load_from_memory(&t.images[0][0].data).unwrap().to_rgb8();
+        assert_eq!(img.dimensions(), (32, 1024));
+        assert_eq!(img.get_pixel(31, 0).0, [255, 0, 0]);
+        assert_eq!(img.get_pixel(0, 31).0, [0, 255, 0]);
+        assert_eq!(img.get_pixel(0, 31 * 32).0, [0, 0, 255]);
     }
 }

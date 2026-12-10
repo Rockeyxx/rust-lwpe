@@ -208,7 +208,8 @@ impl Engine {
         let overrides = crate::ctl::load_wallpaper_props(dir);
         self.volume = crate::ctl::volume(&overrides);
         self.rate = crate::ctl::rate(&overrides);
-        (self.renderer.scaling, self.renderer.edge) = crate::ctl::scaling(&overrides);
+        (self.renderer.scaling, self.renderer.edge, self.renderer.align) = crate::ctl::scaling(&overrides);
+        self.renderer.grade = crate::ctl::grade(&overrides, global_assets);
         self.layer.set_mouse(kind != "video" && kind != "web" && crate::ctl::mouse(&overrides));
         match kind.as_str() {
             "video" => {
@@ -217,6 +218,7 @@ impl Engine {
                     return Err(format!("video file missing: {}", path.display()).into());
                 }
                 self.renderer.load_video(&self.gpu, &path, self.fps)?;
+                self.renderer.load_grade(&self.gpu)?;
                 if !self.muted {
                     self.tracks = crate::sound::video_track(&path);
                 }
@@ -235,7 +237,7 @@ impl Engine {
                     !overrides.is_empty() && std::fs::create_dir_all(f.parent().unwrap_or(f)).is_ok() && std::fs::write(f, serde_json::to_vec(&overrides).unwrap_or_default()).is_ok()
                 });
                 self.web_muted = false;
-                self.web_child = Some(crate::web::spawn(&path, self.output.as_deref(), self.layer_level, props_file.as_deref(), self.volume)?);
+                self.web_child = Some(crate::web::spawn(&path, self.output.as_deref(), self.layer_level, props_file.as_deref(), self.volume, &self.renderer.grade)?);
                 eprintln!("rust-lwpe: loaded web {} ({file}) in {:?}", dir.display(), t0.elapsed());
                 self.dirty = false;
             }
@@ -244,6 +246,7 @@ impl Engine {
                 let sc = scene::load_with_props(&assets, &overrides)?;
                 let out = [self.sc.extent.width as f32, self.sc.extent.height as f32];
                 self.renderer.load(&self.gpu, &sc, &assets, out, self.fps)?;
+                self.renderer.load_grade(&self.gpu)?;
                 if !self.muted {
                     self.tracks = crate::sound::tracks(&sc.sounds, &assets);
                 }

@@ -1,5 +1,6 @@
 //! Optional external `rust-lwpe-web` helper launcher for `type = "web"` wallpapers.
 
+use crate::render::Grade;
 use crate::vk::R;
 use crate::wl::LayerLevel;
 use std::io::Write;
@@ -44,11 +45,25 @@ if(dd)Object.defineProperty(B.prototype,"destination",{{configurable:true,get:fu
     )
 }
 
-pub fn build_args(html: &Path, output: Option<&str>, layer: LayerLevel, props: Option<&Path>, volume: f32) -> Vec<String> {
+pub fn grade_js(g: &Grade) -> Option<String> {
+    let mut css = String::new();
+    if let Some([b, c, s, h]) = g.color {
+        css += &format!("filter:contrast({c}) brightness({b}) saturate({s}) hue-rotate({}deg);", h * 360.0);
+    }
+    if g.flip {
+        css += "transform:scaleX(-1);min-height:100vh;";
+    }
+    (!css.is_empty()).then(|| {
+        format!(r#"(function(){{var s=document.createElement("style");s.textContent="html{{{css}}}";var add=function(){{(document.head||document.documentElement).appendChild(s)}};if(document.documentElement)add();else document.addEventListener("DOMContentLoaded",add);}})();"#)
+    })
+}
+
+pub fn build_args(html: &Path, output: Option<&str>, layer: LayerLevel, props: Option<&Path>, volume: f32, grade: &Grade) -> Vec<String> {
     let mut args = vec!["--layer".to_string(), layer.as_str().to_string()];
-    if volume < 1.0 {
+    let script = (volume < 1.0).then(|| volume_js(volume)).into_iter().chain(grade_js(grade)).collect::<String>();
+    if !script.is_empty() {
         args.push("--script".to_string());
-        args.push(volume_js(volume));
+        args.push(script);
     }
     if let Some(out) = output {
         args.push("--output".to_string());
@@ -62,9 +77,9 @@ pub fn build_args(html: &Path, output: Option<&str>, layer: LayerLevel, props: O
     args
 }
 
-pub fn spawn(html: &Path, output: Option<&str>, layer: LayerLevel, props: Option<&Path>, volume: f32) -> R<Child> {
+pub fn spawn(html: &Path, output: Option<&str>, layer: LayerLevel, props: Option<&Path>, volume: f32, grade: &Grade) -> R<Child> {
     let bin = helper_path().ok_or("rust-lwpe-web helper not built or found in PATH")?;
-    crate::sound::die_with_parent(Command::new(bin).args(build_args(html, output, layer, props, volume)).stdin(Stdio::piped()))
+    crate::sound::die_with_parent(Command::new(bin).args(build_args(html, output, layer, props, volume, grade)).stdin(Stdio::piped()))
         .spawn()
         .map_err(|e| format!("web helper spawn: {e}").into())
 }
@@ -97,11 +112,25 @@ mod tests {
 
     #[test]
     fn build_args_includes_layer_and_output() {
-        let a = build_args(Path::new("/tmp/index.html"), Some("DP-1"), LayerLevel::Bottom, Some(Path::new("/tmp/p.json")), 1.0);
+        let none = Grade::default();
+        let a = build_args(Path::new("/tmp/index.html"), Some("DP-1"), LayerLevel::Bottom, Some(Path::new("/tmp/p.json")), 1.0, &none);
         assert_eq!(a, vec!["--layer", "bottom", "--output", "DP-1", "--props", "/tmp/p.json", "/tmp/index.html"]);
-        let a = build_args(Path::new("/tmp/index.html"), None, LayerLevel::Bottom, None, 0.5);
+        let a = build_args(Path::new("/tmp/index.html"), None, LayerLevel::Bottom, None, 0.5, &none);
         assert_eq!(a[..3], ["--layer", "bottom", "--script"]);
         assert_eq!(a[3], volume_js(0.5));
+        let flip = Grade { flip: true, ..Grade::default() };
+        let a = build_args(Path::new("/tmp/index.html"), None, LayerLevel::Bottom, None, 0.5, &flip);
+        assert_eq!(a[3], volume_js(0.5) + &grade_js(&flip).unwrap());
+    }
+
+    #[test]
+    fn grade_css_flips_and_colours_the_page() {
+        assert_eq!(grade_js(&Grade { lut: Some(("/x.tex".into(), 1.0)), ..Grade::default() }), None);
+        let css = |g: Grade| grade_js(&g).unwrap();
+        assert!(css(Grade { flip: true, ..Grade::default() }).contains("transform:scaleX(-1);min-height:100vh;"));
+        let c = css(Grade { color: Some([1.5, 0.5, 0.0, 0.25]), ..Grade::default() });
+        assert!(c.contains("filter:contrast(0.5) brightness(1.5) saturate(0) hue-rotate(90deg)"), "{c}");
+        assert!(!c.contains("transform"));
     }
 
     #[test]

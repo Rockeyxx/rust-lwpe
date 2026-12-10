@@ -273,18 +273,45 @@ pub fn wallpaper_props(dir: &Path) -> Vec<Prop> {
     props
 }
 
+const LUT_FILTERS: [(&str, &str); 25] = [
+    ("Amber", "lutx32_amber"), ("Autumn", "lutx32_sandyskyd"), ("Beach", "lutx32_beach"), ("Blueshift", "lutx32_backsea"),
+    ("Color Boost", "lutx32_coloration"), ("Daisy", "lutx32_daisy"), ("Desert", "desert_4"), ("Moon Light", "lutx32_bluenavy"),
+    ("Emerald", "lutx32_emeraldd"), ("Honey", "lutx32_honeyb"), ("Late Night", "80s_post-apocalyptic_action"), ("Midday Sun", "desperado"),
+    ("Overcast", "lutx32_ferne"), ("Retro Handheld", "gamebob_2"), ("Color Crush", "tower"), ("Sepia Modern", "lutx32_slate"),
+    ("Shadow Boost", "simple_film"), ("Studio Lighting", "lutx32_studio"), ("Sunrise", "lutx32_dusk"), ("Sunset", "setting_sun"),
+    ("Toxic Green", "aliens_2"), ("Vibrant Contrast", "k23_b"), ("Wasteland", "sharp_wasteland"), ("Western", "lutx32_westernf"),
+    ("Vibrant Darkness", "lutx32_adventure"),
+];
+
 pub fn layout_props(kind: &str, sound: bool, mouse: bool) -> Vec<Prop> {
     let combo = |opts: &[(&str, &str)]| Kind::Combo(opts.iter().map(|(l, v)| (l.to_string(), Value::from(*v))).collect());
-    let mouse_prop = Prop { key: "_mouse".into(), label: "Mouse".into(), kind: Kind::Bool, default: true.into(), condition: None };
-    let mut props = vec![
-        Prop { key: "_scaling".into(), label: "Scaling".into(), kind: combo(&[("Fill (crop)", "fill"), ("Fit (bars)", "fit"), ("Stretch", "stretch")]), default: "fill".into(), condition: None },
-        Prop { key: "_bars".into(), label: "Bars".into(), kind: combo(&[("Black", "black"), ("Edge pixels", "edge")]), default: "black".into(), condition: Some("_scaling == 'fit'".into()) },
-    ];
-    let volume = Prop { key: "_volume".into(), label: "Volume".into(), kind: Kind::Slider { min: 0.0, max: 100.0, step: 1.0 }, default: 50.into(), condition: None };
-    let rate = Prop { key: "_rate".into(), label: "Playback rate".into(), kind: Kind::Slider { min: 10.0, max: 200.0, step: 1.0 }, default: 100.into(), condition: None };
-    props.extend((kind == "scene" && mouse).then_some(mouse_prop));
-    props.extend(sound.then_some(volume));
-    props.extend((kind == "scene").then_some(rate));
+    let prop = |key: &str, label: &str, kind: Kind, default: Value, cond: Option<&str>| Prop { key: key.into(), label: label.into(), kind, default, condition: cond.map(Into::into) };
+    let slider = |key: &str, label: &str, max: f64, default: i32, cond: &str| prop(key, label, Kind::Slider { min: 0.0, max, step: 1.0 }, default.into(), Some(cond));
+    let image = kind != "web";
+    let mut props = vec![];
+    if image {
+        props.extend([
+            prop("_scaling", "Scaling", combo(&[("Fill (crop)", "fill"), ("Fit (bars)", "fit"), ("Stretch", "stretch"), ("Center", "center"), ("Free", "free")]), "fill".into(), None),
+            prop("_bars", "Bars", combo(&[("Black", "black"), ("Edge pixels", "edge")]), "black".into(), Some("_scaling == 'fit'")),
+            slider("_position", "Position", 100.0, 50, "_scaling == 'fill' || _scaling == 'fit'"),
+            slider("_x", "X", 100.0, 50, "_scaling == 'center' || _scaling == 'free'"),
+            slider("_y", "Y", 100.0, 50, "_scaling == 'center' || _scaling == 'free'"),
+            slider("_zoom", "Zoom", 200.0, 100, "_scaling == 'free'"),
+        ]);
+    }
+    props.extend((kind == "scene" && mouse).then(|| prop("_mouse", "Mouse", Kind::Bool, true.into(), None)));
+    props.extend(sound.then(|| prop("_volume", "Volume", Kind::Slider { min: 0.0, max: 100.0, step: 1.0 }, 50.into(), None)));
+    props.extend((kind == "scene").then(|| prop("_rate", "Playback rate", Kind::Slider { min: 10.0, max: 200.0, step: 1.0 }, 100.into(), None)));
+    props.push(prop("_flip", "Flip", Kind::Bool, false.into(), None));
+    props.push(prop("_color", "Color", Kind::Bool, false.into(), None));
+    for (key, label) in [("_brightness", "Brightness"), ("_contrast", "Contrast"), ("_saturation", "Saturation"), ("_hue", "Hue")] {
+        props.push(slider(key, label, 100.0, 50, "_color == true"));
+    }
+    if image {
+        let filters = std::iter::once(("None".to_string(), Value::from(""))).chain(LUT_FILTERS.iter().enumerate().map(|(i, (l, v))| (format!("{} {l}", i + 1), Value::from(*v))));
+        props.push(prop("_filter", "Image filter", Kind::Combo(filters.collect()), "".into(), None));
+        props.push(slider("_filter_amount", "Filter strength", 100.0, 100, "_filter != ''"));
+    }
     props
 }
 
@@ -628,6 +655,27 @@ mod tests {
         assert!(layout_props("scene", false, true).iter().all(|p| p.key != "_volume"));
         assert!(layout_props("video", true, false).iter().all(|p| p.key != "_rate"));
         assert!(layout_props("scene", true, false).iter().all(|p| p.key != "_mouse"));
+    }
+
+    #[test]
+    fn layout_props_show_wallpaper_engine_alignment_colour_and_filter_options() {
+        let keys = |kind, sound| layout_props(kind, sound, false).into_iter().map(|p| p.key).collect::<Vec<_>>();
+        for k in ["_position", "_x", "_y", "_zoom", "_flip", "_color", "_brightness", "_contrast", "_saturation", "_hue", "_filter", "_filter_amount"] {
+            assert!(keys("scene", false).contains(&k.to_string()) && keys("video", false).contains(&k.to_string()), "{k}");
+        }
+        let web = keys("web", true);
+        assert_eq!(web, ["_volume", "_flip", "_color", "_brightness", "_contrast", "_saturation", "_hue"]);
+        let props = layout_props("video", false, false);
+        let cond = |key: &str| props.iter().find(|p| p.key == key).unwrap().condition.clone().unwrap();
+        let holds = |key: &str, v: Value| condition_holds(&cond(key), &merged_values(&props, &v));
+        assert!(holds("_position", Value::Null) && !holds("_position", json!({"_scaling": "center"})));
+        assert!(holds("_x", json!({"_scaling": "free"})) && !holds("_x", json!({"_scaling": "fit"})));
+        assert!(holds("_zoom", json!({"_scaling": "free"})) && !holds("_zoom", json!({"_scaling": "center"})));
+        assert!(!holds("_hue", Value::Null) && holds("_hue", json!({"_color": true})));
+        assert!(!holds("_filter_amount", Value::Null) && holds("_filter_amount", json!({"_filter": "lutx32_amber"})));
+        let Kind::Combo(filters) = &props.iter().find(|p| p.key == "_filter").unwrap().kind else { panic!() };
+        assert_eq!((filters.len(), &filters[0], &filters[1]), (26, &("None".to_string(), json!("")), &("1 Amber".to_string(), json!("lutx32_amber"))));
+        assert_eq!(overrides(&props, &merged_values(&props, &Value::Null)), json!({}));
     }
 
     #[test]

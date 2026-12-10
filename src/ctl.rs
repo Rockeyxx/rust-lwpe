@@ -2,7 +2,7 @@
 //! the CLI sends. The CLI process exits after each command.
 
 use crate::engine::Engine;
-use crate::render::Scaling;
+use crate::render::{Align, Grade, Scaling};
 use crate::vk::R;
 use crate::wl::LayerLevel;
 use serde_json::{Value, json};
@@ -264,13 +264,31 @@ pub fn mouse(props: &HashMap<String, Value>) -> bool {
     props.get("_mouse").and_then(Value::as_bool).unwrap_or(true)
 }
 
-pub fn scaling(props: &HashMap<String, Value>) -> (Scaling, bool) {
+pub fn scaling(props: &HashMap<String, Value>) -> (Scaling, bool, Align) {
     let mode = match props.get("_scaling").and_then(Value::as_str) {
         Some("fit") => Scaling::Fit,
         Some("stretch") => Scaling::Stretch,
+        Some("center") => Scaling::Center,
+        Some("free") => Scaling::Free,
         _ => Scaling::Fill,
     };
-    (mode, props.get("_bars").and_then(Value::as_str) == Some("edge"))
+    let pct = |k: &str, max: f64, d: f32| props.get(k).and_then(Value::as_f64).map_or(d, |v| (v.clamp(0.0, max) / 100.0) as f32);
+    let align = Align { pos: pct("_position", 100.0, 0.5), x: pct("_x", 100.0, 0.5), y: pct("_y", 100.0, 0.5), zoom: pct("_zoom", 200.0, 1.0) };
+    (mode, props.get("_bars").and_then(Value::as_str) == Some("edge"), align)
+}
+
+pub fn grade(props: &HashMap<String, Value>, assets: Option<&Path>) -> Grade {
+    let pct = |k: &str, d: f64| props.get(k).and_then(Value::as_f64).unwrap_or(d).clamp(0.0, 100.0) as f32;
+    let on = |k: &str| props.get(k).and_then(Value::as_bool).unwrap_or(false);
+    let color = on("_color").then(|| [pct("_brightness", 50.0) / 50.0, pct("_contrast", 50.0) / 50.0, pct("_saturation", 50.0) / 50.0, pct("_hue", 50.0) / 100.0 - 0.5]);
+    let lut = props
+        .get("_filter")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+        .and_then(|s| Some(assets?.join("materials/lut").join(format!("{s}.tex"))))
+        .filter(|p| p.is_file())
+        .map(|p| (p, pct("_filter_amount", 100.0) / 100.0));
+    Grade { flip: on("_flip"), color, lut }
 }
 
 pub struct Item {
@@ -709,10 +727,34 @@ mod tests {
     #[test]
     fn scaling_reads_wallpaper_keys_and_defaults_to_fill_black() {
         let props = |j: Value| j.as_object().unwrap().clone().into_iter().collect::<HashMap<_, _>>();
-        assert_eq!(scaling(&HashMap::new()), (Scaling::Fill, false));
-        assert_eq!(scaling(&props(json!({"_scaling": "fit", "_bars": "edge"}))), (Scaling::Fit, true));
-        assert_eq!(scaling(&props(json!({"_scaling": "stretch"}))), (Scaling::Stretch, false));
-        assert_eq!(scaling(&props(json!({"_scaling": "zoom", "_bars": 1}))), (Scaling::Fill, false));
+        let d = Align::default();
+        assert_eq!(scaling(&HashMap::new()), (Scaling::Fill, false, d));
+        assert_eq!(scaling(&props(json!({"_scaling": "fit", "_bars": "edge"}))), (Scaling::Fit, true, d));
+        assert_eq!(scaling(&props(json!({"_scaling": "stretch"}))), (Scaling::Stretch, false, d));
+        assert_eq!(scaling(&props(json!({"_scaling": "zoom", "_bars": 1}))), (Scaling::Fill, false, d));
+        assert_eq!(scaling(&props(json!({"_scaling": "center", "_x": 0, "_y": 100}))), (Scaling::Center, false, Align { x: 0.0, y: 1.0, ..d }));
+        assert_eq!(scaling(&props(json!({"_scaling": "free", "_zoom": 200, "_position": 25}))), (Scaling::Free, false, Align { zoom: 2.0, pos: 0.25, ..d }));
+        assert_eq!(scaling(&props(json!({"_scaling": "free", "_zoom": 900, "_x": -5}))).2, Align { zoom: 2.0, x: 0.0, ..d });
+    }
+
+    #[test]
+    fn grade_reads_flip_colour_and_filter_like_wallpaper_engine() {
+        let props = |j: Value| j.as_object().unwrap().clone().into_iter().collect::<HashMap<_, _>>();
+        let assets = std::env::temp_dir().join("rust_lwpe_grade_assets");
+        std::fs::create_dir_all(assets.join("materials/lut")).unwrap();
+        std::fs::write(assets.join("materials/lut/lutx32_amber.tex"), b"x").unwrap();
+        assert_eq!(grade(&HashMap::new(), Some(&assets)), Grade::default());
+        assert_eq!(grade(&props(json!({"_brightness": 100})), Some(&assets)).color, None);
+        let g = grade(&props(json!({"_flip": true, "_color": true, "_brightness": 100, "_contrast": 0, "_saturation": 25, "_hue": 75})), Some(&assets));
+        assert_eq!((g.flip, g.color), (true, Some([2.0, 0.0, 0.5, 0.25])));
+        assert_eq!(grade(&props(json!({"_color": true})), None).color, Some([1.0, 1.0, 1.0, 0.0]));
+        assert_eq!(grade(&props(json!({"_filter": "lutx32_amber", "_filter_amount": 40})), Some(&assets)).lut, Some((assets.join("materials/lut/lutx32_amber.tex"), 0.4)));
+        assert_eq!(grade(&props(json!({"_filter": "lutx32_amber"})), Some(&assets)).lut.map(|l| l.1), Some(1.0));
+        for bad in ["", "../lut/lutx32_amber", "missing"] {
+            assert_eq!(grade(&props(json!({"_filter": bad})), Some(&assets)).lut, None, "{bad}");
+        }
+        assert_eq!(grade(&props(json!({"_filter": "lutx32_amber"})), None).lut, None);
+        let _ = std::fs::remove_dir_all(&assets);
     }
 
     #[test]
