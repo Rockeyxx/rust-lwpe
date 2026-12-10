@@ -10,7 +10,25 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+
+static TERM: AtomicBool = AtomicBool::new(false);
+
+unsafe extern "C" {
+    fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+}
+
+extern "C" fn on_term(_: i32) {
+    TERM.store(true, Ordering::Relaxed);
+}
+
+fn catch_term() {
+    unsafe {
+        signal(2, on_term);
+        signal(15, on_term);
+    }
+}
 
 fn home() -> PathBuf {
     std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default()
@@ -415,8 +433,9 @@ pub fn daemon(output: Option<&str>, fps: f32, layer: LayerLevel, sound: &Setting
         && let Err(e) = resolve(id.trim()).and_then(|d| eng.load(&d, assets.as_deref())) {
             eprintln!("rust-lwpe: could not restore {}: {e}", id.trim());
         }
+    catch_term();
     let mut quit = false;
-    while !quit {
+    while !quit && !TERM.load(Ordering::Relaxed) {
         let Some(sleep) = eng.tick(fps)? else {
             eprintln!("rust-lwpe: compositor closed the surface");
             break;
@@ -475,6 +494,19 @@ fn handle(eng: &mut Engine, s: UnixStream, assets: Option<&Path>, output: Option
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+
+    #[test]
+    fn sigterm_asks_the_daemon_loop_to_end() {
+        catch_term();
+        assert!(!TERM.load(Ordering::Relaxed));
+        unsafe { kill(std::process::id() as i32, 15) };
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(TERM.load(Ordering::Relaxed));
+    }
 
     #[test]
     fn instance_lock_refuses_a_second_daemon_until_the_first_drops() {
