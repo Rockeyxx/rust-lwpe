@@ -3,6 +3,8 @@
 use crate::render::Grade;
 use crate::vk::R;
 use crate::wl::LayerLevel;
+use serde_json::Value;
+use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -58,9 +60,55 @@ pub fn grade_js(g: &Grade) -> Option<String> {
     })
 }
 
-pub fn build_args(html: &Path, output: Option<&str>, layer: LayerLevel, props: Option<&Path>, volume: f32, grade: &Grade) -> Vec<String> {
+/// Wallpaper Engine's File type extensions for directory properties.
+pub const IMAGE_EXTS: &str = "png,apng,jpg,jpeg,bmp,gif,svg,webp";
+
+/// A `directory` user property whose folder is set: the helper scans and watches it.
+#[derive(Debug, PartialEq)]
+pub struct DirProp {
+    pub key: String,
+    pub path: PathBuf,
+    pub exts: &'static str,
+    pub fetchall: bool,
+}
+
+pub fn dir_props(content: &Path, overrides: &HashMap<String, Value>) -> Vec<DirProp> {
+    let proj = crate::ctl::read_project(content);
+    let Some(props) = proj["general"]["properties"].as_object() else { return vec![] };
+    props
+        .iter()
+        .filter(|(_, p)| p["type"] == "directory")
+        .filter_map(|(k, p)| {
+            let path = PathBuf::from(overrides.get(k)?.as_str()?);
+            path.is_dir().then(|| DirProp { key: k.clone(), path, exts: if p["fileType"] == "video" { "webm,ogv" } else { IMAGE_EXTS }, fetchall: p["mode"] == "fetchall" })
+        })
+        .collect()
+}
+
+/// Page side of directory properties: keeps each folder's files, forwards `fetchall` batches
+/// URL-encoded like WE, and answers `wallpaperRequestRandomFileForProperty` from a shuffled bag.
+pub fn dirs_js(dirs: &[DirProp]) -> String {
+    let fetchall: serde_json::Map<String, Value> = dirs.iter().map(|d| (d.key.clone(), Value::from(d.fetchall))).collect();
+    format!(
+        r#"(function(F){{
+var L={{}},S={{}},R={{}},Q={{}},B={{}},last={{}};
+function rel(p){{return p.replace(/^\/+/,"")}}
+function fwd(fn,k,a){{var l=window.wallpaperPropertyListener;if(!F[k]||!l||!l[fn])return;var e=a.map(function(p){{return rel(p).split("/").map(encodeURIComponent).join("/")}});for(var i=0;i<e.length;i+=200)try{{l[fn](k,e.slice(i,i+200))}}catch(x){{}}}}
+function pick(k){{var l=L[k]||[];if(!l.length)return "";if(!B[k]||!B[k].length){{var b=l.slice(),t;for(var i=b.length-1;i>0;i--){{var j=Math.floor(Math.random()*(i+1));t=b[i];b[i]=b[j];b[j]=t}}if(b.length>1&&b[b.length-1]===last[k]){{t=b[0];b[0]=b[b.length-1];b[b.length-1]=t}}B[k]=b}}return rel(last[k]=B[k].pop())}}
+window.__lwpeDir=function(op,k,a){{var l=L[k]||(L[k]=[]),s=S[k]||(S[k]={{}});
+if(op==="add"){{a.forEach(function(p){{if(!s[p]){{s[p]=1;l.push(p)}}}});B[k]=null;fwd("userDirectoryFilesAddedOrChanged",k,a)}}
+else if(op==="remove"){{var gone=l.filter(function(p){{return a.some(function(r){{return p===r||p.indexOf(r+"/")===0}})}});gone.forEach(function(p){{delete s[p]}});L[k]=l.filter(function(p){{return s[p]}});B[k]=null;if(gone.length)fwd("userDirectoryFilesRemoved",k,gone)}}
+else if(op==="ready"){{R[k]=1;(Q[k]||[]).forEach(function(c){{c(k,pick(k))}});Q[k]=[]}}}};
+window.wallpaperRequestRandomFileForProperty=function(k,cb){{if(!R[k]){{(Q[k]=Q[k]||[]).push(cb);return}}setTimeout(function(){{cb(k,pick(k))}},0)}};
+}})({});"#,
+        Value::Object(fetchall)
+    )
+}
+
+pub fn build_args(html: &Path, output: Option<&str>, layer: LayerLevel, props: Option<&Path>, volume: f32, grade: &Grade, dirs: &[DirProp]) -> Vec<String> {
     let mut args = vec!["--layer".to_string(), layer.as_str().to_string()];
-    let script = (volume < 1.0).then(|| volume_js(volume)).into_iter().chain(grade_js(grade)).collect::<String>();
+    let dir_js = (!dirs.is_empty()).then(|| dirs_js(dirs));
+    let script = (volume < 1.0).then(|| volume_js(volume)).into_iter().chain(grade_js(grade)).chain(dir_js).collect::<String>();
     if !script.is_empty() {
         args.push("--script".to_string());
         args.push(script);
@@ -73,13 +121,16 @@ pub fn build_args(html: &Path, output: Option<&str>, layer: LayerLevel, props: O
         args.push("--props".to_string());
         args.push(p.to_string_lossy().into_owned());
     }
+    for d in dirs {
+        args.extend(["--dir".to_string(), d.key.clone(), d.path.to_string_lossy().into_owned(), d.exts.to_string()]);
+    }
     args.push(html.to_string_lossy().into_owned());
     args
 }
 
-pub fn spawn(html: &Path, output: Option<&str>, layer: LayerLevel, props: Option<&Path>, volume: f32, grade: &Grade) -> R<Child> {
+pub fn spawn(html: &Path, output: Option<&str>, layer: LayerLevel, props: Option<&Path>, volume: f32, grade: &Grade, dirs: &[DirProp]) -> R<Child> {
     let bin = helper_path().ok_or("rust-lwpe-web helper not built or found in PATH")?;
-    crate::sound::die_with_parent(Command::new(bin).args(build_args(html, output, layer, props, volume, grade)).stdin(Stdio::piped()))
+    crate::sound::die_with_parent(Command::new(bin).args(build_args(html, output, layer, props, volume, grade, dirs)).stdin(Stdio::piped()))
         .spawn()
         .map_err(|e| format!("web helper spawn: {e}").into())
 }
@@ -93,6 +144,7 @@ pub fn set_muted(child: &mut Child, muted: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn web_helper_is_found_when_webkit_installed() {
@@ -111,15 +163,65 @@ mod tests {
     }
 
     #[test]
+    fn directory_properties_with_a_folder_set_become_helper_dirs() {
+        let ws = std::env::temp_dir().join("rust_lwpe_web_dirs");
+        std::fs::create_dir_all(ws.join("pics")).unwrap();
+        std::fs::write(ws.join("project.json"), r#"{"general":{"properties":{
+            "all":{"type":"directory","mode":"fetchall"},
+            "clips":{"type":"directory","fileType":"video"},
+            "unset":{"type":"directory"},
+            "file":{"type":"file"}}}}"#).unwrap();
+        let pics = ws.join("pics").to_string_lossy().into_owned();
+        let ov = HashMap::from([("all".to_string(), json!(pics)), ("clips".to_string(), json!(pics)), ("file".to_string(), json!(pics)), ("unset".to_string(), json!(""))]);
+        let mut d = dir_props(&ws, &ov);
+        d.sort_by(|a, b| a.key.cmp(&b.key));
+        assert_eq!(d.len(), 2);
+        assert_eq!((d[0].key.as_str(), d[0].fetchall, d[0].exts), ("all", true, IMAGE_EXTS));
+        assert_eq!((d[1].key.as_str(), d[1].fetchall, d[1].exts), ("clips", false, "webm,ogv"));
+        let a = build_args(Path::new("/w/i.html"), None, LayerLevel::Bottom, None, 1.0, &Grade::default(), &d);
+        assert!(a.windows(4).any(|w| w == ["--dir", "all", pics.as_str(), IMAGE_EXTS]));
+        let script = &a[a.iter().position(|x| x == "--script").unwrap() + 1];
+        assert!(script.contains(r#"{"all":true,"clips":false}"#) || script.contains(r#"{"clips":false,"all":true}"#));
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn page_gets_folder_files_like_wallpaper_engine() {
+        let rt = rquickjs::Runtime::new().unwrap();
+        let ctx = rquickjs::Context::full(&rt).unwrap();
+        ctx.with(|ctx| {
+            let setup = r#"var window = globalThis, log = [];
+                globalThis.setTimeout = function (f) { f(); };
+                window.wallpaperPropertyListener = {
+                    userDirectoryFilesAddedOrChanged: function (k, a) { log.push('add ' + k + ' ' + a.length + ' ' + a[0]); },
+                    userDirectoryFilesRemoved: function (k, a) { log.push('rm ' + k + ' ' + a.join('|')); } };"#;
+            ctx.eval::<(), _>(setup).unwrap();
+            ctx.eval::<(), _>(dirs_js(&[DirProp { key: "all".into(), path: "/p".into(), exts: IMAGE_EXTS, fetchall: true }, DirProp { key: "one".into(), path: "/q".into(), exts: IMAGE_EXTS, fetchall: false }])).unwrap();
+            let run = |js: &str| ctx.eval::<String, _>(js).unwrap();
+            // fetchall: batches of 200, URL-encoded, no leading slash; removing a folder removes the files under it
+            run("var big = []; for (var i = 0; i < 450; i++) big.push('/home/a b/' + i + '.png'); __lwpeDir('add', 'all', big); __lwpeDir('add', 'all', ['/x/sub/1.png', '/x/subway.png']); __lwpeDir('remove', 'all', ['/x/sub']); ''");
+            assert_eq!(run("log.join('\\n')"), "add all 200 home/a%20b/0.png\nadd all 200 home/a%20b/200.png\nadd all 50 home/a%20b/400.png\nadd all 2 x/sub/1.png\nrm all x/sub/1.png");
+            // ondemand: requests wait for the scan, never forward events, shuffle without immediate repeats, plain paths
+            run("var got = []; wallpaperRequestRandomFileForProperty('one', function (k, p) { got.push(p); }); ''");
+            assert_eq!(run("got.length + ''"), "0");
+            run("log = []; __lwpeDir('add', 'one', ['/q/a#1.png', '/q/b.png', '/q/c.png']); __lwpeDir('ready', 'one', []); ''");
+            assert_eq!(run("log.length + ' ' + got.length + ' ' + /^q\\/[abc]/.test(got[0])"), "0 1 true");
+            run("for (var i = 0; i < 30; i++) wallpaperRequestRandomFileForProperty('one', function (k, p) { got.push(p); }); ''");
+            assert_eq!(run("var ok = true; for (var i = 1; i < got.length; i++) ok = ok && got[i] !== got[i - 1]; var s = {}; got.slice(0, 3).forEach(function (p) { s[p] = 1; }); ok + ' ' + Object.keys(s).length + ' ' + (got.indexOf('q/a#1.png') >= 0)"), "true 3 true");
+            assert_eq!(run("var e = []; wallpaperRequestRandomFileForProperty('none', function (k, p) { e.push(k + '=' + p); }); __lwpeDir('ready', 'none', []); e.join()"), "none=");
+        });
+    }
+
+    #[test]
     fn build_args_includes_layer_and_output() {
         let none = Grade::default();
-        let a = build_args(Path::new("/tmp/index.html"), Some("DP-1"), LayerLevel::Bottom, Some(Path::new("/tmp/p.json")), 1.0, &none);
+        let a = build_args(Path::new("/tmp/index.html"), Some("DP-1"), LayerLevel::Bottom, Some(Path::new("/tmp/p.json")), 1.0, &none, &[]);
         assert_eq!(a, vec!["--layer", "bottom", "--output", "DP-1", "--props", "/tmp/p.json", "/tmp/index.html"]);
-        let a = build_args(Path::new("/tmp/index.html"), None, LayerLevel::Bottom, None, 0.5, &none);
+        let a = build_args(Path::new("/tmp/index.html"), None, LayerLevel::Bottom, None, 0.5, &none, &[]);
         assert_eq!(a[..3], ["--layer", "bottom", "--script"]);
         assert_eq!(a[3], volume_js(0.5));
         let flip = Grade { flip: true, ..Grade::default() };
-        let a = build_args(Path::new("/tmp/index.html"), None, LayerLevel::Bottom, None, 0.5, &flip);
+        let a = build_args(Path::new("/tmp/index.html"), None, LayerLevel::Bottom, None, 0.5, &flip, &[]);
         assert_eq!(a[3], volume_js(0.5) + &grade_js(&flip).unwrap());
     }
 

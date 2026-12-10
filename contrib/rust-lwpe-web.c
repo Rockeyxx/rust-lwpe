@@ -43,17 +43,126 @@ static const char *PRELUDE =
     "if (!window.wallpaperRegisterMediaPropertiesListener) { window.wallpaperRegisterMediaPropertiesListener = function() {}; }\n"
     "if (!window.wallpaperRegisterMediaTimelineListener) { window.wallpaperRegisterMediaTimelineListener = function() {}; }\n";
 
+/* A `directory` user property (`--dir KEY PATH EXTS`): scanned with subfolders after load and
+ * watched with GFileMonitor (inotify), so files reach the page's window.__lwpeDir like WE's events. */
+typedef struct {
+    WebKitWebView *wv;
+    const char *key;
+    const char *path;
+    gchar **exts;
+    GPtrArray *monitors;
+} Dir;
+
+static gboolean ext_ok(Dir *d, const char *name) {
+    const char *dot = strrchr(name, '.');
+    if (!dot) return FALSE;
+    for (gchar **e = d->exts; *e; e++)
+        if (g_ascii_strcasecmp(dot + 1, *e) == 0) return TRUE;
+    return FALSE;
+}
+
+static void js_str(GString *s, const char *p) {
+    g_string_append_c(s, '"');
+    for (; *p; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (c == '"' || c == '\\') g_string_append_c(s, '\\'), g_string_append_c(s, c);
+        else if (c < 0x20) g_string_append_printf(s, "\\u%04x", c);
+        else g_string_append_c(s, c);
+    }
+    g_string_append_c(s, '"');
+}
+
+static void dir_call(Dir *d, const char *op, GPtrArray *paths) {
+    GString *s = g_string_new("window.__lwpeDir && window.__lwpeDir(");
+    js_str(s, op);
+    g_string_append_c(s, ',');
+    js_str(s, d->key);
+    g_string_append(s, ",[");
+    for (guint i = 0; i < paths->len; i++) {
+        if (i) g_string_append_c(s, ',');
+        js_str(s, g_ptr_array_index(paths, i));
+    }
+    g_string_append(s, "]);");
+    webkit_web_view_evaluate_javascript(d->wv, s->str, -1, NULL, NULL, NULL, NULL, NULL);
+    g_string_free(s, TRUE);
+}
+
+static void on_dir_change(GFileMonitor *m, GFile *f, GFile *other, GFileMonitorEvent ev, gpointer data);
+
+static void add_if_matching(Dir *d, GFile *f, GPtrArray *out) {
+    gchar *name = g_file_get_basename(f);
+    if (ext_ok(d, name)) g_ptr_array_add(out, g_file_get_path(f));
+    g_free(name);
+}
+
+/* shortcut: runs on the UI thread, so a folder with very many files delays the page once at load; move to a GTask if that shows up. */
+static void scan(Dir *d, GFile *dir, GPtrArray *out) {
+    GFileMonitor *m = g_file_monitor_directory(dir, G_FILE_MONITOR_WATCH_MOVES, NULL, NULL);
+    if (m) {
+        g_signal_connect(m, "changed", G_CALLBACK(on_dir_change), d);
+        g_ptr_array_add(d->monitors, m);
+    }
+    GFileEnumerator *en = g_file_enumerate_children(dir, "standard::name,standard::type", G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS, NULL, NULL);
+    if (!en) return;
+    GFileInfo *info;
+    while ((info = g_file_enumerator_next_file(en, NULL, NULL))) {
+        GFile *child = g_file_get_child(dir, g_file_info_get_name(info));
+        /* symlinked folders are not followed, so a link loop cannot recurse forever */
+        if (g_file_info_get_file_type(info) == G_FILE_TYPE_DIRECTORY) scan(d, child, out);
+        else add_if_matching(d, child, out);
+        g_object_unref(child);
+        g_object_unref(info);
+    }
+    g_object_unref(en);
+}
+
+static void on_dir_change(GFileMonitor *m, GFile *f, GFile *other, GFileMonitorEvent ev, gpointer data) {
+    (void)m;
+    Dir *d = data;
+    GPtrArray *a = g_ptr_array_new_with_free_func(g_free);
+    if (ev == G_FILE_MONITOR_EVENT_DELETED || ev == G_FILE_MONITOR_EVENT_MOVED_OUT || ev == G_FILE_MONITOR_EVENT_RENAMED) {
+        g_ptr_array_add(a, g_file_get_path(f));
+        dir_call(d, "remove", a);
+        g_ptr_array_set_size(a, 0);
+        if (ev == G_FILE_MONITOR_EVENT_RENAMED && other) f = other, ev = G_FILE_MONITOR_EVENT_MOVED_IN;
+    }
+    if (ev == G_FILE_MONITOR_EVENT_CREATED || ev == G_FILE_MONITOR_EVENT_MOVED_IN) {
+        if (g_file_query_file_type(f, G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS, NULL) == G_FILE_TYPE_DIRECTORY) scan(d, f, a);
+        else if (ev == G_FILE_MONITOR_EVENT_MOVED_IN) add_if_matching(d, f, a);
+    } else if (ev == G_FILE_MONITOR_EVENT_CHANGES_DONE_HINT) {
+        add_if_matching(d, f, a); /* a new or rewritten file, once it is fully written */
+    }
+    if (a->len) dir_call(d, "add", a);
+    g_ptr_array_free(a, TRUE);
+}
+
+static gchar *props_json = NULL;
+static GPtrArray *dirs = NULL;
+
 static void on_load_changed(WebKitWebView *wv, WebKitLoadEvent ev, gpointer user_data) {
+    (void)user_data;
     if (ev != WEBKIT_LOAD_FINISHED) return;
-    const char *props_json = (const char *)user_data;
-    if (!props_json || !props_json[0]) return;
-    gchar *js = g_strdup_printf(
-        "(function(raw){ try { if (window.wallpaperPropertyListener && window.wallpaperPropertyListener.applyUserProperties) {"
-        " var out={}; for (var k in raw) { out[k] = { value: raw[k] }; }"
-        " window.wallpaperPropertyListener.applyUserProperties(out); } } catch(e){} })(%s);",
-        props_json);
-    webkit_web_view_evaluate_javascript(wv, js, -1, NULL, NULL, NULL, NULL, NULL);
-    g_free(js);
+    if (props_json && props_json[0]) {
+        gchar *js = g_strdup_printf(
+            "(function(raw){ try { if (window.wallpaperPropertyListener && window.wallpaperPropertyListener.applyUserProperties) {"
+            " var out={}; for (var k in raw) { out[k] = { value: raw[k] }; }"
+            " window.wallpaperPropertyListener.applyUserProperties(out); } } catch(e){} })(%s);",
+            props_json);
+        webkit_web_view_evaluate_javascript(wv, js, -1, NULL, NULL, NULL, NULL, NULL);
+        g_free(js);
+    }
+    for (guint i = 0; dirs && i < dirs->len; i++) {
+        Dir *d = g_ptr_array_index(dirs, i);
+        if (d->monitors->len) continue; /* already scanned on an earlier load */
+        GPtrArray *a = g_ptr_array_new_with_free_func(g_free);
+        GFile *root = g_file_new_for_path(d->path);
+        scan(d, root, a);
+        g_object_unref(root);
+        dir_call(d, "add", a);
+        g_ptr_array_set_size(a, 0);
+        dir_call(d, "ready", a);
+        g_ptr_array_free(a, TRUE);
+    }
 }
 
 int main(int argc, char **argv) {
@@ -76,13 +185,20 @@ int main(int argc, char **argv) {
             extra_js = argv[++i];
         } else if (strcmp(argv[i], "--props") == 0 && i + 1 < argc) {
             props_path = argv[++i];
+        } else if (strcmp(argv[i], "--dir") == 0 && i + 3 < argc) {
+            if (!dirs) dirs = g_ptr_array_new();
+            Dir *d = g_new0(Dir, 1);
+            d->key = argv[++i];
+            g_ptr_array_add(dirs, d);
+            d->path = argv[++i];
+            d->exts = g_strsplit(argv[++i], ",", -1);
+            d->monitors = g_ptr_array_new();
         } else {
             html_path = argv[i];
         }
     }
     if (!html_path) return 2;
 
-    gchar *props_json = NULL;
     if (props_path) {
         g_file_get_contents(props_path, &props_json, NULL, NULL);
     }
@@ -129,8 +245,9 @@ int main(int argc, char **argv) {
 
     gchar *uri = g_filename_to_uri(html_path, NULL, NULL);
     if (!uri) return 1;
-    if (props_json) {
-        g_signal_connect(wv, "load-changed", G_CALLBACK(on_load_changed), props_json);
+    for (guint i = 0; dirs && i < dirs->len; i++) ((Dir *)g_ptr_array_index(dirs, i))->wv = wv;
+    if (props_json || dirs) {
+        g_signal_connect(wv, "load-changed", G_CALLBACK(on_load_changed), NULL);
     }
     webkit_web_view_load_uri(wv, uri);
     g_free(uri);
