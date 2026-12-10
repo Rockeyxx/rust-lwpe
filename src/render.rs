@@ -275,17 +275,15 @@ pub fn image_rect(mode: Scaling, a: Align, img: [f32; 2], out: [f32; 2]) -> [f32
     let bar_y = (sh - ih * sw / iw) / 2.0;
     let [l, r, t, b] = match mode {
         Scaling::Stretch => [0.0; 4],
-        Scaling::Fit if wider => [2.0 * (1.0 - a.pos) * bar_x, 2.0 * a.pos * bar_x, 0.0, 0.0],
-        Scaling::Fit => [0.0, 0.0, 2.0 * (1.0 - a.pos) * bar_y, 2.0 * a.pos * bar_y],
-        Scaling::Fill if !wider && sw / sh != iw / ih => [2.0 * a.pos * bar_x, 2.0 * (1.0 - a.pos) * bar_x, 0.0, 0.0],
-        Scaling::Fill => [0.0, 0.0, 2.0 * (1.0 - a.pos) * bar_y, 2.0 * a.pos * bar_y],
-        Scaling::Center => [a.x * (sw - iw), (1.0 - a.x) * (sw - iw), (1.0 - a.y) * (sh - ih), a.y * (sh - ih)],
+        Scaling::Fit if wider => [2.0 * a.pos * bar_x, 2.0 * (1.0 - a.pos) * bar_x, 0.0, 0.0],
+        Scaling::Fit => [0.0, 0.0, 2.0 * a.pos * bar_y, 2.0 * (1.0 - a.pos) * bar_y],
+        Scaling::Fill if !wider && sw / sh != iw / ih => [2.0 * (1.0 - a.pos) * bar_x, 2.0 * a.pos * bar_x, 0.0, 0.0],
+        Scaling::Fill => [0.0, 0.0, 2.0 * a.pos * bar_y, 2.0 * (1.0 - a.pos) * bar_y],
+        Scaling::Center => [a.x * (sw - iw), (1.0 - a.x) * (sw - iw), a.y * (sh - ih), (1.0 - a.y) * (sh - ih)],
         Scaling::Free => {
-            let (w, h) = (iw + sw, ih + sh);
-            let [l, r, t, b] = [sw - a.x * w, sw - (1.0 - a.x) * w, sh - (1.0 - a.y) * h, sh - a.y * h];
-            let s = ((2.0 - a.zoom).powi(4) - 1.0).max(-0.99);
-            let (w0, h0) = ((sw - r - l) * s, (sh - b - t) * s);
-            [l - w0 * a.x, r - w0 * (1.0 - a.x), t - h0 * (1.0 - a.y), b - h0 * a.y]
+            let z = (2.0 - a.zoom).powi(4).max(0.01);
+            let (w, h) = (iw / z, ih / z);
+            [a.x * (sw + w) - w, (1.0 - a.x) * (sw + w) - w, a.y * (sh + h) - h, (1.0 - a.y) * (sh + h) - h]
         }
     };
     [l, t, sw - r, sh - b]
@@ -3159,15 +3157,19 @@ mod tests {
         let (scene, wide, tall) = ([1920.0, 1080.0], [2560.0, 1080.0], [1080.0, 1920.0]);
         let a = |pos: f32, x: f32, y: f32, zoom: f32| Align { pos, x, y, zoom };
         let close = |got: [f32; 4], want: [f32; 4]| assert!(got.iter().zip(want).all(|(g, w)| (g - w).abs() < 0.05), "{got:?} != {want:?}");
-        close(image_rect(Scaling::Fit, a(0.0, 0.5, 0.5, 1.0), scene, wide), [640.0, 0.0, 2560.0, 1080.0]);
-        close(image_rect(Scaling::Fit, a(1.0, 0.5, 0.5, 1.0), scene, wide), [0.0, 0.0, 1920.0, 1080.0]);
-        close(image_rect(Scaling::Fill, a(0.0, 0.5, 0.5, 1.0), scene, tall), [0.0, 0.0, 3413.33, 1920.0]);
+        close(image_rect(Scaling::Fit, a(0.0, 0.5, 0.5, 1.0), scene, wide), [0.0, 0.0, 1920.0, 1080.0]);
+        close(image_rect(Scaling::Fit, a(1.0, 0.5, 0.5, 1.0), scene, wide), [640.0, 0.0, 2560.0, 1080.0]);
+        close(image_rect(Scaling::Fit, a(0.0, 0.5, 0.5, 1.0), scene, tall), [0.0, 0.0, 1080.0, 607.5]);
+        close(image_rect(Scaling::Fill, a(0.0, 0.5, 0.5, 1.0), scene, tall), [-2333.33, 0.0, 1080.0, 1920.0]);
+        close(image_rect(Scaling::Fill, a(0.0, 0.5, 0.5, 1.0), scene, wide), [0.0, 0.0, 2560.0, 1440.0]);
         close(image_rect(Scaling::Center, a(0.5, 0.0, 0.0, 1.0), scene, wide), [0.0, 0.0, 1920.0, 1080.0]);
-        close(image_rect(Scaling::Center, a(0.5, 0.0, 0.0, 1.0), scene, tall), [0.0, 840.0, 1920.0, 1920.0]);
+        close(image_rect(Scaling::Center, a(0.5, 0.0, 0.0, 1.0), scene, tall), [0.0, 0.0, 1920.0, 1080.0]);
+        close(image_rect(Scaling::Center, a(0.5, 0.0, 1.0, 1.0), scene, tall), [0.0, 840.0, 1920.0, 1920.0]);
         close(image_rect(Scaling::Free, Align::default(), scene, wide), [320.0, 0.0, 2240.0, 1080.0]);
-        close(image_rect(Scaling::Free, a(0.5, 0.5, 0.5, 0.0), scene, wide), [-14080.0, -8100.0, 16640.0, 9180.0]);
-        close(image_rect(Scaling::Free, a(0.5, 0.0, 0.5, 1.0), scene, wide), [2560.0, 0.0, 4480.0, 1080.0]);
-        assert_eq!(place(Scaling::Free, a(0.5, 0.5, 0.5, 0.0), scene, wide).1, rect(0, 0, 2560, 1080));
+        close(image_rect(Scaling::Free, a(0.5, 0.5, 0.5, 0.0), scene, wide), [1220.0, 506.25, 1340.0, 573.75]);
+        close(image_rect(Scaling::Free, a(0.5, 0.0, 0.5, 1.0), scene, wide), [-1920.0, 0.0, 0.0, 1080.0]);
+        close(image_rect(Scaling::Free, a(0.5, 0.5, 0.0, 1.0), scene, wide), [320.0, -1080.0, 2240.0, 0.0]);
+        assert_eq!(place(Scaling::Free, a(0.5, 0.5, 0.5, 0.0), scene, wide).1, rect(1220, 506, 120, 68));
         assert_eq!(place(Scaling::Free, a(0.5, 0.0, 0.5, 1.0), scene, wide).1.extent.width, 1);
     }
 
@@ -3250,7 +3252,7 @@ mod tests {
         assert!(close(ins(Scaling::Fill, [2560.0, 1080.0]), [0.0, 135.0, 0.0, 135.0]), "{:?}", ins(Scaling::Fill, [2560.0, 1080.0]));
         assert!(close(ins(Scaling::Fit, [2560.0, 1080.0]), [0.0; 4]), "{:?}", ins(Scaling::Fit, [2560.0, 1080.0]));
         let (sz, _, n) = place(Scaling::Fill, Align { pos: 0.0, ..Align::default() }, [1920.0, 1080.0], [2560.0, 1080.0]);
-        assert!(close(scene_insets([1920.0, 1080.0], sz, n), [0.0, 270.0, 0.0, 0.0]), "{:?}", scene_insets([1920.0, 1080.0], sz, n));
+        assert!(close(scene_insets([1920.0, 1080.0], sz, n), [0.0, 0.0, 0.0, 270.0]), "{:?}", scene_insets([1920.0, 1080.0], sz, n));
         assert!(close(ins(Scaling::Fill, [1920.0, 1080.0]), [0.0; 4]));
         let i = [10.0, 20.0, 30.0, 40.0];
         assert_eq!(anchor_offset("none", i), [0.0, 0.0]);
