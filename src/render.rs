@@ -163,6 +163,7 @@ struct TextRender {
     font: Option<fontdue::Font>,
     spec: text::TextSpec,
     current: String,
+    anchor: String,
 }
 
 struct ShaderPass {
@@ -391,6 +392,21 @@ fn cursor_world(uv: [f32; 2], scene: [f32; 2], out: [f32; 2], n: Mat4) -> [f32; 
     [p.x, p.y]
 }
 
+fn scene_insets(scene: [f32; 2], out: [f32; 2], n: Mat4) -> [f32; 4] {
+    let tl = cursor_world([0.0, 0.0], scene, out, n);
+    let br = cursor_world([1.0, 1.0], scene, out, n);
+    [tl[0], scene[1] - tl[1], scene[0] - br[0], br[1]].map(|v| v.max(0.0))
+}
+
+fn anchor_offset(anchor: &str, [l, t, r, b]: [f32; 4]) -> [f32; 2] {
+    if !["center", "top", "topright", "right", "bottomright", "bottom", "bottomleft", "left", "topleft"].contains(&anchor) {
+        return [0.0, 0.0];
+    }
+    let x = if anchor.ends_with("left") { l } else if anchor.ends_with("right") { -r } else { (l - r) / 2.0 };
+    let y = if anchor.starts_with("top") { -t } else if anchor.starts_with("bottom") { b } else { (b - t) / 2.0 };
+    [x, y]
+}
+
 fn layer_local(world: [f32; 2], model: Mat4, size: [f32; 2]) -> Option<[f32; 2]> {
     let l = model.inverse().transform_point3(Vec3::new(world[0], world[1], 0.0));
     (l.x.abs() <= size[0] / 2.0 && l.y.abs() <= size[1] / 2.0).then_some([l.x, l.y])
@@ -489,6 +505,7 @@ pub struct Renderer {
     pub scaling: Scaling,
     pub align: Align,
     pub grade: Grade,
+    insets: [f32; 4],
     lut: Option<usize>,
     post_set: vk::DescriptorSet,
     pub edge: bool,
@@ -659,6 +676,7 @@ impl Renderer {
                 scaling: Scaling::Fill,
                 align: Align::default(),
                 grade: Grade::default(),
+                insets: [0.0; 4],
                 lut: None,
                 post_set: vk::DescriptorSet::null(),
                 edge: false,
@@ -950,7 +968,7 @@ impl Renderer {
                                 puppet: None,
                                 anim_layers: vec![],
                             };
-                            let tr = TextRender { tex_idx: ti, font, spec: tx.spec.clone(), current: init_txt };
+                            let tr = TextRender { tex_idx: ti, font, spec: tx.spec.clone(), current: init_txt, anchor: tx.anchor.clone() };
                             if let Err(e) = self.build_image_layer(gpu, sc, assets, &mut cache, &mut ubo_bytes, &img, Some(tr)) {
                                 self.notes.push(format!("text '{}': {e}", tx.name));
                             }
@@ -1911,9 +1929,19 @@ impl Renderer {
         }
     }
 
+    fn anchor_shift(&self, di: usize) -> Mat4 {
+        match &self.draws[di] {
+            Draw::ImageLayer { text_state: Some(t), .. } => {
+                let [x, y] = anchor_offset(&t.anchor, self.insets);
+                Mat4::from_translation(Vec3::new(x, y, 0.0))
+            }
+            _ => Mat4::IDENTITY,
+        }
+    }
+
     fn hit_box(&self, di: usize) -> Option<(Mat4, [f32; 2])> {
         match &self.draws[di] {
-            Draw::ImageLayer { passes, .. } => passes.first().map(|p| (self.par_shift(di) * p.model, p.size)),
+            Draw::ImageLayer { passes, .. } => passes.first().map(|p| (self.par_shift(di) * p.model * self.anchor_shift(di), p.size)),
             Draw::Particles { .. } => None,
         }
     }
@@ -2315,6 +2343,7 @@ impl Renderer {
         }
         let full = extent;
         let (out_sz, rect, place_n) = place(self.scaling, self.align, self.scene_size, [full.width as f32, full.height as f32]);
+        self.insets = scene_insets(self.scene_size, out_sz, place_n);
         let place_n = place_n * Mat4::from_scale(Vec3::new(if self.grade.flip { -1.0 } else { 1.0 }, 1.0, 1.0));
         let extent = rect.extent;
         let px = [extent.width as f32, extent.height as f32];
@@ -2401,6 +2430,7 @@ impl Renderer {
             begin_scene(d, &mut scene_cleared, &mut in_scene_rp);
 
             let par_vp: Vec<Mat4> = (0..self.draws.len()).map(|di| view_proj * self.par_shift(di)).collect();
+            let anchors: Vec<Mat4> = (0..self.draws.len()).map(|di| self.anchor_shift(di)).collect();
             let parallax_pos = match self.parallax {
                 Some(_) => [0, 1].map(|i| (self.parallax_cam[i] / self.scene_size[i]).clamp(0.0, 1.0)),
                 None => [0.5, 0.5],
@@ -2498,7 +2528,7 @@ impl Renderer {
                             let scene_mvp = if p.fullscreen_passthrough {
                                 Mat4::IDENTITY
                             } else {
-                                vp * p.model * Mat4::from_scale(Vec3::new(p.size[0], p.size[1], 1.0))
+                                vp * p.model * anchors[di] * Mat4::from_scale(Vec3::new(p.size[0], p.size[1], 1.0))
                             };
                             let mvp = match &p.dst {
                                 PassDst::Scene => scene_mvp,
@@ -3087,7 +3117,7 @@ fn check_mip_sizes(fmt: vk::Format, mips: &[tex::Mip]) -> R<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Align, EffectFailed, Scaling, image_rect, cover, edge_blits, frame_uv, is_render_target, mip_count, scene_scratch, PassDst, TexRef, rgba_mips, screen_footprint, Cursor, cursor_events, cursor_world, layer_local, parallax_offset, parallax_step, persp_mvp, place, pointer_uv, refit, retry_without_failing_effects, write_field_slice};
+    use super::{Align, anchor_offset, scene_insets, EffectFailed, Scaling, image_rect, cover, edge_blits, frame_uv, is_render_target, mip_count, scene_scratch, PassDst, TexRef, rgba_mips, screen_footprint, Cursor, cursor_events, cursor_world, layer_local, parallax_offset, parallax_step, persp_mvp, place, pointer_uv, refit, retry_without_failing_effects, write_field_slice};
     use ash::vk;
     use crate::scene::Xform;
     use crate::shader::{UboField, UniformTy};
@@ -3208,6 +3238,31 @@ mod tests {
         assert_eq!(cursor_events(&mut c, &[2], false, false), vec![]);
         assert_eq!(cursor_events(&mut c, &[3, 2], true, false), vec![("cursorEnter", 3), ("cursorDown", 3), ("cursorDown", 2)]);
         assert_eq!(cursor_events(&mut c, &[3], false, false), vec![("cursorLeave", 2), ("cursorUp", 3), ("cursorClick", 3), ("cursorUp", 2)]);
+    }
+
+    #[test]
+    fn insets_measure_the_hidden_scene_and_anchors_follow_the_visible_edges() {
+        let ins = |mode, out: [f32; 2]| {
+            let (sz, _, n) = place(mode, Align::default(), [1920.0, 1080.0], out);
+            scene_insets([1920.0, 1080.0], sz, n)
+        };
+        let close = |a: [f32; 4], b: [f32; 4]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 0.01);
+        assert!(close(ins(Scaling::Fill, [2560.0, 1080.0]), [0.0, 135.0, 0.0, 135.0]), "{:?}", ins(Scaling::Fill, [2560.0, 1080.0]));
+        assert!(close(ins(Scaling::Fit, [2560.0, 1080.0]), [0.0; 4]), "{:?}", ins(Scaling::Fit, [2560.0, 1080.0]));
+        let (sz, _, n) = place(Scaling::Fill, Align { pos: 0.0, ..Align::default() }, [1920.0, 1080.0], [2560.0, 1080.0]);
+        assert!(close(scene_insets([1920.0, 1080.0], sz, n), [0.0, 270.0, 0.0, 0.0]), "{:?}", scene_insets([1920.0, 1080.0], sz, n));
+        assert!(close(ins(Scaling::Fill, [1920.0, 1080.0]), [0.0; 4]));
+        let i = [10.0, 20.0, 30.0, 40.0];
+        assert_eq!(anchor_offset("none", i), [0.0, 0.0]);
+        assert_eq!(anchor_offset("topleft", i), [10.0, -20.0]);
+        assert_eq!(anchor_offset("top", i), [-10.0, -20.0]);
+        assert_eq!(anchor_offset("topright", i), [-30.0, -20.0]);
+        assert_eq!(anchor_offset("left", i), [10.0, 10.0]);
+        assert_eq!(anchor_offset("center", i), [-10.0, 10.0]);
+        assert_eq!(anchor_offset("right", i), [-30.0, 10.0]);
+        assert_eq!(anchor_offset("bottomleft", i), [10.0, 40.0]);
+        assert_eq!(anchor_offset("bottom", i), [-10.0, 40.0]);
+        assert_eq!(anchor_offset("bottomright", i), [-30.0, 40.0]);
     }
 
     #[test]

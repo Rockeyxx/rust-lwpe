@@ -418,6 +418,7 @@ pub struct TextLayer {
     pub visible: bool,
     pub xform: Xform,
     pub local_xform: Xform,
+    pub anchor: String,
     pub alignment: String,
     pub alpha: f32,
     pub brightness: f32,
@@ -700,12 +701,11 @@ pub fn uses(a: &Assets) -> (bool, bool, Option<f32>) {
     let Some(raw) = a.read(&a.scene_file) else { return (false, false, None) };
     let text = String::from_utf8_lossy(raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&raw)).into_owned();
     let Ok(j) = serde_json::from_str::<Value>(&text) else { return (false, false, None) };
-    let ortho = j["general"].get("orthogonalprojection");
-    let aspect = f(ortho.and_then(|o| o.get("width")), 1920.0) / f(ortho.and_then(|o| o.get("height")), 1080.0);
+    let aspect = j["general"].get("orthogonalprojection").filter(|o| o.is_object()).map(|o| f(o.get("width"), 1920.0) / f(o.get("height"), 1080.0));
     let sound = j["objects"].as_array().is_some_and(|o| o.iter().any(|o| parse_sound(o).is_some()));
     let mut shaders = a.pkg.iter().flat_map(|p| &p.entries).filter(|e| e.name.ends_with(".frag") || e.name.ends_with(".vert"));
     let mouse = parallax(&j["general"]).is_some() || text.contains("cursor") || shaders.any(|e| a.read(&e.name).is_some_and(|b| b.windows(9).any(|w| w == b"g_Pointer")));
-    (sound, mouse, Some(aspect))
+    (sound, mouse, aspect)
 }
 
 fn parallax(g: &Value) -> Option<[f32; 3]> {
@@ -848,6 +848,7 @@ pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>) -> Result
                 visible: vis,
                 xform: world_xf,
                 local_xform: local_xf,
+                anchor: o.get("anchor").and_then(|v| val(v).as_str()).unwrap_or("none").into(),
                 alignment: o.get("alignment").and_then(Value::as_str).unwrap_or("center").into(),
                 alpha,
                 brightness: f(o.get("brightness"), 1.0),
