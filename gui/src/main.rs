@@ -13,6 +13,14 @@ use std::time::{Duration, Instant};
 const FILTERS: [&str; 4] = ["All", "Scene", "Video", "Web"];
 const WE_EXAMPLE: &str = "~/.local/share/Steam/steamapps/common/wallpaper_engine";
 
+fn play_args(id: &str, screen: Option<&str>) -> Vec<String> {
+    let mut a = vec!["play".to_string(), id.to_string()];
+    if let Some(n) = screen {
+        a.extend(["--output".to_string(), n.to_string()]);
+    }
+    a
+}
+
 fn cli_path() -> PathBuf {
     std::env::current_exe()
         .ok()
@@ -178,6 +186,7 @@ struct App {
     search: String,
     filter: &'static str,
     selected: Option<String>,
+    play_on: Option<String>,
     props: Vec<Prop>,
     values: HashMap<String, Value>,
     thumbs: HashMap<String, egui::TextureHandle>,
@@ -207,6 +216,7 @@ impl App {
             search: String::new(),
             filter: FILTERS[0],
             selected: None,
+            play_on: None,
             props: vec![],
             values: HashMap::new(),
             thumbs: HashMap::new(),
@@ -224,11 +234,11 @@ impl App {
     }
 
     /// Loading a wallpaper can take seconds, so `play` runs off the UI thread; `update` picks up the result.
-    fn cli_bg(&mut self, ctx: &egui::Context, args: Vec<String>) {
+    fn cli_bg(&mut self, ctx: &egui::Context, cmds: Vec<Vec<String>>) {
         let (tx, rx) = channel();
         let (cli, ctx) = (self.cli.clone(), ctx.clone());
         std::thread::spawn(move || {
-            let _ = tx.send(run_cli(&cli, &args.iter().map(String::as_str).collect::<Vec<_>>()).map(drop));
+            let _ = tx.send(cmds.iter().try_for_each(|args| run_cli(&cli, &args.iter().map(String::as_str).collect::<Vec<_>>()).map(drop)));
             ctx.request_repaint();
         });
         self.pending = Some(rx);
@@ -305,8 +315,17 @@ impl App {
 
     fn play(&mut self, ctx: &egui::Context, id: &str) -> Result<(), String> {
         self.start()?;
-        self.cli_bg(ctx, vec!["play".into(), id.into()]);
+        let screen = self.play_on.clone().filter(|n| self.status.own_screens().contains(&n.as_str()));
+        self.cli_bg(ctx, vec![play_args(id, screen.as_deref())]);
         Ok(())
+    }
+
+    /// Whether the wallpaper already shows on the Play on screen.
+    fn playing_here(&self, id: &str) -> bool {
+        match self.play_on.as_deref().and_then(|n| self.status.screens.iter().find(|s| s.name == n)) {
+            Some(s) => s.playing.as_deref() == Some(id),
+            None => self.status.playing.as_deref() == Some(id),
+        }
     }
 
     fn toggle(&mut self, ctx: &egui::Context) -> Result<(), String> {
@@ -323,7 +342,7 @@ impl App {
     fn select(&mut self, id: &str) {
         let Some(item) = self.items.iter().find(|i| i.id == id) else { return };
         self.props = model::wallpaper_props(&item.path);
-        let position = model::shapes_differ(item.aspect, self.status.screen);
+        let position = model::shapes_differ(item.aspect, self.status.size_of(self.play_on.as_deref()));
         self.props.splice(0..0, model::layout_props(&item.kind, item.sound, item.mouse, position, item.align));
         self.values = model::merged_values(&self.props, &model::read_json(&model::props_path(id)));
         self.selected = Some(id.to_string());
@@ -339,8 +358,10 @@ impl App {
             model::write_json(&path, &ov).map_err(|e| format!("cannot save {}: {e}", path.display()))?;
         }
         self.select(&id);
-        if self.status.playing.as_deref() == Some(id.as_str()) {
-            self.cli_bg(ctx, vec!["play".into(), id]);
+        let own = self.status.own_playing(&id);
+        let cmds: Vec<Vec<String>> = if own.is_empty() { vec![play_args(&id, None)] } else { own.into_iter().map(|n| play_args(&id, Some(n))).collect() };
+        if self.status.plays(&id) {
+            self.cli_bg(ctx, cmds);
         }
         Ok(())
     }
@@ -438,15 +459,29 @@ impl App {
             ui.label(egui::RichText::new("Draws on the bottom layer so Plasma's desktop does not hide the wallpaper. Covers desktop icons.").small().weak());
             ui.add(egui::Slider::new(&mut self.settings.fps, 1.0..=144.0).step_by(1.0).text("FPS"));
             ui.horizontal(|ui| {
-                let l = ui.label("Output");
-                ui.add(egui::TextEdit::singleline(&mut self.settings.output).hint_text("auto")).labelled_by(l.id);
+                let l = ui.label("Only this screen");
+                ui.add(egui::TextEdit::singleline(&mut self.settings.output).hint_text("all screens")).labelled_by(l.id);
             });
+            self.displays_ui(ui);
             ui.checkbox(&mut self.settings.discrete_gpu, "Use discrete GPU");
             ui.checkbox(&mut self.settings.muted, "Mute all wallpapers");
             ui.label(egui::RichText::new("Each wallpaper has its own Volume in its options.").small().weak());
             ui.label("Playback");
             let names = [("play", "Keep running"), ("mute", "Mute"), ("pause", "Pause"), ("stop", "Stop (free memory)")];
             egui::Grid::new("playback").num_columns(2).show(ui, |ui| {
+                if self.status.screens.len() > 1 {
+                    let l = ui.label("Apply to");
+                    let cur = &mut self.settings.playback_screens;
+                    egui::ComboBox::from_id_salt("playback_screens")
+                        .selected_text(if cur == "all" { "All screens" } else { "Each screen" })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(cur, "each".to_string(), "Each screen");
+                            ui.selectable_value(cur, "all".to_string(), "All screens");
+                        })
+                        .response
+                        .labelled_by(l.id);
+                    ui.end_row();
+                }
                 for (i, what) in ["Other app focused", "Other app maximized", "Other app fullscreen", "Other app playing audio", "Laptop on battery"].into_iter().enumerate() {
                     let l = ui.label(what);
                     let cur = &mut self.settings.playback[i];
@@ -491,6 +526,55 @@ impl App {
         self.show_settings = open && !save;
     }
 
+    /// One row per connected screen: show its own wallpaper, duplicate another screen, or extend one.
+    fn displays_ui(&mut self, ui: &mut egui::Ui) {
+        if self.status.screens.len() < 2 {
+            return;
+        }
+        ui.label("Displays");
+        let modes = [("own", "Own wallpaper"), ("duplicate", "Duplicate"), ("extend", "Extend")];
+        let screens = self.status.screens.clone();
+        egui::Grid::new("displays").num_columns(3).show(ui, |ui| {
+            for s in &screens {
+                let (mut mode, mut of) = model::display_mode(&self.settings.displays, s);
+                let l = ui.label(&s.name).on_hover_text(&s.key);
+                let before = (mode.clone(), of.clone());
+                egui::ComboBox::from_id_salt(("mode", &s.key))
+                    .selected_text(modes.iter().find(|m| m.0 == mode).map_or("Own wallpaper", |m| m.1))
+                    .show_ui(ui, |ui| {
+                        for (v, n) in modes {
+                            ui.selectable_value(&mut mode, v.to_string(), n);
+                        }
+                    })
+                    .response
+                    .labelled_by(l.id);
+                if mode == "own" {
+                    ui.label("");
+                } else {
+                    let others: Vec<&model::ScreenStatus> = screens.iter().filter(|o| o.key != s.key).collect();
+                    if !others.iter().any(|o| o.key == of) {
+                        of = others.first().map(|o| o.key.clone()).unwrap_or_default();
+                    }
+                    let name = others.iter().find(|o| o.key == of).map_or(String::new(), |o| format!("of {}", o.name));
+                    egui::ComboBox::from_id_salt(("of", &s.key))
+                        .selected_text(name)
+                        .show_ui(ui, |ui| {
+                            for o in &others {
+                                ui.selectable_value(&mut of, o.key.clone(), format!("of {}", o.name));
+                            }
+                        })
+                        .response
+                        .labelled_by(l.id);
+                }
+                if (mode.clone(), of.clone()) != before {
+                    model::set_display(&mut self.settings.displays, &s.key, &mode, &of);
+                }
+                ui.end_row();
+            }
+        });
+        ui.label(egui::RichText::new("Saved per monitor. A new monitor duplicates the first screen.").small().weak());
+    }
+
     fn details(&mut self, ctx: &egui::Context) {
         let Some(item) = self.selected.as_ref().and_then(|id| self.items.iter().find(|i| &i.id == id)).cloned() else { return };
         if let Some((key, rx)) = self.prop_pick.take() {
@@ -527,7 +611,23 @@ impl App {
                 }
                 ui.heading(&item.title);
                 ui.label(format!("{}  ·  {}", item.kind, item.id));
-                let playing = self.status.playing.as_deref() == Some(item.id.as_str());
+                let own: Vec<String> = self.status.own_screens().into_iter().map(str::to_string).collect();
+                if own.len() > 1 {
+                    ui.horizontal(|ui| {
+                        let l = ui.label("Play on");
+                        egui::ComboBox::from_id_salt("play_on")
+                            .selected_text(self.play_on.clone().filter(|n| own.contains(n)).unwrap_or_else(|| "First screen".into()))
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut self.play_on, None, "First screen");
+                                for n in &own {
+                                    ui.selectable_value(&mut self.play_on, Some(n.clone()), n);
+                                }
+                            })
+                            .response
+                            .labelled_by(l.id);
+                    });
+                }
+                let playing = self.playing_here(&item.id);
                 let label = if playing { "Current wallpaper" } else { "Set as wallpaper" };
                 if ui.add_enabled(item.supported && !playing, egui::Button::new(label)).clicked() {
                     action = Some(self.play(ctx, &item.id));
@@ -588,7 +688,7 @@ impl App {
                     ui.horizontal(|ui| {
                         for it in row {
                             let sel = self.selected.as_deref() == Some(it.id.as_str());
-                            let playing = self.status.playing.as_deref() == Some(it.id.as_str());
+                            let playing = self.status.plays(&it.id);
                             let fill = if sel { ui.visuals().selection.bg_fill } else { ui.visuals().faint_bg_color };
                             let r = egui::Frame::group(ui.style())
                                 .fill(fill)
@@ -682,7 +782,7 @@ d=$(dirname "$0")
 echo "$*" >> "$d/log"
 case "$1" in
 status) [ -f "$d/up" ] || { echo "rust-lwpe: daemon not reachable" >&2; exit 1; }
-        echo "{\"playing\":$(cat "$d/playing" 2>/dev/null || echo null),\"rss_kb\":2048,\"layer\":\"background\"}" ;;
+        echo "{\"playing\":$(cat "$d/playing" 2>/dev/null || echo null),\"rss_kb\":2048,\"layer\":\"background\",\"screens\":$(cat "$d/screens" 2>/dev/null || echo [])}" ;;
 daemon) touch "$d/up"; while [ -f "$d/up" ]; do sleep 0.05; done ;;
 quit) rm -f "$d/up" ;;
 play) [ -f "$d/up" ] || exit 1; echo "\"$2\"" > "$d/playing" ;;
@@ -717,6 +817,28 @@ esac
         assert!(log.lines().any(|l| l == "daemon"));
         assert!(log.lines().any(|l| l == "play 42"));
         assert!(log.lines().any(|l| l == "quit"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn play_on_a_screen_and_saving_options_replays_on_every_own_screen_showing_it() {
+        let (dir, cli) = fake_cli("screens");
+        let screens = r#"[{"name":"eDP-1","key":"A","mode":"own","anchor":"eDP-1","playing":"42"},{"name":"DP-1","key":"B","mode":"duplicate","of":"A","anchor":"eDP-1","playing":"42"},{"name":"DP-2","key":"C","mode":"own","anchor":"DP-2","playing":"42"}]"#;
+        std::fs::write(dir.join("screens"), screens).unwrap();
+        let mut app = App::with_cli(cli);
+        app.items = vec![Item { id: "42".into(), kind: "scene".into(), title: "T".into(), supported: true, path: dir.clone(), sound: true, mouse: true, aspect: None, align: true }];
+        app.play_on = Some("DP-2".into());
+        let ctx = egui::Context::default();
+        assert_eq!(app.play(&ctx, "42"), Ok(()));
+        assert_eq!(app.pending.take().unwrap().recv().unwrap(), Ok(()));
+        app.refresh_status();
+        app.select("42");
+        assert_eq!(app.save_props(&ctx, false), Ok(()));
+        assert_eq!(app.pending.take().unwrap().recv().unwrap(), Ok(()));
+        let log = std::fs::read_to_string(dir.join("log")).unwrap();
+        let plays: Vec<&str> = log.lines().filter(|l| l.starts_with("play")).collect();
+        assert_eq!(plays, ["play 42 --output DP-2", "play 42 --output eDP-1", "play 42 --output DP-2"]);
+        app.stop().unwrap();
         let _ = std::fs::remove_dir_all(dir);
     }
 
