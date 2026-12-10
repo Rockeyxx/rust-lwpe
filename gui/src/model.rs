@@ -243,8 +243,19 @@ pub enum Kind {
     Combo(Vec<(String, Value)>),
     Text,
     Label,
-    File,
+    /// Wallpaper Engine `fileType`: "image" (its default), "video" or "audio".
+    File(String),
     Dir,
+}
+
+/// Picker filter like Wallpaper Engine's; upper case too because the file portal matches case-sensitively.
+pub fn file_filter(file_type: &str) -> (&'static str, Vec<String>) {
+    let (name, exts): (_, &[&str]) = match file_type {
+        "video" => ("Videos", &["mp4", "webm", "mkv", "mov", "m4v", "avi"]),
+        "audio" => ("Audio", &["mp3", "ogg", "opus", "wav", "flac", "m4a", "aac"]),
+        _ => ("Images", &["png", "apng", "jpg", "jpeg", "gif", "webp", "bmp", "svg"]),
+    };
+    (name, exts.iter().flat_map(|e| [e.to_string(), e.to_uppercase()]).collect())
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -310,7 +321,7 @@ pub fn parse_props(project: &Value) -> Vec<Prop> {
                 "color" => Kind::Color,
                 "textinput" => Kind::Text,
                 "text" => Kind::Label,
-                "file" => Kind::File,
+                "file" => Kind::File(p.get("fileType").and_then(Value::as_str).unwrap_or("image").to_string()),
                 "directory" => Kind::Dir,
                 "slider" => {
                     let fraction = p.get("fraction").and_then(Value::as_bool).unwrap_or(false);
@@ -331,7 +342,7 @@ pub fn parse_props(project: &Value) -> Vec<Prop> {
                 return None;
             }
             let default = match &kind {
-                Kind::Label | Kind::File | Kind::Dir => p.get("value").cloned().unwrap_or_else(|| "".into()),
+                Kind::Label | Kind::File(_) | Kind::Dir => p.get("value").cloned().unwrap_or_else(|| "".into()),
                 _ => p.get("value")?.clone(),
             };
             let condition = p.get("condition").and_then(Value::as_str).map(str::to_string);
@@ -385,7 +396,7 @@ pub fn layout_props(kind: &str, sound: bool, mouse: bool, particles: bool, audio
     props.extend((kind == "scene" && mouse).then(|| prop("_mouse", "Mouse", Kind::Bool, true.into(), None)));
     props.extend((kind == "scene" && particles).then(|| prop("_particles", "Particles", Kind::Bool, true.into(), None)));
     props.extend((kind == "scene" && audio).then(|| prop("_audio", "Audio reactive", Kind::Bool, true.into(), None)));
-    props.push(prop("_sound", "Custom sound", Kind::File, "".into(), None));
+    props.push(prop("_sound", "Custom sound", Kind::File("audio".into()), "".into(), None));
     props.push(prop("_volume", "Volume", Kind::Slider { min: 0.0, max: 100.0, step: 1.0 }, 50.into(), (!sound).then_some("_sound != ''")));
     props.extend((kind == "scene" || kind == "video").then(|| prop("_rate", "Playback rate", Kind::Slider { min: 10.0, max: 200.0, step: 1.0 }, 100.into(), None)));
     props.push(prop("_flip", "Flip", Kind::Bool, false.into(), None));
@@ -652,11 +663,22 @@ mod tests {
     }
 
     #[test]
+    fn file_pickers_filter_by_wallpaper_engine_file_type_in_both_cases() {
+        let (name, exts) = file_filter("video");
+        assert_eq!(name, "Videos");
+        assert!(exts.contains(&"mp4".to_string()) && exts.contains(&"MP4".to_string()) && !exts.contains(&"png".to_string()));
+        assert_eq!(file_filter("image").0, "Images");
+        assert!(file_filter("image").1.contains(&"JPG".to_string()));
+        assert_eq!(file_filter("audio").0, "Audio");
+        assert_eq!(file_filter("something new").0, "Images");
+    }
+
+    #[test]
     fn custom_sound_option_shows_volume_once_a_file_is_set() {
         for kind in ["scene", "video", "web"] {
             let props = layout_props(kind, false, false, false, false, true, true);
             let sound = props.iter().find(|p| p.key == "_sound").unwrap();
-            assert_eq!((&sound.kind, &sound.default), (&Kind::File, &json!("")));
+            assert_eq!((&sound.kind, &sound.default), (&Kind::File("audio".into()), &json!("")));
             let vol = props.iter().find(|p| p.key == "_volume").unwrap();
             let vals = |v: Value| merged_values(&props, &v);
             assert!(!condition_holds(vol.condition.as_deref().unwrap(), &vals(Value::Null)));
@@ -733,6 +755,7 @@ mod tests {
                 "pub":{"order":100,"text":"<h3><b>Menu</b></h3><small>Pick one.</small>","type":"text"},
                 "empty":{"order":101,"text":"<img src='x'>","type":"text"},
                 "logo":{"order":5,"text":"ui_logo","type":"file","condition":"blur.value"},
+                "clip":{"order":8,"text":"Clip","type":"file","fileType":"video"},
                 "pics":{"order":6,"text":"Pics","type":"directory"},
                 "odd":{"order":7,"text":"Odd","type":""}
             }}}"#,
@@ -740,14 +763,15 @@ mod tests {
         .unwrap();
         let props = parse_props(&project);
         let keys: Vec<&str> = props.iter().map(|p| p.key.as_str()).collect();
-        assert_eq!(keys, ["schemecolor", "logo", "pics", "pub", "blur", "bar", "music", "count", "url"]);
+        assert_eq!(keys, ["schemecolor", "logo", "pics", "clip", "pub", "blur", "bar", "music", "count", "url"]);
+        assert_eq!(props[3].kind, Kind::File("video".into()));
         assert_eq!(props[1].label, "Logo Image");
-        assert_eq!((&props[1].kind, &props[1].default, props[1].condition.as_deref()), (&Kind::File, &json!(""), Some("blur.value")));
+        assert_eq!((&props[1].kind, &props[1].default, props[1].condition.as_deref()), (&Kind::File("image".into()), &json!(""), Some("blur.value")));
         assert_eq!(props[2].kind, Kind::Dir);
-        assert_eq!((&props[3].kind, props[3].label.as_str()), (&Kind::Label, "Menu Pick one."));
-        assert_eq!(props[5].kind, Kind::Combo(vec![("H / x".into(), json!("0")), ("All".into(), json!("1"))]));
-        assert_eq!(props[6].kind, Kind::Slider { min: 0.0, max: 1.0, step: 0.1 });
-        assert_eq!(props[7].kind, Kind::Slider { min: 1.0, max: 10.0, step: 1.0 });
+        assert_eq!((&props[4].kind, props[4].label.as_str()), (&Kind::Label, "Menu Pick one."));
+        assert_eq!(props[6].kind, Kind::Combo(vec![("H / x".into(), json!("0")), ("All".into(), json!("1"))]));
+        assert_eq!(props[7].kind, Kind::Slider { min: 0.0, max: 1.0, step: 0.1 });
+        assert_eq!(props[8].kind, Kind::Slider { min: 1.0, max: 10.0, step: 1.0 });
         assert!(parse_props(&Value::Null).is_empty());
     }
 
