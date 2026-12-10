@@ -143,11 +143,11 @@ The choices are:
 
 When several situations apply at once, the strongest choice wins, in the order above. For audio, every 2 seconds rust-lwpe listens to the other apps' audio streams for a moment, and the situation lasts until 5 seconds after they go quiet. A stream that is open but silent, such as an idle voice chat, does not count.
 
-A laptop counts as on battery when its charger is unplugged; rust-lwpe checks every 5 seconds, and only when this rule is not **Keep running**. The window situations need `wlr-foreign-toplevel-management`, such as Hyprland or Sway offer, so they do nothing on Plasma. Settings saved by earlier versions keep their meaning: the old fullscreen choice and its mute option become **Other app fullscreen**, and turning off the old automatic mute becomes **Keep running** for audio.
+A laptop counts as on battery when its charger is unplugged; rust-lwpe checks every 5 seconds, and only when this rule is not **Keep running**. The window situations need `wlr-foreign-toplevel-management` (Hyprland, Sway) or Plasma's window management protocol (KDE Plasma 6); on other compositors they do nothing. Settings saved by earlier versions keep their meaning: the old fullscreen choice and its mute option become **Other app fullscreen**, and turning off the old automatic mute becomes **Keep running** for audio.
 
 ## KDE Plasma
 
-Plasma 6 supports `wlr-layer-shell`, but its own desktop can cover the background layer and hide the wallpaper. This setup has not yet been tested on a Plasma machine. Turn on **Fix for KDE** in the app's settings, or pass `--layer bottom`, to draw on the bottom layer instead. Desktop icons are then covered. GNOME does not support `wlr-layer-shell`, so rust-lwpe does not run there.
+Plasma 6 supports `wlr-layer-shell`, but its own desktop can cover the background layer and hide the wallpaper. It has been tested only against KWin 6.8.4 in a virtual session, not yet on a Plasma desktop. Turn on **Fix for KDE** in the app's settings, or pass `--layer bottom`, to draw on the bottom layer instead. Desktop icons are then covered. GNOME does not support `wlr-layer-shell`, so rust-lwpe does not run there.
 
 ## Configuration
 
