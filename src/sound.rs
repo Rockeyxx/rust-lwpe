@@ -46,7 +46,7 @@ fn have_bins() -> bool {
 
 pub fn video_track(path: &Path) -> Vec<Track> {
     let s = Sound { id: -1, silent: false, files: vec![], volume: 1.0, mode: "loop".into(), mintime: 0.0, maxtime: 0.0 };
-    if have_bins() { vec![(s, vec![path.to_owned()])] } else { vec![] }
+    if have_bins() && crate::video::has_audio(path) { vec![(s, vec![path.to_owned()])] } else { vec![] }
 }
 
 pub fn tracks(sounds: &[Sound], assets: &Assets) -> Vec<Track> {
