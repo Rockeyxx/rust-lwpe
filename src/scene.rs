@@ -598,6 +598,8 @@ pub struct Scene {
     pub ambient: [f32; 3],
     pub skylight: [f32; 3],
     pub bloom: Option<[f32; 5]>,
+    /// Orthographic scenes only: [speed, amplitude, roughness].
+    pub camera_shake: Option<[f32; 3]>,
 }
 
 /// A light object as wallpaper64.exe packs it for the shader; missing values take its light constructor's defaults.
@@ -798,6 +800,11 @@ fn shader_reads_audio(src: &[u8], scene: &str) -> bool {
 
 fn parallax(g: &Value) -> Option<[f32; 3]> {
     b(g.get("cameraparallax"), false).then(|| [f(g.get("cameraparallaxamount"), 0.5), f(g.get("cameraparallaxdelay"), 0.1), f(g.get("cameraparallaxmouseinfluence"), 0.5)])
+}
+
+/// `general.camerashake`: [speed, amplitude, roughness], defaults from wallpaper64.exe's scene loader.
+fn camera_shake(g: &Value) -> Option<[f32; 3]> {
+    b(g.get("camerashake"), false).then(|| [f(g.get("camerashakespeed"), 3.0), f(g.get("camerashakeamplitude"), 0.5), f(g.get("camerashakeroughness"), 1.0)])
 }
 
 /// Standard bloom as WE draws it at Post-processing "Enabled": [strength, threshold, tint rgb], defaults from `downsample_quarter_bloom`.
@@ -1030,7 +1037,7 @@ pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>) -> Result
         }
     }
     let (ambient, skylight) = (vec(g.get("ambientcolor"), [0.3; 3]), vec(g.get("skylightcolor"), [0.3; 3]));
-    Ok(Scene { width, height, fov, clear, layers, all_layers, scripts, timelines, user_props, skipped, sounds, parallax: parallax(&g), lights, ambient, skylight, bloom: bloom(&g) })
+    Ok(Scene { width, height, fov, clear, layers, all_layers, scripts, timelines, user_props, skipped, sounds, parallax: parallax(&g), lights, ambient, skylight, bloom: bloom(&g), camera_shake: camera_shake(&g).filter(|_| ortho.is_some_and(Value::is_object)) })
 }
 
 #[cfg(test)]
@@ -1074,6 +1081,15 @@ mod tests {
         assert_eq!(parallax(&g), Some([0.5, 0.1, 0.25]));
         assert_eq!(parallax(&json!({"cameraparallax": {"user": "p", "value": false}, "cameraparallaxamount": 0.5})), None);
         assert_eq!(parallax(&Value::Null), None);
+    }
+
+    #[test]
+    fn camera_shake_reads_speed_amplitude_and_roughness_only_when_on() {
+        let g = json!({"camerashake": {"user": "s", "value": true}, "camerashakespeed": 0.92, "camerashakeamplitude": {"user": "a", "value": 0.6}, "camerashakeroughness": 1.1});
+        assert_eq!(camera_shake(&g), Some([0.92, 0.6, 1.1]));
+        assert_eq!(camera_shake(&json!({"camerashake": true})), Some([3.0, 0.5, 1.0]));
+        assert_eq!(camera_shake(&json!({"camerashake": false, "camerashakespeed": 2.0})), None);
+        assert_eq!(camera_shake(&Value::Null), None);
     }
 
     #[test]
