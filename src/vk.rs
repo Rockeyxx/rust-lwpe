@@ -20,6 +20,8 @@ pub struct Gpu {
     pub name: String,
     pub ubo_align: u64,
     pub max_aniso: f32,
+    /// Swapchain images can be sampled, so bloom reads the scene from the screen image without a full-size copy.
+    pub swap_sampled: bool,
 }
 
 impl Gpu {
@@ -82,7 +84,8 @@ impl Gpu {
             )?
         };
         let swap_fn = khr::swapchain::Device::new(&instance, &device);
-        Ok((Gpu { _entry: entry, _instance: instance, pdev, device, queue, mem, pool, surface_fn, swap_fn, wl_fn, name, ubo_align, max_aniso }, surface))
+        let swap_sampled = unsafe { surface_fn.get_physical_device_surface_capabilities(pdev, surface) }.is_ok_and(|c| c.supported_usage_flags.contains(vk::ImageUsageFlags::SAMPLED));
+        Ok((Gpu { _entry: entry, _instance: instance, pdev, device, queue, mem, pool, surface_fn, swap_fn, wl_fn, name, ubo_align, max_aniso, swap_sampled }, surface))
     }
 
     pub fn surface(&self, display: *mut std::ffi::c_void, wl_surface: *mut std::ffi::c_void) -> R<vk::SurfaceKHR> {
@@ -371,7 +374,12 @@ impl Swapchain {
                     .image_color_space(format.color_space)
                     .image_extent(extent)
                     .image_array_layers(1)
-                    .image_usage(vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC)
+                    .image_usage(
+                        vk::ImageUsageFlags::COLOR_ATTACHMENT
+                            | vk::ImageUsageFlags::TRANSFER_DST
+                            | vk::ImageUsageFlags::TRANSFER_SRC
+                            | if gpu.swap_sampled { vk::ImageUsageFlags::SAMPLED } else { vk::ImageUsageFlags::empty() },
+                    )
                     .pre_transform(vk::SurfaceTransformFlagsKHR::IDENTITY)
                     .composite_alpha(vk::CompositeAlphaFlagsKHR::OPAQUE)
                     .present_mode(vk::PresentModeKHR::FIFO)
