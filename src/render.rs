@@ -1023,6 +1023,7 @@ impl Renderer {
                                 effects: tx.effects.clone(),
                                 puppet: None,
                                 anim_layers: vec![],
+                                model: None,
                             };
                             let tr = TextRender { tex_idx: ti, font, spec: tx.spec.clone(), current: init_txt, anchor: tx.anchor.clone() };
                             if let Err(e) = self.build_image_layer(gpu, sc, assets, &mut cache, &mut ubo_bytes, &img, Some(tr)) {
@@ -3067,6 +3068,31 @@ pub fn persp_mvp(scene: [f32; 2], out: [f32; 2], fov_deg: f32, x: Xform) -> Mat4
     clip * proj * view * centered
 }
 
+/// Wallpaper Engine's camera for `perspective` objects in a 2D scene (wallpaper64.exe 0x1401e5b60):
+/// the eye looks down -z from where the fov exactly fills the visible scene, so z = 0 matches the 2D camera.
+pub fn model_view_proj(scene: [f32; 2], out: [f32; 2], fov_deg: f32) -> (Mat4, Vec3) {
+    let s = cover_scale(scene, out);
+    let (vw, vh) = (out[0] / s, out[1] / s);
+    let fov = fov_deg.clamp(0.1, 179.9).to_radians();
+    let eye = Vec3::new(scene[0] * 0.5, scene[1] * 0.5, vh * 0.5 / (fov * 0.5).tan());
+    let (g, n, f) = (1.0 / (fov * 0.5).tan(), 5.0, 15000f32.max(eye.z + 1000.0));
+    let proj = Mat4::from_cols(
+        Vec4::new(g * vh / vw, 0.0, 0.0, 0.0),
+        Vec4::new(0.0, -g, 0.0, 0.0),
+        Vec4::new(0.0, 0.0, f / (n - f), -1.0),
+        Vec4::new(0.0, 0.0, n * f / (n - f), 0.0),
+    );
+    (proj * Mat4::from_translation(-eye), eye)
+}
+
+/// The front face that keeps triangles wound counter-clockwise towards the camera, after any mirroring in `vp`.
+fn front_face(vp: Mat4) -> vk::FrontFace {
+    let p = vp.inverse().project_point3(Vec3::new(0.0, 0.0, 0.5));
+    let [a, b, c] = [p, p + Vec3::X, p + Vec3::Y].map(|q| vp.project_point3(q));
+    let area = (b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y);
+    if area < 0.0 { vk::FrontFace::COUNTER_CLOCKWISE } else { vk::FrontFace::CLOCKWISE }
+}
+
 fn bytes<T: Copy>(v: &[T]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) }
 }
@@ -3300,7 +3326,7 @@ fn check_mip_sizes(fmt: vk::Format, mips: &[tex::Mip]) -> R<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{layer_writes, Align, bloom_sizes, scene_camera, shake_offset, anchor_offset, scene_insets, EffectFailed, Scaling, image_rect, cover, edge_blits, frame_uv, is_render_target, mip_count, scene_scratch, PassDst, TexRef, rgba_mips, screen_footprint, Cursor, cursor_events, cursor_world, layer_local, parallax_offset, parallax_step, persp_mvp, place, pointer_uv, refit, retry_without_failing_effects, write_field_slice};
+    use super::{layer_writes, Align, bloom_sizes, front_face, model_view_proj, scene_camera, shake_offset, anchor_offset, scene_insets, EffectFailed, Scaling, image_rect, cover, edge_blits, frame_uv, is_render_target, mip_count, scene_scratch, PassDst, TexRef, rgba_mips, screen_footprint, Cursor, cursor_events, cursor_world, layer_local, parallax_offset, parallax_step, persp_mvp, place, pointer_uv, refit, retry_without_failing_effects, write_field_slice};
     use ash::vk;
     use crate::scene::Xform;
     use crate::shader::{UboField, UniformTy};
@@ -3569,6 +3595,43 @@ mod tests {
         assert!(is_render_target("_downscaled1", &fbos));
         assert!(is_render_target("_rt_HalfCompoBuffer1", &fbos));
         assert!(!is_render_target("materials/noise.png", &fbos));
+    }
+
+    #[test]
+    fn model_camera_matches_the_2d_camera_at_z0() {
+        let scene = [7680.0, 4320.0];
+        for out in [[1920.0, 1080.0], [1024.0, 1024.0], [1080.0, 1920.0]] {
+            let (vp, _) = model_view_proj(scene, out, 21.0);
+            let flat = cover(scene, out);
+            for p in [Vec3::new(3840.0, 2160.0, 0.0), Vec3::new(100.0, 4000.0, 0.0), Vec3::new(7000.0, 300.0, 0.0)] {
+                let c = vp * p.extend(1.0);
+                let f = flat * p.extend(1.0);
+                assert!((c.x / c.w - f.x).abs() < 1e-4 && (c.y / c.w - f.y).abs() < 1e-4, "{out:?} {p}");
+            }
+        }
+    }
+
+    #[test]
+    fn model_camera_sits_where_its_fov_fills_the_view_with_wallpaper_engines_depth_range() {
+        let (vp, eye) = model_view_proj([7680.0, 4320.0], [1920.0, 1080.0], 21.0);
+        let d = 2160.0 / 10.5f32.to_radians().tan();
+        assert!((eye - Vec3::new(3840.0, 2160.0, d)).length() < 1e-2, "{eye}");
+        let depth = |z: f32| {
+            let c = vp * Vec4::new(3840.0, 2160.0, d - z, 1.0);
+            c.z / c.w
+        };
+        assert!(depth(5.0).abs() < 1e-4);
+        assert!((depth(15000.0) - 1.0).abs() < 1e-4);
+        let (vp, eye) = model_view_proj([1920.0, 1080.0], [1920.0, 1080.0], 2.0);
+        let c = vp * Vec4::new(960.0, 540.0, eye.z - (eye.z + 1000.0), 1.0);
+        assert!((c.z / c.w - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn front_face_follows_the_drawn_winding() {
+        let (vp, _) = model_view_proj([1920.0, 1080.0], [1920.0, 1080.0], 50.0);
+        assert_eq!(front_face(vp), vk::FrontFace::COUNTER_CLOCKWISE);
+        assert_eq!(front_face(Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0)) * vp), vk::FrontFace::CLOCKWISE);
     }
 
     #[test]

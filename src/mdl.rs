@@ -16,7 +16,10 @@ pub struct Vertex {
 #[derive(Clone, Debug)]
 pub struct Mesh {
     pub verts: Vec<Vertex>,
+    /// A static mesh's vertices as stored (format 0xf: position, normal, tangent4, uv; 48 bytes each).
+    pub static_verts: Vec<u8>,
     pub indices: Vec<u16>,
+    pub material: String,
 }
 
 #[derive(Clone, Debug)]
@@ -158,10 +161,11 @@ pub fn parse(data: &[u8]) -> Result<Mdl, String> {
         let vflags = c.u32()?;
         let vbytes_len = c.u32()? as usize;
         let vraw = c.bytes(vbytes_len)?;
-        if vflags != 0x180_000f || vbytes_len % 80 != 0 {
+        let static_verts = if vflags == 0xf && vbytes_len % 48 == 0 { vraw.to_vec() } else { vec![] };
+        if static_verts.is_empty() && (vflags != 0x180_000f || vbytes_len % 80 != 0) {
             return Err(format!("unsupported vflags 0x{vflags:x} (bytes={vbytes_len})"));
         }
-        let nverts = vbytes_len / 80;
+        let nverts = if static_verts.is_empty() { vbytes_len / 80 } else { 0 };
         let mut verts = Vec::with_capacity(nverts);
         let mut vc = Cur { b: vraw, p: 0 };
         for _ in 0..nverts {
@@ -207,7 +211,7 @@ pub fn parse(data: &[u8]) -> Result<Mdl, String> {
                 c.skip(c2 * 4)?;
             }
         }
-        meshes.push(Mesh { verts, indices });
+        meshes.push(Mesh { verts, static_verts, indices, material: materials.into_iter().next().unwrap_or_default() });
     }
 
     let mut bones: Vec<Bone> = Vec::new();
@@ -528,6 +532,29 @@ impl Mdl {
 }
 
 #[cfg(test)]
+pub(crate) fn static_mdl_bytes(material: &str) -> Vec<u8> {
+    let mut b = b"MDLV0023\0".to_vec();
+    for v in [0xfu32, 1, 1] {
+        b.extend(v.to_le_bytes());
+    }
+    b.extend(material.as_bytes());
+    b.push(0);
+    b.extend(0u32.to_le_bytes());
+    b.extend([0u8; 24]);
+    let vert: Vec<u8> = (0..12).flat_map(|i| (i as f32).to_le_bytes()).collect();
+    b.extend(0xfu32.to_le_bytes());
+    b.extend(96u32.to_le_bytes());
+    b.extend(&vert);
+    b.extend(&vert);
+    b.extend(6u32.to_le_bytes());
+    for i in [0u16, 1, 0] {
+        b.extend(i.to_le_bytes());
+    }
+    b.extend([0u8; 7]);
+    b
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::scene::Assets;
@@ -574,6 +601,27 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn static_mesh_keeps_its_48_byte_vertices() {
+        let b = static_mdl_bytes("m.json");
+        let vert: Vec<u8> = (0..12).flat_map(|i| (i as f32).to_le_bytes()).collect();
+        let m = parse(&b).unwrap();
+        assert!(m.meshes[0].verts.is_empty());
+        assert_eq!(m.meshes[0].static_verts.len(), 96);
+        assert_eq!(&m.meshes[0].static_verts[48..], &vert[..]);
+        assert_eq!(m.meshes[0].indices, [0, 1, 0]);
+        assert_eq!(m.meshes[0].material, "m.json");
+    }
+
+    #[test]
+    fn parses_the_installed_static_earth() {
+        let ws = crate::ctl::workshop().unwrap_or_default().join("3437487219");
+        let Ok(a) = Assets::open(&ws, None) else { return };
+        let m = parse(&a.read("models/Earth/Earth.mdl").unwrap()).unwrap();
+        assert_eq!(m.meshes[0].static_verts.len(), 7379 * 48);
+        assert_eq!(m.meshes[0].indices.len(), 14160 * 3);
     }
 
     #[test]

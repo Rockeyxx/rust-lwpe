@@ -243,6 +243,20 @@ fn plain_values(props: &Value) -> Value {
         .collect()
 }
 
+/// `FxConst` effect index for scripts on the constants of a layer's own material.
+pub const MATERIAL_PASS: usize = usize::MAX;
+
+fn collect_const_scripts(scripts: &mut Vec<ScriptBinding>, timelines: &mut Vec<Track>, csv: Option<&Value>, obj_id: i64, fx_idx: usize, pass_idx: usize) {
+    for (ck, cv) in csv.and_then(Value::as_object).into_iter().flatten() {
+        let v = val(cv);
+        let init_val = if let Some(num) = v.as_f64() { ScriptVal::Num(num as f32) } else { ScriptVal::Vec3(vec(Some(v), [0.0; 3])) };
+        let target = ScriptTarget::FxConst { obj_id, fx_idx, pass_idx, name: ck.clone() };
+        let base: Vec<f32> = v.as_f64().map(|n| vec![n as f32]).unwrap_or_else(|| v.as_str().unwrap_or("").split_whitespace().filter_map(|x| x.parse().ok()).collect());
+        timelines.extend(Track::parse(target.clone(), Some(cv), &base));
+        collect_script(scripts, target, Some(cv), init_val);
+    }
+}
+
 fn collect_script(scripts: &mut Vec<ScriptBinding>, target: ScriptTarget, v: Option<&Value>, initial: ScriptVal) {
     if let Some((src, props)) = script_of(v) {
         scripts.push(ScriptBinding {
@@ -332,20 +346,7 @@ fn parse_effects_scripts(a: &Assets, obj: &Value, obj_id: i64, scene_src: &str, 
                 let pass_idx = passes.len();
                 let constants = ov.map(|o| parse_constants(o.get("constantshadervalues"))).unwrap_or_default();
                 if let Some((sc_vec, tl_vec)) = scripts.as_mut() {
-                    if let Some(csv) = ov.and_then(|o| o.get("constantshadervalues")).and_then(Value::as_object) {
-                        for (ck, cv) in csv {
-                            let v = val(cv);
-                            let init_val = if let Some(num) = v.as_f64() {
-                                ScriptVal::Num(num as f32)
-                            } else {
-                                ScriptVal::Vec3(vec(Some(v), [0.0; 3]))
-                            };
-                            let target = ScriptTarget::FxConst { obj_id, fx_idx, pass_idx, name: ck.clone() };
-                            let base: Vec<f32> = v.as_f64().map(|n| vec![n as f32]).unwrap_or_else(|| v.as_str().unwrap_or("").split_whitespace().filter_map(|x| x.parse().ok()).collect());
-                            tl_vec.extend(Track::parse(target.clone(), Some(cv), &base));
-                            collect_script(sc_vec, target, Some(cv), init_val);
-                        }
-                    }
+                    collect_const_scripts(sc_vec, tl_vec, ov.and_then(|o| o.get("constantshadervalues")), obj_id, fx_idx, pass_idx);
                 }
                 passes.push(EffectPassSpec {
                     material: mat,
@@ -457,6 +458,16 @@ pub struct Image {
     pub effects: Vec<EffectSpec>,
     pub puppet: Option<String>,
     pub anim_layers: Vec<crate::mdl::AnimLayer>,
+    pub model: Option<Model>,
+}
+
+/// A static mesh drawn with WE's perspective camera, and its material's depth and cull state.
+#[derive(Clone, Debug)]
+pub struct Model {
+    pub path: String,
+    pub depth_test: bool,
+    pub depth_write: bool,
+    pub cull: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -930,6 +941,7 @@ pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>) -> Result
                 effects,
                 puppet: model.get("puppet").and_then(Value::as_str).map(str::to_string),
                 anim_layers,
+                model: None,
             }));
         } else if let Some(txt) = obj_text {
             collect_script(&mut scripts, ScriptTarget::Visible(id), o.get("visible"), ScriptVal::Bool);
@@ -1038,8 +1050,50 @@ pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>) -> Result
                 Some(l) => lights.push(l),
                 None => skipped.push(("light", name)),
             }
-        } else if o.get("model").and_then(Value::as_str).is_some() {
-            skipped.push(("model", name));
+        } else if let Some(path) = o.get("model").and_then(Value::as_str) {
+            if !b(o.get("perspective"), false) {
+                skipped.push(("model (orthographic)", name));
+                continue;
+            }
+            let mat_path = a.read(path).and_then(|raw| crate::mdl::parse(&raw).ok()).and_then(|m| m.meshes.into_iter().next()).filter(|m| !m.static_verts.is_empty()).map(|m| m.material);
+            let Some(mat_path) = mat_path else {
+                skipped.push(("model (not a static mesh)", name));
+                continue;
+            };
+            let pass = a.json(&mat_path).and_then(|j| j.get("passes")?.get(0).cloned()).unwrap_or(Value::Null);
+            let Some(mat) = material(a, &mat_path) else {
+                skipped.push(("model (material missing)", name));
+                continue;
+            };
+            let on = |k: &str| pass.get(k).and_then(Value::as_str) == Some("enabled");
+            collect_script(&mut scripts, ScriptTarget::Visible(id), o.get("visible"), ScriptVal::Bool);
+            collect_script(&mut scripts, ScriptTarget::Origin(id), o.get("origin"), ScriptVal::Vec3(local_xf.origin));
+            collect_script(&mut scripts, ScriptTarget::Scale(id), o.get("scale"), ScriptVal::Vec3(local_xf.scale));
+            collect_script(&mut scripts, ScriptTarget::Angles(id), o.get("angles"), ScriptVal::Vec3(local_xf.angles));
+            collect_const_scripts(&mut scripts, &mut timelines, pass.get("constantshadervalues"), id, MATERIAL_PASS, 0);
+            layers.push(Layer::Image(Image {
+                id,
+                parent,
+                name,
+                visible: vis,
+                xform: world_xf,
+                local_xform: local_xf,
+                size: [0.0; 2],
+                fullscreen: false,
+                passthrough: false,
+                solidlayer: false,
+                copy_background: false,
+                alignment: "center".into(),
+                alpha,
+                brightness: f(o.get("brightness"), 1.0),
+                color,
+                color_blend: 0,
+                material: mat,
+                effects: vec![],
+                puppet: None,
+                anim_layers: vec![],
+                model: Some(Model { path: path.into(), depth_test: on("depthtest"), depth_write: on("depthwrite"), cull: pass.get("cullmode").and_then(Value::as_str) != Some("nocull") }),
+            }));
         }
     }
     let (ambient, skylight) = (vec(g.get("ambientcolor"), [0.3; 3]), vec(g.get("skylightcolor"), [0.3; 3]));
@@ -1066,6 +1120,32 @@ mod tests {
         assert!(!shader_reads_audio(gated, r#"{"effects":[{"file":"effects/shake/effect.json"}]}"#));
         assert!(shader_reads_audio(gated, r#"{"combos":{"AUDIOPROCESSING" : 3}}"#));
         assert!(!shader_reads_audio(b"uniform vec2 g_Pointer;", "{}"));
+    }
+
+    #[test]
+    fn perspective_models_load_as_mesh_layers_with_their_scripts() {
+        let dir = std::env::temp_dir().join("rust_lwpe_models");
+        std::fs::create_dir_all(dir.join("models")).unwrap();
+        std::fs::create_dir_all(dir.join("materials")).unwrap();
+        std::fs::write(dir.join("models/m.mdl"), crate::mdl::static_mdl_bytes("materials/m.json")).unwrap();
+        std::fs::write(dir.join("materials/m.json"), r#"{"passes":[{"shader":"chroma4","depthtest":"enabled","constantshadervalues":{"tintback":{"script":"export function update(v){return v;}","value":"1 1 1"}}}]}"#).unwrap();
+        std::fs::write(
+            dir.join("scene.json"),
+            r#"{"objects":[
+                {"id":1,"name":"ball","model":"models/m.mdl","perspective":true,"origin":"1 2 -3","angles":{"script":"export function update(v){return v;}","value":"0 0 0"}},
+                {"id":2,"name":"flat","model":"models/m.mdl"}]}"#,
+        )
+        .unwrap();
+        let sc = load(&Assets::open(&dir, None).unwrap()).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let [Layer::Image(img)] = &sc.layers[..] else { panic!("one model layer expected") };
+        assert_eq!((img.name.as_str(), img.model.as_ref().map(|m| m.path.as_str()), img.material.shader.as_str()), ("ball", Some("models/m.mdl"), "chroma4"));
+        assert_eq!(img.xform.origin, [1.0, 2.0, -3.0]);
+        let m = img.model.as_ref().unwrap();
+        assert_eq!((m.depth_test, m.depth_write, m.cull), (true, false, true));
+        assert_eq!(sc.skipped, [("model (orthographic)", "flat".to_string())]);
+        assert!(sc.scripts.iter().any(|s| s.target == ScriptTarget::Angles(1)));
+        assert!(sc.scripts.iter().any(|s| s.target == ScriptTarget::FxConst { obj_id: 1, fx_idx: MATERIAL_PASS, pass_idx: 0, name: "tintback".into() }));
     }
 
     #[test]
