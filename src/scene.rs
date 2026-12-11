@@ -550,6 +550,7 @@ pub struct LayerMeta {
     pub size: [f32; 2],
     pub text: Option<String>,
     pub depth: [f32; 2],
+    pub solid: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -853,6 +854,7 @@ pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>) -> Result
             size: obj_size,
             text: obj_text.clone(),
             depth: vec(o.get("parallaxDepth"), [0.0; 2]),
+            solid: b(o.get("solid"), true),
         });
 
         let has_vis_script = script_of(o.get("visible")).is_some();

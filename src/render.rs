@@ -2446,7 +2446,7 @@ impl Renderer {
                     self.draws_by_id.get(&id)?.iter().find_map(|&di| self.hit_box(di)).and_then(|(m, s)| layer_local(world, m, size.unwrap_or(s)))
                 };
                 let mut hits: Vec<i64> = match self.pointer {
-                    Some(_) => self.draw_id.iter().rev().copied().filter(|id| rt.cursor_ids.contains(id) && local(*id, None).is_some()).collect(),
+                    Some(_) => self.draw_id.iter().rev().copied().filter(|&id| rt.takes_cursor(id) && local(id, None).is_some()).collect(),
                     None => vec![],
                 };
                 hits.dedup();

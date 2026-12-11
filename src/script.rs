@@ -58,6 +58,7 @@ pub struct ScriptRuntime {
     ctx: Context,
     has_audio: bool,
     pub cursor_ids: HashSet<i64>,
+    not_solid: HashSet<i64>,
     pub uses_media: bool,
 }
 
@@ -211,7 +212,9 @@ globalThis.createScriptProperties = function() {
   };
   return b;
 };
-globalThis.__makeLayer = function(id, name, visible, alpha, c, o, s, a, sz, text) {
+globalThis.__solidDirty = false;
+globalThis.__notSolid = () => __scripts.filter(s => s.layer.solid === false && Object.values(s.mod._on).some(Boolean)).map(s => s.layer.id);
+globalThis.__makeLayer = function(id, name, visible, alpha, c, o, s, a, sz, text, solid) {
   const l = {
     id, name, visible, alpha,
     color: new Vec3(c[0], c[1], c[2]),
@@ -241,6 +244,7 @@ globalThis.__makeLayer = function(id, name, visible, alpha, c, o, s, a, sz, text
     stop() { l.__playing = false; globalThis.__soundCmds.push([l.id, 2, 0]); },
     isPlaying() { return !!l.__playing; }
   };
+  Object.defineProperty(l, 'solid', { get() { return solid; }, set(v) { solid = !!v; globalThis.__solidDirty = true; }, enumerable: true });
   globalThis.__layers[id] = l;
   if (name && !globalThis.__layersByName[name]) globalThis.__layersByName[name] = l;
   return l;
@@ -538,7 +542,7 @@ impl ScriptRuntime {
                 let nj = serde_json::to_string(&m.name).unwrap_or_else(|_| "\"\"".into());
                 let tj = serde_json::to_string(m.text.as_deref().unwrap_or("")).unwrap_or_else(|_| "\"\"".into());
                 let call = format!(
-                    "__makeLayer({}, {nj}, {}, {}, [{},{},{}], [{},{},{}], [{},{},{}], [{},{},{}], [{},{}], {tj});",
+                    "__makeLayer({}, {nj}, {}, {}, [{},{},{}], [{},{},{}], [{},{},{}], [{},{},{}], [{},{}], {tj}, {});",
                     m.id,
                     m.visible,
                     m.alpha,
@@ -546,7 +550,8 @@ impl ScriptRuntime {
                     m.xform.origin[0], m.xform.origin[1], m.xform.origin[2],
                     m.xform.scale[0], m.xform.scale[1], m.xform.scale[2],
                     m.xform.angles[0], m.xform.angles[1], m.xform.angles[2],
-                    m.size[0], m.size[1]
+                    m.size[0], m.size[1],
+                    m.solid
                 );
                 let _ = eval_str(&call, "layer reg");
             }
@@ -671,7 +676,8 @@ impl ScriptRuntime {
             Ok(())
         })?;
 
-        Ok(ScriptRuntime { _rt: rt, ctx, has_audio, cursor_ids, uses_media })
+        let not_solid = ctx.with(|ctx| ctx.eval::<Vec<i64>, _>("__notSolid()")).unwrap_or_default().into_iter().collect();
+        Ok(ScriptRuntime { _rt: rt, ctx, has_audio, cursor_ids, not_solid, uses_media })
     }
 
     pub fn media(&mut self, ev: &MediaEvent) {
@@ -690,6 +696,10 @@ impl ScriptRuntime {
         let evs: Vec<String> = events.iter().map(|(n, id, l)| format!("['{n}', {id}, {}, {}]", l[0], l[1])).collect();
         let code = format!("__cursor({}, {}, {}, {}, {down}, [{}]);", world[0], world[1], screen[0], screen[1], evs.join(","));
         let _ = self.ctx.with(|ctx| ctx.eval::<Value, _>(code).map(|_| ()));
+    }
+
+    pub fn takes_cursor(&self, id: i64) -> bool {
+        self.cursor_ids.contains(&id) && !self.not_solid.contains(&id)
     }
 
     pub fn has_audio_buffers(&self) -> bool {
@@ -734,6 +744,9 @@ impl ScriptRuntime {
         let _ = self.ctx.with(|ctx| -> rquickjs::Result<()> {
             let code = format!("__tickAll({}, {});", time as f64, dt as f64);
             let _ = ctx.eval::<Value, _>(code);
+            if let Ok(Some(ids)) = ctx.eval::<Option<Vec<i64>>, _>("__solidDirty ? (__solidDirty = false, __notSolid()) : null") {
+                self.not_solid = ids.into_iter().collect();
+            }
             let cmds: Vec<f64> = ctx.eval("__soundCmds.splice(0).flat()").unwrap_or_default();
             out.sounds = cmds
                 .as_chunks::<3>().0.iter()
@@ -896,6 +909,38 @@ mod tests {
         rt.tick(1.0, 1.0);
         assert_eq!(js::<i32>(&rt, "shared.n"), 100);
         assert!(js::<bool>(&rt, "shared.noDelay === null"));
+    }
+
+    #[test]
+    fn only_solid_layers_take_cursor_events() {
+        let (sc, a) = fixture("solid", serde_json::json!([
+            {"id": 1, "name": "a", "text": {"value": "x", "script": "export function cursorClick() {}\nexport function update(v) { thisLayer.solid = !shared.hide; return v; }"}},
+            {"id": 2, "name": "b", "solid": false, "text": {"value": "y", "script": "export function cursorClick() {}"}}
+        ]));
+        let mut rt = ScriptRuntime::new(&sc, &a).unwrap();
+        assert!(!rt.takes_cursor(2));
+        assert!(!rt.takes_cursor(2));
+        assert_eq!(rt.cursor_ids, HashSet::from([1, 2]));
+        js::<bool>(&rt, "shared.hide = true");
+        rt.tick(0.1, 0.1);
+        assert!(!rt.takes_cursor(1));
+        js::<bool>(&rt, "thisScene.getLayer('b').solid = true");
+        rt.tick(0.2, 0.1);
+        assert!(rt.takes_cursor(2));
+    }
+
+    #[test]
+    fn persona_hidden_player_buttons_stop_taking_cursor_events() {
+        let Some((sc, a)) = load_ws("2955378002") else { return };
+        let mut rt = ScriptRuntime::new(&sc, &a).expect("2955378002");
+        let (skip, back, play) = (2442, 2454, 2377);
+        assert!([skip, back, play].iter().all(|&id| rt.takes_cursor(id)));
+        js::<bool>(&rt, "shared.enablePlayer = false");
+        for i in 1..=60 {
+            rt.tick(i as f32 * 0.05, 0.05);
+        }
+        assert!(js::<bool>(&rt, "!thisScene.getLayer('playerplay').visible"));
+        assert!(![skip, back, play].iter().any(|&id| rt.takes_cursor(id)));
     }
 
     #[test]
