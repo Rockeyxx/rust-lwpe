@@ -296,7 +296,7 @@ pub fn compile_shader(
     effect_dir: Option<&str>,
     shader_name: &str,
     combos: &[(String, i32)],
-    bound_slots: &[usize],
+    bound_slots: &[(usize, u32)],
     tex0_fmt: i32,
     tex1_fmt: i32,
 ) -> Result<CompiledShader, String> {
@@ -312,7 +312,7 @@ pub fn compile_shader(
     active.insert("TEX0FORMAT".into(), tex0_fmt);
     active.insert("TEX1FORMAT".into(), tex1_fmt);
 
-    let bound: BTreeSet<usize> = bound_slots.iter().copied().collect();
+    let bound: BTreeMap<usize, u32> = bound_slots.iter().copied().collect();
     let v_meta = parse_unit_meta(&v_exp);
     let f_meta = parse_unit_meta(&f_exp);
     apply_meta_combos(&v_meta, &bound, &mut active);
@@ -411,6 +411,8 @@ struct UnitMeta {
     sampler_combos: Vec<(usize, String, Option<i32>, Option<Vec<(String, i32)>>, bool)>,
     default_tex: Vec<(usize, String)>,
     params: Vec<ParamMeta>,
+    /// Per sampler slot, the combos of its `components` (a PBR mask's metallic, roughness, reflection, emissive).
+    components: Vec<(usize, Vec<String>)>,
 }
 
 fn parse_unit_meta(src: &str) -> UnitMeta {
@@ -447,6 +449,10 @@ fn parse_unit_meta(src: &str) -> UnitMeta {
                         m.default_tex.push((idx, def.to_string()));
                     }
                 }
+                if let Some(list) = meta.get("components").and_then(Value::as_array) {
+                    let combos = list.iter().map(|c| c.get("combo").and_then(Value::as_str).unwrap_or("").to_ascii_uppercase());
+                    m.components.push((idx, combos.collect()));
+                }
                 if let Some(c) = meta.get("combo").and_then(Value::as_str) {
                     let def_num = match meta.get("default") {
                         Some(Value::Number(n)) => n.as_i64().map(|x| x as i32),
@@ -477,12 +483,12 @@ fn parse_unit_meta(src: &str) -> UnitMeta {
     m
 }
 
-fn apply_meta_combos(m: &UnitMeta, bound: &BTreeSet<usize>, active: &mut BTreeMap<String, i32>) {
+fn apply_meta_combos(m: &UnitMeta, bound: &BTreeMap<usize, u32>, active: &mut BTreeMap<String, i32>) {
     for (k, v) in &m.combos {
         active.entry(k.clone()).or_insert(*v);
     }
     for (idx, combo, def_num, req, req_any) in &m.sampler_combos {
-        if bound.contains(idx) {
+        if bound.contains_key(idx) {
             active.entry(combo.clone()).or_insert(1);
             continue;
         }
@@ -499,6 +505,15 @@ fn apply_meta_combos(m: &UnitMeta, bound: &BTreeSet<usize>, active: &mut BTreeMa
         if req_ok {
             if let Some(v) = def_num {
                 active.entry(combo.clone()).or_insert(*v);
+            }
+        }
+    }
+    // as wallpaper64.exe does: component i is on when the bound texture's flags have bit 20 + i
+    for (idx, combos) in &m.components {
+        let bits = bound.get(idx).copied().unwrap_or(0);
+        for (i, c) in combos.iter().enumerate() {
+            if i < 32 && bits >> i & 1 != 0 && !c.is_empty() {
+                active.entry(c.clone()).or_insert(1);
             }
         }
     }
@@ -1341,7 +1356,7 @@ mod tests {
     fn translates_genericimage2_and_genericimage4() {
         let Some(a) = we_assets() else { return };
         for s in ["genericimage2", "genericimage4", "composelayer", "passthrough", "flat"] {
-            let c = compile_shader(&a, None, s, &[], &[0], 0, 0).unwrap_or_else(|e| panic!("{s}: {e}"));
+            let c = compile_shader(&a, None, s, &[], &[(0, 0)], 0, 0).unwrap_or_else(|e| panic!("{s}: {e}"));
             assert!(c.vert_spv.starts_with(&[0x03, 0x02, 0x23, 0x07]), "{s} vert not SPIR-V");
             assert!(c.frag_spv.starts_with(&[0x03, 0x02, 0x23, 0x07]), "{s} frag not SPIR-V");
         }
@@ -1350,10 +1365,10 @@ mod tests {
     #[test]
     fn translates_effects_with_arrays_varyings_and_combos() {
         let Some(a) = we_assets() else { return };
-        let c = compile_shader(&a, Some("effects/blur"), "effects/blur_gaussian", &[("KERNEL".into(), 0), ("VERTICAL".into(), 1)], &[0], 0, 0)
+        let c = compile_shader(&a, Some("effects/blur"), "effects/blur_gaussian", &[("KERNEL".into(), 0), ("VERTICAL".into(), 1)], &[(0, 0)], 0, 0)
             .expect("blur_gaussian");
         assert!(c.ubo_fields.iter().any(|f| f.name == "g_Scale" && f.ty == UniformTy::Vec2));
-        let g = compile_shader(&a, Some("effects/godrays"), "effects/godrays_combine", &[("COPYBG".into(), 1), ("BLENDMODE".into(), 9)], &[0, 1], 0, 0)
+        let g = compile_shader(&a, Some("effects/godrays"), "effects/godrays_combine", &[("COPYBG".into(), 1), ("BLENDMODE".into(), 9)], &[(0, 0), (1, 0)], 0, 0)
             .expect("godrays_combine");
         assert!(g.default_textures.iter().any(|(slot, name)| *slot == 2 && name == "_rt_FullFrameBuffer"));
     }
@@ -1361,7 +1376,7 @@ mod tests {
     #[test]
     fn translates_genericparticle_refract_and_propagates_combos() {
         let Some(a) = we_assets() else { return };
-        let p = compile_shader(&a, None, "genericparticle", &[("REFRACT".into(), 1)], &[0, 1], 0, 12)
+        let p = compile_shader(&a, None, "genericparticle", &[("REFRACT".into(), 1)], &[(0, 0), (1, 0)], 0, 12)
             .expect("genericparticle refract");
         assert!(p.default_textures.iter().any(|(slot, name)| *slot == 3 && name == "_rt_FullFrameBuffer"));
         assert!(p.ubo_fields.iter().any(|f| f.name == "g_Texture0Resolution"));
@@ -1371,11 +1386,27 @@ mod tests {
     fn lit_shaders_get_lighting_for_the_scene_light_counts() {
         let Some(a) = we_assets() else { return };
         let combos = [("LIGHTING".into(), 1), ("LIGHTS_SPOT".into(), 1), ("LIGHTS_DIRECTIONAL".into(), 2)];
-        let c = compile_shader(&a, None, "genericimage4", &combos, &[0], 0, 0).expect("lit genericimage4");
+        let c = compile_shader(&a, None, "genericimage4", &combos, &[(0, 0)], 0, 0).expect("lit genericimage4");
         let ty = |n: &str| c.ubo_fields.iter().find(|f| f.name == n).map(|f| f.ty.clone());
         assert_eq!(ty("g_LSpot_Direction"), Some(UniformTy::Vec4Arr(1)));
         assert_eq!(ty("g_LDirectional_Color"), Some(UniformTy::Vec4Arr(2)));
         assert_eq!(ty("g_LPoint_Color"), None);
+    }
+
+    #[test]
+    fn mask_components_follow_the_bound_texture_flags() {
+        // genericimage4's PBR mask slot as Wallpaper Engine ships it
+        let src = r#"uniform sampler2D g_Texture2; // {"combo":"PBRMASKS","mode":"opacitymask","paintdefaultcolor":"0 0 0 1","components":[{"label":"ui_editor_properties_metallic_map","combo":"METALLIC_MAP"},{"label":"ui_editor_properties_roughness_map","combo":"ROUGHNESS_MAP"},{"label":"ui_editor_properties_reflection_map","combo":"REFLECTION_MAP"},{"label":"ui_editor_properties_emissive_map","combo":"EMISSIVE_MAP"}],"requireany":true,"require":{"LIGHTING":1,"REFLECTION":1}}"#;
+        let m = parse_unit_meta(src);
+        let combos = |bits: u32| {
+            let mut active = BTreeMap::from([("LIGHTING".to_string(), 1)]);
+            apply_meta_combos(&m, &BTreeMap::from([(0, 0), (2, bits)]), &mut active);
+            ["PBRMASKS", "METALLIC_MAP", "ROUGHNESS_MAP", "REFLECTION_MAP", "EMISSIVE_MAP"].map(|k| active.get(k).copied().unwrap_or(0))
+        };
+        // 3437487219's masks: .tex flags 0x800000, so only the emissive bit
+        assert_eq!(combos(0b1000), [1, 0, 0, 0, 1]);
+        assert_eq!(combos(0b0011), [1, 1, 1, 0, 0]);
+        assert_eq!(combos(0), [1, 0, 0, 0, 0]);
     }
 
     #[test]
@@ -1435,7 +1466,7 @@ mod tests {
         // effects/nitro: `max(0, albedo.rgb)`; GLSL only has max(vecN, float)
         compile_glsl("frag", &frag("void main() {\n vec3 c = vec3(0.5);\n o = vec4(max(0, c.rgb), 1.);\n o.xy = min(1, max(0.0, o.xy));\n}"), "t").unwrap();
         if let Some(a) = we_assets() {
-            compile_shader(&a, Some("effects/nitro"), "effects/nitro", &[], &[0, 1], 0, 0).unwrap();
+            compile_shader(&a, Some("effects/nitro"), "effects/nitro", &[], &[(0, 0), (1, 0)], 0, 0).unwrap();
         }
     }
 
@@ -1491,11 +1522,11 @@ mod tests {
                             if let Some(b) = ep.get("bind").and_then(Value::as_array) {
                                 for bi in b {
                                     if let Some(i) = bi.get("index").and_then(Value::as_u64) {
-                                        slots.push(i as usize);
+                                        slots.push((i as usize, 0));
                                     }
                                 }
                             }
-                            slots.push(0);
+                            slots.push((0, 0));
                             if let Err(e) = compile_shader(&assets, fx_dir, sh, &combos, &slots, 0, 0) {
                                 eprintln!("skipped effect {}: {fx_path} pass {pi} ({sh}): {}", dir.display(), e.lines().nth(1).unwrap_or_default());
                             }
@@ -1515,10 +1546,10 @@ mod tests {
             .unwrap_or_default()
     }
 
-    fn extract_slots(v: &Value, _base: usize) -> Vec<usize> {
+    fn extract_slots(v: &Value, _base: usize) -> Vec<(usize, u32)> {
         v.get("textures")
             .and_then(Value::as_array)
-            .map(|a| a.iter().enumerate().filter_map(|(i, x)| x.as_str().map(|_| i)).collect())
+            .map(|a| a.iter().enumerate().filter_map(|(i, x)| x.as_str().map(|_| (i, 0))).collect())
             .unwrap_or_default()
     }
 }
