@@ -1346,8 +1346,9 @@ impl Renderer {
         }
         let (w, h) = (size[0] * x.scale[0], size[1] * x.scale[1]);
         let a = &img.alignment;
-        let dx = if a.contains("left") { w / 2.0 } else if a.contains("right") { -w / 2.0 } else { 0.0 };
-        let dy = if a.contains("top") { -h / 2.0 } else if a.contains("bottom") { h / 2.0 } else { 0.0 };
+        let [gx, gy] = text_state.as_ref().map_or([0.0; 2], |t| t.spec.pivot_offset(size));
+        let dx = gx * x.scale[0] + if a.contains("left") { w / 2.0 } else if a.contains("right") { -w / 2.0 } else { 0.0 };
+        let dy = gy * x.scale[1] + if a.contains("top") { -h / 2.0 } else if a.contains("bottom") { h / 2.0 } else { 0.0 };
         let model = Mat4::from_translation(origin + Vec3::new(dx, dy, 0.0)) * Mat4::from_rotation_z(x.angle);
 
         let dim = if img.fullscreen && img.passthrough {
@@ -2086,12 +2087,13 @@ impl Renderer {
                 };
                 let (wvis, wxf) = self.resolve_meta(parent, lvis, lxf);
                 match &mut self.draws[idx] {
-                    Draw::ImageLayer { world_visible, base_size, alignment, fullscreen, passes, .. } => {
+                    Draw::ImageLayer { world_visible, base_size, alignment, fullscreen, passes, text_state, .. } => {
                         *world_visible = wvis;
                         if !*fullscreen {
                             let (w, h) = (base_size[0] * wxf.scale[0], base_size[1] * wxf.scale[1]);
-                            let dx = if alignment.contains("left") { w / 2.0 } else if alignment.contains("right") { -w / 2.0 } else { 0.0 };
-                            let dy = if alignment.contains("top") { -h / 2.0 } else if alignment.contains("bottom") { h / 2.0 } else { 0.0 };
+                            let [gx, gy] = text_state.as_ref().map_or([0.0; 2], |t| t.spec.pivot_offset(*base_size));
+                            let dx = gx * wxf.scale[0] + if alignment.contains("left") { w / 2.0 } else if alignment.contains("right") { -w / 2.0 } else { 0.0 };
+                            let dy = gy * wxf.scale[1] + if alignment.contains("top") { -h / 2.0 } else if alignment.contains("bottom") { h / 2.0 } else { 0.0 };
                             let model = Mat4::from_translation(Vec3::from(wxf.origin) + Vec3::new(dx, dy, 0.0)) * Mat4::from_rotation_z(wxf.angle);
                             for p in passes.iter_mut() {
                                 p.model = model;
