@@ -435,6 +435,12 @@ pub fn edge_blits(full: vk::Extent2D, r: vk::Rect2D) -> Vec<([i32; 4], [i32; 4])
     v
 }
 
+/// The orthographic camera: `zoom` about the scene center, then the shake moves the camera, so the scene moves the other way.
+fn scene_camera(scene: [f32; 2], zoom: f32, shake: [f32; 2]) -> Mat4 {
+    let c = Vec3::new(scene[0] / 2.0, scene[1] / 2.0, 0.0);
+    Mat4::from_translation(c) * Mat4::from_scale(Vec3::new(zoom, zoom, 1.0)) * Mat4::from_translation(-c - Vec3::new(shake[0], shake[1], 0.0))
+}
+
 /// WE's camera shake for orthographic scenes (wallpaper64.exe 0x140199580): the camera offset in scene pixels.
 fn shake_offset([speed, amplitude, roughness]: [f32; 3], height: f32, time: f32) -> [f32; 2] {
     let t = speed * speed * time;
@@ -543,6 +549,7 @@ pub struct Renderer {
     pointer_last: [f32; 2],
     parallax: Option<[f32; 3]>,
     shake: Option<[f32; 3]>,
+    zoom: f32,
     parallax_cam: [f32; 2],
     depth: HashMap<i64, [f32; 2]>,
     draw_root: Vec<i64>,
@@ -721,6 +728,7 @@ impl Renderer {
                 pointer_last: [0.5, 0.5],
                 parallax: None,
                 shake: None,
+                zoom: 1.0,
                 parallax_cam: [960.0, 540.0],
                 depth: HashMap::new(),
                 draw_root: vec![],
@@ -936,7 +944,7 @@ impl Renderer {
         self.clear = sc.clear;
         self.scene_size = [sc.width, sc.height];
         self.fov = sc.fov;
-        self.shake = sc.camera_shake;
+        (self.shake, self.zoom) = (sc.camera_shake, sc.zoom);
         self.animated = self.shake.is_some();
         self.uses_pointer = false;
         self.needs_full_fb = false;
@@ -2457,6 +2465,7 @@ impl Renderer {
         }
         let full = extent;
         let (out_sz, rect, place_n) = place(self.scaling, self.align, self.scene_size, [full.width as f32, full.height as f32]);
+        // shortcut: insets and cursor hits ignore `zoom` and the camera shake (off by up to 1.3%, about 12 px, at zoom 1.013); fold `scene_camera` in when a zoomed scene uses cursor scripts or anchors.
         self.insets = scene_insets(self.scene_size, out_sz, place_n);
         let place_n = place_n * Mat4::from_scale(Vec3::new(if self.grade.flip { -1.0 } else { 1.0 }, 1.0, 1.0));
         let extent = rect.extent;
@@ -2523,8 +2532,7 @@ impl Renderer {
         self.update_video_texs(gpu, cb);
         let d = &gpu.device;
         let shake = self.shake.map_or([0.0; 2], |s| shake_offset(s, self.scene_size[1], time));
-        // The shake moves the camera, so the scene moves the other way.
-        let view_proj = place_n * cover(self.scene_size, out_sz) * Mat4::from_translation(Vec3::new(-shake[0], -shake[1], 0.0));
+        let view_proj = place_n * cover(self.scene_size, out_sz) * scene_camera(self.scene_size, self.zoom, shake);
         let (scene_img, scene_view) = self.scene_fb.as_ref().map_or((swap_image, swap_view), |t| (t.image, t.view));
         let res_dim = |w: u32, h: u32| ((if w == 0 { extent.width } else { w }).max(1), (if h == 0 { extent.height } else { h }).max(1));
 
@@ -3292,7 +3300,7 @@ fn check_mip_sizes(fmt: vk::Format, mips: &[tex::Mip]) -> R<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{layer_writes, Align, bloom_sizes, shake_offset, anchor_offset, scene_insets, EffectFailed, Scaling, image_rect, cover, edge_blits, frame_uv, is_render_target, mip_count, scene_scratch, PassDst, TexRef, rgba_mips, screen_footprint, Cursor, cursor_events, cursor_world, layer_local, parallax_offset, parallax_step, persp_mvp, place, pointer_uv, refit, retry_without_failing_effects, write_field_slice};
+    use super::{layer_writes, Align, bloom_sizes, scene_camera, shake_offset, anchor_offset, scene_insets, EffectFailed, Scaling, image_rect, cover, edge_blits, frame_uv, is_render_target, mip_count, scene_scratch, PassDst, TexRef, rgba_mips, screen_footprint, Cursor, cursor_events, cursor_world, layer_local, parallax_offset, parallax_step, persp_mvp, place, pointer_uv, refit, retry_without_failing_effects, write_field_slice};
     use ash::vk;
     use crate::scene::Xform;
     use crate::shader::{UboField, UniformTy};
@@ -3305,6 +3313,15 @@ mod tests {
         assert!(layer_writes(None, &opacity, &f("g_UserAlpha")), "the layer's own material takes its alpha");
         assert!(!layer_writes(Some((0, 0)), &opacity, &f("g_UserAlpha")), "an opacity effect keeps its alpha constant");
         assert!(layer_writes(Some((0, 0)), &opacity, &f("g_Alpha")));
+    }
+
+    #[test]
+    fn scene_camera_zooms_about_the_center_then_follows_the_shake() {
+        let m = scene_camera([1000.0, 500.0], 2.0, [10.0, -5.0]);
+        let p = |x: f32, y: f32| { let v = m * Vec4::new(x, y, 0.0, 1.0); [v.x, v.y] };
+        assert_eq!(p(500.0, 250.0), [480.0, 260.0]);
+        assert_eq!(p(600.0, 250.0), [680.0, 260.0]);
+        assert_eq!(scene_camera([1000.0, 500.0], 1.0, [0.0; 2]), Mat4::IDENTITY);
     }
 
     #[test]
