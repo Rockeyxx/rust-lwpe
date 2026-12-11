@@ -2135,13 +2135,11 @@ impl Renderer {
                             let c = [color[0] * *overbright, color[1] * *overbright, color[2] * *overbright];
                             let c4 = [c[0] * *brightness, c[1] * *brightness, c[2] * *brightness, *alpha];
                             for p in passes.iter() {
-                                unsafe {
-                                    let dst_slice = std::slice::from_raw_parts_mut(self.ubo_ptr.add(p.ubo_off), p.ubo_init.len());
-                                    if let Some(ref f) = p.dyn_f.alpha { write_field_slice(dst_slice, f, &[*alpha]); }
-                                    if let Some(ref f) = p.dyn_f.user_alpha { write_field_slice(dst_slice, f, &[*alpha]); }
-                                    if let Some(ref f) = p.dyn_f.color { write_field_slice(dst_slice, f, &c); }
-                                    if let Some(ref f) = p.dyn_f.color4 { write_field_slice(dst_slice, f, &c4); }
-                                    if let Some(ref f) = p.dyn_f.brightness { write_field_slice(dst_slice, f, &[*brightness]); }
+                                let dst_slice = unsafe { std::slice::from_raw_parts_mut(self.ubo_ptr.add(p.ubo_off), p.ubo_init.len()) };
+                                for (f, v) in [(&p.dyn_f.alpha, &[*alpha][..]), (&p.dyn_f.user_alpha, &[*alpha]), (&p.dyn_f.color, &c), (&p.dyn_f.color4, &c4), (&p.dyn_f.brightness, &[*brightness])] {
+                                    if let Some(f) = f.as_ref().filter(|f| layer_writes(p.fx_id, &p.fx_fields, f)) {
+                                        write_field_slice(dst_slice, f, v);
+                                    }
                                 }
                             }
                         }
@@ -2949,6 +2947,12 @@ fn write_field_slice(buf: &mut [u8], f: &UboField, vals: &[f32]) {
     tmp.write_f32(buf, &f.name, vals);
 }
 
+/// Layer alpha, color and brightness reach a pass's uniform unless an effect binds it to its own constant
+/// (the opacity effect's `g_UserAlpha` is its `alpha`), as at load where the effect's constants win.
+fn layer_writes(fx_id: Option<(usize, usize)>, fx_fields: &[(String, UboField)], f: &UboField) -> bool {
+    fx_id.is_none() || !fx_fields.iter().any(|(_, x)| x.name == f.name)
+}
+
 fn write_static_uniforms(
     sh: &CompiledShader,
     buf: &mut [u8],
@@ -3274,11 +3278,20 @@ fn check_mip_sizes(fmt: vk::Format, mips: &[tex::Mip]) -> R<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Align, bloom_sizes, anchor_offset, scene_insets, EffectFailed, Scaling, image_rect, cover, edge_blits, frame_uv, is_render_target, mip_count, scene_scratch, PassDst, TexRef, rgba_mips, screen_footprint, Cursor, cursor_events, cursor_world, layer_local, parallax_offset, parallax_step, persp_mvp, place, pointer_uv, refit, retry_without_failing_effects, write_field_slice};
+    use super::{layer_writes, Align, bloom_sizes, anchor_offset, scene_insets, EffectFailed, Scaling, image_rect, cover, edge_blits, frame_uv, is_render_target, mip_count, scene_scratch, PassDst, TexRef, rgba_mips, screen_footprint, Cursor, cursor_events, cursor_world, layer_local, parallax_offset, parallax_step, persp_mvp, place, pointer_uv, refit, retry_without_failing_effects, write_field_slice};
     use ash::vk;
     use crate::scene::Xform;
     use crate::shader::{UboField, UniformTy};
     use glam::{Mat4, Vec3, Vec4};
+
+    #[test]
+    fn layer_properties_leave_effect_constants_alone() {
+        let f = |n: &str| UboField { name: n.into(), ty: UniformTy::Float, offset: 0, size: 4, stride: 0 };
+        let opacity = vec![("alpha".to_string(), f("g_UserAlpha"))];
+        assert!(layer_writes(None, &opacity, &f("g_UserAlpha")), "the layer's own material takes its alpha");
+        assert!(!layer_writes(Some((0, 0)), &opacity, &f("g_UserAlpha")), "an opacity effect keeps its alpha constant");
+        assert!(layer_writes(Some((0, 0)), &opacity, &f("g_Alpha")));
+    }
 
     #[test]
     fn bloom_targets_are_quarter_eighth_and_eighth_of_the_frame() {
