@@ -161,7 +161,7 @@ pub fn parse(data: &[u8]) -> Result<Mdl, String> {
         let vflags = c.u32()?;
         let vbytes_len = c.u32()? as usize;
         let vraw = c.bytes(vbytes_len)?;
-        let static_verts = if vflags == 0xf && vbytes_len % 48 == 0 { vraw.to_vec() } else { vec![] };
+        let static_verts = if vflags == 0xf && vbytes_len.is_multiple_of(48) { vraw.to_vec() } else { vec![] };
         if static_verts.is_empty() && (vflags != 0x180_000f || vbytes_len % 80 != 0) {
             return Err(format!("unsupported vflags 0x{vflags:x} (bytes={vbytes_len})"));
         }

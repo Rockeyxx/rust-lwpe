@@ -401,11 +401,13 @@ pub struct Xform {
 
 impl Xform {
     /// World matrix; the Euler angles turn X first, then Y, then Z, the order wallpaper64.exe composes them in.
+    /// X and Y turn the other way from glam's right-handed rotations, as a left-handed frame mirrored in z would;
+    /// 3437487219's lit Earth matches its preview only this way.
     pub fn matrix(&self) -> glam::Mat4 {
         use glam::{Mat4, Vec3};
         Mat4::from_translation(Vec3::from(self.origin))
             * Mat4::from_rotation_z(self.angle)
-            * Mat4::from_rotation_y(self.angles[1])
+            * Mat4::from_rotation_y(-self.angles[1])
             * Mat4::from_rotation_x(-self.angles[0])
             * Mat4::from_scale(Vec3::from(self.scale))
     }
@@ -594,6 +596,8 @@ pub struct Scene {
     pub width: f32,
     pub height: f32,
     pub fov: f32,
+    /// The fov perspective objects use in a 2D scene: perspectiveoverridefov, as wallpaper64.exe picks it.
+    pub persp_fov: f32,
     pub clear: [f32; 3],
     pub layers: Vec<Layer>,
     pub all_layers: Vec<LayerMeta>,
@@ -844,6 +848,7 @@ pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>) -> Result
     let width = f(ortho.and_then(|o| o.get("width")), 1920.0);
     let height = f(ortho.and_then(|o| o.get("height")), 1080.0);
     let fov = f(g.get("fov"), 50.0);
+    let persp_fov = f(g.get("perspectiveoverridefov"), fov);
     let clear = if b(g.get("clearenabled"), true) { vec(g.get("clearcolor"), [0.0; 3]) } else { [0.0; 3] };
     let empty = vec![];
     let objs = j.get("objects").and_then(Value::as_array).unwrap_or(&empty);
@@ -1097,7 +1102,7 @@ pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>) -> Result
         }
     }
     let (ambient, skylight) = (vec(g.get("ambientcolor"), [0.3; 3]), vec(g.get("skylightcolor"), [0.3; 3]));
-    Ok(Scene { width, height, fov, clear, layers, all_layers, scripts, timelines, user_props, skipped, sounds, parallax: parallax(&g), lights, ambient, skylight, bloom: bloom(&g), camera_shake: camera_shake(&g).filter(|_| ortho.is_some_and(Value::is_object)), zoom: ortho_zoom(&g) })
+    Ok(Scene { width, height, fov, persp_fov, clear, layers, all_layers, scripts, timelines, user_props, skipped, sounds, parallax: parallax(&g), lights, ambient, skylight, bloom: bloom(&g), camera_shake: camera_shake(&g).filter(|_| ortho.is_some_and(Value::is_object)), zoom: ortho_zoom(&g) })
 }
 
 #[cfg(test)]
@@ -1146,6 +1151,20 @@ mod tests {
         assert_eq!(sc.skipped, [("model (orthographic)", "flat".to_string())]);
         assert!(sc.scripts.iter().any(|s| s.target == ScriptTarget::Angles(1)));
         assert!(sc.scripts.iter().any(|s| s.target == ScriptTarget::FxConst { obj_id: 1, fx_idx: MATERIAL_PASS, pass_idx: 0, name: "tintback".into() }));
+    }
+
+    #[test]
+    fn perspective_objects_in_2d_scenes_use_the_override_fov() {
+        let dir = std::env::temp_dir().join("rust_lwpe_persp_fov");
+        std::fs::create_dir_all(&dir).unwrap();
+        let fovs = |general: &str| {
+            std::fs::write(dir.join("scene.json"), format!(r#"{{"general":{general},"objects":[]}}"#)).unwrap();
+            let sc = load(&Assets::open(&dir, None).unwrap()).unwrap();
+            (sc.fov, sc.persp_fov)
+        };
+        assert_eq!(fovs(r#"{"fov":50,"perspectiveoverridefov":21}"#), (50.0, 21.0));
+        assert_eq!(fovs(r#"{"fov":40}"#), (40.0, 40.0));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1339,8 +1358,9 @@ mod tests {
         assert!(sc.skipped.is_empty(), "{:?}", sc.skipped);
         let [sun, lamp, holder] = &sc.lights[..] else { panic!("{} lights", sc.lights.len()) };
         assert_eq!((sun.kind, lamp.kind, holder.kind), (LightKind::Directional, LightKind::Spot, LightKind::Point));
-        // the option value wins over the saved intensity, and the light shines along its rotated +X axis
-        assert!(near(sun.color, [0.2, 0.225, 0.25]) && near(sun.axis, [0.0, 0.0, -1.0]), "{sun:?}");
+        // the option value wins over the saved intensity, and the light shines along its rotated +X axis:
+        // Y = 90 degrees turns it toward the camera, so 3437487219's "backlight" lights the Earth's far side as in its preview
+        assert!(near(sun.color, [0.2, 0.225, 0.25]) && near(sun.axis, [0.0, 0.0, 1.0]), "{sun:?}");
         assert!(near(lamp.origin, [1000.0, 510.0, -5.0]) && near(lamp.axis, [0.0, 1.0, 0.0]), "{lamp:?}");
         assert_eq!((lamp.color, lamp.radius, lamp.exponent, lamp.cones), ([2.0; 3], 600.0, 0.5, [20.0, 30.0]));
     }
