@@ -229,13 +229,26 @@ fn script_of(v: Option<&Value>) -> Option<(&str, Option<&Value>)> {
     Some((s, o.get("scriptproperties")))
 }
 
+/// Script options with each `{"user": .., "value": v}` binding (nested ones too) replaced by `v`, as scripts expect plain values.
+fn plain_values(props: &Value) -> Value {
+    let Some(m) = props.as_object() else { return props.clone() };
+    m.iter()
+        .map(|(k, mut v)| {
+            while let Some(inner) = v.as_object().and_then(|o| o.get("value")) {
+                v = inner;
+            }
+            (k.clone(), v.clone())
+        })
+        .collect()
+}
+
 fn collect_script(scripts: &mut Vec<ScriptBinding>, target: ScriptTarget, v: Option<&Value>, initial: ScriptVal) {
     if let Some((src, props)) = script_of(v) {
         scripts.push(ScriptBinding {
             target,
             initial,
             source: src.to_string(),
-            props: props.cloned().unwrap_or(Value::Null),
+            props: props.map(plain_values).unwrap_or(Value::Null),
         });
     }
 }
@@ -723,13 +736,12 @@ fn parallax(g: &Value) -> Option<[f32; 3]> {
 
 pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>) -> Result<Scene, String> {
     let mut j = a.json(&a.scene_file).ok_or_else(|| format!("{} missing or not JSON", a.scene_file))?;
-    if !overrides.is_empty() {
-        apply_user_props(&mut j, overrides);
-    }
     let mut user_props = project_default_props(&a.dir);
     for (k, v) in overrides {
         user_props.insert(k.clone(), v.clone());
     }
+    // the saved values in scene.json can be stale; the option values win, as in Wallpaper Engine
+    apply_user_props(&mut j, &user_props);
     let scene_src = j.to_string();
     let g = j.get("general").cloned().unwrap_or(Value::Null);
     let ortho = g.get("orthogonalprojection");
@@ -1041,6 +1053,30 @@ mod tests {
         ov.insert("weather".into(), json!("1"));
         apply_user_props(&mut sc, &ov);
         assert!(!b(sc.get("conditional"), true));
+    }
+
+    #[test]
+    fn bound_script_options_get_plain_values_from_the_project_defaults() {
+        let dir = std::env::temp_dir().join(format!("rust_lwpe_script_opts_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let project = json!({"type": "scene", "file": "scene.json", "general": {"properties": {
+            "ampm": {"type": "bool", "value": true},
+            "colour": {"type": "combo", "value": 2},
+            "_12hformat": {"type": "bool", "value": true}
+        }}});
+        // saved values are stale on purpose: Wallpaper Engine uses the option values instead
+        let scene = json!({"general": {}, "objects": [{"id": 1, "name": "t", "text": {"value": "x", "script": "export function update(v) { return v; }",
+            "scriptproperties": {
+                "useAmpm": {"user": "ampm", "value": false},
+                "useOrange": {"user": {"name": "colour", "condition": "1"}, "value": true},
+                "use12h": {"user": "_12hformat", "value": {"user": "show12h", "value": false}},
+                "delimiter": ":"
+            }}}]});
+        std::fs::write(dir.join("project.json"), project.to_string()).unwrap();
+        std::fs::write(dir.join("scene.json"), scene.to_string()).unwrap();
+        let sc = load(&Assets::open(&dir, None).unwrap()).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(sc.scripts[0].props, json!({"useAmpm": true, "useOrange": false, "use12h": true, "delimiter": ":"}));
     }
 
     #[test]
