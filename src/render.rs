@@ -57,6 +57,8 @@ struct GpuTex {
     res: [f32; 4],
     /// WE `common_fragment.h` format code (0=RGBA8, 4=DXT5, 6=DXT3, 7=DXT1, 8=RG88, 9=R8).
     fmt_code: i32,
+    /// `.tex` flags from bit 20 up: bit i set means a PBR mask's component i is painted (wallpaper64.exe defines its combo).
+    components: u32,
     frames: Vec<([f32; 4], f32, u32)>,
     /// Index into Renderer::samplers: bit 0 nearest, bit 1 clamp.
     sampler: usize,
@@ -1230,6 +1232,7 @@ impl Renderer {
             size: [t.width as f32, t.height as f32],
             res: [w, h, w, h],
             fmt_code: 0,
+            components: 0,
             frames: vec![],
             sampler: (t.flags & tex::FLAG_NO_INTERP != 0) as usize | ((t.flags & tex::FLAG_CLAMP != 0) as usize) << 1,
         };
@@ -1470,16 +1473,21 @@ impl Renderer {
                 slot_names.insert(*i, t.clone());
             }
 
-            let bound_slots: Vec<usize> = {
-                let mut v: Vec<usize> = slot_names.keys().copied().collect();
-                if k > 0 || as_input.is_some() {
-                    if !v.contains(&0) {
-                        v.push(0);
-                    }
+            let mut slot_ids: Vec<usize> = slot_names.keys().copied().collect();
+            if k > 0 || as_input.is_some() {
+                if !slot_ids.contains(&0) {
+                    slot_ids.push(0);
                 }
-                v.sort_unstable();
-                v
-            };
+            }
+            slot_ids.sort_unstable();
+            let mut bound_slots: Vec<(usize, u32)> = Vec::with_capacity(slot_ids.len());
+            for i in slot_ids {
+                // a PBR mask's painted components ride on its .tex flags
+                let r = slot_names.get(&i).filter(|_| i < FX_SLOTS).and_then(|n| {
+                    self.resolve_tex_ref(gpu, assets, cache, n, &self_comp_a, &self_comp_b, &fbo_scales, dim, &effect_input, &as_input)
+                });
+                bound_slots.push((i, if let Some(TexRef::Asset(t)) = r { self.texs[t].components } else { 0 }));
+            }
 
             let slot0_ref = slot_names.get(&0).and_then(|n| {
                 self.resolve_tex_ref(gpu, assets, cache, n, &self_comp_a, &self_comp_b, &fbo_scales, dim, &effect_input, &as_input)
@@ -1810,6 +1818,7 @@ impl Renderer {
             size: [w as f32, h as f32],
             res: [w as f32, h as f32, w as f32, h as f32],
             fmt_code: 0,
+            components: 0,
             frames: vec![([0.0, 0.0, 1.0, 1.0], 1.0, 0)],
             sampler: 2,
         });
@@ -2999,6 +3008,7 @@ fn load_tex(gpu: &Gpu, raw: Vec<u8>) -> R<GpuTex> {
         size,
         res: [mw as f32, mh as f32, w, h],
         fmt_code,
+        components: t.flags >> 20,
         frames,
         sampler,
     })
