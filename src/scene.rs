@@ -859,9 +859,11 @@ pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>) -> Result
                 valign,
                 padding: vec(o.get("padding"), [32.0; 2]),
                 limit_width: b(o.get("limitwidth"), false),
+                max_width: f(o.get("maxwidth"), 500.0),
+                max_rows: b(o.get("limitrows"), false).then(|| f(o.get("maxrows"), 1.0).max(1.0) as usize),
+                ellipsis: b(o.get("limituseellipsis"), false),
                 opaque_bg: b(o.get("opaquebackground"), false),
                 bg_color: vec(o.get("backgroundcolor"), [0.0; 3]),
-                initial_size: obj_size,
             };
             layers.push(Layer::Text(TextLayer {
                 id,
