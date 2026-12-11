@@ -29,6 +29,7 @@ rust-lwpe play <workshop-id>
 |---|---|
 | `rust-lwpe list [--json]` | list Workshop items; `-` marks items missing a file or helper |
 | `rust-lwpe play <id or folder> [--output NAME]` | play a scene, video, or web wallpaper, on the first screen or on screen NAME |
+| `rust-lwpe playlist <name> [--output NAME]` | play a saved playlist, on the first screen or on screen NAME |
 | `rust-lwpe stop [--output NAME]` | show nothing on the first screen or on screen NAME |
 | `rust-lwpe status [--json]` | what each screen shows and the daemon's memory |
 | `rust-lwpe quit` | stop the daemon |
@@ -37,6 +38,12 @@ rust-lwpe play <workshop-id>
 | `rust-lwpe run <id or folder> [--output NAME] [--fps N] [--layer background\|bottom]` | play in the foreground, for testing |
 
 Each screen's last played wallpaper comes back when the daemon restarts.
+
+## Playlists
+
+A playlist changes a screen's wallpaper on its own, either every so many hours and minutes (in random order or in list order) or by time of day, where each wallpaper starts at a time you set. Make one with **Playlists** in the app: create it, select wallpapers in the grid and add them, set the times, then **Play playlist**. Each screen follows its own playlist, and it comes back when the daemon restarts. Playing a single wallpaper or `stop` on that screen ends its playlist. A paused or stopped screen changes only once it plays again.
+
+Playlists are saved in `~/.config/rust-lwpe/playlists/<name>.json` in Wallpaper Engine's playlist format. A playlist copied from Wallpaper Engine's `config.json` plays here too, with its Windows paths matched to your Workshop folder; of its modes, only the timer and time of day are supported so far.
 
 ## Desktop app
 

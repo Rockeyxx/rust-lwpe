@@ -116,6 +116,16 @@ fn screens_file() -> PathBuf {
     state_file().with_file_name("screens.json")
 }
 
+/// Monitor key -> playlist name, beside screens.json.
+fn playlists_file() -> PathBuf {
+    state_file().with_file_name("playlists.json")
+}
+
+fn save_state(eng: &Engine) {
+    save_screens(&screens_file(), &eng.saved);
+    save_screens(&playlists_file(), &eng.playlists);
+}
+
 /// Monitor key -> wallpaper id. Without screens.json, the old `current` wallpaper becomes the first screen's.
 pub fn load_screens(file: &Path, current: &Path, first_key: Option<&str>) -> HashMap<String, String> {
     if let Ok(b) = std::fs::read(file) {
@@ -482,12 +492,21 @@ fn status_lines(v: &Value) -> Vec<String> {
         let (name, key) = (s["name"].as_str().unwrap_or("?"), s["key"].as_str().unwrap_or(""));
         let what = match (s["anchor"].as_str(), s["playing"].as_str()) {
             (Some(a), _) if a != name => format!("shows {a}"),
-            (_, Some(id)) => format!("playing {id}"),
+            (_, Some(id)) => match s["playlist"].as_str() {
+                Some(p) => format!("playing {id} from playlist {p}"),
+                None => format!("playing {id}"),
+            },
             _ => "idle".into(),
         };
         out.push(format!("  {name} ({key}): {what}"));
     }
     out
+}
+
+/// `playlist <screen|-> <name>`; the name may hold spaces.
+fn playlist_cmd(line: &str) -> Option<(Option<&str>, &str)> {
+    let (screen, name) = line.trim().strip_prefix("playlist ")?.split_once(' ')?;
+    Some(((screen != "-").then_some(screen), name.trim()))
 }
 
 fn instance_lock(path: &Path) -> R<std::fs::File> {
@@ -513,11 +532,15 @@ pub fn daemon(output: Option<&str>, fps: f32, layer: LayerLevel, sound: &Setting
     let infos = eng.infos();
     let first_key = crate::screens::first(&infos).map(|i| crate::screens::keys(&infos)[i].clone());
     eng.saved = load_screens(&screens_file(), &state_file(), first_key.as_deref());
+    eng.playlists = std::fs::read(playlists_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
     eng.restore_all(assets.as_deref());
     catch_term();
     let mut quit = false;
     while !quit && !TERM.load(Ordering::Relaxed) {
         let sleep = eng.tick(fps)?;
+        if std::mem::take(&mut eng.changed) {
+            save_state(&eng);
+        }
         while let Ok((s, _)) = listener.accept() {
             let reply = handle(&mut eng, s.try_clone()?, assets.as_deref(), output, fps, layer, &mut quit);
             let mut s = s;
@@ -540,14 +563,21 @@ fn handle(eng: &mut Engine, s: UnixStream, assets: Option<&Path>, output: Option
     match (it.next(), it.next(), it.next()) {
         (Some("play"), Some(arg), name) => match resolve(arg).and_then(|d| eng.load(name, &d, assets)) {
             Ok(_) => {
-                save_screens(&screens_file(), &eng.saved);
+                save_state(eng);
                 json!({"ok": true, "playing": arg})
+            }
+            Err(e) => json!({"error": e.to_string()}),
+        },
+        (Some("playlist"), ..) => match playlist_cmd(&line).ok_or_else(|| "usage: playlist <screen|-> <name>".into()).and_then(|(screen, name)| eng.play_playlist(screen, name)) {
+            Ok(_) => {
+                save_state(eng);
+                json!({"ok": true})
             }
             Err(e) => json!({"error": e.to_string()}),
         },
         (Some("stop"), name, None) => match eng.unload(name) {
             Ok(_) => {
-                save_screens(&screens_file(), &eng.saved);
+                save_state(eng);
                 json!({"ok": true})
             }
             Err(e) => json!({"error": e.to_string()}),
@@ -679,6 +709,22 @@ mod tests {
             "  DP-1 (Acme B): shows eDP-1",
             "  DP-2 (Acme C): idle",
         ]);
+    }
+
+    #[test]
+    fn status_names_the_playlist_a_screen_follows() {
+        let v = json!({"playing": "42", "output": null, "layer": "background", "rss_kb": 1, "private_dirty_kb": 2, "screens": [
+            {"name": "eDP-1", "key": "Acme A", "anchor": "eDP-1", "playing": "42", "playlist": "Night mix"},
+        ]});
+        assert_eq!(status_lines(&v)[1], "  eDP-1 (Acme A): playing 42 from playlist Night mix");
+    }
+
+    #[test]
+    fn playlist_command_takes_a_screen_or_dash_then_a_name_with_spaces() {
+        assert_eq!(playlist_cmd("playlist - Night mix 2\n"), Some((None, "Night mix 2")));
+        assert_eq!(playlist_cmd("playlist DP-1 a"), Some((Some("DP-1"), "a")));
+        assert_eq!(playlist_cmd("playlist DP-1"), None);
+        assert_eq!(playlist_cmd("play 42"), None);
     }
 
     #[test]

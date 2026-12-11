@@ -5,6 +5,7 @@ mod mdl;
 mod media;
 mod particles;
 mod pkg;
+mod playlist;
 mod render;
 mod scene;
 mod screens;
@@ -24,6 +25,7 @@ use vk::R;
 const USAGE: &str = "usage: rust-lwpe <command>
   list [--json]                 Workshop items (no daemon needed)
   play <id|folder> [--output NAME]   tell the daemon to play a wallpaper (on one screen)
+  playlist <name> [--output NAME]   tell the daemon to play a saved playlist (on one screen)
   stop [--output NAME]          tell the daemon to show nothing (on one screen)
   status [--json]               what the daemon is playing, its memory
   quit                          stop the daemon
@@ -62,6 +64,7 @@ fn main() {
             Ok(())
         }
         (Some("play"), Some(id)) => ctl::send(format!("play {id} {}", opt(&args, "--output").unwrap_or_default()).trim_end(), json),
+        (Some("playlist"), Some(name)) => ctl::send(&format!("playlist {} {name}", opt(&args, "--output").unwrap_or("-".into())), json),
         (Some("stop"), _) => ctl::send(format!("stop {}", opt(&args, "--output").unwrap_or_default()).trim_end(), json),
         (Some(c @ ("status" | "quit")), _) => ctl::send(c, json),
         (Some("daemon"), _) => ctl::daemon(output.as_deref(), fps, layer, &settings),
