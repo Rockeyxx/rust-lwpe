@@ -3,6 +3,7 @@
 
 use crate::pkg::Pkg;
 use crate::text::{HAlign, TextSpec, VAlign};
+use crate::timeline::Track;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -277,7 +278,7 @@ fn parse_anim_layers(obj: &Value, obj_id: i64, scripts: &mut Vec<ScriptBinding>)
         .collect()
 }
 
-fn parse_effects_scripts(a: &Assets, obj: &Value, obj_id: i64, scene_src: &str, mut scripts: Option<&mut Vec<ScriptBinding>>) -> Vec<EffectSpec> {
+fn parse_effects_scripts(a: &Assets, obj: &Value, obj_id: i64, scene_src: &str, mut scripts: Option<(&mut Vec<ScriptBinding>, &mut Vec<Track>)>) -> Vec<EffectSpec> {
     let mut out = vec![];
     for fx in obj.get("effects").and_then(Value::as_array).into_iter().flatten() {
         let name = fx.get("name").and_then(Value::as_str).unwrap_or("").to_string();
@@ -330,7 +331,7 @@ fn parse_effects_scripts(a: &Assets, obj: &Value, obj_id: i64, scene_src: &str, 
                 let textures = ov.map(pass_textures).unwrap_or_default().into_iter().enumerate().filter(|(_, s)| !s.is_empty()).collect();
                 let pass_idx = passes.len();
                 let constants = ov.map(|o| parse_constants(o.get("constantshadervalues"))).unwrap_or_default();
-                if let Some(sc_vec) = scripts.as_deref_mut() {
+                if let Some((sc_vec, tl_vec)) = scripts.as_mut() {
                     if let Some(csv) = ov.and_then(|o| o.get("constantshadervalues")).and_then(Value::as_object) {
                         for (ck, cv) in csv {
                             let v = val(cv);
@@ -339,12 +340,10 @@ fn parse_effects_scripts(a: &Assets, obj: &Value, obj_id: i64, scene_src: &str, 
                             } else {
                                 ScriptVal::Vec3(vec(Some(v), [0.0; 3]))
                             };
-                            collect_script(
-                                sc_vec,
-                                ScriptTarget::FxConst { obj_id, fx_idx, pass_idx, name: ck.clone() },
-                                Some(cv),
-                                init_val,
-                            );
+                            let target = ScriptTarget::FxConst { obj_id, fx_idx, pass_idx, name: ck.clone() };
+                            let base: Vec<f32> = v.as_f64().map(|n| vec![n as f32]).unwrap_or_else(|| v.as_str().unwrap_or("").split_whitespace().filter_map(|x| x.parse().ok()).collect());
+                            tl_vec.extend(Track::parse(target.clone(), Some(cv), &base));
+                            collect_script(sc_vec, target, Some(cv), init_val);
                         }
                     }
                 }
@@ -378,7 +377,7 @@ fn parse_effects_scripts(a: &Assets, obj: &Value, obj_id: i64, scene_src: &str, 
                 }
             }
         }
-        if let Some(sc) = scripts.as_deref_mut() {
+        if let Some((sc, _)) = scripts.as_mut() {
             collect_script(sc, ScriptTarget::FxVisible { obj_id, fx_idx }, fx.get("visible"), ScriptVal::Num(visible.unwrap_or(true) as u8 as f32));
         }
         out.push(EffectSpec { effect_dir, fbos, passes, visible, name });
@@ -550,6 +549,7 @@ pub struct LayerMeta {
     pub size: [f32; 2],
     pub text: Option<String>,
     pub depth: [f32; 2],
+    pub solid: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -587,6 +587,8 @@ pub struct Scene {
     pub layers: Vec<Layer>,
     pub all_layers: Vec<LayerMeta>,
     pub scripts: Vec<ScriptBinding>,
+    /// Keyframe timelines on layer properties and effect constants, in scene order.
+    pub timelines: Vec<Track>,
     pub user_props: HashMap<String, Value>,
     /// Object kinds rust-lwpe does not draw yet, for the log: (kind, name).
     pub skipped: Vec<(&'static str, String)>,
@@ -828,6 +830,7 @@ pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>) -> Result
     let mut layers = vec![];
     let mut all_layers = vec![];
     let mut scripts = vec![];
+    let mut timelines = vec![];
     let mut skipped = vec![];
     let particles = overrides.get("_particles").and_then(Value::as_bool).unwrap_or(true);
     let mut sounds = vec![];
@@ -853,6 +856,7 @@ pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>) -> Result
             size: obj_size,
             text: obj_text.clone(),
             depth: vec(o.get("parallaxDepth"), [0.0; 2]),
+            solid: b(o.get("solid"), true),
         });
 
         let has_vis_script = script_of(o.get("visible")).is_some();
@@ -860,6 +864,16 @@ pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>) -> Result
             continue;
         }
         let world_xf = resolve(objs, o);
+        let xf = &local_xf;
+        for (target, key, base) in [
+            (ScriptTarget::Alpha(id), "alpha", &[alpha][..]),
+            (ScriptTarget::Color(id), "color", &color[..]),
+            (ScriptTarget::Origin(id), "origin", &xf.origin[..]),
+            (ScriptTarget::Scale(id), "scale", &xf.scale[..]),
+            (ScriptTarget::Angles(id), "angles", &xf.angles[..]),
+        ] {
+            timelines.extend(Track::parse(target, o.get(key), base));
+        }
 
         if let Some(img) = o.get("image").and_then(Value::as_str) {
             let Some(model) = a.json(img) else {
@@ -880,7 +894,7 @@ pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>) -> Result
             collect_script(&mut scripts, ScriptTarget::Origin(id), o.get("origin"), ScriptVal::Vec3(local_xf.origin));
             collect_script(&mut scripts, ScriptTarget::Scale(id), o.get("scale"), ScriptVal::Vec3(local_xf.scale));
             collect_script(&mut scripts, ScriptTarget::Angles(id), o.get("angles"), ScriptVal::Vec3(local_xf.angles));
-            let effects = parse_effects_scripts(a, o, id, &scene_src, Some(&mut scripts));
+            let effects = parse_effects_scripts(a, o, id, &scene_src, Some((&mut scripts, &mut timelines)));
             let anim_layers = parse_anim_layers(o, id, &mut scripts);
             layers.push(Layer::Image(Image {
                 id,
@@ -912,7 +926,7 @@ pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>) -> Result
             collect_script(&mut scripts, ScriptTarget::Scale(id), o.get("scale"), ScriptVal::Vec3(local_xf.scale));
             collect_script(&mut scripts, ScriptTarget::Angles(id), o.get("angles"), ScriptVal::Vec3(local_xf.angles));
             collect_script(&mut scripts, ScriptTarget::Text(id), o.get("text"), ScriptVal::Str);
-            let effects = parse_effects_scripts(a, o, id, &scene_src, Some(&mut scripts));
+            let effects = parse_effects_scripts(a, o, id, &scene_src, Some((&mut scripts, &mut timelines)));
             let halign = match o.get("horizontalalign").and_then(Value::as_str) {
                 Some("left") => HAlign::Left,
                 Some("right") => HAlign::Right,
@@ -1016,7 +1030,7 @@ pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>) -> Result
         }
     }
     let (ambient, skylight) = (vec(g.get("ambientcolor"), [0.3; 3]), vec(g.get("skylightcolor"), [0.3; 3]));
-    Ok(Scene { width, height, fov, clear, layers, all_layers, scripts, user_props, skipped, sounds, parallax: parallax(&g), lights, ambient, skylight, bloom: bloom(&g) })
+    Ok(Scene { width, height, fov, clear, layers, all_layers, scripts, timelines, user_props, skipped, sounds, parallax: parallax(&g), lights, ambient, skylight, bloom: bloom(&g) })
 }
 
 #[cfg(test)]
@@ -1163,6 +1177,41 @@ mod tests {
         let sc = load(&Assets::open(&dir, None).unwrap()).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(sc.scripts[0].props, json!({"useAmpm": true, "useOrange": false, "use12h": true, "delimiter": ":"}));
+    }
+
+    #[test]
+    fn timelines_on_layer_properties_groups_and_effect_constants() {
+        let dir = std::env::temp_dir().join(format!("rust_lwpe_timelines_{}", std::process::id()));
+        for d in ["models", "materials/effects", "effects/tint"] {
+            std::fs::create_dir_all(dir.join(d)).unwrap();
+        }
+        let w = |p: &str, v: Value| std::fs::write(dir.join(p), v.to_string()).unwrap();
+        w("project.json", json!({"type": "scene", "file": "scene.json"}));
+        w("models/a.json", json!({"material": "materials/a.json", "width": 8, "height": 8}));
+        w("materials/a.json", json!({"passes": [{"shader": "genericimage2"}]}));
+        w("effects/tint/effect.json", json!({"passes": [{"material": "materials/effects/tint.json"}]}));
+        w("materials/effects/tint.json", json!({"passes": [{"shader": "tint"}]}));
+        let tl = |v: Value, opts: Value| json!({"animation": {"c0": [{"frame": 0, "value": 0}, {"frame": 10, "value": 1}], "options": opts}, "value": v});
+        let scene = json!({"general": {}, "objects": [
+            {"id": 1, "name": "g", "origin": tl(json!("1 2 3"), json!({"fps": 30, "length": 20, "name": "spin"}))},
+            {"id": 2, "name": "a", "image": "models/a.json", "solid": false, "alpha": tl(json!(0.5), json!({"fps": 15, "length": 15, "mode": "single", "startpaused": true})),
+                "scale": tl(json!("2 2 2"), json!({"fps": 30, "length": 20, "parent": {"key": "alpha"}})),
+                "effects": [{"file": "effects/tint/effect.json", "passes": [{"constantshadervalues": {"multiply": tl(json!(1), json!({"fps": 15, "length": 15})), "plain": 2}}]}]}
+        ]});
+        w("scene.json", scene);
+        let sc = load(&Assets::open(&dir, None).unwrap()).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!sc.all_layers[1].solid && sc.all_layers[0].solid);
+        let got: Vec<_> = sc.timelines.iter().map(|t| (crate::timeline::addr(&t.target).map(|(o, fx, p)| (o, fx, p.to_string())), t.n, t.base)).collect();
+        assert_eq!(got, vec![
+            (Some((1, None, "origin".into())), 3, [1.0, 2.0, 3.0, 0.0]),
+            (Some((2, None, "alpha".into())), 1, [0.5, 0.0, 0.0, 0.0]),
+            (Some((2, None, "scale".into())), 3, [2.0, 2.0, 2.0, 0.0]),
+            (Some((2, Some((0, 0)), "multiply".into())), 1, [1.0, 0.0, 0.0, 0.0]),
+        ]);
+        assert_eq!(sc.timelines[0].tl.name, "spin");
+        assert!(sc.timelines[1].tl.paused && sc.timelines[1].tl.mode == crate::timeline::Mode::Single);
+        assert_eq!(crate::timeline::owners(&sc.timelines), vec![0, 1, 1, 3]);
     }
 
     #[test]
