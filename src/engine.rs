@@ -3,6 +3,7 @@
 use crate::render::Renderer;
 use crate::scene::{self, Assets};
 use crate::ctl::{Action, Rules};
+use crate::playlist::{self, Playlist};
 use crate::script::SoundCmd;
 use crate::screens::{self, Group, Mode, ScreenInfo};
 use crate::vk::{Gpu, R, Swapchain, Texture};
@@ -17,6 +18,20 @@ const SIGSTOP: i32 = 19;
 
 unsafe extern "C" {
     fn kill(pid: i32, sig: i32) -> i32;
+    fn malloc_trim(pad: usize) -> i32;
+}
+
+/// Give freed heap pages back to the system; a switched-out wallpaper leaves tens of MB free in glibc's arenas.
+fn trim() {
+    // SAFETY: plain libc call without pointers.
+    unsafe { malloc_trim(0) };
+}
+
+struct Running {
+    name: String,
+    list: Playlist,
+    at: usize,
+    since: Instant,
 }
 
 fn descendants(pid: i32) -> Vec<i32> {
@@ -201,6 +216,7 @@ struct GroupRun {
     group: Group,
     w: Wallpaper,
     picture: Option<Texture>,
+    playlist: Option<Running>,
 }
 
 pub struct Engine {
@@ -221,6 +237,10 @@ pub struct Engine {
     assets: Option<PathBuf>,
     /// Monitor key -> wallpaper id, as saved in screens.json.
     pub saved: HashMap<String, String>,
+    /// Monitor key -> playlist name, as saved in playlists.json.
+    pub playlists: HashMap<String, String>,
+    /// A playlist switched wallpaper: the state files need saving.
+    pub changed: bool,
 }
 
 /// Which group plays a command aimed at screen `name` (None: the first screen), or the error to show.
@@ -271,6 +291,8 @@ impl Engine {
             battery: (None, false),
             assets: None,
             saved: HashMap::new(),
+            playlists: HashMap::new(),
+            changed: false,
         };
         eng.wl.state.changed = false;
         eng.sync_screens()?;
@@ -377,7 +399,7 @@ impl Engine {
             Some(i) => self.spare.swap_remove(i),
             None => Renderer::new(gpu, format)?,
         };
-        Ok(GroupRun { group, w: Wallpaper::new(renderer), picture: None })
+        Ok(GroupRun { group, w: Wallpaper::new(renderer), picture: None, playlist: None })
     }
 
     fn drop_group(&mut self, mut run: GroupRun) {
@@ -413,7 +435,15 @@ impl Engine {
     fn restore(&mut self, gi: usize) {
         let g = &self.groups[gi].group;
         let Some(info) = self.infos().into_iter().find(|s| s.id == g.members[0].0) else { return };
-        let Some(id) = screens::lookup(&self.saved, &g.anchor_key, &info).cloned() else { return };
+        let saved = screens::lookup(&self.saved, &g.anchor_key, &info).cloned();
+        if let Some(name) = screens::lookup(&self.playlists, &g.anchor_key, &info).cloned() {
+            let resume = |list: &Playlist| saved.as_deref().and_then(|id| list.index_of(id));
+            match playlist::load(&name).and_then(|list| self.start(gi, name.clone(), resume(&list), list)) {
+                Ok(()) => return,
+                Err(e) => eprintln!("rust-lwpe: could not restore playlist {name}: {e}"),
+            }
+        }
+        let Some(id) = saved else { return };
         let assets = self.assets.clone();
         if let Err(e) = crate::ctl::resolve(&id).and_then(|d| self.load_group(gi, &d, assets.as_deref())) {
             eprintln!("rust-lwpe: could not restore {id}: {e}");
@@ -515,7 +545,73 @@ impl Engine {
         w.current = Some(dir.file_name().unwrap_or_default().to_string_lossy().into_owned());
         w.loaded = Some((dir.to_owned(), global_assets.map(Path::to_owned)));
         w.stopped = false;
+        trim();
         Ok(())
+    }
+
+    /// Show playlist item `at`, or the next playable one after it. Returns the item shown.
+    fn show(&mut self, gi: usize, list: &Playlist, at: usize) -> R<usize> {
+        let assets = self.assets.clone();
+        let n = list.items.len();
+        let mut last = String::new();
+        for i in (0..n).map(|k| (at + k) % n) {
+            match crate::ctl::resolve(&list.items[i]).and_then(|d| self.load_group(gi, &d, assets.as_deref())) {
+                Ok(()) => return Ok(i),
+                Err(e) => {
+                    eprintln!("rust-lwpe: playlist item {}: {e}", list.items[i]);
+                    last = e.to_string();
+                }
+            }
+        }
+        Err(format!("nothing in the playlist plays ({last})").into())
+    }
+
+    /// Run a playlist on a group, from item `resume` (timer mode) or from its first pick.
+    fn start(&mut self, gi: usize, name: String, resume: Option<usize>, list: Playlist) -> R<()> {
+        if list.items.is_empty() {
+            return Err(format!("playlist {name} is empty").into());
+        }
+        self.groups[gi].playlist = None;
+        let at = resume.filter(|_| !list.daytime).unwrap_or_else(|| list.pick(None, playlist::today(), playlist::random()));
+        let at = self.show(gi, &list, at)?;
+        self.groups[gi].playlist = Some(Running { name, list, at, since: Instant::now() });
+        Ok(())
+    }
+
+    /// Play the saved playlist `pname` on screen `name` (None: the first screen).
+    pub fn play_playlist(&mut self, name: Option<&str>, pname: &str) -> R<String> {
+        let list = playlist::load(pname)?;
+        let gi = self.target(name)?;
+        self.start(gi, pname.to_string(), None, list)?;
+        Ok(self.remember(gi))
+    }
+
+    fn advance(&mut self, gi: usize, day: f64) {
+        let Some(mut p) = self.groups[gi].playlist.take() else { return };
+        let next = p.list.pick(Some(p.at), day, playlist::random());
+        if next != p.at {
+            match self.show(gi, &p.list, next) {
+                Ok(i) => p.at = i,
+                Err(e) => eprintln!("rust-lwpe: playlist {}: {e}", p.name),
+            }
+        }
+        p.since = Instant::now();
+        self.groups[gi].playlist = Some(p);
+        self.remember(gi);
+        self.changed = true;
+    }
+
+    /// Save what a group shows (and its playlist) under its monitor key.
+    fn remember(&mut self, gi: usize) -> String {
+        let key = self.forget(gi);
+        let run = &self.groups[gi];
+        if let Some(id) = run.w.current.clone() {
+            self.saved.insert(key.clone(), id);
+        }
+        if let Some(p) = &run.playlist {
+            self.playlists.insert(key.clone(), p.name.clone());
+        }
+        key
     }
 
     fn target(&self, name: Option<&str>) -> R<usize> {
@@ -527,11 +623,8 @@ impl Engine {
     pub fn load(&mut self, name: Option<&str>, dir: &Path, global_assets: Option<&Path>) -> R<String> {
         let gi = self.target(name)?;
         self.load_group(gi, dir, global_assets)?;
-        let key = self.forget(gi);
-        if let Some(id) = self.groups[gi].w.current.clone() {
-            self.saved.insert(key.clone(), id);
-        }
-        Ok(key)
+        self.groups[gi].playlist = None;
+        Ok(self.remember(gi))
     }
 
     pub fn unload(&mut self, name: Option<&str>) -> R<String> {
@@ -549,15 +642,18 @@ impl Engine {
             }
         }
         (run.w.current, run.w.loaded, run.w.stopped, run.w.dirty) = (None, None, false, true);
+        run.playlist = None;
+        trim();
         Ok(self.forget(gi))
     }
 
-    /// Drop what screens.json holds for a group's anchor under its key or its connector-suffixed key.
+    /// Drop what screens.json and playlists.json hold for a group's anchor under its key or its connector-suffixed key.
     fn forget(&mut self, gi: usize) -> String {
         let key = self.groups[gi].group.anchor_key.clone();
-        self.saved.remove(&key);
-        if let Some(s) = self.infos().into_iter().find(|s| s.id == self.groups[gi].group.members[0].0) {
-            self.saved.remove(&format!("{} ({})", screens::plain_key(&s), s.name));
+        let suffixed = self.infos().into_iter().find(|s| s.id == self.groups[gi].group.members[0].0).map(|s| format!("{} ({})", screens::plain_key(&s), s.name));
+        for m in [&mut self.saved, &mut self.playlists] {
+            m.remove(&key);
+            suffixed.as_ref().map(|k| m.remove(k));
         }
         key
     }
@@ -587,6 +683,7 @@ impl Engine {
                     "of": of,
                     "anchor": g.and_then(|g| name(g.group.members[0].0)),
                     "playing": g.and_then(|g| g.w.current.clone()),
+                    "playlist": g.and_then(|g| g.playlist.as_ref().map(|p| p.name.clone())),
                     "size": s.size,
                     "position": s.pos,
                 })
@@ -610,6 +707,7 @@ impl Engine {
             run.w.drop_sound();
             run.w.renderer.unload(gpu);
             run.w.stopped = true;
+            trim();
         }
     }
 
@@ -691,6 +789,13 @@ impl Engine {
             return Ok(idle);
         }
         w.set_paused(false);
+        if let Some(p) = &self.groups[gi].playlist {
+            let day = if p.list.daytime { playlist::today() } else { 0.0 };
+            if p.list.due(p.at, p.since.elapsed().as_secs(), day) {
+                self.advance(gi, day);
+            }
+        }
+        let w = &mut self.groups[gi].w;
         if w.stopped
             && let Some((dir, assets)) = w.loaded.clone()
             && let Err(e) = self.load_group(gi, &dir, assets.as_deref())

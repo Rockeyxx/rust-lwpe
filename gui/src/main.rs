@@ -22,6 +22,14 @@ fn play_args(id: &str, screen: Option<&str>) -> Vec<String> {
     a
 }
 
+fn playlist_args(name: &str, screen: Option<&str>) -> Vec<String> {
+    let mut a = vec!["playlist".to_string(), name.to_string()];
+    if let Some(n) = screen {
+        a.extend(["--output".to_string(), n.to_string()]);
+    }
+    a
+}
+
 fn cli_path() -> PathBuf {
     std::env::current_exe()
         .ok()
@@ -190,6 +198,12 @@ struct App {
     status: Status,
     settings: Settings,
     show_settings: bool,
+    show_playlists: bool,
+    playlists_dir: PathBuf,
+    playlist_names: Vec<String>,
+    /// The playlist open in the Playlists window: its name and Wallpaper Engine JSON.
+    editing: Option<(String, Value)>,
+    new_name: String,
     search: String,
     filter: &'static str,
     selected: Option<String>,
@@ -222,6 +236,11 @@ impl App {
             status: Status::default(),
             settings: Settings::from_json(&model::read_json(&model::config_dir().join("settings.json"))),
             show_settings: false,
+            show_playlists: false,
+            playlists_dir: model::playlists_dir(),
+            playlist_names: vec![],
+            editing: None,
+            new_name: String::new(),
             search: String::new(),
             filter: FILTERS[0],
             selected: None,
@@ -386,6 +405,208 @@ impl App {
         Ok(())
     }
 
+    fn playlist_file(&self, name: &str) -> PathBuf {
+        self.playlists_dir.join(format!("{name}.json"))
+    }
+
+    fn new_playlist(&mut self, name: &str) -> Result<(), String> {
+        let name = name.trim();
+        if !model::valid_name(name) {
+            return Err(format!("{name:?} cannot be a playlist name"));
+        }
+        if self.playlist_file(name).exists() {
+            return Err(format!("a playlist named {name} already exists"));
+        }
+        self.editing = Some((name.to_string(), model::new_playlist(name)));
+        self.write_playlist()
+    }
+
+    fn write_playlist(&mut self) -> Result<(), String> {
+        let Some((name, pl)) = &self.editing else { return Ok(()) };
+        let path = self.playlist_file(name);
+        model::write_json(&path, pl).map_err(|e| format!("cannot save {}: {e}", path.display()))?;
+        self.playlist_names = model::playlist_names(&self.playlists_dir);
+        Ok(())
+    }
+
+    fn delete_playlist(&mut self) {
+        if let Some((name, _)) = self.editing.take() {
+            let _ = std::fs::remove_file(self.playlist_file(&name));
+        }
+        self.playlist_names = model::playlist_names(&self.playlists_dir);
+    }
+
+    /// Save, and restart the playlist on the screens following it so they pick up the change.
+    fn save_playlist(&mut self, ctx: &egui::Context) -> Result<(), String> {
+        self.write_playlist()?;
+        let Some((name, _)) = &self.editing else { return Ok(()) };
+        let cmds: Vec<Vec<String>> = self.status.own_following(name).into_iter().map(|n| playlist_args(name, Some(n))).collect();
+        if !cmds.is_empty() {
+            self.cli_bg(ctx, cmds);
+        }
+        Ok(())
+    }
+
+    fn play_playlist(&mut self, ctx: &egui::Context) -> Result<(), String> {
+        self.write_playlist()?;
+        let Some(name) = self.editing.as_ref().map(|e| e.0.clone()) else { return Ok(()) };
+        self.start()?;
+        let screen = self.play_on.clone().filter(|n| self.status.own_screens().contains(&n.as_str()));
+        self.cli_bg(ctx, vec![playlist_args(&name, screen.as_deref())]);
+        Ok(())
+    }
+
+    fn playlists_window(&mut self, ctx: &egui::Context) {
+        if !self.show_playlists {
+            return;
+        }
+        let mut open = true;
+        let mut action: Option<Result<(), String>> = None;
+        egui::Window::new("Playlists").open(&mut open).anchor(egui::Align2::RIGHT_TOP, [-8.0, 8.0]).default_width(380.0).show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                let l = ui.label("Playlist");
+                let current = self.editing.as_ref().map(|e| e.0.clone());
+                let mut pick = None;
+                egui::ComboBox::from_id_salt("playlist")
+                    .selected_text(current.clone().unwrap_or_else(|| "None".into()))
+                    .show_ui(ui, |ui| {
+                        for n in &self.playlist_names {
+                            if ui.selectable_label(current.as_ref() == Some(n), n).clicked() {
+                                pick = Some(n.clone());
+                            }
+                        }
+                    })
+                    .response
+                    .labelled_by(l.id);
+                if let Some(n) = pick {
+                    self.editing = Some((n.clone(), model::read_json(&self.playlist_file(&n))));
+                }
+                if ui.add_enabled(current.is_some(), egui::Button::new("Delete")).clicked() {
+                    self.delete_playlist();
+                }
+            });
+            ui.horizontal(|ui| {
+                let l = ui.label("New playlist");
+                ui.add(egui::TextEdit::singleline(&mut self.new_name).desired_width(160.0)).labelled_by(l.id);
+                if ui.add_enabled(!self.new_name.trim().is_empty(), egui::Button::new("Create")).clicked() {
+                    let name = std::mem::take(&mut self.new_name);
+                    action = Some(self.new_playlist(&name));
+                }
+            });
+            let selected = self.selected.as_ref().and_then(|id| self.items.iter().find(|i| &i.id == id)).map(|i| (i.path.clone(), i.supported));
+            let titles: HashMap<String, String> = self.items.iter().map(|i| (i.id.clone(), i.title.clone())).collect();
+            let Some((_, pl)) = &mut self.editing else { return };
+            ui.separator();
+            let s = &mut pl["settings"];
+            let mut daytime = s["mode"] == "daytime";
+            ui.horizontal(|ui| {
+                let l = ui.label("Change wallpaper");
+                egui::ComboBox::from_id_salt("pl_mode")
+                    .selected_text(if daytime { "By time of day" } else { "Every" })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut daytime, false, "Every");
+                        ui.selectable_value(&mut daytime, true, "By time of day");
+                    })
+                    .response
+                    .labelled_by(l.id);
+                if !daytime {
+                    let mut mins = s["delay"].as_u64().unwrap_or(60).max(1);
+                    let (mut h, mut m) = (mins / 60, mins % 60);
+                    let lh = ui.add(egui::DragValue::new(&mut h).range(0..=168).suffix(" h"));
+                    let lm = ui.add(egui::DragValue::new(&mut m).range(0..=59).suffix(" min"));
+                    lh.labelled_by(l.id);
+                    lm.labelled_by(l.id);
+                    mins = (h * 60 + m).max(1);
+                    s["delay"] = mins.into();
+                }
+            });
+            s["mode"] = if daytime { "daytime" } else { "timer" }.into();
+            if !daytime {
+                let mut random = s["order"].as_str().unwrap_or("random") == "random";
+                ui.horizontal(|ui| {
+                    let l = ui.label("Order");
+                    ui.radio_value(&mut random, true, "Random").labelled_by(l.id);
+                    ui.radio_value(&mut random, false, "In order").labelled_by(l.id);
+                });
+                s["order"] = if random { "random" } else { "sorted" }.into();
+            }
+            ui.separator();
+            let mut st = model::starts(pl);
+            let n = st.len();
+            let mut op = None;
+            egui::Grid::new("pl_items").num_columns(3).striped(true).show(ui, |ui| {
+                for i in 0..n {
+                    let id = model::entry_id(&pl["items"][i]);
+                    ui.add(egui::Label::new(titles.get(&id).unwrap_or(&id)).truncate());
+                    if daytime {
+                        if i == 0 {
+                            ui.label("From 00:00");
+                        } else {
+                            let (lo, hi) = (st[i - 1] + 5, st.get(i + 1).map_or(1435, |x| x - 5));
+                            let mut m = st[i] as f64;
+                            ui.horizontal(|ui| {
+                                ui.label("From");
+                                ui.add(
+                                    egui::DragValue::new(&mut m)
+                                        .range(lo as f64..=hi.max(lo) as f64)
+                                        .custom_formatter(|v, _| format!("{:02}:{:02}", v as u32 / 60, v as u32 % 60))
+                                        .custom_parser(|t| t.split_once(':').and_then(|(h, m)| Some(h.trim().parse::<f64>().ok()? * 60.0 + m.trim().parse::<f64>().ok()?))),
+                                );
+                            });
+                            let m = (m as u32) / 5 * 5;
+                            if m != st[i] {
+                                st[i] = m;
+                                op = Some(None);
+                            }
+                        }
+                    } else {
+                        ui.label("");
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.add_enabled(i > 0, egui::Button::new("Up")).clicked() {
+                            op = Some(Some((i, i - 1, false)));
+                        }
+                        if ui.add_enabled(i + 1 < n, egui::Button::new("Down")).clicked() {
+                            op = Some(Some((i, i + 1, false)));
+                        }
+                        if ui.button("Remove").clicked() {
+                            op = Some(Some((i, i, true)));
+                        }
+                    });
+                    ui.end_row();
+                }
+            });
+            match op {
+                Some(None) => model::set_starts(pl, &st),
+                Some(Some((i, _, true))) => model::remove_entry(pl, i),
+                Some(Some((i, j, false))) => model::move_entry(pl, i, j),
+                None => {}
+            }
+            if n == 0 {
+                ui.label("Empty. Select a wallpaper in the grid, then add it.");
+            }
+            let add = ui.add_enabled(selected.as_ref().is_some_and(|s| s.1), egui::Button::new("Add selected wallpaper"));
+            if add.clicked()
+                && let Some((path, _)) = &selected
+            {
+                model::add_entry(pl, path);
+            }
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui.button("Save").clicked() {
+                    action = Some(self.save_playlist(ctx));
+                }
+                if ui.add_enabled(n > 0, egui::Button::new("Play playlist")).clicked() {
+                    action = Some(self.play_playlist(ctx));
+                }
+            });
+        });
+        self.show_playlists = open;
+        if let Some(r) = action {
+            self.report(r);
+        }
+    }
+
     fn save_settings(&mut self) -> Result<(), String> {
         let path = model::config_dir().join("settings.json");
         model::write_json(&path, &self.settings.to_json()).map_err(|e| format!("cannot save {}: {e}", path.display()))?;
@@ -415,6 +636,10 @@ impl App {
                     ui.selectable_value(&mut self.filter, f, f);
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.selectable_label(self.show_playlists, "Playlists").clicked() {
+                        self.show_playlists = !self.show_playlists;
+                        self.playlist_names = model::playlist_names(&self.playlists_dir);
+                    }
                     if ui.selectable_label(self.show_settings, "Settings").clicked() {
                         self.show_settings = !self.show_settings;
                         self.settings = Settings::from_json(&model::read_json(&model::config_dir().join("settings.json")));
@@ -434,7 +659,10 @@ impl App {
                 let text = match (&s.running, &s.playing) {
                     (false, _) => "Stopped".to_string(),
                     (true, None) => format!("Running, nothing playing  ·  {} MB  ·  {} layer", s.rss_kb / 1024, s.layer),
-                    (true, Some(id)) => format!("Playing {}  ·  {} MB  ·  {} layer", self.title_of(id), s.rss_kb / 1024, s.layer),
+                    (true, Some(id)) => {
+                        let from = s.screens.iter().find(|x| x.playing.as_deref() == Some(id)).and_then(|x| x.playlist.as_ref()).map_or(String::new(), |p| format!(" from playlist {p}"));
+                        format!("Playing {}{from}  ·  {} MB  ·  {} layer", self.title_of(id), s.rss_kb / 1024, s.layer)
+                    }
                 };
                 ui.label(text);
                 if self.pending.is_some() {
@@ -778,6 +1006,7 @@ impl eframe::App for App {
         self.top_bar(ctx);
         self.status_bar(ctx);
         self.settings_window(ctx);
+        self.playlists_window(ctx);
         self.details(ctx);
         self.grid(ctx);
     }
@@ -806,6 +1035,7 @@ status) [ -f "$d/up" ] || { echo "rust-lwpe: daemon not reachable" >&2; exit 1; 
 daemon) touch "$d/up"; while [ -f "$d/up" ]; do sleep 0.05; done ;;
 quit) rm -f "$d/up" ;;
 play) [ -f "$d/up" ] || exit 1; echo "\"$2\"" > "$d/playing" ;;
+playlist) [ -f "$d/up" ] || exit 1 ;;
 esac
 "#;
 
@@ -858,6 +1088,50 @@ esac
         let log = std::fs::read_to_string(dir.join("log")).unwrap();
         let plays: Vec<&str> = log.lines().filter(|l| l.starts_with("play")).collect();
         assert_eq!(plays, ["play 42 --output DP-2", "play 42 --output eDP-1", "play 42 --output DP-2"]);
+        app.stop().unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn new_playlist_is_saved_and_play_sends_it_to_the_play_on_screen() {
+        let (dir, cli) = fake_cli("playlist");
+        std::fs::write(dir.join("screens"), r#"[{"name":"eDP-1","key":"A","anchor":"eDP-1"},{"name":"DP-2","key":"C","anchor":"DP-2"}]"#).unwrap();
+        let mut app = App::with_cli(cli);
+        app.playlists_dir = dir.join("pl");
+        assert!(app.new_playlist("a/b").is_err());
+        assert_eq!(app.new_playlist("Night mix"), Ok(()));
+        assert_eq!(app.playlist_names, ["Night mix"]);
+        assert!(app.new_playlist("Night mix").is_err(), "names are unique");
+        model::add_entry(&mut app.editing.as_mut().unwrap().1, Path::new("/w/42"));
+        app.play_on = Some("DP-2".into());
+        let ctx = egui::Context::default();
+        assert_eq!(app.play_playlist(&ctx), Ok(()));
+        assert_eq!(app.pending.take().unwrap().recv().unwrap(), Ok(()));
+        let saved = model::read_json(&dir.join("pl/Night mix.json"));
+        assert_eq!(saved["items"][0]["file"], "/w/42/project.json");
+        let log = std::fs::read_to_string(dir.join("log")).unwrap();
+        assert!(log.lines().any(|l| l == "playlist Night mix --output DP-2"), "{log}");
+        app.delete_playlist();
+        assert!(app.playlist_names.is_empty() && app.editing.is_none());
+        app.stop().unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn saving_a_playlist_resends_it_to_own_screens_following_it() {
+        let (dir, cli) = fake_cli("plsave");
+        std::fs::write(dir.join("up"), "").unwrap();
+        std::fs::write(dir.join("screens"), r#"[{"name":"eDP-1","anchor":"eDP-1","playlist":"Mix"},{"name":"DP-1","anchor":"eDP-1","playlist":"Mix"},{"name":"DP-2","anchor":"DP-2"}]"#).unwrap();
+        let mut app = App::with_cli(cli);
+        app.playlists_dir = dir.join("pl");
+        app.refresh_status();
+        app.editing = Some(("Mix".into(), model::new_playlist("Mix")));
+        let ctx = egui::Context::default();
+        assert_eq!(app.save_playlist(&ctx), Ok(()));
+        assert_eq!(app.pending.take().unwrap().recv().unwrap(), Ok(()));
+        let log = std::fs::read_to_string(dir.join("log")).unwrap();
+        assert_eq!(log.lines().filter(|l| l.starts_with("playlist")).collect::<Vec<_>>(), ["playlist Mix --output eDP-1"]);
+        assert!(dir.join("pl/Mix.json").is_file());
         app.stop().unwrap();
         let _ = std::fs::remove_dir_all(dir);
     }

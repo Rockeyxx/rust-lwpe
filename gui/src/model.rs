@@ -51,6 +51,7 @@ pub struct ScreenStatus {
     pub anchor: String,
     pub playing: Option<String>,
     pub size: Option<[f64; 2]>,
+    pub playlist: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -75,6 +76,10 @@ impl Status {
 
     pub fn own_playing(&self, id: &str) -> Vec<&str> {
         self.screens.iter().filter(|s| s.anchor == s.name && s.playing.as_deref() == Some(id)).map(|s| s.name.as_str()).collect()
+    }
+
+    pub fn own_following(&self, playlist: &str) -> Vec<&str> {
+        self.screens.iter().filter(|s| s.anchor == s.name && s.playlist.as_deref() == Some(playlist)).map(|s| s.name.as_str()).collect()
     }
 
     pub fn plays(&self, id: &str) -> bool {
@@ -118,10 +123,100 @@ pub fn parse_status(json: Option<&str>) -> Status {
             .flatten()
             .map(|s| {
                 let text = |k: &str| s.get(k).and_then(Value::as_str).unwrap_or("").to_string();
-                ScreenStatus { name: text("name"), key: text("key"), mode: text("mode"), of: text("of"), anchor: text("anchor"), playing: s.get("playing").and_then(Value::as_str).map(str::to_string), size: size(s.get("size")) }
+                ScreenStatus { name: text("name"), key: text("key"), mode: text("mode"), of: text("of"), anchor: text("anchor"), playing: s.get("playing").and_then(Value::as_str).map(str::to_string), size: size(s.get("size")), playlist: s.get("playlist").and_then(Value::as_str).map(str::to_string) }
             })
             .collect(),
     }
+}
+
+pub fn playlists_dir() -> PathBuf {
+    config_dir().join("playlists")
+}
+
+pub fn playlist_names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.ok()?.file_name().to_str()?.strip_suffix(".json").map(str::to_string))
+        .collect();
+    names.sort();
+    names
+}
+
+/// The same rule the daemon applies: a plain file name.
+pub fn valid_name(name: &str) -> bool {
+    !name.trim().is_empty() && !name.starts_with('.') && !name.contains(['/', '\\']) && !name.chars().any(char::is_control)
+}
+
+/// Wallpaper Engine's playlist shape and defaults: change every 60 minutes, random order.
+pub fn new_playlist(name: &str) -> Value {
+    json!({"name": name, "settings": {"delay": 60, "mode": "timer", "order": "random"}, "items": []})
+}
+
+fn file_of(item: &Value) -> &str {
+    item.as_str().or_else(|| item["file"].as_str()).unwrap_or("")
+}
+
+/// The Workshop id (folder name) of an entry's project.json path.
+pub fn entry_id(item: &Value) -> String {
+    let f = file_of(item).replace('\\', "/");
+    let f = f.strip_suffix("/project.json").unwrap_or(&f);
+    f.rsplit('/').next().unwrap_or(f).to_string()
+}
+
+/// Entries as objects (Wallpaper Engine also writes bare path strings); other keys stay.
+fn items_mut(pl: &mut Value) -> &mut Vec<Value> {
+    if !pl["items"].is_array() {
+        pl["items"] = json!([]);
+    }
+    let items = pl["items"].as_array_mut().unwrap();
+    for it in items.iter_mut().filter(|it| it.is_string()) {
+        *it = json!({"file": it});
+    }
+    items
+}
+
+/// Time of day: the minute of the day each entry starts at.
+pub fn starts(pl: &Value) -> Vec<u32> {
+    let items = pl["items"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let n = items.len() as u32;
+    (0..n).map(|i| if i == 0 { 0 } else { items[i as usize - 1]["daytimeend"].as_f64().map_or(i * 1440 / n, |e| (e * 1440.0).round() as u32) }).collect()
+}
+
+pub fn set_starts(pl: &mut Value, starts: &[u32]) {
+    let items = items_mut(pl);
+    let n = items.len();
+    for (i, it) in items.iter_mut().enumerate() {
+        match starts.get(i + 1).filter(|_| i + 1 < n) {
+            Some(&m) => it["daytimeend"] = json!(m as f64 / 1440.0),
+            None => _ = it.as_object_mut().map(|o| o.remove("daytimeend")),
+        }
+    }
+}
+
+/// Add a wallpaper folder; under Time of day it takes the second half of the last entry's span.
+pub fn add_entry(pl: &mut Value, dir: &Path) {
+    let mut st = starts(pl);
+    st.push(st.last().map_or(0, |&l| (l + 1440) / 2 / 5 * 5));
+    items_mut(pl).push(json!({"file": dir.join("project.json").display().to_string()}));
+    set_starts(pl, &st);
+}
+
+/// Swap two entries; the time slots stay in place.
+pub fn move_entry(pl: &mut Value, i: usize, j: usize) {
+    let st = starts(pl);
+    items_mut(pl).swap(i, j);
+    set_starts(pl, &st);
+}
+
+pub fn remove_entry(pl: &mut Value, i: usize) {
+    let mut st = starts(pl);
+    st.remove(i);
+    if let Some(f) = st.first_mut() {
+        *f = 0;
+    }
+    items_mut(pl).remove(i);
+    set_starts(pl, &st);
 }
 
 pub fn shapes_differ(aspect: Option<f64>, screen: Option<[f64; 2]>) -> bool {
@@ -593,6 +688,81 @@ mod tests {
     use super::*;
 
     #[test]
+    fn status_reads_each_screens_playlist_and_finds_own_screens_following_one() {
+        let s = parse_status(Some(r#"{"screens":[
+            {"name":"eDP-1","anchor":"eDP-1","playing":"1","playlist":"Mix"},
+            {"name":"DP-1","anchor":"eDP-1","playing":"1","playlist":"Mix"},
+            {"name":"DP-2","anchor":"DP-2","playing":"2"}]}"#));
+        assert_eq!(s.screens[0].playlist.as_deref(), Some("Mix"));
+        assert_eq!(s.screens[2].playlist, None);
+        assert_eq!(s.own_following("Mix"), ["eDP-1"]);
+    }
+
+    #[test]
+    fn playlist_names_are_the_json_files_sorted() {
+        let dir = std::env::temp_dir().join(format!("rust_lwpe_pl_names_{}", std::process::id()));
+        for f in ["b.json", "a b.json", "c.json.tmp", "notes.txt"] {
+            write_json(&dir.join(f), &json!({})).unwrap();
+        }
+        assert_eq!(playlist_names(&dir), ["a b", "b"]);
+        assert!(playlist_names(&dir.join("missing")).is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn playlist_names_must_be_plain_file_names() {
+        assert!(valid_name("Night mix 2"));
+        for bad in ["", "  ", "a/b", ".x", "a\\b"] {
+            assert!(!valid_name(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn new_playlists_use_wallpaper_engine_defaults() {
+        let p = new_playlist("Mix");
+        assert_eq!(p["name"], "Mix");
+        assert_eq!(p["settings"]["mode"], "timer");
+        assert_eq!(p["settings"]["order"], "random");
+        assert_eq!(p["settings"]["delay"], 60);
+        assert_eq!(p["items"], json!([]));
+    }
+
+    #[test]
+    fn entries_keep_wallpaper_engine_paths_and_their_ids() {
+        let mut p = json!({"items": ["C:\\Steam\\431960\\111\\project.json"], "extra": 1});
+        add_entry(&mut p, Path::new("/w/431960/222"));
+        assert_eq!(p["items"][1]["file"], "/w/431960/222/project.json");
+        assert_eq!(p["items"][0]["file"], "C:\\Steam\\431960\\111\\project.json", "string items become objects");
+        assert_eq!(p["extra"], 1, "unknown keys stay");
+        let ids: Vec<String> = p["items"].as_array().unwrap().iter().map(entry_id).collect();
+        assert_eq!(ids, ["111", "222"]);
+    }
+
+    #[test]
+    fn time_of_day_starts_come_from_daytimeend_and_new_entries_split_the_last_span() {
+        let mut p = json!({"items": [{"file": "a", "daytimeend": 0.5}, {"file": "b"}]});
+        assert_eq!(starts(&p), [0, 720]);
+        add_entry(&mut p, Path::new("/w/c"));
+        assert_eq!(starts(&p), [0, 720, 1080]);
+        assert_eq!(p["items"][1]["daytimeend"], 0.75);
+        assert!(p["items"][2].get("daytimeend").is_none(), "the last entry runs to midnight");
+        set_starts(&mut p, &[0, 600, 1200]);
+        assert_eq!(starts(&p), [0, 600, 1200]);
+    }
+
+    #[test]
+    fn moving_and_removing_entries_keep_the_time_slots() {
+        let mut p = json!({"items": [{"file": "a", "daytimeend": 0.25}, {"file": "b", "daytimeend": 0.5}, {"file": "c"}]});
+        move_entry(&mut p, 0, 1);
+        let ids: Vec<String> = p["items"].as_array().unwrap().iter().map(entry_id).collect();
+        assert_eq!(ids, ["b", "a", "c"]);
+        assert_eq!(starts(&p), [0, 360, 720]);
+        remove_entry(&mut p, 0);
+        assert_eq!(starts(&p), [0, 720]);
+        assert_eq!(entry_id(&p["items"][0]), "a");
+    }
+
+    #[test]
     fn items_parse_cli_list_json_and_skip_rows_without_id() {
         let items = parse_items(
             r#"[{"id":"1","type":"scene","title":"Rain","supported":true,"path":"/w/1"},
@@ -626,7 +796,7 @@ mod tests {
             {"name":"DP-1","key":"Acme B","mode":"duplicate","of":"Acme A","anchor":"eDP-1","playing":"42","size":[2560,1080]},
             {"name":"DP-2","key":"Acme C","mode":"own","of":null,"anchor":"DP-2","playing":"42","size":[1280,1024]}]}"#));
         assert_eq!(s.screens.len(), 3);
-        assert_eq!(s.screens[1], ScreenStatus { name: "DP-1".into(), key: "Acme B".into(), mode: "duplicate".into(), of: "Acme A".into(), anchor: "eDP-1".into(), playing: Some("42".into()), size: Some([2560.0, 1080.0]) });
+        assert_eq!(s.screens[1], ScreenStatus { name: "DP-1".into(), key: "Acme B".into(), mode: "duplicate".into(), of: "Acme A".into(), anchor: "eDP-1".into(), playing: Some("42".into()), size: Some([2560.0, 1080.0]), playlist: None });
         assert_eq!(s.own_screens(), ["eDP-1", "DP-2"]);
         assert_eq!(s.own_playing("42"), ["eDP-1", "DP-2"]);
         assert!(s.own_playing("7").is_empty());
