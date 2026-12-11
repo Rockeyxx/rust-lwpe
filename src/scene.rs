@@ -399,6 +399,43 @@ pub struct Xform {
     pub angles: [f32; 3],
 }
 
+impl Xform {
+    /// World matrix; the Euler angles turn X first, then Y, then Z, the order wallpaper64.exe composes them in.
+    pub fn matrix(&self) -> glam::Mat4 {
+        use glam::{Mat4, Vec3};
+        Mat4::from_translation(Vec3::from(self.origin))
+            * Mat4::from_rotation_z(self.angle)
+            * Mat4::from_rotation_y(self.angles[1])
+            * Mat4::from_rotation_x(-self.angles[0])
+            * Mat4::from_scale(Vec3::from(self.scale))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LightKind {
+    Point,
+    Spot,
+    Tube,
+    Directional,
+}
+
+/// A scene light with the values wallpaper64.exe hands to the lighting shader.
+#[derive(Clone, Debug)]
+pub struct Light {
+    pub kind: LightKind,
+    /// Color times intensity.
+    pub color: [f32; 3],
+    pub radius: f32,
+    pub exponent: f32,
+    /// Spot cone half-angles in degrees: inner, outer.
+    pub cones: [f32; 2],
+    pub origin: [f32; 3],
+    /// The light's world +X axis: the way a spot or directional light shines.
+    pub axis: [f32; 3],
+    /// A tube light's far end: its control point in world space.
+    pub end: [f32; 3],
+}
+
 #[derive(Clone, Debug)]
 pub struct Image {
     pub id: i64,
@@ -555,6 +592,32 @@ pub struct Scene {
     pub skipped: Vec<(&'static str, String)>,
     pub sounds: Vec<Sound>,
     pub parallax: Option<[f32; 3]>,
+    pub lights: Vec<Light>,
+    pub ambient: [f32; 3],
+    pub skylight: [f32; 3],
+}
+
+/// A light object as wallpaper64.exe packs it for the shader; missing values take its light constructor's defaults.
+fn parse_light(o: &Value, world: &Xform) -> Option<Light> {
+    let kind = match o.get("light").map(val).and_then(Value::as_str)? {
+        "lpoint" => LightKind::Point,
+        "lspot" => LightKind::Spot,
+        "ltube" => LightKind::Tube,
+        "ldirectional" => LightKind::Directional,
+        _ => return None,
+    };
+    let m = world.matrix();
+    let intensity = f(o.get("intensity"), 1.0);
+    Some(Light {
+        kind,
+        color: vec(o.get("color"), [1.0; 3]).map(|c| c * intensity),
+        radius: f(o.get("radius"), 1.0),
+        exponent: f(o.get("exponent"), 2.0),
+        cones: [f(o.get("innercone"), 20.0), f(o.get("outercone"), 30.0)],
+        origin: world.origin,
+        axis: m.x_axis.truncate().into(),
+        end: m.transform_point3(vec(o.get("controlpoint"), [0.0; 3]).into()).into(),
+    })
 }
 
 fn prop_matches(val: &Value, cond: &Value) -> bool {
@@ -761,6 +824,7 @@ pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>) -> Result
     let mut skipped = vec![];
     let particles = overrides.get("_particles").and_then(Value::as_bool).unwrap_or(true);
     let mut sounds = vec![];
+    let mut lights = vec![];
     for o in objs {
         let name = o.get("name").and_then(Value::as_str).unwrap_or("").to_string();
         let id = o.get("id").and_then(Value::as_i64).unwrap_or(-1);
@@ -936,12 +1000,16 @@ pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>) -> Result
         } else if o.get("sound").is_some() {
             sounds.extend(parse_sound(o));
         } else if o.get("light").is_some() {
-            skipped.push(("light", name));
+            match parse_light(o, &world_xf) {
+                Some(l) => lights.push(l),
+                None => skipped.push(("light", name)),
+            }
         } else if o.get("model").and_then(Value::as_str).is_some() {
             skipped.push(("model", name));
         }
     }
-    Ok(Scene { width, height, fov, clear, layers, all_layers, scripts, user_props, skipped, sounds, parallax: parallax(&g) })
+    let (ambient, skylight) = (vec(g.get("ambientcolor"), [0.3; 3]), vec(g.get("skylightcolor"), [0.3; 3]));
+    Ok(Scene { width, height, fov, clear, layers, all_layers, scripts, user_props, skipped, sounds, parallax: parallax(&g), lights, ambient, skylight })
 }
 
 #[cfg(test)]
@@ -1079,6 +1147,33 @@ mod tests {
         let sc = load(&Assets::open(&dir, None).unwrap()).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(sc.scripts[0].props, json!({"useAmpm": true, "useOrange": false, "use12h": true, "delimiter": ":"}));
+    }
+
+    #[test]
+    fn lights_get_world_placement_and_color_times_intensity() {
+        let dir = std::env::temp_dir().join(format!("rust_lwpe_lights_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let project = json!({"type": "scene", "file": "scene.json", "general": {"properties": {"backlight": {"type": "slider", "value": 0.25}}}});
+        let scene = json!({"general": {"ambientcolor": "0.1 0.2 0.3", "skylightcolor": "0.4 0.5 0.6"}, "objects": [
+            {"id": 1, "name": "sun", "light": "ldirectional", "origin": "100 200 0", "angles": "0 1.5707964 0",
+                "color": "0.8 0.9 1", "intensity": {"user": "backlight", "value": 0.5}},
+            {"id": 2, "name": "lamp", "light": "lspot", "parent": 3, "origin": "10 0 -5", "color": "1 1 1", "intensity": 2,
+                "radius": 600, "exponent": 0.5, "innercone": 20, "outercone": 30},
+            {"id": 3, "name": "holder", "light": "lpoint", "origin": "1000 500 0", "angles": "0 0 1.5707964"}
+        ]});
+        std::fs::write(dir.join("project.json"), project.to_string()).unwrap();
+        std::fs::write(dir.join("scene.json"), scene.to_string()).unwrap();
+        let sc = load(&Assets::open(&dir, None).unwrap()).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let near = |a: [f32; 3], b: [f32; 3]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-3);
+        assert_eq!((sc.ambient, sc.skylight), ([0.1, 0.2, 0.3], [0.4, 0.5, 0.6]));
+        assert!(sc.skipped.is_empty(), "{:?}", sc.skipped);
+        let [sun, lamp, holder] = &sc.lights[..] else { panic!("{} lights", sc.lights.len()) };
+        assert_eq!((sun.kind, lamp.kind, holder.kind), (LightKind::Directional, LightKind::Spot, LightKind::Point));
+        // the option value wins over the saved intensity, and the light shines along its rotated +X axis
+        assert!(near(sun.color, [0.2, 0.225, 0.25]) && near(sun.axis, [0.0, 0.0, -1.0]), "{sun:?}");
+        assert!(near(lamp.origin, [1000.0, 510.0, -5.0]) && near(lamp.axis, [0.0, 1.0, 0.0]), "{lamp:?}");
+        assert_eq!((lamp.color, lamp.radius, lamp.exponent, lamp.cones), ([2.0; 3], 600.0, 0.5, [20.0, 30.0]));
     }
 
     #[test]

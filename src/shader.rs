@@ -1,7 +1,7 @@
 //! Translates Wallpaper Engine HLSL-flavored GLSL shaders to Vulkan `#version 450`
 //! and compiles them to disk-cached SPIR-V on demand via `glslc`.
 
-use crate::scene::Assets;
+use crate::scene::{Assets, Light, LightKind};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Write;
@@ -205,6 +205,78 @@ impl CompiledShader {
     }
 }
 
+/// The light uniforms PerformLighting_V1 reads, packed as wallpaper64.exe packs them: color times intensity with
+/// radius in `.w`, then position and direction with exponent or cone cosines in `.w`.
+pub fn light_uniforms(lights: &[Light]) -> Vec<(&'static str, Vec<f32>)> {
+    let mut out: Vec<(&'static str, Vec<f32>)> = vec![];
+    let mut push = |name, v: [f32; 4]| match out.iter_mut().find(|(n, _)| *n == name) {
+        Some((_, vals)) => vals.extend(v),
+        None => out.push((name, v.to_vec())),
+    };
+    for l in lights {
+        let ([r, g, b], [x, y, z], [ax, ay, az], [ex, ey, ez]) = (l.color, l.origin, l.axis, l.end);
+        match l.kind {
+            LightKind::Point => {
+                push("g_LPoint_Color", [r, g, b, l.radius]);
+                push("g_LPoint_Origin", [x, y, z, l.exponent]);
+            }
+            LightKind::Spot => {
+                let [inner, outer] = l.cones.map(|d| d.to_radians().cos());
+                push("g_LSpot_Color", [r, g, b, l.radius]);
+                push("g_LSpot_Origin", [x, y, z, inner]);
+                push("g_LSpot_Direction", [ax, ay, az, outer]);
+                push("g_LSpot_Exponent", [l.exponent, 0.0, 0.0, 0.0]);
+            }
+            LightKind::Tube => {
+                push("g_LTube_Color", [r, g, b, l.radius]);
+                push("g_LTube_OriginA", [x, y, z, l.exponent]);
+                push("g_LTube_OriginB", [ex, ey, ez, 0.0]);
+            }
+            LightKind::Directional => {
+                push("g_LDirectional_Color", [r, g, b, 1.0]);
+                push("g_LDirectional_Direction", [-ax, -ay, -az, 0.0]);
+            }
+        }
+    }
+    out
+}
+
+/// PerformLighting_V1 for a scene's light counts (point, spot, tube, directional), built from the templates in
+/// wallpaper64.exe without their shadow and cookie variants.
+fn lighting_v1([np, ns, nt, nd]: [usize; 4]) -> String {
+    if np + ns + nt + nd == 0 {
+        return "vec3 PerformLighting_V1(vec3 worldPos, vec3 albedo, vec3 normal, vec3 viewDir,\n\
+                vec3 specularTint, vec3 baseReflectance, float roughness, float metallic) { return vec3(0.0); }\n"
+            .into();
+    }
+    let kinds: [(usize, &[&str], &str); 4] = [
+        (np, &["g_LPoint_Color", "g_LPoint_Origin"],
+            "vec3 lightDelta = g_LPoint_Origin[i].xyz - worldPos;\n\
+            light += ComputePBRLightShadow(normal, lightDelta, viewVector, color, g_LPoint_Color[i].rgb, g_LPoint_Color[i].w, g_LPoint_Origin[i].w, specularTint, ambient, roughness, metallic, 1.0);"),
+        (ns, &["g_LSpot_Color", "g_LSpot_Origin", "g_LSpot_Direction", "g_LSpot_Exponent"],
+            "vec3 lightDelta = g_LSpot_Origin[i].xyz - worldPos;\n\
+            float spotCookie = -dot(normalize(lightDelta), g_LSpot_Direction[i].xyz);\n\
+            spotCookie = smoothstep(g_LSpot_Direction[i].w, g_LSpot_Origin[i].w, spotCookie);\n\
+            light += ComputePBRLightShadow(normal, lightDelta, viewVector, color, g_LSpot_Color[i].rgb * spotCookie, g_LSpot_Color[i].w, g_LSpot_Exponent[i].x, specularTint, ambient, roughness, metallic, 1.0);"),
+        (nt, &["g_LTube_Color", "g_LTube_OriginA", "g_LTube_OriginB"],
+            "vec3 lightDelta = PointSegmentDelta(worldPos, g_LTube_OriginA[i].xyz, g_LTube_OriginB[i].xyz);\n\
+            light += ComputePBRLightShadow(normal, lightDelta, viewVector, color, g_LTube_Color[i].rgb, g_LTube_Color[i].w, g_LTube_OriginA[i].w, specularTint, ambient, roughness, metallic, 1.0);"),
+        (nd, &["g_LDirectional_Color", "g_LDirectional_Direction"],
+            "light += ComputePBRLightShadowInfinite(normal, g_LDirectional_Direction[i].xyz, viewVector, color, g_LDirectional_Color[i].rgb, specularTint, ambient, roughness, metallic, 1.0);"),
+    ];
+    let mut s = String::new();
+    for (n, names, _) in kinds.iter().filter(|k| k.0 > 0) {
+        for name in names.iter() {
+            s += &format!("uniform vec4 {name}[{n}];\n");
+        }
+    }
+    s += "vec3 PerformLighting_V1(vec3 worldPos, vec3 color, vec3 normal, vec3 viewVector, vec3 specularTint, vec3 ambient, float roughness, float metallic)\n{\n\tvec3 light = CAST3(0.0);\n";
+    for (n, _, body) in kinds.iter().filter(|k| k.0 > 0) {
+        s += &format!("\tfor (int i = 0; i < {n}; ++i) {{\n{body}\n\t}}\n");
+    }
+    s + "\treturn light;\n}\n"
+}
+
 pub fn parse_vec(v: &Value) -> Vec<f32> {
     match v {
         Value::Number(n) => n.as_f64().map(|x| vec![x as f32]).unwrap_or_default(),
@@ -230,8 +302,10 @@ pub fn compile_shader(
 ) -> Result<CompiledShader, String> {
     let v_raw = read_shader(assets, effect_dir, shader_name, "vert")?;
     let f_raw = read_shader(assets, effect_dir, shader_name, "frag")?;
-    let v_exp = expand_includes(assets, effect_dir, &v_raw, 0);
-    let f_exp = expand_includes(assets, effect_dir, &f_raw, 0);
+    let count = |k: &str| combos.iter().find(|(n, _)| n.eq_ignore_ascii_case(k)).map_or(0, |&(_, v)| v.max(0) as usize);
+    let lights = ["LIGHTS_POINT", "LIGHTS_SPOT", "LIGHTS_TUBE", "LIGHTS_DIRECTIONAL"].map(count);
+    let v_exp = expand_includes(assets, effect_dir, &v_raw, 0, lights);
+    let f_exp = expand_includes(assets, effect_dir, &f_raw, 0, lights);
 
     let mut active: BTreeMap<String, i32> = combos.iter().map(|(k, v)| (k.to_ascii_uppercase(), *v)).collect();
     active.entry("GLSL".into()).or_insert(1);
@@ -301,7 +375,7 @@ fn read_shader(a: &Assets, effect_dir: Option<&str>, name: &str, ext: &str) -> R
     Err(format!("shader not found: shaders/{clean}.{ext}"))
 }
 
-fn expand_includes(a: &Assets, effect_dir: Option<&str>, src: &str, depth: usize) -> String {
+fn expand_includes(a: &Assets, effect_dir: Option<&str>, src: &str, depth: usize, lights: [usize; 4]) -> String {
     if depth >= 16 {
         return src.to_string();
     }
@@ -315,16 +389,13 @@ fn expand_includes(a: &Assets, effect_dir: Option<&str>, src: &str, depth: usize
                 .or_else(|| a.read_in(effect_dir, inc))
                 .map(|b| String::from_utf8_lossy(&b).trim_start_matches('\u{feff}').replace("\r\n", "\n"));
             if let Some(content) = body {
-                out.push_str(&expand_includes(a, effect_dir, &content, depth + 1));
+                out.push_str(&expand_includes(a, effect_dir, &content, depth + 1, lights));
                 out.push('\n');
                 continue;
             }
         } else if let Some(req) = t.strip_prefix("#require") {
             if req.trim() == "LightingV1" {
-                out.push_str(
-                    "vec3 PerformLighting_V1(vec3 worldPos, vec3 albedo, vec3 normal, vec3 viewDir,\n\
-                     vec3 specularTint, vec3 baseReflectance, float roughness, float metallic) { return vec3(0.0); }\n",
-                );
+                out.push_str(&lighting_v1(lights));
                 continue;
             }
         }
@@ -1294,6 +1365,39 @@ mod tests {
             .expect("genericparticle refract");
         assert!(p.default_textures.iter().any(|(slot, name)| *slot == 3 && name == "_rt_FullFrameBuffer"));
         assert!(p.ubo_fields.iter().any(|f| f.name == "g_Texture0Resolution"));
+    }
+
+    #[test]
+    fn lit_shaders_get_lighting_for_the_scene_light_counts() {
+        let Some(a) = we_assets() else { return };
+        let combos = [("LIGHTING".into(), 1), ("LIGHTS_SPOT".into(), 1), ("LIGHTS_DIRECTIONAL".into(), 2)];
+        let c = compile_shader(&a, None, "genericimage4", &combos, &[0], 0, 0).expect("lit genericimage4");
+        let ty = |n: &str| c.ubo_fields.iter().find(|f| f.name == n).map(|f| f.ty.clone());
+        assert_eq!(ty("g_LSpot_Direction"), Some(UniformTy::Vec4Arr(1)));
+        assert_eq!(ty("g_LDirectional_Color"), Some(UniformTy::Vec4Arr(2)));
+        assert_eq!(ty("g_LPoint_Color"), None);
+    }
+
+    #[test]
+    fn light_uniforms_pack_like_wallpaper_engine() {
+        use crate::scene::{Light, LightKind};
+        let light = |kind| Light { kind, color: [1.0, 0.5, 0.25], radius: 600.0, exponent: 2.0, cones: [60.0, 90.0], origin: [1.0, 2.0, 3.0], axis: [0.0, 0.0, -1.0], end: [4.0, 5.0, 6.0] };
+        let u = light_uniforms(&[light(LightKind::Spot), light(LightKind::Directional), light(LightKind::Point), light(LightKind::Tube)]);
+        let get = |n: &str| u.iter().find(|(k, _)| *k == n).map(|(_, v)| v.clone()).unwrap_or_default();
+        let near = |n: &str, b: [f32; 4]| {
+            let a = get(n);
+            assert!(a.len() == 4 && a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-6), "{n}: {a:?}");
+        };
+        near("g_LSpot_Color", [1.0, 0.5, 0.25, 600.0]);
+        near("g_LSpot_Origin", [1.0, 2.0, 3.0, 0.5]); // cos(inner cone)
+        near("g_LSpot_Direction", [0.0, 0.0, -1.0, 0.0]); // cos(outer cone)
+        near("g_LSpot_Exponent", [2.0, 0.0, 0.0, 0.0]);
+        near("g_LDirectional_Color", [1.0, 0.5, 0.25, 1.0]);
+        near("g_LDirectional_Direction", [0.0, 0.0, 1.0, 0.0]); // toward the light
+        near("g_LPoint_Color", [1.0, 0.5, 0.25, 600.0]);
+        near("g_LPoint_Origin", [1.0, 2.0, 3.0, 2.0]);
+        near("g_LTube_OriginA", [1.0, 2.0, 3.0, 2.0]);
+        near("g_LTube_OriginB", [4.0, 5.0, 6.0, 0.0]);
     }
 
     fn frag(body: &str) -> String {

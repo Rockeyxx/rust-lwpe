@@ -5,7 +5,7 @@ use crate::audio::AudioMonitor;
 use crate::mdl;
 use crate::media::{self, MediaEvent, MediaInfo};
 use crate::particles::{Inst, Sim};
-use crate::scene::{self, Assets, Blend, Layer, Material, Scene, Xform};
+use crate::scene::{self, Assets, Blend, Layer, LightKind, Material, Scene, Xform};
 use crate::script::{ScriptPatch, ScriptRuntime, SoundCmd};
 use crate::shader::{self, CompiledShader, UboField};
 use crate::tex::{self, Format};
@@ -104,6 +104,8 @@ struct DynUbo {
     pointer_last: Option<UboField>,
     pointer_state: Option<UboField>,
     parallax: Option<UboField>,
+    /// g_ModelMatrix, for lit passes only
+    model: Option<UboField>,
 }
 
 impl DynUbo {
@@ -1498,6 +1500,17 @@ impl Renderer {
             if k == 0 && tex0.is_some_and(|i| self.texs[i].frames.len() > 1) {
                 combos.insert("SPRITESHEET".into(), 1);
             }
+            let lit = combos.get("LIGHTING").is_some_and(|&v| v != 0);
+            if lit {
+                // as wallpaper64.exe does: the light counts, and a head-on view vector for 2D scenes
+                combos.insert("SCENE_ORTHO".into(), 1);
+                for (kind, key) in [(LightKind::Point, "LIGHTS_POINT"), (LightKind::Spot, "LIGHTS_SPOT"), (LightKind::Tube, "LIGHTS_TUBE"), (LightKind::Directional, "LIGHTS_DIRECTIONAL")] {
+                    let n = sc.lights.iter().filter(|l| l.kind == kind).count();
+                    if n > 0 {
+                        combos.insert(key.into(), n as i32);
+                    }
+                }
+            }
             let skinned = k == 0 && puppet_data.is_some();
             if skinned {
                 if let Some((ref m_mdl, _, _)) = puppet_data {
@@ -1566,7 +1579,7 @@ impl Renderer {
             ubo_bytes.resize(ubo_off + aligned, 0);
             let mut ubo_init = vec![0u8; sh.ubo_size];
 
-            write_static_uniforms(&sh, &mut ubo_init, img, &sp.mat.constants, &sp.constants);
+            write_static_uniforms(&sh, &mut ubo_init, sc, img, &sp.mat.constants, &sp.constants);
             for (idx, tr) in slots.iter().enumerate() {
                 if let Some(TexRef::Asset(ti)) = tr {
                     sh.write_f32(&mut ubo_init, &format!("g_Texture{idx}Resolution"), &self.texs[*ti].res);
@@ -1655,6 +1668,7 @@ impl Renderer {
                 pointer_last: find_f("g_PointerPositionLast"),
                 pointer_state: find_f("g_PointerState"),
                 parallax: find_f("g_ParallaxPosition"),
+                model: find_f("g_ModelMatrix").filter(|_| lit),
             };
             if dyn_f.time.is_some() {
                 self.animated = true;
@@ -2538,11 +2552,8 @@ impl Renderer {
                                     vk::Extent2D { width: rw, height: rh }
                                 }
                             };
-                            let scene_mvp = if p.fullscreen_passthrough {
-                                Mat4::IDENTITY
-                            } else {
-                                vp * p.model * anchors[di] * Mat4::from_scale(Vec3::new(p.size[0], p.size[1], 1.0))
-                            };
+                            let world = p.model * anchors[di] * Mat4::from_scale(Vec3::new(p.size[0], p.size[1], 1.0));
+                            let scene_mvp = if p.fullscreen_passthrough { Mat4::IDENTITY } else { vp * world };
                             let mvp = match &p.dst {
                                 PassDst::Scene => scene_mvp,
                                 _ if p.passthrough_copy => scene_mvp,
@@ -2566,6 +2577,11 @@ impl Renderer {
                                 wr(dst_slice, &p.dyn_f.mvp_inv, &mvp.inverse().to_cols_array());
                                 wr(dst_slice, &p.dyn_f.eff_mvp, &scene_mvp.to_cols_array());
                                 wr(dst_slice, &p.dyn_f.vp, &view_proj.to_cols_array());
+                                if p.dyn_f.model.is_some() {
+                                    // lit shaders place the quad at g_ViewProjectionMatrix * g_ModelMatrix and light it at g_ModelMatrix
+                                    wr(dst_slice, &p.dyn_f.model, &world.to_cols_array());
+                                    wr(dst_slice, &p.dyn_f.vp, &(mvp * world.inverse()).to_cols_array());
+                                }
                                 wr(dst_slice, &p.dyn_f.time, &[time]);
                                 wr(dst_slice, &p.dyn_f.daytime, &[0.5]);
                                 wr(dst_slice, &p.dyn_f.pointer, &pointer);
@@ -2809,6 +2825,7 @@ fn write_field_slice(buf: &mut [u8], f: &UboField, vals: &[f32]) {
 fn write_static_uniforms(
     sh: &CompiledShader,
     buf: &mut [u8],
+    sc: &Scene,
     img: &scene::Image,
     mat_c: &[(String, Value)],
     ov_c: &[(String, Value)],
@@ -2822,8 +2839,11 @@ fn write_static_uniforms(
     sh.write_f32(buf, "g_Color", &c);
     sh.write_f32(buf, "g_Color4", &c4);
     sh.write_f32(buf, "g_CompositeColor", &[1.0, 1.0, 1.0]);
-    sh.write_f32(buf, "g_LightAmbientColor", &[0.3, 0.3, 0.3]);
-    sh.write_f32(buf, "g_LightSkylightColor", &[0.3, 0.3, 0.3]);
+    sh.write_f32(buf, "g_LightAmbientColor", &sc.ambient);
+    sh.write_f32(buf, "g_LightSkylightColor", &sc.skylight);
+    for (name, vals) in shader::light_uniforms(&sc.lights) {
+        sh.write_f32(buf, name, &vals);
+    }
     sh.write_f32(buf, "g_EyePosition", &[0.0, 0.0, 1000.0]);
     sh.write_f32(buf, "g_TextureReductionScale", &[1.0]);
     let ident3 = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
@@ -2890,11 +2910,7 @@ pub fn persp_mvp(scene: [f32; 2], out: [f32; 2], fov_deg: f32, x: Xform) -> Mat4
         Vec4::new(0.0, 0.0, (n * f) / (n - f), 0.0),
     );
     let view = Mat4::from_translation(Vec3::new(0.0, 0.0, -1000.0));
-    let centered = Mat4::from_translation(Vec3::new(x.origin[0] - scene[0] * 0.5, x.origin[1] - scene[1] * 0.5, x.origin[2]))
-        * Mat4::from_rotation_z(x.angle)
-        * Mat4::from_rotation_y(x.angles[1])
-        * Mat4::from_rotation_x(-x.angles[0])
-        * Mat4::from_scale(Vec3::from(x.scale));
+    let centered = Mat4::from_translation(Vec3::new(-scene[0] * 0.5, -scene[1] * 0.5, 0.0)) * x.matrix();
     clip * proj * view * centered
 }
 
