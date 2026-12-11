@@ -1694,10 +1694,9 @@ impl Renderer {
             }
             for s in slots.iter().flatten() {
                 if matches!(s, TexRef::FullFb) {
+                    // any pass reading the framebuffer sees the scene as it was before this layer
                     self.needs_full_fb = true;
-                    if k == 0 {
-                        snapshot_before = true;
-                    }
+                    snapshot_before = true;
                 }
             }
 
