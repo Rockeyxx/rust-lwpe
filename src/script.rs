@@ -225,19 +225,13 @@ globalThis.__makeLayer = function(id, name, visible, alpha, c, o, s, a, sz, text
     text: text,
     __lastText: text,
     __texFrame: -1,
-    __texPaused: false,
+    __texDur: [],
     getEffect(n) {
       const e = (globalThis.__fxByName[l.id] || {})[n];
       return e ? globalThis.__fxVis(l.id, e[0], e[1]) : { visible: true, setShaderConstantValue(){}, getShaderConstantValue(){ return 0; } };
     },
     getTextureAnimation() {
-      return {
-        pause() { l.__texPaused = true; globalThis.__watchId(l.id); },
-        play() { l.__texPaused = false; },
-        stop() { l.__texPaused = true; l.__texFrame = 0; globalThis.__watchId(l.id); },
-        setFrame(f) { l.__texFrame = Math.max(0, Number(f) | 0); globalThis.__watchId(l.id); },
-        getFrame() { return Math.max(0, l.__texFrame); }
-      };
+      return l.__ta || (l.__ta = globalThis.__texAnim(l));
     },
     play() { l.__playing = true; globalThis.__soundCmds.push([l.id, 0, typeof l.volume === 'number' ? l.volume : -1]); },
     pause() { l.__playing = false; globalThis.__soundCmds.push([l.id, 1, 0]); },
@@ -248,6 +242,49 @@ globalThis.__makeLayer = function(id, name, visible, alpha, c, o, s, a, sz, text
   globalThis.__layers[id] = l;
   if (name && !globalThis.__layersByName[name]) globalThis.__layersByName[name] = l;
   return l;
+};
+globalThis.__texOwn = [];
+function __texIndex(d, t) {
+  const total = d.reduce((x, y) => x + y, 0);
+  if (!(total > 0)) return 0;
+  let at = t % total;
+  if (at < 0) at += total;
+  for (let i = 0; i < d.length; i++) { at -= d[i]; if (at < 0) return i; }
+  return 0;
+}
+globalThis.__texAnim = function(l) {
+  const ta = {
+    _own: false, _t: 0, _r: 1, _p: true,
+    get frameCount() { return l.__texDur.length; },
+    get duration() { return l.__texDur.reduce((x, y) => x + y, 0); },
+    get rate() { return this._r; },
+    set rate(v) { v = Number(v); if (!Number.isFinite(v)) return; if (v !== 1) this._leave(); this._r = v; },
+    _leave() {
+      if (this._own) return;
+      this._own = true;
+      this._t = globalThis.engine.runtime;
+      globalThis.__texOwn.push(this);
+      globalThis.__watchId(l.id);
+    },
+    _show() { l.__texFrame = __texIndex(l.__texDur, this._t); },
+    _tick(dt) { if (this._p) this._t += dt * this._r; this._show(); },
+    play() { this._p = true; },
+    pause() { this._leave(); this._p = false; this._show(); },
+    stop() { this._leave(); this._p = false; this._t = 0; this._show(); },
+    isPlaying() { return !this._own || this._p; },
+    getFrame() { return __texIndex(l.__texDur, this._own ? this._t : globalThis.engine.runtime); },
+    setFrame(f) {
+      this._leave();
+      const n = Math.max(0, Math.min(l.__texDur.length - 1, Number(f) | 0));
+      this._t = l.__texDur.slice(0, n).reduce((x, y) => x + y, 0);
+      this._show();
+    },
+    join() {
+      this._own = false; this._r = 1; this._p = true; l.__texFrame = -1;
+      globalThis.__texOwn = globalThis.__texOwn.filter(x => x !== this);
+    }
+  };
+  return ta;
 };
 function __toBool(v) {
   if (typeof v === 'boolean') return v;
@@ -339,6 +376,7 @@ globalThis.__tickAll = function(time, dt) {
     }
   }
   globalThis.__timers = keep;
+  for (const ta of globalThis.__texOwn) ta._tick(dt);
   for (const s of globalThis.__scripts) {
     if (s.mod._update) {
       try {
@@ -733,6 +771,12 @@ impl ScriptRuntime {
         });
     }
 
+    /// Sprite frame durations (seconds) of layers whose first texture is animated.
+    pub fn set_tex_frames(&mut self, frames: &[(i64, Vec<f32>)]) {
+        let code: String = frames.iter().map(|(id, d)| format!("if (__layers[{id}]) __layers[{id}].__texDur = {d:?};")).collect();
+        let _ = self.ctx.with(|ctx| ctx.eval::<Value, _>(code).map(|_| ()));
+    }
+
     pub fn sounds_ended(&mut self, ids: &[i64]) {
         let ids: Vec<String> = ids.iter().map(i64::to_string).collect();
         let code = format!("for (const id of [{}]) if (__layers[id]) __layers[id].__playing = false;", ids.join(","));
@@ -927,6 +971,46 @@ mod tests {
         js::<bool>(&rt, "thisScene.getLayer('b').solid = true");
         rt.tick(0.2, 0.1);
         assert!(rt.takes_cursor(2));
+    }
+
+    #[test]
+    fn texture_animation_reports_frames_and_runs_its_own_clock() {
+        let (sc, a) = fixture("texanim", serde_json::json!([{"id": 1, "name": "s", "text": {"value": "x", "script": "export function init(v) { shared.ta = thisLayer.getTextureAnimation(); return v; }"}}]));
+        let mut rt = ScriptRuntime::new(&sc, &a).unwrap();
+        rt.set_tex_frames(&[(1, vec![0.1; 4])]);
+        let frame = |rt: &mut ScriptRuntime, t: f32, dt: f32| rt.tick(t, dt).layers.iter().find(|l| l.id == 1).expect("layer 1 patched").tex_frame;
+        assert_eq!(frame(&mut rt, 0.25, 0.05), None, "on the shared texture timer");
+        assert_eq!(js::<i32>(&rt, "shared.ta.frameCount"), 4);
+        assert!((js::<f64>(&rt, "shared.ta.duration") - 0.4).abs() < 1e-6);
+        assert_eq!(js::<i32>(&rt, "shared.ta.getFrame()"), 2);
+        assert!(js::<bool>(&rt, "shared.ta.rate = 2, shared.ta.isPlaying()"));
+        assert_eq!(frame(&mut rt, 0.30, 0.05), Some(3), "rate 2 leaves the shared timer and runs twice as fast");
+        js::<bool>(&rt, "shared.ta.pause(), true");
+        assert_eq!(frame(&mut rt, 0.40, 0.10), Some(3));
+        assert!(!js::<bool>(&rt, "shared.ta.isPlaying()"));
+        js::<bool>(&rt, "shared.ta.stop(), true");
+        assert_eq!(frame(&mut rt, 0.45, 0.05), Some(0));
+        js::<bool>(&rt, "shared.ta.play(), true");
+        assert_eq!(frame(&mut rt, 0.55, 0.10), Some(2));
+        js::<bool>(&rt, "shared.ta.setFrame(1), true");
+        assert_eq!(js::<i32>(&rt, "shared.ta.getFrame()"), 1);
+        js::<bool>(&rt, "shared.ta.join(), true");
+        assert_eq!(frame(&mut rt, 0.65, 0.10), None);
+        assert_eq!(js::<i32>(&rt, "shared.ta.getFrame()"), 2);
+    }
+
+    #[test]
+    fn persona_outline_animation_stops_on_its_last_frame() {
+        let Some((sc, a)) = load_ws("2955378002") else { return };
+        let mut rt = ScriptRuntime::new(&sc, &a).expect("2955378002");
+        let outline = js::<i64>(&rt, "thisScene.getLayer('playeroutlineanim').id");
+        rt.set_tex_frames(&[(outline, vec![1.0 / 30.0; 20])]);
+        let mut shown = None;
+        for i in 1..=40 {
+            shown = rt.tick(i as f32 / 30.0 + 0.001, 1.0 / 30.0).layers.iter().find(|l| l.id == outline).and_then(|l| l.tex_frame);
+        }
+        assert_eq!(shown, Some(0));
+        assert!(!js::<bool>(&rt, "thisScene.getLayer('playeroutlineanim').getTextureAnimation().isPlaying()"));
     }
 
     #[test]

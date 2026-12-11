@@ -1100,6 +1100,24 @@ impl Renderer {
                 self.draw_id[i] = id;
             }
         }
+        if self.scripts.is_some() {
+            let frames: Vec<(i64, Vec<f32>)> = self
+                .draws_by_id
+                .iter()
+                .filter_map(|(&id, idxs)| {
+                    idxs.iter().find_map(|&i| match &self.draws[i] {
+                        Draw::ImageLayer { passes, .. } => passes.iter().find(|p| p.tex0_anim).and_then(|p| match &p.slots[0] {
+                            Some(TexRef::Asset(ti)) => Some((id, self.texs[*ti].frames.iter().map(|f| f.1).collect())),
+                            _ => None,
+                        }),
+                        _ => None,
+                    })
+                })
+                .collect();
+            if let Some(rt) = self.scripts.as_mut() {
+                rt.set_tex_frames(&frames);
+            }
+        }
         let uses_audio = self.draws.iter().any(|d| matches!(d, Draw::ImageLayer { passes, .. } if passes.iter().any(|p| p.dyn_f.has_audio())))
             || self.scripts.as_ref().is_some_and(ScriptRuntime::has_audio_buffers);
         if uses_audio && crate::ctl::audio(&sc.user_props) {
