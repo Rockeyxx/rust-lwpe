@@ -14,7 +14,7 @@ use crate::timeline::Player;
 use crate::video::{self, VideoPlayer};
 use crate::vk::{self as gvk, Gpu, R, Texture};
 use ash::vk;
-use glam::{Mat4, Vec3, Vec4};
+use glam::{Mat3, Mat4, Vec3, Vec4};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -107,8 +107,10 @@ struct DynUbo {
     pointer_last: Option<UboField>,
     pointer_state: Option<UboField>,
     parallax: Option<UboField>,
-    /// g_ModelMatrix, for lit passes only
+    /// g_ModelMatrix, for lit passes and models only
     model: Option<UboField>,
+    eye: Option<UboField>,
+    normal: Option<UboField>,
 }
 
 impl DynUbo {
@@ -163,6 +165,14 @@ struct PuppetRig {
     alpha_buf: Vec<f32>,
 }
 
+/// A perspective model's static mesh (48-byte vertices) and whether it draws with the depth buffer.
+struct StaticMesh {
+    vb: (vk::Buffer, vk::DeviceMemory),
+    ib: (vk::Buffer, vk::DeviceMemory),
+    index_count: u32,
+    depth: bool,
+}
+
 struct TextRender {
     tex_idx: usize,
     font: Option<fontdue::Font>,
@@ -178,6 +188,7 @@ struct ShaderPass {
     passthrough_copy: bool,
     custom_vb: Option<(vk::Buffer, vk::DeviceMemory)>,
     rig: Option<PuppetRig>,
+    mesh: Option<StaticMesh>,
     fx_id: Option<(usize, usize)>,
     fx_fields: Vec<(String, UboField)>,
     model: Mat4,
@@ -240,6 +251,8 @@ struct PipeKey {
     blend: u8,
     offscreen: bool,
     skinned: bool,
+    /// a static mesh's depth test, depth write and back-face cull
+    mesh: Option<(bool, bool, bool)>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -518,15 +531,18 @@ pub struct Renderer {
     draws: Vec<Draw>,
     scene_fb: Option<Texture>,
     full_fb: Option<Texture>,
+    depth_fb: Option<Texture>,
     edge_strip: Option<Texture>,
     pp_targets: HashMap<(u32, u32), [Texture; 2]>,
     named_targets: HashMap<(String, u32, u32), Texture>,
     target_extent: (vk::Extent2D, vk::Extent2D),
     target_gen: u64,
     needs_full_fb: bool,
+    needs_depth: bool,
     clear: [f32; 3],
     scene_size: [f32; 2],
     fov: f32,
+    persp_fov: f32,
     pub scaling: Scaling,
     pub align: Align,
     pub grade: Grade,
@@ -697,15 +713,18 @@ impl Renderer {
                 draws: vec![],
                 scene_fb: None,
                 full_fb: None,
+                depth_fb: None,
                 edge_strip: None,
                 pp_targets: HashMap::new(),
                 named_targets: HashMap::new(),
                 target_extent: Default::default(),
                 target_gen: 0,
                 needs_full_fb: false,
+                needs_depth: false,
                 clear: [0.0; 3],
                 scene_size: [1920.0, 1080.0],
                 fov: 50.0,
+                persp_fov: 50.0,
                 scaling: Scaling::Fill,
                 align: Align::default(),
                 grade: Grade::default(),
@@ -844,13 +863,15 @@ impl Renderer {
         }
     }
 
-    fn fx_pipeline(&mut self, gpu: &Gpu, vspv: &[u8], fspv: &[u8], blend: Blend, offscreen: bool, skinned: bool) -> R<vk::Pipeline> {
+    #[allow(clippy::too_many_arguments)]
+    fn fx_pipeline(&mut self, gpu: &Gpu, vspv: &[u8], fspv: &[u8], blend: Blend, offscreen: bool, skinned: bool, mesh: Option<(bool, bool, bool)>) -> R<vk::Pipeline> {
         let key = PipeKey {
             vert: vspv.to_vec(),
             frag: fspv.to_vec(),
             blend: match blend { Blend::Opaque => 0, Blend::Translucent => 1, Blend::Additive => 2 },
             offscreen,
             skinned,
+            mesh,
         };
         if let Some(&p) = self.fx_pipelines.get(&key) {
             return Ok(p);
@@ -876,21 +897,35 @@ impl Renderer {
                 vk::VertexInputAttributeDescription::default().location(4).format(vk::Format::R32G32B32A32_UINT).offset(40),
                 vk::VertexInputAttributeDescription::default().location(5).format(vk::Format::R32G32B32A32_SFLOAT).offset(56),
             ];
+            let vb_mesh = [vk::VertexInputBindingDescription::default().stride(48).input_rate(vk::VertexInputRate::VERTEX)];
+            let va_mesh = [
+                vk::VertexInputAttributeDescription::default().location(0).format(vk::Format::R32G32B32_SFLOAT).offset(0),
+                vk::VertexInputAttributeDescription::default().location(1).format(vk::Format::R32G32_SFLOAT).offset(40),
+                vk::VertexInputAttributeDescription::default().location(2).format(vk::Format::R32G32B32_SFLOAT).offset(12),
+                vk::VertexInputAttributeDescription::default().location(3).format(vk::Format::R32G32B32A32_SFLOAT).offset(24),
+            ];
             let vi = if skinned {
                 vk::PipelineVertexInputStateCreateInfo::default().vertex_binding_descriptions(&vb_skin).vertex_attribute_descriptions(&va_skin)
+            } else if mesh.is_some() {
+                vk::PipelineVertexInputStateCreateInfo::default().vertex_binding_descriptions(&vb_mesh).vertex_attribute_descriptions(&va_mesh)
             } else {
                 vk::PipelineVertexInputStateCreateInfo::default().vertex_binding_descriptions(&vb_quad).vertex_attribute_descriptions(&va_quad)
             };
             let ia = vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::TRIANGLE_LIST);
             let vp = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
-            let rs = vk::PipelineRasterizationStateCreateInfo::default().cull_mode(vk::CullModeFlags::NONE).line_width(1.0);
+            let cull = if mesh.is_some_and(|m| m.2) { vk::CullModeFlags::BACK } else { vk::CullModeFlags::NONE };
+            let rs = vk::PipelineRasterizationStateCreateInfo::default().cull_mode(cull).line_width(1.0);
             let ms = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
-            let dyns = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
-            let ds = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyns);
+            // a mesh's winding on screen depends on the camera flip, so its front face is set per draw
+            let dyns = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR, vk::DynamicState::FRONT_FACE];
+            let ds = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyns[..if mesh.is_some() { 3 } else { 2 }]);
             let formats = [self.format];
             let atts = [blend_att(blend, offscreen)];
             let cb = vk::PipelineColorBlendStateCreateInfo::default().attachments(&atts);
-            let mut rendering = vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&formats);
+            let (dtest, dwrite) = mesh.map_or((false, false), |m| (m.0, m.1));
+            let dss = vk::PipelineDepthStencilStateCreateInfo::default().depth_test_enable(dtest).depth_write_enable(dwrite).depth_compare_op(vk::CompareOp::LESS_OR_EQUAL);
+            let depth_fmt = if dtest || dwrite { vk::Format::D32_SFLOAT } else { vk::Format::UNDEFINED };
+            let mut rendering = vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&formats).depth_attachment_format(depth_fmt);
             let info = vk::GraphicsPipelineCreateInfo::default()
                 .stages(&stages)
                 .vertex_input_state(&vi)
@@ -898,6 +933,7 @@ impl Renderer {
                 .viewport_state(&vp)
                 .rasterization_state(&rs)
                 .multisample_state(&ms)
+                .depth_stencil_state(&dss)
                 .color_blend_state(&cb)
                 .dynamic_state(&ds)
                 .layout(self.fx_layout)
@@ -945,9 +981,11 @@ impl Renderer {
         self.scene_size = [sc.width, sc.height];
         self.fov = sc.fov;
         (self.shake, self.zoom) = (sc.camera_shake, sc.zoom);
+        self.persp_fov = sc.persp_fov;
         self.animated = self.shake.is_some();
         self.uses_pointer = false;
         self.needs_full_fb = false;
+        self.needs_depth = false;
         self.last_time = 0.0;
         self.scripts = if sc.scripts.is_empty() { None } else { self.animated = true; ScriptRuntime::new(sc, assets).ok() };
         self.timelines = Player::new(&sc.timelines, &sc.all_layers);
@@ -1023,6 +1061,7 @@ impl Renderer {
                                 effects: tx.effects.clone(),
                                 puppet: None,
                                 anim_layers: vec![],
+                                model: None,
                             };
                             let tr = TextRender { tex_idx: ti, font, spec: tx.spec.clone(), current: init_txt, anchor: tx.anchor.clone() };
                             if let Err(e) = self.build_image_layer(gpu, sc, assets, &mut cache, &mut ubo_bytes, &img, Some(tr)) {
@@ -1390,6 +1429,13 @@ impl Renderer {
             }
             (!verts.is_empty() && !indices.is_empty()).then_some((parsed, verts, indices))
         });
+        let mesh_data = match &img.model {
+            Some(m) => {
+                let mesh = assets.read(&m.path).and_then(|b| mdl::parse(&b).ok()).and_then(|p| p.meshes.into_iter().find(|x| !x.static_verts.is_empty() && !x.indices.is_empty()));
+                Some((m, mesh.ok_or_else(|| format!("model {} has no static mesh", m.path))?))
+            }
+            None => None,
+        };
 
         let tex0 = if let Some(ref tr) = text_state {
             Some(tr.tex_idx)
@@ -1578,10 +1624,17 @@ impl Renderer {
             if k == 0 && tex0.is_some_and(|i| self.texs[i].frames.len() > 1) {
                 combos.insert("SPRITESHEET".into(), 1);
             }
+            let is_mesh = k == 0 && mesh_data.is_some();
+            if is_mesh {
+                // model shaders light by default: LIGHTING is 1 in their [COMBO] line, which materials leave out
+                combos.entry("LIGHTING".into()).or_insert(1);
+            }
             let lit = combos.get("LIGHTING").is_some_and(|&v| v != 0);
             if lit {
-                // as wallpaper64.exe does: the light counts, and a head-on view vector for 2D scenes
-                combos.insert("SCENE_ORTHO".into(), 1);
+                // as wallpaper64.exe does: the light counts, and a head-on view vector for 2D quads
+                if !is_mesh {
+                    combos.insert("SCENE_ORTHO".into(), 1);
+                }
                 for (kind, key) in [(LightKind::Point, "LIGHTS_POINT"), (LightKind::Spot, "LIGHTS_SPOT"), (LightKind::Tube, "LIGHTS_TUBE"), (LightKind::Directional, "LIGHTS_DIRECTIONAL")] {
                     let n = sc.lights.iter().filter(|l| l.kind == kind).count();
                     if n > 0 {
@@ -1641,15 +1694,15 @@ impl Renderer {
             }
             for s in slots.iter().flatten() {
                 if matches!(s, TexRef::FullFb) {
+                    // any pass reading the framebuffer sees the scene as it was before this layer
                     self.needs_full_fb = true;
-                    if k == 0 {
-                        snapshot_before = true;
-                    }
+                    snapshot_before = true;
                 }
             }
 
             let offscreen = !matches!(dst, PassDst::Scene);
-            let pipe = self.fx_pipeline(gpu, &sh.vert_spv, &sh.frag_spv, sp.mat.blend, offscreen, skinned)?;
+            let mesh_key = mesh_data.as_ref().filter(|_| is_mesh).map(|(m, _)| (m.depth_test, m.depth_write, m.cull));
+            let pipe = self.fx_pipeline(gpu, &sh.vert_spv, &sh.frag_spv, sp.mat.blend, offscreen, skinned, mesh_key)?;
 
             let align = gpu.ubo_align as usize;
             let aligned = sh.ubo_size.next_multiple_of(align);
@@ -1716,6 +1769,28 @@ impl Renderer {
             } else {
                 None
             };
+            let mesh = match mesh_data.as_ref().filter(|_| is_mesh) {
+                Some((m, mesh)) => {
+                    let mut verts = mesh.static_verts.clone();
+                    if let Some(TexRef::Asset(t0)) = slots[0] {
+                        // padded textures shrink the UVs, as for puppets
+                        let u = self.texs[t0].uv;
+                        if (u[2] - 1.0).abs() > 1e-4 || (u[3] - 1.0).abs() > 1e-4 {
+                            for v in verts.as_chunks_mut::<48>().0 {
+                                for (o, sc) in [(40, u[2]), (44, u[3])] {
+                                    let f = f32::from_le_bytes(v[o..o + 4].try_into().unwrap()) * sc;
+                                    v[o..o + 4].copy_from_slice(&f.to_le_bytes());
+                                }
+                            }
+                        }
+                    }
+                    let vb = gpu.buffer(&verts, vk::BufferUsageFlags::VERTEX_BUFFER)?;
+                    let ib = gpu.buffer(bytes(&mesh.indices), vk::BufferUsageFlags::INDEX_BUFFER)?;
+                    self.needs_depth |= m.depth_test || m.depth_write;
+                    Some(StaticMesh { vb, ib, index_count: mesh.indices.len() as u32, depth: m.depth_test || m.depth_write })
+                }
+                None => None,
+            };
             ubo_bytes[ubo_off..ubo_off + sh.ubo_size].copy_from_slice(&ubo_init);
 
             let find_f = |n: &str| sh.ubo_fields.iter().find(|f| f.name == n).cloned();
@@ -1746,7 +1821,9 @@ impl Renderer {
                 pointer_last: find_f("g_PointerPositionLast"),
                 pointer_state: find_f("g_PointerState"),
                 parallax: find_f("g_ParallaxPosition"),
-                model: find_f("g_ModelMatrix").filter(|_| lit),
+                model: find_f("g_ModelMatrix").filter(|_| lit || is_mesh),
+                eye: find_f("g_EyePosition").filter(|_| is_mesh),
+                normal: find_f("g_NormalModelMatrix").filter(|_| is_mesh),
             };
             if dyn_f.time.is_some() {
                 self.animated = true;
@@ -1759,7 +1836,7 @@ impl Renderer {
                 .filter_map(|par| find_f(&par.glsl_name).map(|f| (par.material_key.trim().to_string(), f)))
                 .collect();
 
-            let custom_vb = if !quad_ndc && rig.is_none() {
+            let custom_vb = if !quad_ndc && rig.is_none() && mesh.is_none() {
                 if let Some(TexRef::Asset(t0)) = slots[0] {
                     let u = self.texs[t0].uv;
                     if (u[2] - 1.0).abs() > 1e-4 || (u[3] - 1.0).abs() > 1e-4 {
@@ -1776,7 +1853,7 @@ impl Renderer {
 
             let desc_set = unsafe { gpu.device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(self.pool).set_layouts(&[self.fx_set_layout]))?[0] };
             let tex0_anim = matches!(slots[0], Some(TexRef::Asset(ti)) if self.texs[ti].frames.len() > 1);
-            let pass_size = if rig.is_some() { [x.scale[0], x.scale[1]] } else { [w, h] };
+            let pass_size = if rig.is_some() { [x.scale[0], x.scale[1]] } else if mesh.is_some() { [1.0, 1.0] } else { [w, h] };
 
             compiled_passes.push(ShaderPass {
                 pipeline: pipe,
@@ -1785,9 +1862,10 @@ impl Renderer {
                 passthrough_copy: img.passthrough && k == 0,
                 custom_vb,
                 rig,
+                model: if mesh.is_some() { x.matrix() } else { model },
+                mesh,
                 fx_id: sp.fx_id,
                 fx_fields,
-                model,
                 size: pass_size,
                 fullscreen_passthrough: img.fullscreen && img.passthrough,
                 slots,
@@ -2192,6 +2270,10 @@ impl Renderer {
                             let dy = gy * wxf.scale[1] + if alignment.contains("top") { -h / 2.0 } else if alignment.contains("bottom") { h / 2.0 } else { 0.0 };
                             let model = Mat4::from_translation(Vec3::from(wxf.origin) + Vec3::new(dx, dy, 0.0)) * Mat4::from_rotation_z(wxf.angle);
                             for p in passes.iter_mut() {
+                                if p.mesh.is_some() {
+                                    p.model = wxf.matrix();
+                                    continue;
+                                }
                                 p.model = model;
                                 p.size = if p.rig.is_some() { [wxf.scale[0], wxf.scale[1]] } else { [w, h] };
                             }
@@ -2211,7 +2293,8 @@ impl Renderer {
                     for &di in idxs {
                         if let Draw::ImageLayer { passes, .. } = &self.draws[di] {
                             for p in passes {
-                                if p.fx_id == Some((fp.fx_idx, fp.pass_idx)) {
+                                // a model's own material constants come as MATERIAL_PASS
+                                if p.fx_id == Some((fp.fx_idx, fp.pass_idx)) || (p.mesh.is_some() && fp.fx_idx == scene::MATERIAL_PASS) {
                                     if let Some((_, fld)) = p.fx_fields.iter().find(|(k, _)| k.eq_ignore_ascii_case(&fp.name)) {
                                         unsafe {
                                             let dst_slice = std::slice::from_raw_parts_mut(self.ubo_ptr.add(p.ubo_off), p.ubo_init.len());
@@ -2261,6 +2344,9 @@ impl Renderer {
         if let Some(t) = self.full_fb.take() {
             destroy_tex(gpu, t);
         }
+        if let Some(t) = self.depth_fb.take() {
+            destroy_tex(gpu, t);
+        }
         if let Some(t) = self.edge_strip.take() {
             destroy_tex(gpu, t);
         }
@@ -2281,7 +2367,12 @@ impl Renderer {
     fn ensure_targets(&mut self, gpu: &Gpu, full: vk::Extent2D, extent: vk::Extent2D) -> R<()> {
         // Bloom reads the scene from the screen image; only a driver that can't sample it costs a full-size copy.
         let scene_fb = self.needs_full_fb || self.post() || (self.bloom.is_some() && !gpu.swap_sampled);
-        if self.target_extent == (full, extent) && (!self.needs_full_fb || self.full_fb.is_some()) && (!scene_fb || self.scene_fb.is_some()) && (self.bloom.is_none() || !self.bloom_rts.is_empty()) {
+        if self.target_extent == (full, extent)
+            && (!self.needs_full_fb || self.full_fb.is_some())
+            && (!self.needs_depth || self.depth_fb.is_some())
+            && (!scene_fb || self.scene_fb.is_some())
+            && (self.bloom.is_none() || !self.bloom_rts.is_empty())
+        {
             // Also verify scratch / named dimensions used by current draws are allocated
             let mut missing = false;
             for dr in &self.draws {
@@ -2319,6 +2410,9 @@ impl Renderer {
         }
         if self.needs_full_fb && self.full_fb.is_none() {
             self.full_fb = Some(Texture::target(gpu, self.format, extent.width, extent.height, 1)?);
+        }
+        if self.needs_depth && self.depth_fb.is_none() {
+            self.depth_fb = Some(Texture::depth(gpu, full.width, full.height)?);
         }
         if self.bloom.is_some() && self.bloom_rts.is_empty() {
             for (w, h) in bloom_sizes(full) {
@@ -2540,6 +2634,10 @@ impl Renderer {
             gvk::barrier(d, cb, scene_img, vk::ImageLayout::UNDEFINED, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, 1);
             let mut scene_cleared = false;
             let mut in_scene_rp = false;
+            let mut depth_cleared = false;
+            let (model_cam, eye) = model_view_proj(self.scene_size, out_sz, self.persp_fov, self.zoom, shake);
+            // models see the 2D camera's parallax shift through the perspective camera
+            let model_vp = place_n * model_cam * view_proj.inverse();
 
             let begin_scene = |d: &ash::Device, cleared: &mut bool, in_rp: &mut bool| {
                 if *in_rp {
@@ -2670,6 +2768,7 @@ impl Renderer {
                                     vk::Extent2D { width: rw, height: rh }
                                 }
                             };
+                            let vp = if p.mesh.is_some() { model_vp * vp } else { vp };
                             let world = p.model * anchors[di] * Mat4::from_scale(Vec3::new(p.size[0], p.size[1], 1.0));
                             let scene_mvp = if p.fullscreen_passthrough { Mat4::IDENTITY } else { vp * world };
                             let mvp = match &p.dst {
@@ -2700,6 +2799,8 @@ impl Renderer {
                                     wr(dst_slice, &p.dyn_f.model, &world.to_cols_array());
                                     wr(dst_slice, &p.dyn_f.vp, &(mvp * world.inverse()).to_cols_array());
                                 }
+                                wr(dst_slice, &p.dyn_f.eye, &eye.to_array());
+                                wr(dst_slice, &p.dyn_f.normal, &Mat3::from_mat4(world).inverse().transpose().to_cols_array());
                                 wr(dst_slice, &p.dyn_f.time, &[time]);
                                 wr(dst_slice, &p.dyn_f.daytime, &[0.5]);
                                 wr(dst_slice, &p.dyn_f.pointer, &pointer);
@@ -2756,7 +2857,37 @@ impl Renderer {
                                     gen_mips(d, cb, t);
                                 }
                             }
+                            let depth_fb = p.mesh.as_ref().filter(|m| m.depth).map(|_| self.depth_fb.as_ref());
                             match &p.dst {
+                                PassDst::Scene if p.mesh.is_some() => {
+                                    if matches!(depth_fb, Some(None)) {
+                                        continue; // the depth buffer failed to allocate
+                                    }
+                                    end_scene(d, &mut in_scene_rp);
+                                    let att = [vk::RenderingAttachmentInfo::default()
+                                        .image_view(scene_view)
+                                        .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                                        .load_op(vk::AttachmentLoadOp::LOAD)
+                                        .store_op(vk::AttachmentStoreOp::STORE)];
+                                    let area = vk::Rect2D { offset: vk::Offset2D::default(), extent: full };
+                                    let mut datt = vk::RenderingAttachmentInfo::default();
+                                    if let Some(Some(t)) = depth_fb {
+                                        let from = if depth_cleared { vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL } else { vk::ImageLayout::UNDEFINED };
+                                        gvk::depth_barrier(d, cb, t.image, from);
+                                        datt = datt
+                                            .image_view(t.view)
+                                            .image_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL)
+                                            .load_op(if depth_cleared { vk::AttachmentLoadOp::LOAD } else { vk::AttachmentLoadOp::CLEAR })
+                                            .store_op(vk::AttachmentStoreOp::STORE)
+                                            .clear_value(vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: 1.0, stencil: 0 } });
+                                        depth_cleared = true;
+                                    }
+                                    let info = vk::RenderingInfo::default().render_area(area).layer_count(1).color_attachments(&att);
+                                    d.cmd_begin_rendering(cb, &if depth_fb.is_some() { info.depth_attachment(&datt) } else { info });
+                                    d.cmd_set_viewport(cb, 0, &[viewport(rect)]);
+                                    d.cmd_set_scissor(cb, 0, &[rect]);
+                                    d.cmd_set_front_face(cb, front_face(vp * world));
+                                }
                                 PassDst::Scene => begin_scene(d, &mut scene_cleared, &mut in_scene_rp),
                                 PassDst::Scratch(w, h, idx) => {
                                     end_scene(d, &mut in_scene_rp);
@@ -2778,6 +2909,11 @@ impl Renderer {
                                 d.cmd_bind_vertex_buffers(cb, 0, &[rig.vb.0], &[0]);
                                 d.cmd_bind_index_buffer(cb, rig.ib.0, 0, vk::IndexType::UINT16);
                                 d.cmd_draw_indexed(cb, rig.index_count, 1, 0, 0, 0);
+                            } else if let Some(m) = &p.mesh {
+                                d.cmd_bind_vertex_buffers(cb, 0, &[m.vb.0], &[0]);
+                                d.cmd_bind_index_buffer(cb, m.ib.0, 0, vk::IndexType::UINT16);
+                                d.cmd_draw_indexed(cb, m.index_count, 1, 0, 0, 0);
+                                d.cmd_end_rendering(cb);
                             } else {
                                 d.cmd_bind_vertex_buffers(cb, 0, &[vb], &[0]);
                                 d.cmd_draw(cb, 6, 1, 0, 0);
@@ -3067,6 +3203,32 @@ pub fn persp_mvp(scene: [f32; 2], out: [f32; 2], fov_deg: f32, x: Xform) -> Mat4
     clip * proj * view * centered
 }
 
+/// Wallpaper Engine's camera for `perspective` objects in a 2D scene (wallpaper64.exe 0x1401e5b60):
+/// the eye looks down -z from where the fov exactly fills the visible region, so z = 0 matches the 2D camera,
+/// zoom and shake included.
+pub fn model_view_proj(scene: [f32; 2], out: [f32; 2], fov_deg: f32, zoom: f32, shake: [f32; 2]) -> (Mat4, Vec3) {
+    let s = cover_scale(scene, out);
+    let (vw, vh) = (out[0] / s, out[1] / s);
+    let fov = fov_deg.clamp(0.1, 179.9).to_radians();
+    let eye = Vec3::new(scene[0] * 0.5 + shake[0], scene[1] * 0.5 + shake[1], vh / zoom * 0.5 / (fov * 0.5).tan());
+    let (g, n, f) = (1.0 / (fov * 0.5).tan(), 5.0, 15000f32.max(eye.z + 1000.0));
+    let proj = Mat4::from_cols(
+        Vec4::new(g * vh / vw, 0.0, 0.0, 0.0),
+        Vec4::new(0.0, -g, 0.0, 0.0),
+        Vec4::new(0.0, 0.0, f / (n - f), -1.0),
+        Vec4::new(0.0, 0.0, n * f / (n - f), 0.0),
+    );
+    (proj * Mat4::from_translation(-eye), eye)
+}
+
+/// The front face that keeps triangles wound counter-clockwise towards the camera, after any mirroring in `vp`.
+fn front_face(vp: Mat4) -> vk::FrontFace {
+    let p = vp.inverse().project_point3(Vec3::new(0.0, 0.0, 0.5));
+    let [a, b, c] = [p, p + Vec3::X, p + Vec3::Y].map(|q| vp.project_point3(q));
+    let area = (b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y);
+    if area < 0.0 { vk::FrontFace::COUNTER_CLOCKWISE } else { vk::FrontFace::CLOCKWISE }
+}
+
 fn bytes<T: Copy>(v: &[T]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) }
 }
@@ -3210,6 +3372,12 @@ unsafe fn free_passes(d: &ash::Device, passes: Vec<ShaderPass>) {
                 d.destroy_buffer(rig.ib.0, None);
                 d.free_memory(rig.ib.1, None);
             }
+            if let Some(m) = p.mesh {
+                for (b, mem) in [m.vb, m.ib] {
+                    d.destroy_buffer(b, None);
+                    d.free_memory(mem, None);
+                }
+            }
         }
     }
 }
@@ -3300,7 +3468,7 @@ fn check_mip_sizes(fmt: vk::Format, mips: &[tex::Mip]) -> R<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{layer_writes, Align, bloom_sizes, scene_camera, shake_offset, anchor_offset, scene_insets, EffectFailed, Scaling, image_rect, cover, edge_blits, frame_uv, is_render_target, mip_count, scene_scratch, PassDst, TexRef, rgba_mips, screen_footprint, Cursor, cursor_events, cursor_world, layer_local, parallax_offset, parallax_step, persp_mvp, place, pointer_uv, refit, retry_without_failing_effects, write_field_slice};
+    use super::{layer_writes, Align, bloom_sizes, front_face, model_view_proj, scene_camera, shake_offset, anchor_offset, scene_insets, EffectFailed, Scaling, image_rect, cover, edge_blits, frame_uv, is_render_target, mip_count, scene_scratch, PassDst, TexRef, rgba_mips, screen_footprint, Cursor, cursor_events, cursor_world, layer_local, parallax_offset, parallax_step, persp_mvp, place, pointer_uv, refit, retry_without_failing_effects, write_field_slice};
     use ash::vk;
     use crate::scene::Xform;
     use crate::shader::{UboField, UniformTy};
@@ -3569,6 +3737,44 @@ mod tests {
         assert!(is_render_target("_downscaled1", &fbos));
         assert!(is_render_target("_rt_HalfCompoBuffer1", &fbos));
         assert!(!is_render_target("materials/noise.png", &fbos));
+    }
+
+    #[test]
+    fn model_camera_matches_the_2d_camera_at_z0() {
+        let scene = [7680.0, 4320.0];
+        // and it follows the ortho camera's zoom and shake, as wallpaper64.exe derives it from the visible region
+        for (out, zoom, shake) in [([1920.0, 1080.0], 1.0, [0.0; 2]), ([1024.0, 1024.0], 1.0, [0.0; 2]), ([1080.0, 1920.0], 1.0, [0.0; 2]), ([1920.0, 1080.0], 1.6, [40.0, -25.0])] {
+            let (vp, _) = model_view_proj(scene, out, 21.0, zoom, shake);
+            let flat = cover(scene, out) * scene_camera(scene, zoom, shake);
+            for p in [Vec3::new(3840.0, 2160.0, 0.0), Vec3::new(100.0, 4000.0, 0.0), Vec3::new(7000.0, 300.0, 0.0)] {
+                let c = vp * p.extend(1.0);
+                let f = flat * p.extend(1.0);
+                assert!((c.x / c.w - f.x).abs() < 1e-4 && (c.y / c.w - f.y).abs() < 1e-4, "{out:?} {p}");
+            }
+        }
+    }
+
+    #[test]
+    fn model_camera_sits_where_its_fov_fills_the_view_with_wallpaper_engines_depth_range() {
+        let (vp, eye) = model_view_proj([7680.0, 4320.0], [1920.0, 1080.0], 21.0, 1.0, [0.0; 2]);
+        let d = 2160.0 / 10.5f32.to_radians().tan();
+        assert!((eye - Vec3::new(3840.0, 2160.0, d)).length() < 1e-2, "{eye}");
+        let depth = |z: f32| {
+            let c = vp * Vec4::new(3840.0, 2160.0, d - z, 1.0);
+            c.z / c.w
+        };
+        assert!(depth(5.0).abs() < 1e-4);
+        assert!((depth(15000.0) - 1.0).abs() < 1e-4);
+        let (vp, eye) = model_view_proj([1920.0, 1080.0], [1920.0, 1080.0], 2.0, 1.0, [0.0; 2]);
+        let c = vp * Vec4::new(960.0, 540.0, eye.z - (eye.z + 1000.0), 1.0);
+        assert!((c.z / c.w - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn front_face_follows_the_drawn_winding() {
+        let (vp, _) = model_view_proj([1920.0, 1080.0], [1920.0, 1080.0], 50.0, 1.0, [0.0; 2]);
+        assert_eq!(front_face(vp), vk::FrontFace::COUNTER_CLOCKWISE);
+        assert_eq!(front_face(Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0)) * vp), vk::FrontFace::CLOCKWISE);
     }
 
     #[test]

@@ -8,7 +8,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
-const CACHE_VER: u32 = 2;
+const CACHE_VER: u32 = 4;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UniformTy {
@@ -353,7 +353,8 @@ pub fn compile_shader(
     for (i, n) in v_meta.default_tex.iter().chain(&f_meta.default_tex) {
         def_tex.insert(*i, n.clone());
     }
-    let default_textures: Vec<(usize, String)> = def_tex.into_iter().collect();
+    // a default whose sampler the combos compiled out is never read: binding it would only allocate its target
+    let default_textures: Vec<(usize, String)> = def_tex.into_iter().filter(|(i, _)| samplers.iter().any(|s| s.2 == format!("g_Texture{i}"))).collect();
 
     let compiled = CompiledShader { vert_spv, frag_spv, ubo_fields, ubo_size, params, default_textures, attrs };
     save_cache(&key, &compiled);
@@ -846,6 +847,10 @@ vec4 max(float a, vec4 b) { return max(b, a); }
 vec2 min(float a, vec2 b) { return min(b, a); }
 vec3 min(float a, vec3 b) { return min(b, a); }
 vec4 min(float a, vec4 b) { return min(b, a); }
+float max(int a, float b) { return max(float(a), b); }
+float max(float a, int b) { return max(a, float(b)); }
+float min(int a, float b) { return min(float(a), b); }
+float min(float a, int b) { return min(a, float(b)); }
 ";
 
 fn emit_stage(
@@ -1374,6 +1379,15 @@ mod tests {
     }
 
     #[test]
+    fn default_textures_only_cover_samplers_the_combos_keep() {
+        let Some(a) = we_assets() else { return };
+        // generic4 declares the shadow atlas under LIGHTS_SHADOW_MAPPING and the depth buffer under SOFTBLENDING
+        let c = compile_shader(&a, None, "generic4", &[("LIGHTING".into(), 1)], &[(0, 0)], 0, 0).expect("generic4");
+        let names: Vec<_> = c.default_textures.iter().map(|(_, n)| n.as_str()).collect();
+        assert!(!names.contains(&"_rt_shadowAtlas") && !names.contains(&"_rt_FullDepthBuffer"), "{names:?}");
+    }
+
+    #[test]
     fn translates_genericparticle_refract_and_propagates_combos() {
         let Some(a) = we_assets() else { return };
         let p = compile_shader(&a, None, "genericparticle", &[("REFRACT".into(), 1)], &[(0, 0), (1, 0)], 0, 12)
@@ -1465,6 +1479,8 @@ mod tests {
     fn compiles_hlsl_scalar_first_max_min() {
         // effects/nitro: `max(0, albedo.rgb)`; GLSL only has max(vecN, float)
         compile_glsl("frag", &frag("void main() {\n vec3 c = vec3(0.5);\n o = vec4(max(0, c.rgb), 1.);\n o.xy = min(1, max(0.0, o.xy));\n}"), "t").unwrap();
+        // the overloads above hide GLSL's int-to-float match for scalars: 3701356561's audio bars use `max(0, min(a, b))`
+        compile_glsl("frag", &frag("void main() {\n float a = 0.5;\n o = vec4(max(0, min(a, a - 1.0)), min(a, 1), max(a, 0), min(1, a));\n}"), "t").unwrap();
         if let Some(a) = we_assets() {
             compile_shader(&a, Some("effects/nitro"), "effects/nitro", &[], &[(0, 0), (1, 0)], 0, 0).unwrap();
         }

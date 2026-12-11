@@ -36,6 +36,17 @@ All six inspected workshop `.mdl` files use `vflags = 0x180000f`:
 | `56` | `16` | `f32x4` | `a_BlendWeights` |
 | `72` | `8` | `f32x2` | `a_TexCoord` |
 
+### Static vertex layout (`vflags = 0xf`, stride 48 bytes)
+
+The static 3D models in item `3437487219` (`Earth.mdl` and `Cloud_Cover.mdl`, both `MDLV0023`) have no bones and use `vflags = 0xf`. rust-lwpe draws these meshes for scene objects with `"perspective": true`.
+
+| Offset | Size | Type | Attribute |
+|---|---|---|---|
+| `0` | `12` | `f32x3` | `a_Position` |
+| `12` | `12` | `f32x3` | `a_Normal` |
+| `24` | `16` | `f32x4` | `a_Tangent4` |
+| `40` | `8` | `f32x2` | `a_TexCoord` |
+
 After all meshes, trailing chunks start with `(cstr chunk_magic, u32 end_offset)` up to an empty magic string (`""`) at EOF, where `end_offset` is the absolute byte offset of the end of that chunk.
 
 ## Skeleton (`MDLS`)

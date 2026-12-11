@@ -190,6 +190,21 @@ pub fn barrier(
     unsafe { d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(&b)) };
 }
 
+/// Moves a depth attachment into DEPTH_ATTACHMENT_OPTIMAL after earlier depth writes finish.
+pub fn depth_barrier(d: &ash::Device, cb: vk::CommandBuffer, img: vk::Image, from: vk::ImageLayout) {
+    let tests = vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS;
+    let b = [vk::ImageMemoryBarrier2::default()
+        .image(img)
+        .old_layout(from)
+        .new_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL)
+        .src_stage_mask(tests)
+        .dst_stage_mask(tests)
+        .src_access_mask(vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE)
+        .dst_access_mask(vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE)
+        .subresource_range(vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::DEPTH).level_count(1).layer_count(1))];
+    unsafe { d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(&b)) };
+}
+
 pub fn color_range(mips: u32) -> vk::ImageSubresourceRange {
     vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(mips).layer_count(1)
 }
@@ -256,6 +271,30 @@ impl Texture {
                 None,
             )?;
             Ok(Texture { image, view, rt_view: view, levels, mem, width, height })
+        }
+    }
+
+    /// A D32 depth attachment, left UNDEFINED: each frame clears it after `depth_barrier`.
+    pub fn depth(gpu: &Gpu, width: u32, height: u32) -> R<Self> {
+        let d = &gpu.device;
+        let (width, height, format) = (width.max(1), height.max(1), vk::Format::D32_SFLOAT);
+        unsafe {
+            let image = d.create_image(
+                &vk::ImageCreateInfo::default()
+                    .image_type(vk::ImageType::TYPE_2D)
+                    .format(format)
+                    .extent(vk::Extent3D { width, height, depth: 1 })
+                    .mip_levels(1)
+                    .array_layers(1)
+                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .usage(vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT),
+                None,
+            )?;
+            let mem = gpu.alloc(d.get_image_memory_requirements(image), vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
+            d.bind_image_memory(image, mem, 0)?;
+            let range = vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::DEPTH).level_count(1).layer_count(1);
+            let view = d.create_image_view(&vk::ImageViewCreateInfo::default().image(image).view_type(vk::ImageViewType::TYPE_2D).format(format).subresource_range(range), None)?;
+            Ok(Texture { image, view, rt_view: view, levels: 1, mem, width, height })
         }
     }
 

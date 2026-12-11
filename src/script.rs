@@ -633,7 +633,7 @@ impl ScriptRuntime {
                     m.color[0], m.color[1], m.color[2],
                     m.xform.origin[0], m.xform.origin[1], m.xform.origin[2],
                     m.xform.scale[0], m.xform.scale[1], m.xform.scale[2],
-                    m.xform.angles[0], m.xform.angles[1], m.xform.angles[2],
+                    m.xform.angles[0].to_degrees(), m.xform.angles[1].to_degrees(), m.xform.angles[2].to_degrees(),
                     m.size[0], m.size[1],
                     m.solid
                 );
@@ -869,6 +869,8 @@ impl ScriptRuntime {
             if gate.is_some_and(|id| !self.watched.contains(&id)) {
                 continue;
             }
+            // scripts see layer angles in degrees; keyframes hold radians like scene.json
+            let v = if matches!(player.tracks[i].target, ScriptTarget::Angles(_)) { v.map(f32::to_degrees) } else { v };
             let _ = if player.tracks[i].n == 1 { write!(code, "{dst} = {};", v[0]) } else { write!(code, "{dst} = new Vec3({}, {}, {});", v[0], v[1], v[2]) };
         }
         patch.layers.retain(|l| !self.watched.contains(&l.id));
@@ -925,7 +927,8 @@ impl ScriptRuntime {
                                 let color = prop_vec3(&l, "color", [1.0; 3]);
                                 let origin = prop_vec3(&l, "origin", [0.0; 3]);
                                 let scale = prop_vec3(&l, "scale", [1.0; 3]);
-                                let angles = prop_vec3(&l, "angles", [0.0; 3]);
+                                // SceneScript layer angles are degrees (lib.sceneScript.d.ts); scene.json and rendering use radians
+                                let angles = prop_vec3(&l, "angles", [0.0; 3]).map(f32::to_radians);
                                 let cur_text = prop_str(&l, "text");
                                 let last_text = prop_str(&l, "__lastText");
                                 let text = match (cur_text, last_text) {
@@ -1338,5 +1341,30 @@ mod tests {
         let rt = ScriptRuntime::new(&sc, &a).unwrap();
         let val: bool = rt.ctx.with(|ctx| ctx.eval("Boolean(engine.userProperties.use24hclock)")).unwrap();
         assert!(val);
+    }
+
+    #[test]
+    fn scripts_see_layer_angles_in_degrees() {
+        let global = crate::ctl::assets().unwrap_or_default();
+        if !global.exists() {
+            return;
+        }
+        let dir = std::env::temp_dir().join("rust_lwpe_script_degrees");
+        std::fs::create_dir_all(dir.join("models")).unwrap();
+        std::fs::create_dir_all(dir.join("materials")).unwrap();
+        std::fs::write(dir.join("models/m.mdl"), crate::mdl::static_mdl_bytes("materials/m.json")).unwrap();
+        std::fs::write(dir.join("materials/m.json"), r#"{"passes":[{"shader":"generic4"}]}"#).unwrap();
+        std::fs::write(
+            dir.join("scene.json"),
+            r#"{"objects":[{"id":1,"name":"ball","model":"models/m.mdl","perspective":true,"angles":{"script":"export function update(v){ v.y = v.z + 90; return v; }","value":"0 0 1.5707964"}}]}"#,
+        )
+        .unwrap();
+        let a = Assets::open(&dir, Some(global)).unwrap();
+        let sc = crate::scene::load(&a).unwrap();
+        let mut rt = ScriptRuntime::new(&sc, &a).unwrap();
+        let patch = rt.tick(0.0, 0.016);
+        let _ = std::fs::remove_dir_all(&dir);
+        let l = patch.layers.iter().find(|l| l.id == 1).expect("angles patch");
+        assert!((l.angles[1] - std::f32::consts::PI).abs() < 1e-4 && (l.angles[2] - std::f32::consts::FRAC_PI_2).abs() < 1e-4, "{:?}", l.angles);
     }
 }
