@@ -117,7 +117,6 @@ globalThis.__animList = [];
 globalThis.__scripts = [];
 globalThis.__soundCmds = [];
 globalThis.__timers = [];
-globalThis.__nextTimerId = 1;
 globalThis.__audioCache = Object.create(null);
 globalThis.engine = {
   runtime: 0,
@@ -141,21 +140,19 @@ globalThis.engine = {
     return globalThis.__audioCache[res];
   },
   setInterval(fn, ms) {
-    if (typeof fn !== 'function') return 0;
-    const id = globalThis.__nextTimerId++;
-    const period = Math.max(1, Number(ms) || 16) / 1000;
-    globalThis.__timers.push({ id, fn, interval: true, period, next: globalThis.engine.runtime + period });
-    return id;
+    ms = Number(ms);
+    return (typeof fn === 'function' && ms > 0) ? globalThis.__addTimer(fn, true, ms / 1000) : null;
   },
   setTimeout(fn, ms) {
-    if (typeof fn !== 'function') return 0;
-    const id = globalThis.__nextTimerId++;
-    const period = Math.max(0, Number(ms) || 0) / 1000;
-    globalThis.__timers.push({ id, fn, interval: false, period, next: globalThis.engine.runtime + period });
-    return id;
+    return typeof fn === 'function' ? globalThis.__addTimer(fn, false, Math.max(0, Number(ms) || 0) / 1000) : null;
   },
-  clearInterval(id) { globalThis.__timers = globalThis.__timers.filter(t => t.id !== id); },
-  clearTimeout(id) { globalThis.__timers = globalThis.__timers.filter(t => t.id !== id); }
+  clearInterval(cancel) { if (typeof cancel === 'function') cancel(); },
+  clearTimeout(cancel) { if (typeof cancel === 'function') cancel(); }
+};
+globalThis.__addTimer = function(fn, interval, period) {
+  const t = { fn, interval, period, next: globalThis.engine.runtime + period, dead: false };
+  globalThis.__timers.push(t);
+  return () => { t.dead = true; };
 };
 Object.defineProperty(globalThis.engine, 'timeOfDay', {
   get() {
@@ -326,9 +323,10 @@ globalThis.__tickAll = function(time, dt) {
   globalThis.engine.frametime = dt;
   const keep = [];
   for (const t of globalThis.__timers) {
+    if (t.dead) continue;
     if (time >= t.next) {
       try { t.fn(); } catch(_) {}
-      if (t.interval) {
+      if (t.interval && !t.dead) {
         t.next = time + t.period;
         keep.push(t);
       }
@@ -866,6 +864,40 @@ mod tests {
         Some((sc, a))
     }
 
+    fn fixture(tag: &str, objects: serde_json::Value) -> (Scene, Assets) {
+        let dir = std::env::temp_dir().join(format!("rust_lwpe_script_{tag}_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("project.json"), r#"{"type": "scene", "file": "scene.json"}"#).unwrap();
+        std::fs::write(dir.join("scene.json"), serde_json::json!({"general": {}, "objects": objects}).to_string()).unwrap();
+        let a = Assets::open(&dir, None).unwrap();
+        let sc = scene::load(&a).unwrap();
+        (sc, a)
+    }
+
+    fn js<T: for<'js> rquickjs::FromJs<'js>>(rt: &ScriptRuntime, code: &str) -> T {
+        rt.ctx.with(|ctx| ctx.eval(code)).unwrap()
+    }
+
+    #[test]
+    fn timers_return_a_cancel_function() {
+        let (sc, a) = fixture("timers", serde_json::json!([{"id": 1, "name": "t", "text": {"value": "x", "script": "
+            export function init(v) {
+                shared.n = 0;
+                engine.setTimeout(() => { shared.n += 1; }, 10)();
+                engine.setInterval(() => { shared.n += 10; }, 10)();
+                let late;
+                engine.setTimeout(() => { late(); }, 10);
+                late = engine.setTimeout(() => { shared.n += 1000; }, 10);
+                engine.setTimeout(() => { shared.n += 100; }, 10);
+                shared.noDelay = engine.setInterval(() => {});
+                return v;
+            }"}}]));
+        let mut rt = ScriptRuntime::new(&sc, &a).unwrap();
+        rt.tick(1.0, 1.0);
+        assert_eq!(js::<i32>(&rt, "shared.n"), 100);
+        assert!(js::<bool>(&rt, "shared.noDelay === null"));
+    }
+
     #[test]
     fn clock_and_date_scripts_evaluate_live() {
         for wid in ["2818536820", "3701356561", "3740847613", "3451208575"] {
@@ -925,6 +957,11 @@ mod tests {
         rt.media(&MediaEvent::Thumbnail { primary: [1.0; 3], secondary: [0.0; 3] });
         let p = rt.tick(0.1, 0.1);
         assert!(p.fx_vis.contains(&(460, 0, true)), "{:?}", p.fx_vis);
+        assert!(p.fx_vis.contains(&(460, 1, true)), "{:?}", p.fx_vis);
+        assert!(rt.tick(1.2, 1.1).fx_vis.contains(&(460, 1, false)));
+        rt.media(&MediaEvent::Thumbnail { primary: [0.0; 3], secondary: [1.0; 3] });
+        let p = rt.tick(1.3, 0.1);
+        assert!(p.fx_vis.contains(&(460, 1, true)), "second cover change: {:?}", p.fx_vis);
     }
 
     #[test]
