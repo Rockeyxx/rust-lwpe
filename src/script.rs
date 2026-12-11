@@ -3,8 +3,10 @@
 use crate::audio::Spectrum;
 use crate::media::MediaEvent;
 use crate::scene::{Assets, Layer, Scene, ScriptTarget, ScriptVal};
+use crate::timeline::{self, Cmd, Player};
 use rquickjs::{Array, Context, Object, Runtime, Value};
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write;
 
 #[derive(Clone, Debug)]
 pub struct LayerPatch {
@@ -51,6 +53,8 @@ pub struct ScriptPatch {
     pub anims: Vec<AnimPatch>,
     pub sounds: Vec<(i64, SoundCmd)>,
     pub fx_vis: Vec<(i64, usize, bool)>,
+    /// Commands scripts sent to keyframe timelines: (track index, command).
+    pub timeline: Vec<(usize, Cmd)>,
 }
 
 pub struct ScriptRuntime {
@@ -60,6 +64,12 @@ pub struct ScriptRuntime {
     pub cursor_ids: HashSet<i64>,
     not_solid: HashSet<i64>,
     pub uses_media: bool,
+    /// Layers JS snapshots every tick.
+    watched: HashSet<i64>,
+    /// Per timeline track: the JS value it writes (gated on the layer being watched), if scripts can see it.
+    tl_dst: Vec<Option<(Option<i64>, String)>>,
+    /// Timeline tracks scripts hold an IAnimation for.
+    anims: Vec<usize>,
 }
 
 const PRELUDE_JS: &str = r#"
@@ -171,6 +181,7 @@ globalThis.thisScene = {
   enumerateLayers() {
     return Object.values(globalThis.__layers);
   },
+  getAnimation(n) { return globalThis.__tlFind(n); },
   getInitialLayerConfig(name) {
     return globalThis.__layersByName[name] || null;
   },
@@ -233,6 +244,7 @@ globalThis.__makeLayer = function(id, name, visible, alpha, c, o, s, a, sz, text
     getTextureAnimation() {
       return l.__ta || (l.__ta = globalThis.__texAnim(l));
     },
+    getAnimation(n) { return globalThis.__tlFind(n, l.id, -1, -1); },
     play() { l.__playing = true; globalThis.__soundCmds.push([l.id, 0, typeof l.volume === 'number' ? l.volume : -1]); },
     pause() { l.__playing = false; globalThis.__soundCmds.push([l.id, 1, 0]); },
     stop() { l.__playing = false; globalThis.__soundCmds.push([l.id, 2, 0]); },
@@ -242,6 +254,40 @@ globalThis.__makeLayer = function(id, name, visible, alpha, c, o, s, a, sz, text
   globalThis.__layers[id] = l;
   if (name && !globalThis.__layersByName[name]) globalThis.__layersByName[name] = l;
   return l;
+};
+// Keyframe timelines as [obj, fx, pass, prop, name, fps, length, owner, startpaused], filled only when a script calls getAnimation.
+globalThis.__tl = [];
+globalThis.__animObjs = Object.create(null);
+globalThis.__animCmds = [];
+globalThis.__animNew = [];
+globalThis.__anim = function(i) {
+  if (i < 0) return null;
+  i = __tl[i][7];
+  if (__animObjs[i]) return __animObjs[i];
+  const [, , , , name, fps, len, , paused] = __tl[i];
+  const cmd = (c, v) => { __animCmds.push(i, c, v); };
+  __animNew.push(i);
+  return __animObjs[i] = {
+    _f: 0, _p: !paused, _r: 1, fps, name: name || '', frameCount: len, duration: len / fps,
+    get rate() { return this._r; },
+    set rate(v) { v = Number(v); if (Number.isFinite(v)) { this._r = v; cmd(4, v); } },
+    play() { this._p = true; cmd(0, 0); },
+    pause() { this._p = false; cmd(1, 0); },
+    stop() { this._p = false; this._f = 0; cmd(2, 0); },
+    isPlaying() { return this._p; },
+    getFrame() { return this._f; },
+    setFrame(f) { f = Number(f); if (Number.isFinite(f)) { this._f = Math.max(0, Math.min(len, f)); cmd(3, this._f); } }
+  };
+};
+// By animation name, then property name; on one object (fx/pass -1 for the layer itself), or on any layer when obj is undefined.
+globalThis.__tlFind = function(n, obj, fx, pass) {
+  const on = t => obj === undefined || (t[0] === obj && t[1] === fx && t[2] === pass);
+  let i = __tl.findIndex(t => on(t) && t[4] === n);
+  if (i < 0) i = __tl.findIndex(t => on(t) && t[3] === n);
+  return __anim(i);
+};
+globalThis.__animSet = function(s) {
+  for (let k = 0; k < s.length; k += 3) { const a = __animObjs[s[k]]; a._f = s[k + 1]; a._p = !!s[k + 2]; }
 };
 globalThis.__texOwn = [];
 function __texIndex(d, t) {
@@ -594,6 +640,21 @@ impl ScriptRuntime {
                 let _ = eval_str(&call, "layer reg");
             }
 
+            if sc.scripts.iter().any(|b| b.source.contains("getAnimation")) && !sc.timelines.is_empty() {
+                let owner = timeline::owners(&sc.timelines);
+                let reg: Vec<serde_json::Value> = sc
+                    .timelines
+                    .iter()
+                    .zip(owner)
+                    .filter_map(|(t, o)| {
+                        let (obj, fx, prop) = timeline::addr(&t.target)?;
+                        let (f, p) = fx.map_or((-1, -1), |(f, p)| (f as i64, p as i64));
+                        let name = (!t.tl.name.is_empty()).then_some(&t.tl.name);
+                        Some(serde_json::json!([obj, f, p, prop, name, t.tl.fps, t.tl.len, o, t.tl.paused]))
+                    })
+                    .collect();
+                eval_str(&format!("globalThis.__tl = {};", serde_json::Value::from(reg)), "timelines")?;
+            }
             let mut watched = HashSet::new();
             for b in &sc.scripts {
                 let body = strip_es_module(&b.source, None);
@@ -675,6 +736,15 @@ impl ScriptRuntime {
                 if kind == 0 {
                     let _ = eval_str(&format!("__watchId({layer_id});"), "watch");
                 }
+                // getAnimation() with no name means the bound property
+                let this_obj = match (&b.target, timeline::addr(&b.target)) {
+                    (_, Some((obj, fx, prop))) if b.source.contains("getAnimation") => {
+                        let (f, p) = fx.map_or((-1, -1), |(f, p)| (f as i64, p as i64));
+                        let pj = serde_json::to_string(prop).unwrap_or_default();
+                        format!("new Proxy(__layer, {{ get(t, k) {{ return k === 'getAnimation' ? (n => __tlFind(n === undefined ? {pj} : n, {obj}, {f}, {p})) : t[k]; }} }})")
+                    }
+                    _ => "__slot.fxv || __layer".into(),
+                };
                 let reg = format!(
                     "try {{
   globalThis.__seedProps = {seed_json};
@@ -695,7 +765,7 @@ impl ScriptRuntime {
         mediaThumbnailChanged: typeof mediaThumbnailChanged === 'function' && mediaThumbnailChanged }},
       _sp: (typeof scriptProperties !== 'undefined') ? scriptProperties : (__sp || {{}})
     }};
-  }})(__layer, __slot.fxv || __layer, globalThis.__seedProps);
+  }})(__layer, {this_obj}, globalThis.__seedProps);
   globalThis.__seedProps = null;
   globalThis.__scripts.push({{ kind: {kind}, layer: __layer, ...__slot, mod: __mod }});
   if (Object.values(__mod._on).some(Boolean)) __watchId(__layer.id);
@@ -715,7 +785,20 @@ impl ScriptRuntime {
         })?;
 
         let not_solid = ctx.with(|ctx| ctx.eval::<Vec<i64>, _>("__notSolid()")).unwrap_or_default().into_iter().collect();
-        Ok(ScriptRuntime { _rt: rt, ctx, has_audio, cursor_ids, not_solid, uses_media })
+        let watched = ctx.with(|ctx| ctx.eval::<Vec<i64>, _>("__watchedIds")).unwrap_or_default().into_iter().collect();
+        let bound: HashSet<&ScriptTarget> = sc.scripts.iter().map(|b| &b.target).collect();
+        let tl_dst = sc
+            .timelines
+            .iter()
+            .map(|t| match &t.target {
+                ScriptTarget::FxConst { obj_id, fx_idx, pass_idx, name } if bound.contains(&t.target) => {
+                    let kj = serde_json::to_string(&format!("{obj_id}:{fx_idx}:{pass_idx}:{name}")).ok()?;
+                    Some((None, format!("__fxSlots[{kj}].val")))
+                }
+                tg => timeline::addr(tg).filter(|a| a.1.is_none()).map(|(id, _, prop)| (Some(id), format!("__layers[{id}].{prop}"))),
+            })
+            .collect();
+        Ok(ScriptRuntime { _rt: rt, ctx, has_audio, cursor_ids, not_solid, uses_media, watched, tl_dst, anims: vec![] })
     }
 
     pub fn media(&mut self, ev: &MediaEvent) {
@@ -777,6 +860,31 @@ impl ScriptRuntime {
         let _ = self.ctx.with(|ctx| ctx.eval::<Value, _>(code).map(|_| ()));
     }
 
+    /// Hand this frame's timeline values to the scripts that can see them, before `tick`:
+    /// watched layers then reach the renderer through their JS snapshot, so they leave `patch`.
+    pub fn sync_timelines(&mut self, player: &Player, vals: &[(usize, [f32; 4])], patch: &mut ScriptPatch) {
+        let mut code = String::new();
+        for &(i, v) in vals {
+            let Some(Some((gate, dst))) = self.tl_dst.get(i) else { continue };
+            if gate.is_some_and(|id| !self.watched.contains(&id)) {
+                continue;
+            }
+            let _ = if player.tracks[i].n == 1 { write!(code, "{dst} = {};", v[0]) } else { write!(code, "{dst} = new Vec3({}, {}, {});", v[0], v[1], v[2]) };
+        }
+        patch.layers.retain(|l| !self.watched.contains(&l.id));
+        if !self.anims.is_empty() {
+            code.push_str("__animSet([");
+            for &i in &self.anims {
+                let (f, p) = player.state(i);
+                let _ = write!(code, "{i},{f},{},", p as u8);
+            }
+            code.push_str("]);");
+        }
+        if !code.is_empty() {
+            let _ = self.ctx.with(|ctx| ctx.eval::<Value, _>(code).map(|_| ()));
+        }
+    }
+
     pub fn sounds_ended(&mut self, ids: &[i64]) {
         let ids: Vec<String> = ids.iter().map(i64::to_string).collect();
         let code = format!("for (const id of [{}]) if (__layers[id]) __layers[id].__playing = false;", ids.join(","));
@@ -797,11 +905,19 @@ impl ScriptRuntime {
                 .map(|c| (c[0] as i64, match c[1] as u8 { 0 => SoundCmd::Play((c[2] >= 0.0).then_some(c[2] as f32)), 1 => SoundCmd::Pause, _ => SoundCmd::Stop }))
                 .collect();
 
+            let cmds: Vec<f64> = ctx.eval("__animCmds.splice(0)").unwrap_or_default();
+            out.timeline = cmds
+                .as_chunks::<3>().0.iter()
+                .map(|c| (c[0] as usize, match c[1] as u8 { 0 => Cmd::Play, 1 => Cmd::Pause, 2 => Cmd::Stop, 3 => Cmd::Frame(c[2] as f32), _ => Cmd::Rate(c[2] as f32) }))
+                .collect();
+            self.anims.extend(ctx.eval::<Vec<usize>, _>("__animNew.splice(0)").unwrap_or_default());
+
             let g = ctx.globals();
             if let Ok(wids) = g.get::<_, Array>("__watchedIds") {
                 if let Ok(layers) = g.get::<_, Object>("__layers") {
                     for i in 0..wids.len() {
                         if let Ok(id) = wids.get::<i64>(i) {
+                            self.watched.insert(id);
                             let id_key = id.to_string();
                             if let Ok(l) = layers.get::<_, Object>(&id_key) {
                                 let visible = l.get::<_, bool>("visible").unwrap_or(true);
@@ -909,6 +1025,7 @@ impl ScriptRuntime {
 mod tests {
     use super::*;
     use crate::scene::{self, Layer};
+    use crate::timeline::Cmd;
 
     fn load_ws(wid: &str) -> Option<(Scene, Assets)> {
         let dir = crate::ctl::workshop().unwrap_or_default().join(wid);
@@ -997,6 +1114,58 @@ mod tests {
         js::<bool>(&rt, "shared.ta.join(), true");
         assert_eq!(frame(&mut rt, 0.65, 0.10), None);
         assert_eq!(js::<i32>(&rt, "shared.ta.getFrame()"), 2);
+    }
+
+    #[test]
+    fn get_animation_finds_timelines_and_drives_them() {
+        let tl = |v: serde_json::Value, opts: serde_json::Value, script: Option<&str>| {
+            let mut j = serde_json::json!({"animation": {"c0": [{"frame": 0, "value": 0}, {"frame": 10, "value": 1}], "options": opts}, "value": v});
+            if let Some(s) = script {
+                j["script"] = s.into();
+            }
+            j
+        };
+        let script = "export function init(v) { shared.a = thisObject.getAnimation(); shared.s = thisLayer.getAnimation('scale'); shared.f = thisScene.getAnimation('fade'); shared.none = thisLayer.getAnimation('nope'); return v; }\nexport function update(v) { shared.seen = v; return v; }";
+        let (sc, a) = fixture("getanim", serde_json::json!([
+            {"id": 1, "name": "a", "text": {"value": "x"}, "alpha": tl(0.5.into(), serde_json::json!({"fps": 10, "length": 10, "mode": "single", "startpaused": true, "name": "fade"}), Some(script)),
+                "scale": tl("1 1 1".into(), serde_json::json!({"fps": 10, "length": 10, "parent": {"key": "alpha"}}), None)},
+            {"id": 2, "name": "b", "text": {"value": "y"}, "origin": tl("0 0 0".into(), serde_json::json!({"fps": 10, "length": 10}), None)}
+        ]));
+        let mut rt = ScriptRuntime::new(&sc, &a).unwrap();
+        let mut player = crate::timeline::Player::new(&sc.timelines, &sc.all_layers).unwrap();
+        assert!(js::<bool>(&rt, "shared.a !== null && shared.a === shared.f && shared.a === shared.s && shared.none === null"));
+        assert!(js::<bool>(&rt, "shared.a.fps === 10 && shared.a.frameCount === 10 && shared.a.duration === 1 && shared.a.name === 'fade' && !shared.a.isPlaying()"));
+
+        js::<bool>(&rt, "shared.a.play(), shared.a.setFrame(5), shared.a.rate = 2, true");
+        let p = rt.tick(0.0, 0.0);
+        assert_eq!(p.timeline, vec![(0, Cmd::Play), (0, Cmd::Frame(5.0)), (0, Cmd::Rate(2.0))]);
+        for &(i, c) in &p.timeline {
+            player.command(i, c);
+        }
+        let vals = player.advance(0.1);
+        let mut tp = player.patch(&vals);
+        rt.sync_timelines(&player, &vals, &mut tp);
+        assert_eq!(tp.layers.iter().map(|l| l.id).collect::<Vec<_>>(), vec![2], "the script's layer takes its timeline values through JS");
+        let p = rt.tick(0.1, 0.1);
+        let want = vals[0].1[0];
+        assert!((js::<f64>(&rt, "shared.seen") as f32 - want).abs() < 1e-5, "update() sees the timeline value {want}");
+        assert!((p.layers.iter().find(|l| l.id == 1).unwrap().alpha - want).abs() < 1e-5);
+        assert!((js::<f64>(&rt, "shared.a.getFrame()") - 7.0).abs() < 1e-4 && js::<bool>(&rt, "shared.a.isPlaying()"));
+    }
+
+    #[test]
+    fn album_cover_change_restarts_its_fade_timeline() {
+        let Some((sc, a)) = load_ws("3451208575") else { return };
+        let multiply: Vec<usize> = sc.timelines.iter().enumerate().filter(|(_, t)| matches!(&t.target, ScriptTarget::FxConst { name, .. } if name == "multiply")).map(|(i, _)| i).collect();
+        assert_eq!(multiply.len(), 4);
+        let mut rt = ScriptRuntime::new(&sc, &a).unwrap();
+        rt.tick(0.0, 0.0);
+        rt.media(&MediaEvent::Thumbnail { primary: [1.0; 3], secondary: [0.0; 3] });
+        let cmds = rt.tick(0.1, 0.1).timeline;
+        let want: Vec<(usize, Cmd)> = multiply.iter().flat_map(|&i| [(i, Cmd::Stop), (i, Cmd::Play)]).collect();
+        let mut got = cmds.clone();
+        got.sort_by_key(|c| c.0);
+        assert_eq!(got, want);
     }
 
     #[test]

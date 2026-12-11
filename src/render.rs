@@ -10,6 +10,7 @@ use crate::script::{ScriptPatch, ScriptRuntime, SoundCmd};
 use crate::shader::{self, CompiledShader, UboField};
 use crate::tex::{self, Format};
 use crate::text;
+use crate::timeline::Player;
 use crate::video::{self, VideoPlayer};
 use crate::vk::{self as gvk, Gpu, R, Texture};
 use ash::vk;
@@ -538,6 +539,7 @@ pub struct Renderer {
     draw_id: Vec<i64>,
     cursor: Cursor,
     scripts: Option<ScriptRuntime>,
+    timelines: Option<Player>,
     audio: Option<AudioMonitor>,
     video: Option<VideoState>,
     video_texs: Vec<VideoTex>,
@@ -714,6 +716,7 @@ impl Renderer {
                 draw_id: vec![],
                 cursor: Cursor::default(),
                 scripts: None,
+                timelines: None,
                 audio: None,
                 video: None,
                 video_texs: vec![],
@@ -927,6 +930,8 @@ impl Renderer {
         self.needs_full_fb = false;
         self.last_time = 0.0;
         self.scripts = if sc.scripts.is_empty() { None } else { self.animated = true; ScriptRuntime::new(sc, assets).ok() };
+        self.timelines = Player::new(&sc.timelines, &sc.all_layers);
+        self.animated |= self.timelines.is_some();
         self.uses_pointer = self.scripts.as_ref().is_some_and(|rt| !rt.cursor_ids.is_empty());
         self.cursor = Cursor::default();
         let init_patch = self.scripts.as_mut().map(|rt| rt.tick(0.0, 0.0));
@@ -1991,6 +1996,7 @@ impl Renderer {
         }
         self.audio = None;
         self.scripts = None;
+        self.timelines = None;
         self.sound_cmds.clear();
         self.media = None;
         self.media_tex.clear();
@@ -2450,7 +2456,15 @@ impl Renderer {
         let (pointer_last, pointer_state) = (std::mem::replace(&mut self.pointer_last, pointer), [self.pointer_down as u8 as f32]);
         let audio_sp = self.audio.as_mut().map(|a| a.update(dt).clone());
         let media_evs = self.poll_media(gpu);
+        let tl_vals = self.timelines.as_mut().map(|p| p.advance(dt));
+        let mut tl_patch = match (&self.timelines, &tl_vals) {
+            (Some(p), Some(v)) => p.patch(v),
+            _ => ScriptPatch::default(),
+        };
         if let Some(mut rt) = self.scripts.take() {
+            if let (Some(p), Some(v)) = (&self.timelines, &tl_vals) {
+                rt.sync_timelines(p, v, &mut tl_patch);
+            }
             for e in &media_evs {
                 rt.media(e);
             }
@@ -2478,8 +2492,21 @@ impl Renderer {
                 }
             }
             let patch = rt.tick(time, dt);
-            self.apply_patch(gpu, &patch);
+            if let Some(p) = self.timelines.as_mut() {
+                for &(i, c) in &patch.timeline {
+                    p.command(i, c);
+                }
+            }
+            // script values land after the timeline's, so they win
+            tl_patch.layers.extend(patch.layers);
+            tl_patch.fx.extend(patch.fx);
+            tl_patch.anims = patch.anims;
+            tl_patch.sounds = patch.sounds;
+            tl_patch.fx_vis = patch.fx_vis;
             self.scripts = Some(rt);
+        }
+        if self.scripts.is_some() || self.timelines.is_some() {
+            self.apply_patch(gpu, &tl_patch);
         }
         let _ = self.ensure_targets(gpu, full, extent);
         let strip = self.strip(gpu, full, rect);

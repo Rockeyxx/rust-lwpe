@@ -203,8 +203,10 @@ impl Track {
     }
 }
 
-/// Object, effect pass and property a track animates.
-pub fn addr(t: &ScriptTarget) -> Option<(i64, Option<(usize, usize)>, &str)> {
+/// Object, effect pass (effect, pass) and property a track animates.
+pub type Addr<'a> = (i64, Option<(usize, usize)>, &'a str);
+
+pub fn addr(t: &ScriptTarget) -> Option<Addr<'_>> {
     Some(match t {
         ScriptTarget::Alpha(id) => (*id, None, "alpha"),
         ScriptTarget::Color(id) => (*id, None, "color"),
