@@ -1,9 +1,10 @@
 mod model;
 
 use eframe::egui;
+use egui::epaint::text::{FontInsert, FontPriority, InsertFontFamily};
 use model::{Item, Kind, Prop, Settings, Status};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -138,11 +139,11 @@ fn prop_editor(ui: &mut egui::Ui, p: &Prop, v: &mut Value) -> egui::Response {
     }
 }
 
-fn load_fallback_fonts(ctx: &egui::Context, items: &[Item]) {
-    let mut files: Vec<(String, u32)> = vec![];
-    for chars in model::rare_chars(items.iter().map(|i| i.title.as_str())) {
+/// Adds a system font for the chars in `text` that egui's bundled fonts cannot draw, so they don't show as boxes.
+fn load_fallback_fonts(ctx: &egui::Context, text: &str, checked: &mut HashSet<char>, files: &mut Vec<(String, u32)>) {
+    for chars in model::font_groups(&undrawable(text, checked)) {
         // A font that has one sample char can miss the rest (a Korean font with a few Hanja), so ask for one with all of them first.
-        // shortcut: if no font has them all, falls back to the first char's font, upgrade to per-char coverage if titles still show boxes.
+        // shortcut: if no font has them all, falls back to the first char's font, upgrade to per-char coverage if labels or titles still show boxes.
         let all = chars.iter().map(|c| format!("{:x}", *c as u32)).collect::<Vec<_>>().join(" ");
         let mut found = None;
         for set in [all, format!("{:x}", chars[0] as u32)] {
@@ -152,25 +153,25 @@ fn load_fallback_fonts(ctx: &egui::Context, items: &[Item]) {
                 break;
             }
         }
-        if let Some(f) = found.filter(|f| !files.contains(f)) {
-            files.push(f);
-        }
-    }
-    if files.is_empty() {
-        return;
-    }
-    let mut fonts = egui::FontDefinitions::default();
-    for (i, (file, index)) in files.into_iter().enumerate() {
+        let Some((file, index)) = found.filter(|f| !files.contains(f)) else { continue };
         let Ok(bytes) = std::fs::read(&file) else { continue };
-        let name = format!("fallback{i}");
-        let mut data = egui::FontData::from_owned(bytes);
+        // egui keeps a second copy of owned font bytes but borrows static ones; each font is read once and kept until exit.
+        let mut data = egui::FontData::from_static(Box::leak(bytes.into_boxed_slice()));
         data.index = index;
-        fonts.font_data.insert(name.clone(), std::sync::Arc::new(data));
-        for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-            fonts.families.entry(family).or_default().push(name.clone());
-        }
+        let families = [egui::FontFamily::Proportional, egui::FontFamily::Monospace].map(|family| InsertFontFamily { family, priority: FontPriority::Lowest });
+        ctx.add_font(FontInsert::new(&format!("{file}#{index}"), data, families.into()));
+        files.push((file, index));
     }
-    ctx.set_fonts(fonts);
+}
+
+/// The chars in `text` that egui's bundled fonts cannot draw; `checked` remembers every char looked at, so each is checked once.
+fn undrawable(text: &str, checked: &mut HashSet<char>) -> Vec<char> {
+    let todo: Vec<char> = text.chars().filter(|c| !c.is_ascii() && !c.is_control() && checked.insert(*c)).collect();
+    if todo.is_empty() {
+        return todo;
+    }
+    let bundled = egui::epaint::text::Fonts::new(1.0, 1024, egui::FontDefinitions::default());
+    todo.into_iter().filter(|c| !bundled.has_glyph(&egui::FontId::default(), *c)).collect()
 }
 
 fn run_cli(cli: &Path, args: &[&str]) -> Result<String, String> {
@@ -200,6 +201,8 @@ struct App {
     pick: Option<Receiver<Option<PathBuf>>>,
     prop_pick: Option<(String, Receiver<Option<PathBuf>>)>,
     children: Vec<Child>,
+    font_chars: HashSet<char>,
+    font_files: Vec<(String, u32)>,
     message: String,
     polled: Instant,
 }
@@ -230,6 +233,8 @@ impl App {
             pick: None,
             prop_pick: None,
             children: vec![],
+            font_chars: HashSet::new(),
+            font_files: vec![],
             message: String::new(),
             polled: Instant::now(),
         }
@@ -268,7 +273,8 @@ impl App {
         }
         let todo = self.items.iter().filter(|i| !self.thumbs.contains_key(&i.id)).map(|i| (i.id.clone(), i.path.clone())).collect();
         self.rx = spawn_thumbs(todo, ctx.clone());
-        load_fallback_fonts(ctx, &self.items);
+        let titles: String = self.items.iter().map(|i| i.title.as_str()).collect();
+        load_fallback_fonts(ctx, &titles, &mut self.font_chars, &mut self.font_files);
         self.refresh_status();
     }
 
@@ -345,13 +351,21 @@ impl App {
         }
     }
 
-    fn select(&mut self, id: &str) {
+    fn select(&mut self, ctx: &egui::Context, id: &str) {
         let Some(item) = self.items.iter().find(|i| i.id == id) else { return };
         self.props = model::wallpaper_props(&item.path);
         let position = model::shapes_differ(item.aspect, self.status.size_of(self.play_on.as_deref()));
         self.props.splice(0..0, model::layout_props(&item.kind, item.sound, item.mouse, item.particles, item.audio, position, item.align));
         self.values = model::merged_values(&self.props, &model::read_json(&model::props_path(id)));
         self.selected = Some(id.to_string());
+        let mut labels = String::new();
+        for p in &self.props {
+            labels += &p.label;
+            if let Kind::Combo(options) = &p.kind {
+                options.iter().for_each(|(l, _)| labels += l);
+            }
+        }
+        load_fallback_fonts(ctx, &labels, &mut self.font_chars, &mut self.font_files);
     }
 
     fn save_props(&mut self, ctx: &egui::Context, reset: bool) -> Result<(), String> {
@@ -363,7 +377,7 @@ impl App {
         } else {
             model::write_json(&path, &ov).map_err(|e| format!("cannot save {}: {e}", path.display()))?;
         }
-        self.select(&id);
+        self.select(ctx, &id);
         let own = self.status.own_playing(&id);
         let cmds: Vec<Vec<String>> = if own.is_empty() { vec![play_args(&id, None)] } else { own.into_iter().map(|n| play_args(&id, Some(n))).collect() };
         if self.status.plays(&id) {
@@ -731,7 +745,7 @@ impl App {
             });
         });
         if let Some((id, play)) = clicked {
-            self.select(&id);
+            self.select(ctx, &id);
             if play {
                 let r = self.play(ctx, &id);
                 self.report(r);
@@ -838,7 +852,7 @@ esac
         assert_eq!(app.play(&ctx, "42"), Ok(()));
         assert_eq!(app.pending.take().unwrap().recv().unwrap(), Ok(()));
         app.refresh_status();
-        app.select("42");
+        app.select(&ctx, "42");
         assert_eq!(app.save_props(&ctx, false), Ok(()));
         assert_eq!(app.pending.take().unwrap().recv().unwrap(), Ok(()));
         let log = std::fs::read_to_string(dir.join("log")).unwrap();
@@ -854,10 +868,31 @@ esac
         let item = |id: &str, kind: &str| Item { id: id.into(), kind: kind.into(), title: "T".into(), supported: true, path: "/nonexistent".into(), sound: true, mouse: true, particles: false, audio: false, aspect: None, align: true };
         app.items = vec![item("rust_lwpe_s", "scene"), item("rust_lwpe_v", "video"), item("rust_lwpe_w", "web")];
         for (id, want) in [("rust_lwpe_s", Some("_scaling")), ("rust_lwpe_v", Some("_scaling")), ("rust_lwpe_w", Some("_sound"))] {
-            app.select(id);
+            app.select(&egui::Context::default(), id);
             assert_eq!(app.props.first().map(|p| p.key.as_str()), want, "{id}");
             assert_eq!(app.props.iter().any(|p| p.key == "_mouse"), id == "rust_lwpe_s", "{id}");
         }
+    }
+
+    #[test]
+    fn undrawable_lists_each_char_the_bundled_fonts_lack_once() {
+        let mut checked = HashSet::new();
+        assert_eq!(undrawable("⏲ Timer 🗓 Calendar — Café ⛅ 🟥 ⏲", &mut checked), ['⏲', '🗓', '🟥']);
+        assert_eq!(undrawable("⏲ ⮛ Wind", &mut checked), ['⮛']);
+    }
+
+    #[test]
+    fn selecting_a_wallpaper_checks_its_option_and_combo_labels_for_fonts() {
+        let dir = std::env::temp_dir().join(format!("rust_lwpe_gui_labels_{}", std::process::id()));
+        let options = serde_json::json!({"general": {"properties": {
+            "timer": {"type": "bool", "text": "⏲ Timer", "value": true},
+            "day": {"type": "combo", "text": "Day", "value": 1, "options": [{"label": "🗓 Daily", "value": 1}]}}}});
+        model::write_json(&dir.join("project.json"), &options).unwrap();
+        let mut app = App::with_cli(PathBuf::from("/nonexistent"));
+        app.items = vec![Item { id: "42".into(), kind: "scene".into(), title: "T".into(), supported: true, path: dir.clone(), sound: true, mouse: true, particles: false, audio: false, aspect: None, align: true }];
+        app.select(&egui::Context::default(), "42");
+        assert!(app.font_chars.contains(&'⏲') && app.font_chars.contains(&'🗓'));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

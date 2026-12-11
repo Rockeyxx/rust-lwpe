@@ -551,14 +551,13 @@ pub fn overrides(props: &[Prop], values: &HashMap<String, Value>) -> Value {
     Value::Object(m)
 }
 
-pub fn rare_chars<'a>(titles: impl Iterator<Item = &'a str>) -> Vec<Vec<char>> {
+pub fn font_groups(chars: &[char]) -> Vec<Vec<char>> {
     let mut blocks = std::collections::BTreeMap::<u32, Vec<char>>::new();
-    for c in titles.flat_map(str::chars) {
+    for &c in chars {
         let u = c as u32;
         let key = match u {
             0x1100..=0x11ff | 0x3130..=0x318f | 0xac00..=0xd7af => 0xac,
             0x2e80..=0x9fff | 0xf900..=0xfaff | 0xff00..=0xffef => 0x4e,
-            0x2000..=0x2bff | 0..=0x24f => continue,
             _ => u >> 8,
         };
         let b = blocks.entry(key).or_default();
@@ -899,11 +898,11 @@ mod tests {
     }
 
     #[test]
-    fn rare_chars_group_distinct_chars_per_block_and_skip_latin_and_symbols() {
-        let titles = ["DS", "May The 4ᵗʰ Be", "산나비(Sanabi)", "音频可视化", "【壁纸】音", "Elden Ring — Moon", "Café"];
-        let groups = vec![vec!['ʰ'], vec!['ᵗ'], vec!['音', '频', '可', '视', '化', '【', '壁', '纸', '】'], vec!['산', '나', '비']];
-        assert_eq!(rare_chars(titles.into_iter()), groups);
-        assert!(rare_chars(["Plain title"].into_iter()).is_empty());
+    fn font_groups_split_distinct_chars_by_block_with_cjk_and_hangul_each_together() {
+        let chars = ['ʰ', 'ᵗ', '音', '频', '【', '산', '나', '⏲', '⛈', '🗓', '音'];
+        let groups = vec![vec!['ʰ'], vec!['ᵗ'], vec!['⏲'], vec!['⛈'], vec!['音', '频', '【'], vec!['산', '나'], vec!['🗓']];
+        assert_eq!(font_groups(&chars), groups);
+        assert!(font_groups(&[]).is_empty());
     }
 
     #[test]
