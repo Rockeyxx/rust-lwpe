@@ -277,6 +277,7 @@ pub fn strip_html(text: &str) -> String {
                 in_tag = false;
                 out.push(' ');
             }
+            '\u{fe0e}' | '\u{fe0f}' | '\u{200d}' => {}
             _ if !in_tag => out.push(c),
             _ => {}
         }
@@ -740,6 +741,13 @@ mod tests {
         assert_eq!(clean_label("<a href='https://ko-fi.com'><img src='x'></a>", junk), "");
         let long = "A label that is longer than sixty characters but still readable text";
         assert_eq!(clean_label(long, junk), long);
+    }
+
+    #[test]
+    fn labels_drop_invisible_emoji_joiners() {
+        assert_eq!(clean_label("<h2>🗓\u{fe0f}</a>Calendar<h2>", "calendar"), "🗓 Calendar");
+        assert_eq!(clean_label("👁\u{fe0f}\u{200d}🗨\u{fe0f}Clock opacity", "opacity"), "👁🗨Clock opacity");
+        assert_eq!(strip_html("⛅\u{fe0e}Cloudy"), "⛅Cloudy");
     }
 
     #[test]
