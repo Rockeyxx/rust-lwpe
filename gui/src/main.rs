@@ -537,7 +537,10 @@ impl App {
             egui::Grid::new("pl_items").num_columns(3).striped(true).show(ui, |ui| {
                 for i in 0..n {
                     let id = model::entry_id(&pl["items"][i]);
-                    ui.add(egui::Label::new(titles.get(&id).unwrap_or(&id)).truncate());
+                    ui.horizontal(|ui| {
+                        ui.set_width(170.0);
+                        ui.add(egui::Label::new(titles.get(&id).unwrap_or(&id)).truncate());
+                    });
                     if daytime {
                         if i == 0 {
                             ui.label("From 00:00");
