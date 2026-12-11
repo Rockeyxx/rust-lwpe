@@ -14,6 +14,7 @@ mod shader;
 mod sound;
 mod tex;
 mod text;
+mod timeline;
 mod video;
 mod vk;
 mod web;
