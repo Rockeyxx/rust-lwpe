@@ -434,6 +434,12 @@ pub fn edge_blits(full: vk::Extent2D, r: vk::Rect2D) -> Vec<([i32; 4], [i32; 4])
     v
 }
 
+/// `_rt_4FrameBuffer`, `_rt_8FrameBuffer` and `_rt_Bloom`: WE's standard bloom targets.
+fn bloom_sizes(full: vk::Extent2D) -> [(u32, u32); 3] {
+    let (q, e) = ((full.width / 4, full.height / 4), (full.width / 8, full.height / 8));
+    [q, e, e]
+}
+
 fn viewport(r: vk::Rect2D) -> vk::Viewport {
     vk::Viewport { x: r.offset.x as f32, y: r.offset.y as f32, width: r.extent.width as f32, height: r.extent.height as f32, min_depth: 0.0, max_depth: 1.0 }
 }
@@ -511,6 +517,10 @@ pub struct Renderer {
     insets: [f32; 4],
     lut: Option<usize>,
     post_set: vk::DescriptorSet,
+    bloom: Option<[f32; 5]>,
+    bloom_rts: Vec<Texture>,
+    bloom_sets: [vk::DescriptorSet; 4],
+    bloom_add: vk::Pipeline,
     pub edge: bool,
     pub animated: bool,
     pub uses_pointer: bool,
@@ -619,7 +629,7 @@ impl Renderer {
 
             let pipelines = Self::build_quad_pipelines(d, format, layout, VERT, FRAG, false)?;
             let refract_pipe = Self::build_quad_pipelines(d, format, refract_layout, REFRACT_VERT, REFRACT_FRAG, true)?[1];
-            let video_pipe = Self::build_video_pipeline(d, format, refract_layout)?;
+            let video_pipe = Self::build_video_pipeline(d, format, refract_layout, Blend::Opaque)?;
 
             let mut samplers = [vk::Sampler::null(); 4];
             for (i, s) in samplers.iter_mut().enumerate() {
@@ -683,6 +693,10 @@ impl Renderer {
                 insets: [0.0; 4],
                 lut: None,
                 post_set: vk::DescriptorSet::null(),
+                bloom: None,
+                bloom_rts: vec![],
+                bloom_sets: [vk::DescriptorSet::null(); 4],
+                bloom_add: vk::Pipeline::null(),
                 edge: false,
                 animated: false,
                 uses_pointer: false,
@@ -767,7 +781,7 @@ impl Renderer {
         }
     }
 
-    unsafe fn build_video_pipeline(d: &ash::Device, format: vk::Format, layout: vk::PipelineLayout) -> R<vk::Pipeline> {
+    unsafe fn build_video_pipeline(d: &ash::Device, format: vk::Format, layout: vk::PipelineLayout, blend: Blend) -> R<vk::Pipeline> {
         unsafe {
             let (vs, fs) = (shader(d, VIDEO_VERT)?, shader(d, VIDEO_FRAG)?);
             let stages = [
@@ -787,7 +801,7 @@ impl Renderer {
             let dyns = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
             let ds = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyns);
             let formats = [format];
-            let atts = [blend_att(Blend::Opaque, false)];
+            let atts = [blend_att(blend, false)];
             let cb = vk::PipelineColorBlendStateCreateInfo::default().attachments(&atts);
             let mut rendering = vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&formats);
             let info = vk::GraphicsPipelineCreateInfo::default()
@@ -883,7 +897,7 @@ impl Renderer {
             Layer::Image(im) => 2 + im.effects.iter().map(|e| e.passes.len()).sum::<usize>(),
             Layer::Text(tx) => 2 + tx.effects.iter().map(|e| e.passes.len()).sum::<usize>(),
             Layer::Particles(p) => 2 + p.children.len(),
-        }).sum::<usize>() + 16;
+        }).sum::<usize>() + 16 + 4 * sc.bloom.is_some() as usize;
         let tex_est = sc.layers.len() * 4 + 32;
         unsafe {
             let sizes = [
@@ -891,6 +905,19 @@ impl Renderer {
                 vk::DescriptorPoolSize { ty: vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC, descriptor_count: 4 },
             ];
             self.pool = d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets((pass_est + tex_est * 2 + 8) as u32).pool_sizes(&sizes), None)?;
+        }
+        self.bloom = sc.bloom;
+        if self.bloom.is_some() {
+            unsafe {
+                let sets = d.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(self.pool).set_layouts(&[self.fx_set_layout; 4]))?;
+                self.bloom_sets.copy_from_slice(&sets);
+                self.bloom_add = Self::build_video_pipeline(d, self.format, self.refract_layout, Blend::Additive)?;
+            }
+            for set in self.bloom_sets {
+                for b in 0..3 {
+                    self.write_set(gpu, set, b, self.dummy.view);
+                }
+            }
         }
         self.clear = sc.clear;
         self.scene_size = [sc.width, sc.height];
@@ -1925,6 +1952,10 @@ impl Renderer {
                 self.pool = vk::DescriptorPool::null();
             }
             (self.lut, self.post_set) = (None, vk::DescriptorSet::null());
+            if self.bloom_add != vk::Pipeline::null() {
+                d.destroy_pipeline(self.bloom_add, None);
+            }
+            (self.bloom, self.bloom_sets, self.bloom_add) = (None, [vk::DescriptorSet::null(); 4], vk::Pipeline::null());
             for v in self.video.take().into_iter().chain(self.video_texs.drain(..).map(|mut v| {
                 if let Some((mut c, cache)) = v.convert.take() {
                     let _ = c.kill();
@@ -2199,11 +2230,16 @@ impl Renderer {
         for (_, t) in self.named_targets.drain() {
             destroy_tex(gpu, t);
         }
+        for t in self.bloom_rts.drain(..) {
+            destroy_tex(gpu, t);
+        }
         self.target_extent = Default::default();
     }
 
     fn ensure_targets(&mut self, gpu: &Gpu, full: vk::Extent2D, extent: vk::Extent2D) -> R<()> {
-        if self.target_extent == (full, extent) && (!self.needs_full_fb || self.full_fb.is_some()) && (!self.post() || self.scene_fb.is_some()) {
+        // Bloom reads the scene from the screen image; only a driver that can't sample it costs a full-size copy.
+        let scene_fb = self.needs_full_fb || self.post() || (self.bloom.is_some() && !gpu.swap_sampled);
+        if self.target_extent == (full, extent) && (!self.needs_full_fb || self.full_fb.is_some()) && (!scene_fb || self.scene_fb.is_some()) && (self.bloom.is_none() || !self.bloom_rts.is_empty()) {
             // Also verify scratch / named dimensions used by current draws are allocated
             let mut missing = false;
             for dr in &self.draws {
@@ -2232,7 +2268,7 @@ impl Renderer {
             self.destroy_targets(gpu);
             self.target_extent = (full, extent);
         }
-        if (self.needs_full_fb || self.post()) && self.scene_fb.is_none() {
+        if scene_fb && self.scene_fb.is_none() {
             let fb = Texture::target(gpu, self.format, full.width, full.height, 1)?;
             if self.post_set != vk::DescriptorSet::null() {
                 self.write_set(gpu, self.post_set, 0, fb.view);
@@ -2241,6 +2277,14 @@ impl Renderer {
         }
         if self.needs_full_fb && self.full_fb.is_none() {
             self.full_fb = Some(Texture::target(gpu, self.format, extent.width, extent.height, 1)?);
+        }
+        if self.bloom.is_some() && self.bloom_rts.is_empty() {
+            for (w, h) in bloom_sizes(full) {
+                self.bloom_rts.push(Texture::target(gpu, self.format, w, h, 1)?);
+            }
+            for i in 0..3 {
+                self.write_set(gpu, self.bloom_sets[i + 1], 0, self.bloom_rts[i].view);
+            }
         }
         let mut need_pp = vec![];
         let mut need_named = vec![];
@@ -2738,6 +2782,35 @@ impl Renderer {
             }
 
             end_scene(d, &mut in_scene_rp);
+            if let (Some([strength, threshold, r, g, b]), [q, e, bl]) = (self.bloom, &self.bloom_rts[..]) {
+                // WE's standard bloom: threshold to 1/4, blur x to 1/8, blur y, then add onto the scene.
+                gvk::barrier(d, cb, scene_img, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, 1);
+                self.write_set(gpu, self.bloom_sets[0], 0, scene_view);
+                let texel = [1.0 / full.width as f32, 1.0 / full.height as f32];
+                d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, self.video_pipe);
+                d.cmd_bind_vertex_buffers(cb, 0, &[self.quad_ndc.0], &[0]);
+                for (i, (dst, mode)) in [(q, 4.0), (e, 8.0), (bl, 16.0)].into_iter().enumerate() {
+                    begin_offscreen(d, cb, dst, vk::Extent2D { width: dst.width, height: dst.height });
+                    let color = if i == 0 { [r, g, b, 1.0] } else { [1.0; 4] };
+                    let push = Push { mvp: Mat4::IDENTITY.to_cols_array(), uv: [texel[0], texel[1], threshold, strength], color, size: [1.0, 1.0], extra: [0.0, mode] };
+                    d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::GRAPHICS, self.refract_layout, 0, &[self.bloom_sets[i]], &[]);
+                    d.cmd_push_constants(cb, self.refract_layout, vk::ShaderStageFlags::VERTEX, 0, bytes(std::slice::from_ref(&push)));
+                    d.cmd_draw(cb, 6, 1, 0, 0);
+                    end_offscreen(d, cb, dst.image);
+                }
+                gvk::barrier(d, cb, scene_img, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, 1);
+                let att = [vk::RenderingAttachmentInfo::default().image_view(scene_view).image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL).load_op(vk::AttachmentLoadOp::LOAD).store_op(vk::AttachmentStoreOp::STORE)];
+                let area = vk::Rect2D { offset: vk::Offset2D::default(), extent: full };
+                d.cmd_begin_rendering(cb, &vk::RenderingInfo::default().render_area(area).layer_count(1).color_attachments(&att));
+                d.cmd_set_viewport(cb, 0, &[viewport(area)]);
+                d.cmd_set_scissor(cb, 0, &[rect]);
+                let push = Push { mvp: Mat4::IDENTITY.to_cols_array(), uv: [0.0; 4], color: [1.0; 4], size: [1.0, 1.0], extra: [0.0, 2.0] };
+                d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, self.bloom_add);
+                d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::GRAPHICS, self.refract_layout, 0, &[self.bloom_sets[3]], &[]);
+                d.cmd_push_constants(cb, self.refract_layout, vk::ShaderStageFlags::VERTEX, 0, bytes(std::slice::from_ref(&push)));
+                d.cmd_draw(cb, 6, 1, 0, 0);
+                d.cmd_end_rendering(cb);
+            }
             if self.post() && scene_img != swap_image {
                 gvk::barrier(d, cb, scene_img, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, 1);
                 gvk::barrier(d, cb, swap_image, vk::ImageLayout::UNDEFINED, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, 1);
@@ -2755,7 +2828,7 @@ impl Renderer {
                 d.cmd_draw(cb, 6, 1, 0, 0);
                 d.cmd_end_rendering(cb);
                 present(d, cb, swap_image, [vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, to], full, rect, strip);
-            } else if self.needs_full_fb && scene_img != swap_image {
+            } else if scene_img != swap_image {
                 gvk::barrier(d, cb, scene_img, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, 1);
                 gvk::barrier(d, cb, swap_image, vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL, 1);
                 let sub = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
@@ -3156,11 +3229,17 @@ fn check_mip_sizes(fmt: vk::Format, mips: &[tex::Mip]) -> R<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Align, anchor_offset, scene_insets, EffectFailed, Scaling, image_rect, cover, edge_blits, frame_uv, is_render_target, mip_count, scene_scratch, PassDst, TexRef, rgba_mips, screen_footprint, Cursor, cursor_events, cursor_world, layer_local, parallax_offset, parallax_step, persp_mvp, place, pointer_uv, refit, retry_without_failing_effects, write_field_slice};
+    use super::{Align, bloom_sizes, anchor_offset, scene_insets, EffectFailed, Scaling, image_rect, cover, edge_blits, frame_uv, is_render_target, mip_count, scene_scratch, PassDst, TexRef, rgba_mips, screen_footprint, Cursor, cursor_events, cursor_world, layer_local, parallax_offset, parallax_step, persp_mvp, place, pointer_uv, refit, retry_without_failing_effects, write_field_slice};
     use ash::vk;
     use crate::scene::Xform;
     use crate::shader::{UboField, UniformTy};
     use glam::{Mat4, Vec3, Vec4};
+
+    #[test]
+    fn bloom_targets_are_quarter_eighth_and_eighth_of_the_frame() {
+        assert_eq!(bloom_sizes(vk::Extent2D { width: 1920, height: 1080 }), [(480, 270), (240, 135), (240, 135)]);
+        assert_eq!(bloom_sizes(vk::Extent2D { width: 3840, height: 2160 }), [(960, 540), (480, 270), (480, 270)]);
+    }
 
     #[test]
     fn scene_corners_map_to_clip() {

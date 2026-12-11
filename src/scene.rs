@@ -595,6 +595,7 @@ pub struct Scene {
     pub lights: Vec<Light>,
     pub ambient: [f32; 3],
     pub skylight: [f32; 3],
+    pub bloom: Option<[f32; 5]>,
 }
 
 /// A light object as wallpaper64.exe packs it for the shader; missing values take its light constructor's defaults.
@@ -795,6 +796,12 @@ fn shader_reads_audio(src: &[u8], scene: &str) -> bool {
 
 fn parallax(g: &Value) -> Option<[f32; 3]> {
     b(g.get("cameraparallax"), false).then(|| [f(g.get("cameraparallaxamount"), 0.5), f(g.get("cameraparallaxdelay"), 0.1), f(g.get("cameraparallaxmouseinfluence"), 0.5)])
+}
+
+/// Standard bloom as WE draws it at Post-processing "Enabled": [strength, threshold, tint rgb], defaults from `downsample_quarter_bloom`.
+fn bloom(g: &Value) -> Option<[f32; 5]> {
+    let [r, gr, bl] = vec(g.get("bloomtint"), [1.0; 3]);
+    b(g.get("bloom"), false).then(|| [f(g.get("bloomstrength"), 2.0), f(g.get("bloomthreshold"), 0.65), r, gr, bl])
 }
 
 pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>) -> Result<Scene, String> {
@@ -1009,7 +1016,7 @@ pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>) -> Result
         }
     }
     let (ambient, skylight) = (vec(g.get("ambientcolor"), [0.3; 3]), vec(g.get("skylightcolor"), [0.3; 3]));
-    Ok(Scene { width, height, fov, clear, layers, all_layers, scripts, user_props, skipped, sounds, parallax: parallax(&g), lights, ambient, skylight })
+    Ok(Scene { width, height, fov, clear, layers, all_layers, scripts, user_props, skipped, sounds, parallax: parallax(&g), lights, ambient, skylight, bloom: bloom(&g) })
 }
 
 #[cfg(test)]
@@ -1053,6 +1060,15 @@ mod tests {
         assert_eq!(parallax(&g), Some([0.5, 0.1, 0.25]));
         assert_eq!(parallax(&json!({"cameraparallax": {"user": "p", "value": false}, "cameraparallaxamount": 0.5})), None);
         assert_eq!(parallax(&Value::Null), None);
+    }
+
+    #[test]
+    fn bloom_reads_strength_threshold_and_tint_only_when_on() {
+        let g = json!({"bloom": {"user": "b", "value": true}, "bloomstrength": 0.5, "bloomthreshold": {"user": "t", "value": 0.0}, "bloomtint": "1.00000 0.77647 0.63137"});
+        assert_eq!(bloom(&g), Some([0.5, 0.0, 1.0, 0.77647, 0.63137]));
+        assert_eq!(bloom(&json!({"bloom": true})), Some([2.0, 0.65, 1.0, 1.0, 1.0]));
+        assert_eq!(bloom(&json!({"bloom": false, "bloomstrength": 10.0})), None);
+        assert_eq!(bloom(&Value::Null), None);
     }
 
     #[test]

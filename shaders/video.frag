@@ -34,8 +34,28 @@ vec3 lut(vec3 c) {
     return mix(a, d, b - s0);
 }
 
+// WE's 13-tap bloom blur (downsample_eighth_blur_v / blur_h_bloom).
+const float W[13] = float[](0.006299, 0.017298, 0.039533, 0.075189, 0.119007, 0.156756, 0.171834, 0.156756, 0.119007, 0.075189, 0.039533, 0.017298, 0.006299);
+
+vec3 blur(vec2 s) {
+    vec3 c = vec3(0.0);
+    for (int i = 0; i < 13; i++) c += texture(tex_y, v_uv + s * float(i - 6)).rgb * W[i];
+    return c;
+}
+
 void main() {
     int mode = int(v_mode.y + 0.5);
+    vec2 t = v_grade.xy;
+    if ((mode & 4) != 0) {
+        // downsample_quarter_bloom: 4 taps, threshold, saturation boost, strength and tint.
+        vec3 a = (texture(tex_y, v_uv - t).rgb + texture(tex_y, v_uv + t).rgb + texture(tex_y, v_uv + vec2(-t.x, t.y)).rgb + texture(tex_y, v_uv + vec2(t.x, -t.y)).rgb) * 0.25;
+        a *= clamp(max(max(a.r, a.g), a.b) - v_grade.z, 0.0, 1.0);
+        a = 2.0 * a - dot(vec3(0.2989, 0.5870, 0.1140), a);
+        o = vec4(max(vec3(0.0), a * v_grade.w * v_col.rgb), 1.0);
+        return;
+    }
+    if ((mode & 8) != 0) { o = vec4(blur(vec2(t.x * 8.0, 0.0)), 1.0); return; }
+    if ((mode & 16) != 0) { o = vec4(blur(vec2(0.0, t.y * 8.0)), 1.0); return; }
     vec3 rgb;
     if ((mode & 2) != 0) {
         rgb = texture(tex_y, v_uv).rgb;
