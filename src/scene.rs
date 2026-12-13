@@ -167,8 +167,9 @@ fn parse_constants(v: Option<&Value>) -> Vec<(String, Value)> {
         .unwrap_or_default()
 }
 
-pub fn material_in(a: &Assets, subdir: Option<&str>, path: &str) -> Option<Material> {
-    let j = a.json_in(subdir, path)?;
+pub fn material_in(a: &Assets, subdir: Option<&str>, path: &str, props: &HashMap<String, Value>) -> Option<Material> {
+    let mut j = a.json_in(subdir, path)?;
+    apply_user_props(&mut j, props);
     let pass = j.get("passes")?.get(0)?;
     let combos = parse_combos(pass.get("combos"));
     let constants = parse_constants(pass.get("constantshadervalues"));
@@ -195,8 +196,8 @@ fn pass_textures(pass: &Value) -> Vec<String> {
     t
 }
 
-pub fn material(a: &Assets, path: &str) -> Option<Material> {
-    material_in(a, None, path)
+pub fn material(a: &Assets, path: &str, props: &HashMap<String, Value>) -> Option<Material> {
+    material_in(a, None, path, props)
 }
 
 #[derive(Clone, Debug)]
@@ -292,7 +293,7 @@ fn parse_anim_layers(obj: &Value, obj_id: i64, scripts: &mut Vec<ScriptBinding>)
         .collect()
 }
 
-fn parse_effects_scripts(a: &Assets, obj: &Value, obj_id: i64, scene_src: &str, mut scripts: Option<(&mut Vec<ScriptBinding>, &mut Vec<Track>)>) -> Vec<EffectSpec> {
+fn parse_effects_scripts(a: &Assets, props: &HashMap<String, Value>, obj: &Value, obj_id: i64, scene_src: &str, mut scripts: Option<(&mut Vec<ScriptBinding>, &mut Vec<Track>)>) -> Vec<EffectSpec> {
     let mut out = vec![];
     for fx in obj.get("effects").and_then(Value::as_array).into_iter().flatten() {
         let name = fx.get("name").and_then(Value::as_str).unwrap_or("").to_string();
@@ -328,7 +329,7 @@ fn parse_effects_scripts(a: &Assets, obj: &Value, obj_id: i64, scene_src: &str, 
             if let Some(mp) = ep.get("material").and_then(Value::as_str) {
                 let ov = pass_ovs.and_then(|v| v.get(ov_idx));
                 ov_idx += 1;
-                let Some(mat) = material_in(a, (!effect_dir.is_empty()).then_some(effect_dir.as_str()), mp) else {
+                let Some(mat) = material_in(a, (!effect_dir.is_empty()).then_some(effect_dir.as_str()), mp, props) else {
                     continue;
                 };
                 let binds = ep
@@ -914,7 +915,7 @@ pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>) -> Result
                 skipped.push(("image (model missing)", name));
                 continue;
             };
-            let Some(mat) = model.get("material").and_then(Value::as_str).and_then(|m| material(a, m)) else {
+            let Some(mat) = model.get("material").and_then(Value::as_str).and_then(|m| material(a, m, &user_props)) else {
                 skipped.push(("image (material missing)", name));
                 continue;
             };
@@ -928,7 +929,7 @@ pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>) -> Result
             collect_script(&mut scripts, ScriptTarget::Origin(id), o.get("origin"), ScriptVal::Vec3(local_xf.origin));
             collect_script(&mut scripts, ScriptTarget::Scale(id), o.get("scale"), ScriptVal::Vec3(local_xf.scale));
             collect_script(&mut scripts, ScriptTarget::Angles(id), o.get("angles"), ScriptVal::Vec3(local_xf.angles));
-            let effects = parse_effects_scripts(a, o, id, &scene_src, Some((&mut scripts, &mut timelines)));
+            let effects = parse_effects_scripts(a, &user_props, o, id, &scene_src, Some((&mut scripts, &mut timelines)));
             let anim_layers = parse_anim_layers(o, id, &mut scripts);
             layers.push(Layer::Image(Image {
                 id,
@@ -961,7 +962,7 @@ pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>) -> Result
             collect_script(&mut scripts, ScriptTarget::Scale(id), o.get("scale"), ScriptVal::Vec3(local_xf.scale));
             collect_script(&mut scripts, ScriptTarget::Angles(id), o.get("angles"), ScriptVal::Vec3(local_xf.angles));
             collect_script(&mut scripts, ScriptTarget::Text(id), o.get("text"), ScriptVal::Str);
-            let effects = parse_effects_scripts(a, o, id, &scene_src, Some((&mut scripts, &mut timelines)));
+            let effects = parse_effects_scripts(a, &user_props, o, id, &scene_src, Some((&mut scripts, &mut timelines)));
             let halign = match o.get("horizontalalign").and_then(Value::as_str) {
                 Some("left") => HAlign::Left,
                 Some("right") => HAlign::Right,
@@ -1024,7 +1025,7 @@ pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>) -> Result
             collect_script(&mut scripts, ScriptTarget::Origin(id), o.get("origin"), ScriptVal::Vec3(local_xf.origin));
             collect_script(&mut scripts, ScriptTarget::Scale(id), o.get("scale"), ScriptVal::Vec3(local_xf.scale));
             collect_script(&mut scripts, ScriptTarget::Angles(id), o.get("angles"), ScriptVal::Vec3(local_xf.angles));
-            let mat = sys.get("material").and_then(Value::as_str).and_then(|m| material(a, m));
+            let mat = sys.get("material").and_then(Value::as_str).and_then(|m| material(a, m, &user_props));
             let children = sys
                 .get("children")
                 .and_then(Value::as_array)
@@ -1033,7 +1034,7 @@ pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>) -> Result
                         .filter_map(|ch| {
                             let path = ch.get("name").or_else(|| ch.get("particle")).and_then(Value::as_str)?;
                             let s = a.json(path)?;
-                            let m = s.get("material").and_then(Value::as_str).and_then(|m| material(a, m));
+                            let m = s.get("material").and_then(Value::as_str).and_then(|m| material(a, m, &user_props));
                             let kind = ch.get("type").and_then(Value::as_str).unwrap_or("static").to_string();
                             let maxcount = ch.get("maxcount").and_then(Value::as_u64).map(|v| v as u32);
                             Some(ParticleChild { system: s, material: m, kind, xform: local(ch), maxcount })
@@ -1070,8 +1071,9 @@ pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>) -> Result
                 skipped.push(("model (not a static mesh)", name));
                 continue;
             };
-            let pass = a.json(&mat_path).and_then(|j| j.get("passes")?.get(0).cloned()).unwrap_or(Value::Null);
-            let Some(mat) = material(a, &mat_path) else {
+            let mut pass = a.json(&mat_path).and_then(|j| j.get("passes")?.get(0).cloned()).unwrap_or(Value::Null);
+            apply_user_props(&mut pass, &user_props);
+            let Some(mat) = material(a, &mat_path, &user_props) else {
                 skipped.push(("model (material missing)", name));
                 continue;
             };
@@ -1340,6 +1342,22 @@ mod tests {
         let sc = load(&Assets::open(&dir, None).unwrap()).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(sc.scripts[0].props, json!({"useAmpm": true, "useOrange": false, "use12h": true, "delimiter": ":"}));
+    }
+
+    #[test]
+    fn user_options_reach_material_files() {
+        let dir = std::env::temp_dir().join(format!("rust_lwpe_matprops_{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("models")).unwrap();
+        std::fs::create_dir_all(dir.join("materials")).unwrap();
+        let w = |p: &str, v: Value| std::fs::write(dir.join(p), v.to_string()).unwrap();
+        w("project.json", json!({"type": "scene", "file": "scene.json", "general": {"properties": {"stars": {"type": "slider", "value": 1}}}}));
+        w("models/a.json", json!({"material": "materials/a.json", "width": 8, "height": 8}));
+        w("materials/a.json", json!({"passes": [{"shader": "genericimage4", "constantshadervalues": {"emissivebrightness": {"user": "stars", "value": 2.3}}}]}));
+        w("scene.json", json!({"general": {}, "objects": [{"id": 1, "name": "a", "image": "models/a.json"}]}));
+        let sc = load(&Assets::open(&dir, None).unwrap()).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let [Layer::Image(img)] = &sc.layers[..] else { panic!("one image layer expected") };
+        assert_eq!(img.material.constants, vec![("emissivebrightness".to_string(), json!(1))]);
     }
 
     #[test]
