@@ -153,6 +153,7 @@ pub fn config_dir() -> PathBuf {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     pub fix_for_kde: bool,
+    pub override_wallpaper: bool,
     pub fps: f32,
     pub output: Option<String>,
     pub discrete_gpu: bool,
@@ -198,13 +199,17 @@ fn parse_action(v: Option<&Value>) -> Option<Action> {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { fix_for_kde: false, fps: 30.0, output: None, discrete_gpu: false, wallpaper_engine: None, muted: true, rules: Rules::default(), displays: Value::Null, playback_each: true }
+        Self { fix_for_kde: false, override_wallpaper: true, fps: 30.0, output: None, discrete_gpu: false, wallpaper_engine: None, muted: true, rules: Rules::default(), displays: Value::Null, playback_each: true }
     }
 }
 
 impl Settings {
     pub fn layer_level(&self) -> LayerLevel {
-        if self.fix_for_kde { LayerLevel::Bottom } else { LayerLevel::Background }
+        match (self.fix_for_kde, self.override_wallpaper) {
+            (true, _) => LayerLevel::Bottom,
+            (false, true) => LayerLevel::Above,
+            (false, false) => LayerLevel::Background,
+        }
     }
 }
 
@@ -232,6 +237,7 @@ pub fn load_settings_from(path: &Path) -> Settings {
     };
     Settings {
         fix_for_kde: v.get("fix_for_kde").and_then(Value::as_bool).unwrap_or(false),
+        override_wallpaper: v.get("override_wallpaper").and_then(Value::as_bool).unwrap_or(true),
         fps: v.get("fps").and_then(Value::as_f64).map(|x| (x as f32).clamp(1.0, 240.0)).unwrap_or(30.0),
         output: v.get("output").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
         discrete_gpu: v.get("discrete_gpu").and_then(Value::as_bool).unwrap_or(false),
@@ -736,13 +742,16 @@ mod tests {
         assert!(s.fix_for_kde);
         assert_eq!(s.layer_level(), LayerLevel::Bottom);
         assert_eq!(s.fps, 240.0);
+        assert_eq!(Settings::default().layer_level(), LayerLevel::Above);
+        assert_eq!(Settings { override_wallpaper: false, ..Settings::default() }.layer_level(), LayerLevel::Background);
         assert_eq!(s.output.as_deref(), Some("DP-1"));
         assert!(s.discrete_gpu);
         assert_eq!(s.wallpaper_engine, Some(PathBuf::from("/g/wallpaper_engine")));
         assert!(s.playback_each);
         assert_eq!(s.displays, Value::Null);
-        std::fs::write(&p, r#"{"playback_screens":"all","displays":{"Acme X":{"mode":"own"}}}"#).unwrap();
+        std::fs::write(&p, r#"{"playback_screens":"all","displays":{"Acme X":{"mode":"own"}},"override_wallpaper":false}"#).unwrap();
         let s = load_settings_from(&p);
+        assert!(!s.override_wallpaper);
         let _ = std::fs::remove_file(&p);
         assert!(!s.playback_each);
         assert_eq!(s.displays["Acme X"]["mode"], "own");

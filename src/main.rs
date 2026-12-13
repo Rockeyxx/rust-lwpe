@@ -31,10 +31,10 @@ const USAGE: &str = "usage: rust-lwpe <command>
   status [--json]               what the daemon is playing, its memory
   quit                          stop the daemon
   autostart [on|off]            start the daemon at login (no argument: show on/off)
-  daemon [--output NAME] [--fps N] [--layer background|bottom]   run the background service
-  run <id|folder> [--output NAME] [--fps N] [--layer background|bottom]   play in the foreground (testing)
+  daemon [--output NAME] [--fps N] [--layer background|bottom|above]   run the background service
+  run <id|folder> [--output NAME] [--fps N] [--layer background|bottom|above]   play in the foreground (testing)
   inspect <scene.pkg>           print a package index and texture headers
-  spike [--output NAME] [--layer background|bottom]         step-2 floor: clear the layer once";
+  spike [--output NAME] [--layer background|bottom|above]         step-2 floor: clear the layer once";
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -46,7 +46,7 @@ fn main() {
         Some(s) => match wl::LayerLevel::parse(&s) {
             Some(l) => l,
             None => {
-                eprintln!("rust-lwpe: invalid --layer {s:?} (expected background or bottom)");
+                eprintln!("rust-lwpe: invalid --layer {s:?} (expected background, bottom or above)");
                 std::process::exit(2);
             }
         },

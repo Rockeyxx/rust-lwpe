@@ -14,7 +14,11 @@ use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1 as shel
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LayerLevel {
     Background,
+    /// The bottom layer with no mouse input, so Plasma's desktop icons keep their clicks (Fix for KDE).
     Bottom,
+    /// The bottom layer with mouse input: above the desktop's own wallpaper (Omarchy, swaybg, hyprpaper), which
+    /// shares the background layer and covers us when it starts later, as at login.
+    Above,
 }
 
 impl LayerLevel {
@@ -22,6 +26,7 @@ impl LayerLevel {
         match s.trim().to_ascii_lowercase().as_str() {
             "background" => Some(Self::Background),
             "bottom" => Some(Self::Bottom),
+            "above" => Some(Self::Above),
             _ => None,
         }
     }
@@ -30,13 +35,18 @@ impl LayerLevel {
         match self {
             Self::Background => "background",
             Self::Bottom => "bottom",
+            Self::Above => "above",
         }
+    }
+
+    pub fn takes_mouse(self) -> bool {
+        self != Self::Bottom
     }
 
     fn to_shell(self) -> shell::Layer {
         match self {
             Self::Background => shell::Layer::Background,
-            Self::Bottom => shell::Layer::Bottom,
+            Self::Bottom | Self::Above => shell::Layer::Bottom,
         }
     }
 }
@@ -50,6 +60,8 @@ pub struct Output {
     pub configured: Option<(u32, u32)>,
     pub frame_done: bool,
     pub closed: bool,
+    /// Unmapped by `hide`: wlroots drops configures sent before the unmap, so acking one is a protocol error.
+    hidden: bool,
 }
 
 pub struct State {
@@ -178,7 +190,7 @@ impl Wl {
     pub fn surface(&mut self, id: u32) -> Result<Option<Surface>, Box<dyn Error>> {
         let qh = self.queue.handle();
         let Some(o) = self.state.outputs.get_mut(&id) else { return Ok(None) };
-        (o.configured, o.frame_done) = (None, true);
+        (o.configured, o.frame_done, o.hidden) = (None, true, false);
         let wl = self.compositor.create_surface(&qh, id);
         let region = self.compositor.create_region(&qh, ());
         wl.set_input_region(Some(&region));
@@ -214,7 +226,7 @@ impl Wl {
     }
 
     pub fn set_mouse(&mut self, s: &Surface, on: bool) {
-        if on && self.level == LayerLevel::Background {
+        if on && self.level.takes_mouse() {
             s.wl.set_input_region(None);
         } else {
             let region = self.compositor.create_region(&self.queue.handle(), ());
@@ -236,14 +248,15 @@ impl Wl {
         s.wl.attach(None, 0, 0);
         s.wl.commit();
         if let Some(o) = self.state.outputs.get_mut(&s.id) {
-            o.frame_done = true;
+            (o.frame_done, o.hidden) = (true, true);
         }
-        let _ = self.conn.flush();
+        // Take in the configures sent before the compositor saw the unmap while `hidden` skips them.
+        let _ = self.queue.roundtrip(&mut self.state);
     }
 
     pub fn show(&mut self, s: &Surface) -> Result<(), Box<dyn Error>> {
         if let Some(o) = self.state.outputs.get_mut(&s.id) {
-            o.configured = None;
+            (o.configured, o.hidden) = (None, false);
         }
         s.wl.commit();
         while self.state.outputs.get(&s.id).is_some_and(|o| o.configured.is_none() && !o.closed) {
@@ -262,7 +275,7 @@ fn add_output(s: &mut State, reg: &wl_registry::WlRegistry, name: u32, qh: &Queu
         m.get_xdg_output(&wl, qh, name);
     }
     let info = ScreenInfo { id: name, name: String::new(), make: String::new(), model: String::new(), pos: [0, 0], size: [0, 0] };
-    s.outputs.insert(name, Output { wl, info, got: [false; 3], mode: [0, 0], ready: false, configured: None, frame_done: true, closed: false });
+    s.outputs.insert(name, Output { wl, info, got: [false; 3], mode: [0, 0], ready: false, configured: None, frame_done: true, closed: false, hidden: false });
 }
 
 impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
@@ -323,6 +336,7 @@ impl Dispatch<lsurf::ZwlrLayerSurfaceV1, u32> for State {
     fn event(s: &mut Self, l: &lsurf::ZwlrLayerSurfaceV1, e: lsurf::Event, id: &u32, _: &Connection, _: &QueueHandle<Self>) {
         let Some(o) = s.outputs.get_mut(id) else { return };
         match e {
+            lsurf::Event::Configure { .. } if o.hidden => {}
             lsurf::Event::Configure { serial, width, height } => {
                 l.ack_configure(serial);
                 o.configured = Some((width, height));
@@ -448,6 +462,15 @@ mod tests {
         assert_eq!(LayerLevel::parse("overlay"), None);
         assert_eq!(LayerLevel::Background.as_str(), "background");
         assert_eq!(LayerLevel::Bottom.as_str(), "bottom");
+        assert_eq!(LayerLevel::parse("above"), Some(LayerLevel::Above));
+        assert_eq!(LayerLevel::Above.as_str(), "above");
+    }
+
+    #[test]
+    fn above_uses_the_bottom_layer_and_keeps_the_mouse() {
+        assert_eq!(LayerLevel::Above.to_shell(), shell::Layer::Bottom);
+        assert!(LayerLevel::Background.takes_mouse() && LayerLevel::Above.takes_mouse());
+        assert!(!LayerLevel::Bottom.takes_mouse());
     }
 
     #[test]
