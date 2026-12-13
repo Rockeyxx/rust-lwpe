@@ -3,8 +3,8 @@ docs/dev/
 .handoff
 .egm/
 .vibe-wise/
-CLAUDE.md
-.claude/
+/CLAUDE.md
+.claude/settings.local.json
 
 # Rust build output
 /target
