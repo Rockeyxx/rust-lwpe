@@ -1534,7 +1534,7 @@ impl Renderer {
             }
         }
         if img.color_blend > 0 || img.effects.iter().any(|e| e.visible.is_some()) {
-            if let Some(pm) = scene::material(assets, "materials/util/effectpassthrough.json") {
+            if let Some(pm) = scene::material(assets, "materials/util/effectpassthrough.json", &Default::default()) {
                 specs.push(Spec {
                     dir: None,
                     mat: pm,
