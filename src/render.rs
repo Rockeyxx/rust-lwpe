@@ -5,7 +5,7 @@ use crate::audio::AudioMonitor;
 use crate::mdl;
 use crate::media::{self, MediaEvent, MediaInfo};
 use crate::particles::{Inst, Sim};
-use crate::scene::{self, Assets, Blend, Layer, LightKind, Material, Scene, Xform};
+use crate::scene::{self, Assets, Blend, Layer, Light, LightKind, Material, Scene, Xform};
 use crate::script::{ScriptPatch, ScriptRuntime, SoundCmd};
 use crate::shader::{self, CompiledShader, UboField};
 use crate::tex::{self, Format};
@@ -28,6 +28,7 @@ const REFRACT_VERT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/refract.ve
 const REFRACT_FRAG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/refract.frag.spv"));
 const VIDEO_VERT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/video.vert.spv"));
 const VIDEO_FRAG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/video.frag.spv"));
+const SHADOW_VERT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shadow.vert.spv"));
 const INST_BYTES: u64 = 64;
 const FX_SLOTS: usize = 10;
 
@@ -71,6 +72,7 @@ enum TexRef {
     FullFb,
     Scratch(u32, u32, usize),
     Named(String, u32, u32),
+    ShadowAtlas,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -171,6 +173,17 @@ struct StaticMesh {
     ib: (vk::Buffer, vk::DeviceMemory),
     index_count: u32,
     depth: bool,
+    cast_shadow: bool,
+}
+
+/// Spot shadow maps: `_rt_shadowAtlas` with one tile per shadowed light, its comparison sampler, and the depth-only
+/// caster pipeline with each light's clip matrix.
+struct Shadows {
+    atlas: Texture,
+    sampler: vk::Sampler,
+    layout: vk::PipelineLayout,
+    pipe: vk::Pipeline,
+    vps: Vec<Mat4>,
 }
 
 struct TextRender {
@@ -532,6 +545,7 @@ pub struct Renderer {
     scene_fb: Option<Texture>,
     full_fb: Option<Texture>,
     depth_fb: Option<Texture>,
+    shadow: Option<Shadows>,
     edge_strip: Option<Texture>,
     pp_targets: HashMap<(u32, u32), [Texture; 2]>,
     named_targets: HashMap<(String, u32, u32), Texture>,
@@ -714,6 +728,7 @@ impl Renderer {
                 scene_fb: None,
                 full_fb: None,
                 depth_fb: None,
+                shadow: None,
                 edge_strip: None,
                 pp_targets: HashMap::new(),
                 named_targets: HashMap::new(),
@@ -977,6 +992,7 @@ impl Renderer {
                 }
             }
         }
+        self.shadow = build_shadows(gpu, &sc.lights)?;
         self.clear = sc.clear;
         self.scene_size = [sc.width, sc.height];
         self.fov = sc.fov;
@@ -1641,6 +1657,11 @@ impl Renderer {
                         combos.insert(key.into(), n as i32);
                     }
                 }
+                let shadowed = sc.lights.iter().filter(|l| l.shadow).count();
+                if shadowed > 0 {
+                    // every lit material receives, as in WE; quality 2 is its Shadows setting Medium (9-tap PCF)
+                    combos.extend([("LIGHTS_SPOT_SHADOW".into(), shadowed as i32), ("LIGHTS_SHADOW_MAPPING".into(), 1), ("LIGHTS_SHADOW_MAPPING_QUALITY".into(), 2)]);
+                }
             }
             let skinned = k == 0 && puppet_data.is_some();
             if skinned {
@@ -1787,7 +1808,7 @@ impl Renderer {
                     let vb = gpu.buffer(&verts, vk::BufferUsageFlags::VERTEX_BUFFER)?;
                     let ib = gpu.buffer(bytes(&mesh.indices), vk::BufferUsageFlags::INDEX_BUFFER)?;
                     self.needs_depth |= m.depth_test || m.depth_write;
-                    Some(StaticMesh { vb, ib, index_count: mesh.indices.len() as u32, depth: m.depth_test || m.depth_write })
+                    Some(StaticMesh { vb, ib, index_count: mesh.indices.len() as u32, depth: m.depth_test || m.depth_write, cast_shadow: m.cast_shadow })
                 }
                 None => None,
             };
@@ -1917,6 +1938,41 @@ impl Renderer {
     }
 
     #[allow(clippy::too_many_arguments)]
+    /// Draws every visible casting model into each shadowed light's atlas tile, at the world matrix its lit pass uses.
+    unsafe fn shadow_pass(&self, d: &ash::Device, cb: vk::CommandBuffer, sh: &Shadows, anchors: &[Mat4]) {
+        let t = shader::SHADOW_TILE;
+        let datt = vk::RenderingAttachmentInfo::default()
+            .image_view(sh.atlas.view)
+            .image_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL)
+            .load_op(vk::AttachmentLoadOp::CLEAR)
+            .store_op(vk::AttachmentStoreOp::STORE)
+            .clear_value(vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: 1.0, stencil: 0 } });
+        let area = vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width: sh.atlas.width, height: sh.atlas.height } };
+        unsafe {
+            gvk::depth_layout(d, cb, sh.atlas.image, vk::ImageLayout::UNDEFINED, vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL);
+            d.cmd_begin_rendering(cb, &vk::RenderingInfo::default().render_area(area).layer_count(1).depth_attachment(&datt));
+            d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, sh.pipe);
+            for (k, lvp) in sh.vps.iter().enumerate() {
+                let tile = vk::Rect2D { offset: vk::Offset2D { x: (k as u32 * t) as i32, y: 0 }, extent: vk::Extent2D { width: t, height: t } };
+                d.cmd_set_viewport(cb, 0, &[viewport(tile)]);
+                d.cmd_set_scissor(cb, 0, &[tile]);
+                for (di, dr) in self.draws.iter().enumerate() {
+                    let Draw::ImageLayer { world_visible: true, passes, .. } = dr else { continue };
+                    for p in passes {
+                        let Some(m) = p.mesh.as_ref().filter(|m| m.cast_shadow) else { continue };
+                        let world = p.model * anchors[di] * Mat4::from_scale(Vec3::new(p.size[0], p.size[1], 1.0));
+                        d.cmd_push_constants(cb, sh.layout, vk::ShaderStageFlags::VERTEX, 0, bytes(&(*lvp * world).to_cols_array()));
+                        d.cmd_bind_vertex_buffers(cb, 0, &[m.vb.0], &[0]);
+                        d.cmd_bind_index_buffer(cb, m.ib.0, 0, vk::IndexType::UINT16);
+                        d.cmd_draw_indexed(cb, m.index_count, 1, 0, 0, 0);
+                    }
+                }
+            }
+            d.cmd_end_rendering(cb);
+            gvk::depth_layout(d, cb, sh.atlas.image, vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        }
+    }
+
     fn resolve_tex_ref(
         &mut self,
         gpu: &Gpu,
@@ -1935,6 +1991,9 @@ impl Renderer {
         }
         if name == "_rt_FullFrameBuffer" || name == "_rt_MipMappedFrameBuffer" {
             return Some(TexRef::FullFb);
+        }
+        if name == "_rt_shadowAtlas" {
+            return Some(TexRef::ShadowAtlas);
         }
         if name.starts_with("_alias_") {
             return None;
@@ -2075,6 +2134,12 @@ impl Renderer {
             (self.lut, self.post_set) = (None, vk::DescriptorSet::null());
             if self.bloom_add != vk::Pipeline::null() {
                 d.destroy_pipeline(self.bloom_add, None);
+            }
+            if let Some(s) = self.shadow.take() {
+                d.destroy_pipeline(s.pipe, None);
+                d.destroy_pipeline_layout(s.layout, None);
+                d.destroy_sampler(s.sampler, None);
+                destroy_tex(gpu, s.atlas);
             }
             (self.bloom, self.bloom_sets, self.bloom_add) = (None, [vk::DescriptorSet::null(); 4], vk::Pipeline::null());
             for v in self.video.take().into_iter().chain(self.video_texs.drain(..).map(|mut v| {
@@ -2412,7 +2477,7 @@ impl Renderer {
             self.full_fb = Some(Texture::target(gpu, self.format, extent.width, extent.height, 1)?);
         }
         if self.needs_depth && self.depth_fb.is_none() {
-            self.depth_fb = Some(Texture::depth(gpu, full.width, full.height)?);
+            self.depth_fb = Some(Texture::depth(gpu, full.width, full.height, false)?);
         }
         if self.bloom.is_some() && self.bloom_rts.is_empty() {
             for (w, h) in bloom_sizes(full) {
@@ -2670,10 +2735,12 @@ impl Renderer {
                 }
             };
 
-            begin_scene(d, &mut scene_cleared, &mut in_scene_rp);
-
             let par_vp: Vec<Mat4> = (0..self.draws.len()).map(|di| view_proj * self.par_shift(di)).collect();
             let anchors: Vec<Mat4> = (0..self.draws.len()).map(|di| self.anchor_shift(di)).collect();
+            if let Some(sh) = &self.shadow {
+                self.shadow_pass(d, cb, sh, &anchors);
+            }
+            begin_scene(d, &mut scene_cleared, &mut in_scene_rp);
             let parallax_pos = match self.parallax {
                 Some(_) => [0, 1].map(|i| (self.parallax_cam[i] / self.scene_size[i]).clamp(0.0, 1.0)),
                 None => [0.5, 0.5],
@@ -2697,6 +2764,7 @@ impl Renderer {
                                     TexRef::Scratch(w, h, i) => Some(&self.pp_targets[&res_dim(*w, *h)][*i]),
                                     TexRef::Named(n, w, h) => self.named_targets.get(&(n.clone(), res_dim(*w, *h).0, res_dim(*w, *h).1)),
                                     TexRef::FullFb => self.full_fb.as_ref(),
+                                    TexRef::ShadowAtlas => None,
                                     TexRef::Asset(i) => self.texs[*i].images.first(),
                                 };
                                 let dst = match &p.dst {
@@ -2743,6 +2811,7 @@ impl Renderer {
                                             (t.images[img_i].view, self.samplers[t.sampler])
                                         }
                                         Some(TexRef::FullFb) => (self.full_fb.as_ref().map_or(self.dummy.view, |t| t.view), self.samplers[2]),
+                                        Some(TexRef::ShadowAtlas) => self.shadow.as_ref().map_or((self.dummy.view, self.samplers[2]), |s| (s.atlas.view, s.sampler)),
                                         Some(TexRef::Scratch(w, h, idx)) => {
                                             let (rw, rh) = res_dim(*w, *h);
                                             let t = &self.pp_targets[&(rw, rh)][*idx];
@@ -3133,6 +3202,11 @@ fn write_static_uniforms(
     for (name, vals) in shader::light_uniforms(&sc.lights) {
         sh.write_f32(buf, name, &vals);
     }
+    let shadowed = sc.lights.iter().filter(|l| l.shadow).count();
+    if shadowed > 0 {
+        let [w, h] = shadow_atlas_size(shadowed).map(|v| v as f32);
+        sh.write_f32(buf, "g_Texture6Texel", &[1.0 / w, 1.0 / h, w, h]);
+    }
     sh.write_f32(buf, "g_EyePosition", &[0.0, 0.0, 1000.0]);
     sh.write_f32(buf, "g_TextureReductionScale", &[1.0]);
     let ident3 = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
@@ -3400,6 +3474,73 @@ fn swap_image(gpu: &Gpu, gt: &mut GpuTex, w: u32, h: u32, rgba: &[u8]) -> bool {
     true
 }
 
+/// The caster's clip matrix for a shadowed spot light: the receivers' matrix with y flipped, since Vulkan rasterizes
+/// +y down the atlas where CalculateProjectedCoords reads +y up.
+fn shadow_caster_vp(l: &Light) -> Mat4 {
+    Mat4::from_scale(Vec3::new(1.0, -1.0, 1.0)) * shader::spot_shadow_matrix(l)
+}
+
+fn shadow_atlas_size(lights: usize) -> [u32; 2] {
+    [shader::SHADOW_TILE * lights as u32, shader::SHADOW_TILE]
+}
+
+/// The shadow atlas and caster pipeline, only for scenes with a shadowed spot light (which implies a caster).
+fn build_shadows(gpu: &Gpu, lights: &[Light]) -> R<Option<Shadows>> {
+    let vps: Vec<Mat4> = lights.iter().filter(|l| l.shadow).map(shadow_caster_vp).collect();
+    if vps.is_empty() {
+        return Ok(None);
+    }
+    let d = &gpu.device;
+    let [w, h] = shadow_atlas_size(vps.len());
+    let atlas = Texture::depth(gpu, w, h, true)?;
+    unsafe {
+        let edge = vk::SamplerAddressMode::CLAMP_TO_EDGE;
+        let sampler = d.create_sampler(
+            &vk::SamplerCreateInfo::default()
+                .mag_filter(vk::Filter::LINEAR)
+                .min_filter(vk::Filter::LINEAR)
+                .address_mode_u(edge)
+                .address_mode_v(edge)
+                .address_mode_w(edge)
+                .compare_enable(true)
+                .compare_op(vk::CompareOp::LESS_OR_EQUAL),
+            None,
+        )?;
+        let range = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::VERTEX).size(64)];
+        let layout = d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&range), None)?;
+        let vs = shader(d, SHADOW_VERT)?;
+        let stages = [vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(vs).name(c"main")];
+        let vb = [vk::VertexInputBindingDescription::default().stride(48).input_rate(vk::VertexInputRate::VERTEX)];
+        let va = [vk::VertexInputAttributeDescription::default().location(0).format(vk::Format::R32G32B32_SFLOAT).offset(0)];
+        let vi = vk::PipelineVertexInputStateCreateInfo::default().vertex_binding_descriptions(&vb).vertex_attribute_descriptions(&va);
+        let ia = vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+        let vp = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
+        // shortcut: WE's caster depth bias was not located (raster state of materials/util/shadowcaster.json); these are common values, revisit if a caster shows acne or detached shadows
+        let rs = vk::PipelineRasterizationStateCreateInfo::default().cull_mode(vk::CullModeFlags::NONE).line_width(1.0).depth_bias_enable(true).depth_bias_constant_factor(1.25).depth_bias_slope_factor(1.75);
+        let ms = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
+        let dss = vk::PipelineDepthStencilStateCreateInfo::default().depth_test_enable(true).depth_write_enable(true).depth_compare_op(vk::CompareOp::LESS_OR_EQUAL);
+        let dyns = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+        let ds = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyns);
+        let cbs = vk::PipelineColorBlendStateCreateInfo::default();
+        let mut rendering = vk::PipelineRenderingCreateInfo::default().depth_attachment_format(vk::Format::D32_SFLOAT);
+        let info = vk::GraphicsPipelineCreateInfo::default()
+            .stages(&stages)
+            .vertex_input_state(&vi)
+            .input_assembly_state(&ia)
+            .viewport_state(&vp)
+            .rasterization_state(&rs)
+            .multisample_state(&ms)
+            .depth_stencil_state(&dss)
+            .color_blend_state(&cbs)
+            .dynamic_state(&ds)
+            .layout(layout)
+            .push_next(&mut rendering);
+        let pipe = d.create_graphics_pipelines(vk::PipelineCache::null(), &[info], None).map_err(|(_, e)| e);
+        d.destroy_shader_module(vs, None);
+        Ok(Some(Shadows { atlas, sampler, layout, pipe: pipe?[0], vps }))
+    }
+}
+
 pub(crate) fn destroy_tex(gpu: &Gpu, t: Texture) {
     unsafe {
         if t.rt_view != t.view {
@@ -3468,7 +3609,7 @@ fn check_mip_sizes(fmt: vk::Format, mips: &[tex::Mip]) -> R<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{layer_writes, Align, bloom_sizes, front_face, model_view_proj, scene_camera, shake_offset, anchor_offset, scene_insets, EffectFailed, Scaling, image_rect, cover, edge_blits, frame_uv, is_render_target, mip_count, scene_scratch, PassDst, TexRef, rgba_mips, screen_footprint, Cursor, cursor_events, cursor_world, layer_local, parallax_offset, parallax_step, persp_mvp, place, pointer_uv, refit, retry_without_failing_effects, write_field_slice};
+    use super::{layer_writes, shadow_atlas_size, shadow_caster_vp, Align, bloom_sizes, front_face, model_view_proj, scene_camera, shake_offset, anchor_offset, scene_insets, EffectFailed, Scaling, image_rect, cover, edge_blits, frame_uv, is_render_target, mip_count, scene_scratch, PassDst, TexRef, rgba_mips, screen_footprint, Cursor, cursor_events, cursor_world, layer_local, parallax_offset, parallax_step, persp_mvp, place, pointer_uv, refit, retry_without_failing_effects, write_field_slice};
     use ash::vk;
     use crate::scene::Xform;
     use crate::shader::{UboField, UniformTy};
@@ -3775,6 +3916,24 @@ mod tests {
         let (vp, _) = model_view_proj([1920.0, 1080.0], [1920.0, 1080.0], 50.0, 1.0, [0.0; 2]);
         assert_eq!(front_face(vp), vk::FrontFace::COUNTER_CLOCKWISE);
         assert_eq!(front_face(Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0)) * vp), vk::FrontFace::CLOCKWISE);
+    }
+
+    #[test]
+    fn shadow_casters_write_the_atlas_texel_receivers_read() {
+        use crate::scene::{Light, LightKind};
+        let l = Light { kind: LightKind::Spot, color: [1.0; 3], radius: 900.0, exponent: 2.0, cones: [20.0, 40.0], origin: [100.0, 50.0, 400.0], axis: [0.3, -0.2, -1.0], end: [0.0; 3], shadow: true };
+        let (k, n) = (1usize, 3usize);
+        let p = Vec4::new(150.0, 20.0, 0.0, 1.0);
+        // receiver: CalculateProjectedCoords, then PerformShadowMapping's tile transform
+        let r = crate::shader::spot_shadow_matrix(&l) * p;
+        let t = crate::shader::shadow_tile(k, n as f32);
+        let recv = [(r.x / r.w * 0.5 + 0.5) * t[2] + t[0], (r.y / r.w * -0.5 + 0.5) * t[3] + t[1], r.z / r.w];
+        // caster: Vulkan's viewport over tile k of the atlas
+        let c = shadow_caster_vp(&l) * p;
+        let (tile, [aw, ah]) = (crate::shader::SHADOW_TILE as f32, shadow_atlas_size(n).map(|v| v as f32));
+        let cast = [(k as f32 * tile + (c.x / c.w * 0.5 + 0.5) * tile) / aw, ((c.y / c.w * 0.5 + 0.5) * tile) / ah, c.z / c.w];
+        assert!(recv.iter().zip(cast).all(|(a, b)| (a - b).abs() < 1e-5), "{recv:?} {cast:?}");
+        assert!(recv[2] > 0.0 && recv[2] < 1.0);
     }
 
     #[test]

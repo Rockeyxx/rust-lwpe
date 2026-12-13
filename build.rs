@@ -4,7 +4,7 @@ use std::process::Command;
 
 fn main() {
     let out = std::env::var("OUT_DIR").unwrap();
-    for name in ["quad.vert", "quad.frag", "refract.vert", "refract.frag", "video.vert", "video.frag"] {
+    for name in ["quad.vert", "quad.frag", "refract.vert", "refract.frag", "video.vert", "video.frag", "shadow.vert"] {
         println!("cargo:rerun-if-changed=shaders/{name}");
         let status = Command::new("glslc")
             .args(["-O", "--target-env=vulkan1.3", &format!("shaders/{name}"), "-o", &format!("{out}/{name}.spv")])

@@ -205,6 +205,20 @@ pub fn depth_barrier(d: &ash::Device, cb: vk::CommandBuffer, img: vk::Image, fro
     unsafe { d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(&b)) };
 }
 
+/// Moves a depth image between layouts, waiting for all earlier work (once per frame for the shadow atlas).
+pub fn depth_layout(d: &ash::Device, cb: vk::CommandBuffer, img: vk::Image, from: vk::ImageLayout, to: vk::ImageLayout) {
+    let b = [vk::ImageMemoryBarrier2::default()
+        .image(img)
+        .old_layout(from)
+        .new_layout(to)
+        .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+        .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+        .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+        .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)
+        .subresource_range(vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::DEPTH).level_count(1).layer_count(1))];
+    unsafe { d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(&b)) };
+}
+
 pub fn color_range(mips: u32) -> vk::ImageSubresourceRange {
     vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(mips).layer_count(1)
 }
@@ -274,8 +288,8 @@ impl Texture {
         }
     }
 
-    /// A D32 depth attachment, left UNDEFINED: each frame clears it after `depth_barrier`.
-    pub fn depth(gpu: &Gpu, width: u32, height: u32) -> R<Self> {
+    /// A D32 depth attachment, left UNDEFINED: each frame clears it after `depth_barrier`. `sampled` for shadow maps.
+    pub fn depth(gpu: &Gpu, width: u32, height: u32, sampled: bool) -> R<Self> {
         let d = &gpu.device;
         let (width, height, format) = (width.max(1), height.max(1), vk::Format::D32_SFLOAT);
         unsafe {
@@ -287,7 +301,7 @@ impl Texture {
                     .mip_levels(1)
                     .array_layers(1)
                     .samples(vk::SampleCountFlags::TYPE_1)
-                    .usage(vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT),
+                    .usage(vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | if sampled { vk::ImageUsageFlags::SAMPLED } else { vk::ImageUsageFlags::empty() }),
                 None,
             )?;
             let mem = gpu.alloc(d.get_image_memory_requirements(image), vk::MemoryPropertyFlags::DEVICE_LOCAL)?;

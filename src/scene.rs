@@ -436,6 +436,8 @@ pub struct Light {
     pub axis: [f32; 3],
     /// A tube light's far end: its control point in world space.
     pub end: [f32; 3],
+    /// A spot light with `castshadow` in a scene where some model casts one.
+    pub shadow: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -470,6 +472,7 @@ pub struct Model {
     pub depth_test: bool,
     pub depth_write: bool,
     pub cull: bool,
+    pub cast_shadow: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -638,6 +641,8 @@ fn parse_light(o: &Value, world: &Xform) -> Option<Light> {
         origin: world.origin,
         axis: m.x_axis.truncate().into(),
         end: m.transform_point3(vec(o.get("controlpoint"), [0.0; 3]).into()).into(),
+        // shortcut: point and directional lights ignore `castshadow` (WE's cube maps and cascades); build them when an installed scene has such a caster
+        shadow: kind == LightKind::Spot && b(o.get("castshadow"), false),
     })
 }
 
@@ -1097,10 +1102,14 @@ pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>) -> Result
                 effects: vec![],
                 puppet: None,
                 anim_layers: vec![],
-                model: Some(Model { path: path.into(), depth_test: on("depthtest"), depth_write: on("depthwrite"), cull: pass.get("cullmode").and_then(Value::as_str) != Some("nocull") }),
+                model: Some(Model { path: path.into(), depth_test: on("depthtest"), depth_write: on("depthwrite"), cull: pass.get("cullmode").and_then(Value::as_str) != Some("nocull"), cast_shadow: b(o.get("castshadow"), false) }),
             }));
         }
     }
+    // an empty shadow map lights every pixel, so without a caster the plain shader is the same picture
+    let casters = layers.iter().any(|l| matches!(l, Layer::Image(Image { model: Some(m), .. }) if m.cast_shadow));
+    lights.iter_mut().for_each(|l| l.shadow &= casters);
+    lights.sort_by_key(|l| !l.shadow);
     let (ambient, skylight) = (vec(g.get("ambientcolor"), [0.3; 3]), vec(g.get("skylightcolor"), [0.3; 3]));
     Ok(Scene { width, height, fov, persp_fov, clear, layers, all_layers, scripts, timelines, user_props, skipped, sounds, parallax: parallax(&g), lights, ambient, skylight, bloom: bloom(&g), camera_shake: camera_shake(&g).filter(|_| ortho.is_some_and(Value::is_object)), zoom: ortho_zoom(&g) })
 }
@@ -1151,6 +1160,37 @@ mod tests {
         assert_eq!(sc.skipped, [("model (orthographic)", "flat".to_string())]);
         assert!(sc.scripts.iter().any(|s| s.target == ScriptTarget::Angles(1)));
         assert!(sc.scripts.iter().any(|s| s.target == ScriptTarget::FxConst { obj_id: 1, fx_idx: MATERIAL_PASS, pass_idx: 0, name: "tintback".into() }));
+    }
+
+    #[test]
+    fn spot_lights_cast_shadows_only_onto_scenes_with_a_caster() {
+        let dir = std::env::temp_dir().join(format!("rust_lwpe_shadows_{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("models")).unwrap();
+        std::fs::create_dir_all(dir.join("materials")).unwrap();
+        std::fs::write(dir.join("models/m.mdl"), crate::mdl::static_mdl_bytes("materials/m.json")).unwrap();
+        std::fs::write(dir.join("materials/m.json"), r#"{"passes":[{"shader":"generic4","depthtest":"enabled"}]}"#).unwrap();
+        let lights = |caster: bool| {
+            std::fs::write(
+                dir.join("scene.json"),
+                format!(
+                    r#"{{"objects":[
+                    {{"id":1,"name":"plain","light":"lspot","castshadow":false}},
+                    {{"id":2,"name":"caster","light":"lspot","castshadow":true}},
+                    {{"id":3,"name":"sun","light":"ldirectional","castshadow":true}},
+                    {{"id":4,"name":"ball","model":"models/m.mdl","perspective":true,"castshadow":{caster}}}]}}"#
+                ),
+            )
+            .unwrap();
+            let sc = load(&Assets::open(&dir, None).unwrap()).unwrap();
+            let Layer::Image(img) = &sc.layers[0] else { panic!("model layer expected") };
+            assert_eq!(img.model.as_ref().map(|m| m.cast_shadow), Some(caster));
+            sc.lights.iter().map(|l| (l.kind, l.shadow)).collect::<Vec<_>>()
+        };
+        // shadowed spot lights come first, as the shader's shadow loop reads g_LSpot_*[0..n]; directional cascades are not built
+        assert_eq!(lights(true), [(LightKind::Spot, true), (LightKind::Spot, false), (LightKind::Directional, false)]);
+        // without a caster the atlas would stay empty and every pixel lit, so the light keeps the plain shader
+        assert_eq!(lights(false).iter().filter(|l| l.1).count(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
