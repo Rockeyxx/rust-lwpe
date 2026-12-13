@@ -706,6 +706,8 @@ impl App {
         let mut autostart_changed = false;
         egui::Window::new("Settings").open(&mut open).collapsible(false).resizable(false).anchor(egui::Align2::RIGHT_TOP, [-8.0, 32.0]).show(ctx, |ui| {
             autostart_changed = ui.checkbox(&mut autostart, "Start at login").changed();
+            ui.checkbox(&mut self.settings.override_wallpaper, "Override desktop wallpaper");
+            ui.label(egui::RichText::new("Draws above the desktop's own wallpaper (Omarchy, swaybg, hyprpaper), which can otherwise cover it after login.").small().weak());
             ui.checkbox(&mut self.settings.fix_for_kde, "Fix for KDE");
             ui.label(egui::RichText::new("Draws on the bottom layer so Plasma's desktop does not hide the wallpaper. Covers desktop icons.").small().weak());
             ui.add(egui::Slider::new(&mut self.settings.fps, 1.0..=144.0).step_by(1.0).text("FPS"));

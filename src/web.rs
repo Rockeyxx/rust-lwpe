@@ -106,7 +106,7 @@ window.wallpaperRequestRandomFileForProperty=function(k,cb){{if(!R[k]){{(Q[k]=Q[
 }
 
 pub fn build_args(html: &Path, output: Option<&str>, layer: LayerLevel, props: Option<&Path>, volume: f32, grade: &Grade, dirs: &[DirProp]) -> Vec<String> {
-    let mut args = vec!["--layer".to_string(), layer.as_str().to_string()];
+    let mut args = vec!["--layer".to_string(), if layer == LayerLevel::Background { "background" } else { "bottom" }.to_string()];
     let dir_js = (!dirs.is_empty()).then(|| dirs_js(dirs));
     let script = (volume < 1.0).then(|| volume_js(volume)).into_iter().chain(grade_js(grade)).chain(dir_js).collect::<String>();
     if !script.is_empty() {
@@ -223,6 +223,8 @@ mod tests {
         let flip = Grade { flip: true, ..Grade::default() };
         let a = build_args(Path::new("/tmp/index.html"), None, LayerLevel::Bottom, None, 0.5, &flip, &[]);
         assert_eq!(a[3], volume_js(0.5) + &grade_js(&flip).unwrap());
+        let a = build_args(Path::new("/tmp/index.html"), None, LayerLevel::Above, None, 1.0, &none, &[]);
+        assert_eq!(a[..2], ["--layer", "bottom"]);
     }
 
     #[test]

@@ -36,8 +36,8 @@ rust-lwpe play <workshop-id>
 | `rust-lwpe status [--json]` | what each screen shows and the daemon's memory |
 | `rust-lwpe quit` | stop the daemon |
 | `rust-lwpe autostart [on\|off]` | start the daemon at login; without an argument, print `on` or `off` |
-| `rust-lwpe daemon [--output NAME] [--fps N] [--layer background\|bottom]` | the background service |
-| `rust-lwpe run <id or folder> [--output NAME] [--fps N] [--layer background\|bottom]` | play in the foreground, for testing |
+| `rust-lwpe daemon [--output NAME] [--fps N] [--layer background\|bottom\|above]` | the background service |
+| `rust-lwpe run <id or folder> [--output NAME] [--fps N] [--layer background\|bottom\|above]` | play in the foreground, for testing |
 
 Each screen's last played wallpaper comes back when the daemon restarts.
 
@@ -72,6 +72,10 @@ podman run --rm -v "$PWD":/src -w /src rust-lwpe-appimage sh contrib/build-appim
 ## Start at login
 
 `rust-lwpe autostart on`, or **Start at login** in the app's settings, writes `~/.config/autostart/rust-lwpe.desktop`, which starts the daemon when you log in. It points at the AppImage when you run the AppImage, otherwise at the `rust-lwpe` binary. Each time the daemon starts, it updates the file to its own path, so after you update or move the AppImage, open the new one once. `rust-lwpe autostart off` removes the file. Use this or the systemd unit from Getting started, not both.
+
+## Desktop wallpaper
+
+Your desktop may draw its own wallpaper, such as Omarchy's shell, `swaybg` or `hyprpaper`. When it starts after rust-lwpe, as it can at login, it covers the wallpaper. **Override desktop wallpaper** in the app's settings (`override_wallpaper`, on by default) draws rust-lwpe one layer higher, on the compositor's bottom layer, so it stays on top; the mouse still reaches the wallpaper. Turn it off to draw on the background layer as before. The equivalent flag is `--layer above`.
 
 ## Wallpaper Engine folder
 
@@ -196,7 +200,7 @@ Plasma 6 supports `wlr-layer-shell`, but its own desktop can cover the backgroun
 | `RUST_LWPE_ASSETS` | `steamapps/common/wallpaper_engine/assets` in the same library |
 | `RUST_LWPE_GPU=discrete` | use the discrete GPU instead of the integrated one |
 
-Saved settings live in `~/.config/rust-lwpe/settings.json` (`fix_for_kde`, `fps`, `output`, `discrete_gpu`, `wallpaper_engine`, `muted`, the five `playback_` keys, `playback_screens`, and `displays`, which maps a monitor's make and model to `{"mode": "own"}`, `{"mode": "duplicate", "of": "<make> <model>"}` or `{"mode": "extend", "of": "<make> <model>"}`); command-line flags override them. The wallpaper each monitor plays is kept in `~/.local/state/rust-lwpe/screens.json`. A wallpaper's changed options live in `~/.config/rust-lwpe/wallpapers/<id>.json` and apply the next time it plays. The same file holds `_scaling` (`"fill"`, `"fit"`, `"stretch"`, `"center"` or `"free"`), `_position`, `_x` and `_y` (0 to 100), `_zoom` (0 to 200), `_bars` (`"black"` or `"edge"`), `_mouse` (`false` turns the mouse off), `_particles` and `_audio` (`false` turns particles or audio reactivity off), `_volume` (0 to 100), `_rate` (a scene's or video's **Playback rate**, 10 to 200, 100 by default), `_flip`, `_color`, `_brightness`, `_contrast`, `_saturation` and `_hue` (0 to 100), `_filter` (a filter's file name, such as `"lutx32_amber"`), `_filter_amount` (0 to 100) and `_sound` (the custom sound's full path).
+Saved settings live in `~/.config/rust-lwpe/settings.json` (`fix_for_kde`, `override_wallpaper`, `fps`, `output`, `discrete_gpu`, `wallpaper_engine`, `muted`, the five `playback_` keys, `playback_screens`, and `displays`, which maps a monitor's make and model to `{"mode": "own"}`, `{"mode": "duplicate", "of": "<make> <model>"}` or `{"mode": "extend", "of": "<make> <model>"}`); command-line flags override them. The wallpaper each monitor plays is kept in `~/.local/state/rust-lwpe/screens.json`. A wallpaper's changed options live in `~/.config/rust-lwpe/wallpapers/<id>.json` and apply the next time it plays. The same file holds `_scaling` (`"fill"`, `"fit"`, `"stretch"`, `"center"` or `"free"`), `_position`, `_x` and `_y` (0 to 100), `_zoom` (0 to 200), `_bars` (`"black"` or `"edge"`), `_mouse` (`false` turns the mouse off), `_particles` and `_audio` (`false` turns particles or audio reactivity off), `_volume` (0 to 100), `_rate` (a scene's or video's **Playback rate**, 10 to 200, 100 by default), `_flip`, `_color`, `_brightness`, `_contrast`, `_saturation` and `_hue` (0 to 100), `_filter` (a filter's file name, such as `"lutx32_amber"`), `_filter_amount` (0 to 100) and `_sound` (the custom sound's full path).
 
 By default only the boot GPU's Vulkan driver is loaded and implicit Vulkan layers are off. Setting `VK_LOADER_DRIVERS_SELECT` or `VK_LOADER_LAYERS_DISABLE` yourself overrides that.
 

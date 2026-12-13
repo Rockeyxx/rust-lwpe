@@ -229,6 +229,7 @@ pub fn shapes_differ(aspect: Option<f64>, screen: Option<[f64; 2]>) -> bool {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     pub fix_for_kde: bool,
+    pub override_wallpaper: bool,
     pub fps: f32,
     pub output: String,
     pub discrete_gpu: bool,
@@ -243,7 +244,7 @@ pub const PLAYBACK_KEYS: [&str; 5] = ["playback_focused", "playback_maximized", 
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { fix_for_kde: false, fps: 30.0, output: String::new(), discrete_gpu: false, wallpaper_engine: String::new(), muted: true, playback: ["play", "pause", "stop", "mute", "play"].map(String::from), playback_screens: "each".into(), displays: Value::Null }
+        Self { fix_for_kde: false, override_wallpaper: true, fps: 30.0, output: String::new(), discrete_gpu: false, wallpaper_engine: String::new(), muted: true, playback: ["play", "pause", "stop", "mute", "play"].map(String::from), playback_screens: "each".into(), displays: Value::Null }
     }
 }
 
@@ -252,6 +253,7 @@ impl Settings {
         let d = Self::default();
         Self {
             fix_for_kde: v.get("fix_for_kde").and_then(Value::as_bool).unwrap_or(d.fix_for_kde),
+            override_wallpaper: v.get("override_wallpaper").and_then(Value::as_bool).unwrap_or(d.override_wallpaper),
             fps: v.get("fps").and_then(Value::as_f64).map(|x| x as f32).unwrap_or(d.fps),
             output: v.get("output").and_then(Value::as_str).unwrap_or("").to_string(),
             discrete_gpu: v.get("discrete_gpu").and_then(Value::as_bool).unwrap_or(d.discrete_gpu),
@@ -287,6 +289,7 @@ impl Settings {
         let we = self.wallpaper_engine.trim();
         json!({
             "fix_for_kde": self.fix_for_kde,
+            "override_wallpaper": self.override_wallpaper,
             "fps": self.fps,
             "output": if out.is_empty() { Value::Null } else { Value::from(out) },
             "discrete_gpu": self.discrete_gpu,
@@ -872,6 +875,9 @@ mod tests {
         assert_eq!(Settings::from_json(&j).wallpaper_engine, we);
         assert_eq!(Settings::default().to_json()["output"], Value::Null);
         assert_eq!(Settings::default().to_json()["wallpaper_engine"], Value::Null);
+        assert_eq!(Settings::default().to_json()["override_wallpaper"], true);
+        assert!(!Settings::from_json(&json!({"override_wallpaper": false})).override_wallpaper);
+        assert!(Settings::from_json(&json!({})).override_wallpaper);
         assert_eq!(Settings::from_json(&j), Settings { output: "DP-1".into(), ..s });
         let d = Settings::default();
         assert!(d.muted && d.playback == ["play", "pause", "stop", "mute", "play"]);
