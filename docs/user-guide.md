@@ -5,6 +5,7 @@ How to use rust-lwpe once it is installed. Installation is in the [README](../RE
 - [Commands](#commands)
 - [Playlists](#playlists)
 - [Desktop app](#desktop-app)
+  - [Keyboard](#keyboard)
 - [Start at login](#start-at-login)
 - [Desktop wallpaper](#desktop-wallpaper)
 - [Wallpaper Engine folder](#wallpaper-engine-folder)
@@ -47,6 +48,19 @@ Playlists are saved in `~/.config/rust-lwpe/playlists/<name>.json` in Wallpaper 
 `rust-lwpe-gui` is an optional window on top of the CLI. It shows the Workshop library with previews, plays a wallpaper on double-click, edits a wallpaper's options, and has one button that starts or stops the wallpaper. Closing the window leaves the wallpaper running.
 
 Start it with `rust-lwpe-gui`, or run the AppImage without arguments. It runs the `rust-lwpe` next to its own binary, or the one on `PATH`.
+
+### Keyboard
+
+The app works without a mouse while its window is focused:
+
+| Key | Does |
+|---|---|
+| Tab, Shift+Tab | move to the next or previous area: Search, the type filters, Start/Stop wallpaper, the library, the wallpaper's options, Playlists, Settings, Refresh. When Playlists or Settings is open, Tab from its button goes into it |
+| Arrow keys, W A S D | move inside an area: between wallpapers in the library, between controls in the options and windows |
+| Enter | on a wallpaper: play it and open its options; on a button or checkbox: press it; on a slider: go inside, so Left and Right change it, and Enter again to leave |
+| Esc | leave a slider or text field, close an open list, close the wallpaper's options, then open or close Settings |
+
+Letters type into Search and other text fields; Tab or Esc leaves the field. Change any key in **Settings > Controls**: **Add key** waits for the next key or combination you press, such as Ctrl+Q (click it again to cancel), and a key you give to a new action leaves its old one. **Start wallpaper** and **Stop wallpaper** have no key until you add one. **Reset keys to defaults** puts the keys above back. Keys take effect when you press **Save**, and saving only keys does not restart the wallpaper. They are kept as `keys` in `settings.json`.
 
 ## Start at login
 
@@ -178,6 +192,6 @@ Plasma 6 supports `wlr-layer-shell`, but its desktop covers the background layer
 | `RUST_LWPE_ASSETS` | `steamapps/common/wallpaper_engine/assets` in the same library |
 | `RUST_LWPE_GPU=discrete` | use the discrete GPU instead of the integrated one |
 
-Saved settings live in `~/.config/rust-lwpe/settings.json` (`fix_for_kde`, `override_wallpaper`, `fps`, `output`, `discrete_gpu`, `wallpaper_engine`, `muted`, the five `playback_` keys, `playback_screens`, and `displays`, which maps a monitor's make and model to `{"mode": "own"}`, `{"mode": "duplicate", "of": "<make> <model>"}` or `{"mode": "extend", "of": "<make> <model>"}`); command-line flags override them. The wallpaper each monitor plays is kept in `~/.local/state/rust-lwpe/screens.json`. A wallpaper's changed options live in `~/.config/rust-lwpe/wallpapers/<id>.json` and apply the next time it plays. The same file holds `_scaling` (`"fill"`, `"fit"`, `"stretch"`, `"center"` or `"free"`), `_position`, `_x` and `_y` (0 to 100), `_zoom` (0 to 200), `_bars` (`"black"` or `"edge"`), `_mouse` (`false` turns the mouse off), `_particles` and `_audio` (`false` turns particles or audio reactivity off), `_volume` (0 to 100), `_rate` (a scene's or video's **Playback rate**, 10 to 200, 100 by default), `_flip`, `_color`, `_brightness`, `_contrast`, `_saturation` and `_hue` (0 to 100), `_filter` (a filter's file name, such as `"lutx32_amber"`), `_filter_amount` (0 to 100) and `_sound` (the custom sound's full path).
+Saved settings live in `~/.config/rust-lwpe/settings.json` (`fix_for_kde`, `override_wallpaper`, `fps`, `output`, `discrete_gpu`, `wallpaper_engine`, `muted`, the five `playback_` keys, `playback_screens`, `keys` (the app's keys, see [Keyboard](#keyboard)), and `displays`, which maps a monitor's make and model to `{"mode": "own"}`, `{"mode": "duplicate", "of": "<make> <model>"}` or `{"mode": "extend", "of": "<make> <model>"}`); command-line flags override them. The wallpaper each monitor plays is kept in `~/.local/state/rust-lwpe/screens.json`. A wallpaper's changed options live in `~/.config/rust-lwpe/wallpapers/<id>.json` and apply the next time it plays. The same file holds `_scaling` (`"fill"`, `"fit"`, `"stretch"`, `"center"` or `"free"`), `_position`, `_x` and `_y` (0 to 100), `_zoom` (0 to 200), `_bars` (`"black"` or `"edge"`), `_mouse` (`false` turns the mouse off), `_particles` and `_audio` (`false` turns particles or audio reactivity off), `_volume` (0 to 100), `_rate` (a scene's or video's **Playback rate**, 10 to 200, 100 by default), `_flip`, `_color`, `_brightness`, `_contrast`, `_saturation` and `_hue` (0 to 100), `_filter` (a filter's file name, such as `"lutx32_amber"`), `_filter_amount` (0 to 100) and `_sound` (the custom sound's full path).
 
 By default only the boot GPU's Vulkan driver is loaded and implicit Vulkan layers are off. Setting `VK_LOADER_DRIVERS_SELECT` or `VK_LOADER_LAYERS_DISABLE` yourself overrides that.

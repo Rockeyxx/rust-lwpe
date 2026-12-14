@@ -1,7 +1,9 @@
+mod keys;
 mod model;
 
 use eframe::egui;
 use egui::epaint::text::{FontInsert, FontPriority, InsertFontFamily};
+use keys::{Action, BackStep, Shortcut};
 use model::{Item, Kind, Prop, Settings, Status};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -13,6 +15,16 @@ use std::time::{Duration, Instant};
 
 const FILTERS: [&str; 4] = ["All", "Scene", "Video", "Web"];
 const WE_EXAMPLE: &str = "~/.local/share/Steam/steamapps/common/wallpaper_engine";
+
+/// Tab order of the app's areas.
+const SEARCH: usize = 0;
+const FILTER: usize = 1;
+const START: usize = 2;
+const GRID: usize = 3;
+const OPTIONS: usize = 4;
+const PLAYLISTS: usize = 5;
+const SETTINGS: usize = 6;
+const REFRESH: usize = 7;
 
 fn play_args(id: &str, screen: Option<&str>) -> Vec<String> {
     let mut a = vec!["play".to_string(), id.to_string()];
@@ -219,6 +231,20 @@ struct App {
     font_files: Vec<(String, u32)>,
     message: String,
     polled: Instant,
+    /// The saved keys in use; `settings.keys` is the copy the Settings window edits.
+    keys: keys::Keymap,
+    queued: Vec<Action>,
+    /// The slider the user went inside with Enter.
+    inside: Option<egui::Id>,
+    sliders: HashSet<egui::Id>,
+    /// Per area: the widget Tab focuses and the area's screen rect, from the last frame.
+    areas: [Option<(egui::Id, egui::Rect)>; 8],
+    /// Open windows' layers per area, kept apart from the top-bar button that opens them.
+    windows: Vec<(usize, egui::LayerId)>,
+    /// The action waiting for a key press in Settings > Controls.
+    capturing: Option<Action>,
+    /// The last input was a key, so the focused widget gets a ring; a click hides it.
+    by_keys: bool,
 }
 
 impl App {
@@ -229,12 +255,14 @@ impl App {
     }
 
     fn with_cli(cli: PathBuf) -> Self {
+        let settings = Settings::from_json(&model::read_json(&model::config_dir().join("settings.json")));
         Self {
             cli,
             pending: None,
             items: vec![],
             status: Status::default(),
-            settings: Settings::from_json(&model::read_json(&model::config_dir().join("settings.json"))),
+            keys: settings.keys.clone(),
+            settings,
             show_settings: false,
             show_playlists: false,
             playlists_dir: model::playlists_dir(),
@@ -256,6 +284,13 @@ impl App {
             font_files: vec![],
             message: String::new(),
             polled: Instant::now(),
+            queued: vec![],
+            inside: None,
+            sliders: HashSet::new(),
+            areas: [None; 8],
+            windows: Vec::new(),
+            capturing: None,
+            by_keys: false,
         }
     }
 
@@ -462,12 +497,13 @@ impl App {
         }
         let mut open = true;
         let mut action: Option<Result<(), String>> = None;
-        egui::Window::new("Playlists").open(&mut open).anchor(egui::Align2::RIGHT_TOP, [-8.0, 8.0]).default_width(380.0).show(ctx, |ui| {
+        let mut first = None;
+        let win = egui::Window::new("Playlists").open(&mut open).anchor(egui::Align2::RIGHT_TOP, [-8.0, 8.0]).default_width(380.0).show(ctx, |ui| {
             ui.horizontal(|ui| {
                 let l = ui.label("Playlist");
                 let current = self.editing.as_ref().map(|e| e.0.clone());
                 let mut pick = None;
-                egui::ComboBox::from_id_salt("playlist")
+                let r = egui::ComboBox::from_id_salt("playlist")
                     .selected_text(current.clone().unwrap_or_else(|| "None".into()))
                     .show_ui(ui, |ui| {
                         for n in &self.playlist_names {
@@ -478,6 +514,7 @@ impl App {
                     })
                     .response
                     .labelled_by(l.id);
+                first = Some(r.id);
                 if let Some(n) = pick {
                     self.editing = Some((n.clone(), model::read_json(&self.playlist_file(&n))));
                 }
@@ -605,6 +642,10 @@ impl App {
             });
         });
         self.show_playlists = open;
+        if let (Some(w), Some(id), Some((_, button))) = (win, first, self.areas[PLAYLISTS]) {
+            self.areas[PLAYLISTS] = Some((id, button));
+            self.windows.push((PLAYLISTS, w.response.layer_id));
+        }
         if let Some(r) = action {
             self.report(r);
         }
@@ -612,8 +653,10 @@ impl App {
 
     fn save_settings(&mut self) -> Result<(), String> {
         let path = model::config_dir().join("settings.json");
+        let before = Settings::from_json(&model::read_json(&path));
         model::write_json(&path, &self.settings.to_json()).map_err(|e| format!("cannot save {}: {e}", path.display()))?;
-        if self.status.running {
+        self.keys = self.settings.keys.clone();
+        if self.status.running && model::needs_restart(&before, &self.settings) {
             self.stop()?;
             self.start()?;
         }
@@ -628,26 +671,38 @@ impl App {
         egui::TopBottomPanel::top("top").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 let label = if self.status.running { "Stop wallpaper" } else { "Start wallpaper" };
-                if ui.button(label).clicked() {
+                let r = ui.button(label);
+                self.areas[START] = Some((r.id, r.rect));
+                if r.clicked() {
                     let r = self.toggle(ctx);
                     self.report(r);
                 }
                 ui.separator();
                 let l = ui.label("Search");
-                ui.add(egui::TextEdit::singleline(&mut self.search).desired_width(220.0)).labelled_by(l.id);
+                let r = ui.add(egui::TextEdit::singleline(&mut self.search).desired_width(220.0)).labelled_by(l.id);
+                self.areas[SEARCH] = Some((r.id, r.rect));
+                let mut filters: Option<(egui::Id, egui::Rect)> = None;
                 for f in FILTERS {
-                    ui.selectable_value(&mut self.filter, f, f);
+                    let r = ui.selectable_value(&mut self.filter, f, f);
+                    let entry = match filters { Some((id, _)) if self.filter != f => id, _ => r.id };
+                    filters = Some((entry, filters.map_or(r.rect, |a| a.1.union(r.rect))));
                 }
+                self.areas[FILTER] = filters;
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.selectable_label(self.show_playlists, "Playlists").clicked() {
+                    let r = ui.selectable_label(self.show_playlists, "Playlists");
+                    self.areas[PLAYLISTS] = Some((r.id, r.rect));
+                    if r.clicked() {
                         self.show_playlists = !self.show_playlists;
                         self.playlist_names = model::playlist_names(&self.playlists_dir);
                     }
-                    if ui.selectable_label(self.show_settings, "Settings").clicked() {
-                        self.show_settings = !self.show_settings;
-                        self.settings = Settings::from_json(&model::read_json(&model::config_dir().join("settings.json")));
+                    let r = ui.selectable_label(self.show_settings, "Settings");
+                    self.areas[SETTINGS] = Some((r.id, r.rect));
+                    if r.clicked() {
+                        self.toggle_settings(!self.show_settings);
                     }
-                    if ui.button("Refresh").clicked() {
+                    let r = ui.button("Refresh");
+                    self.areas[REFRESH] = Some((r.id, r.rect));
+                    if r.clicked() {
                         self.reload(ctx);
                     }
                 });
@@ -704,13 +759,17 @@ impl App {
         let mut save = false;
         let mut autostart = model::config_dir().with_file_name("autostart").join("rust-lwpe.desktop").exists();
         let mut autostart_changed = false;
-        egui::Window::new("Settings").open(&mut open).collapsible(false).resizable(false).anchor(egui::Align2::RIGHT_TOP, [-8.0, 32.0]).show(ctx, |ui| {
-            autostart_changed = ui.checkbox(&mut autostart, "Start at login").changed();
+        let mut first = None;
+        let win = egui::Window::new("Settings").open(&mut open).collapsible(false).resizable(false).anchor(egui::Align2::RIGHT_TOP, [-8.0, 32.0]).show(ctx, |ui| {
+            let r = ui.checkbox(&mut autostart, "Start at login");
+            first = Some(r.id);
+            autostart_changed = r.changed();
             ui.checkbox(&mut self.settings.override_wallpaper, "Override desktop wallpaper");
             ui.label(egui::RichText::new("Draws above the desktop's own wallpaper (Omarchy, swaybg, hyprpaper), which can otherwise cover it after login.").small().weak());
             ui.checkbox(&mut self.settings.fix_for_kde, "Fix for KDE");
             ui.label(egui::RichText::new("Draws on the bottom layer so Plasma's desktop does not hide the wallpaper. Covers desktop icons.").small().weak());
-            ui.add(egui::Slider::new(&mut self.settings.fps, 1.0..=144.0).step_by(1.0).text("FPS"));
+            let r = ui.add(egui::Slider::new(&mut self.settings.fps, 1.0..=144.0).step_by(1.0).text("FPS"));
+            self.sliders.insert(r.id);
             ui.horizontal(|ui| {
                 let l = ui.label("Only this screen");
                 ui.add(egui::TextEdit::singleline(&mut self.settings.output).hint_text("all screens")).labelled_by(l.id);
@@ -761,9 +820,14 @@ impl App {
             });
             let we = if self.settings.wallpaper_engine.is_empty() { "Found automatically" } else { self.settings.wallpaper_engine.as_str() };
             ui.label(egui::RichText::new(we).small().weak());
-            ui.label(egui::RichText::new("Saving restarts the wallpaper if it is running.").small().weak());
+            self.controls_ui(ui);
+            ui.label(egui::RichText::new("Saving restarts the wallpaper if it is running, unless only keys changed.").small().weak());
             save = ui.button("Save").clicked();
         });
+        if let (Some(w), Some(id), Some((_, button))) = (win, first, self.areas[SETTINGS]) {
+            self.areas[SETTINGS] = Some((id, button));
+            self.windows.push((SETTINGS, w.response.layer_id));
+        }
         if autostart_changed {
             let r = self.cli(&["autostart", if autostart { "on" } else { "off" }]).map(drop);
             self.report(r);
@@ -774,9 +838,45 @@ impl App {
                 Err(e) => self.message = e,
             }
         } else if !open {
-            self.settings = Settings::from_json(&model::read_json(&model::config_dir().join("settings.json")));
+            self.toggle_settings(false);
         }
-        self.show_settings = open && !save;
+        self.show_settings = self.show_settings && open && !save;
+    }
+
+    /// Opens or closes Settings; either way the window shows the saved settings.
+    fn toggle_settings(&mut self, show: bool) {
+        self.show_settings = show;
+        self.capturing = None;
+        self.settings = Settings::from_json(&model::read_json(&model::config_dir().join("settings.json")));
+    }
+
+    /// Settings > Controls: each action's keys, a button to add one, and a reset.
+    fn controls_ui(&mut self, ui: &mut egui::Ui) {
+        egui::CollapsingHeader::new("Controls").show(ui, |ui| {
+            egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                egui::Grid::new("controls").num_columns(2).show(ui, |ui| {
+                    for a in Action::ALL {
+                        ui.label(a.label());
+                        ui.horizontal_wrapped(|ui| {
+                            for s in self.settings.keys.keys(a).to_vec() {
+                                if ui.small_button(format!("{}  ×", s.text())).on_hover_text("Remove this key").clicked() {
+                                    self.settings.keys.unbind(a, s);
+                                }
+                            }
+                            let waiting = self.capturing == Some(a);
+                            if ui.selectable_label(waiting, if waiting { "Press a key…" } else { "Add key" }).clicked() {
+                                self.capturing = if waiting { None } else { Some(a) };
+                            }
+                        });
+                        ui.end_row();
+                    }
+                });
+            });
+            if ui.button("Reset keys to defaults").clicked() {
+                self.settings.keys = keys::Keymap::default();
+            }
+            ui.label(egui::RichText::new("Keys work while this window is focused. A key given to a new action leaves its old one.").small().weak());
+        });
     }
 
     /// One row per connected screen: show its own wallpaper, duplicate another screen, or extend one.
@@ -842,12 +942,15 @@ impl App {
         }
         let mut action: Option<Result<(), String>> = None;
         let mut pick = None;
-        egui::SidePanel::right("details").default_width(340.0).show(ctx, |ui| {
+        let (mut first, mut apply) = (None, None);
+        let panel = egui::SidePanel::right("details").default_width(340.0).show(ctx, |ui| {
             // pinned so a long options list can't push Apply out of view
             if !self.props.is_empty() {
                 egui::TopBottomPanel::bottom("details_actions").show_inside(ui, |ui| {
                     ui.horizontal(|ui| {
-                        if ui.button("Apply").clicked() {
+                        let r = ui.button("Apply");
+                        apply = Some(r.id);
+                        if r.clicked() {
                             action = Some(self.save_props(ctx, false));
                         }
                         if ui.button("Reset to defaults").clicked() {
@@ -868,7 +971,7 @@ impl App {
                 if own.len() > 1 {
                     ui.horizontal(|ui| {
                         let l = ui.label("Play on");
-                        egui::ComboBox::from_id_salt("play_on")
+                        let r = egui::ComboBox::from_id_salt("play_on")
                             .selected_text(self.play_on.clone().filter(|n| own.contains(n)).unwrap_or_else(|| "First screen".into()))
                             .show_ui(ui, |ui| {
                                 ui.selectable_value(&mut self.play_on, None, "First screen");
@@ -878,11 +981,16 @@ impl App {
                             })
                             .response
                             .labelled_by(l.id);
+                        first = Some(r.id);
                     });
                 }
                 let playing = self.playing_here(&item.id);
                 let label = if playing { "Current wallpaper" } else { "Set as wallpaper" };
-                if ui.add_enabled(item.supported && !playing, egui::Button::new(label)).clicked() {
+                let r = ui.add_enabled(item.supported && !playing, egui::Button::new(label));
+                if item.supported && !playing {
+                    first = first.or(Some(r.id));
+                }
+                if r.clicked() {
                     action = Some(self.play(ctx, &item.id));
                 }
                 if !item.supported {
@@ -906,7 +1014,12 @@ impl App {
                         }
                         let l = ui.add(egui::Label::new(&p.label).wrap());
                         let v = self.values.entry(p.key.clone()).or_insert_with(|| p.default.clone());
-                        if prop_editor(ui, p, v).labelled_by(l.id).clicked() && matches!(p.kind, Kind::File(_) | Kind::Dir) {
+                        let r = prop_editor(ui, p, v).labelled_by(l.id);
+                        first = first.or(Some(r.id));
+                        if matches!(p.kind, Kind::Slider { .. }) {
+                            self.sliders.insert(r.id);
+                        }
+                        if r.clicked() && matches!(p.kind, Kind::File(_) | Kind::Dir) {
                             pick = Some((p.key.clone(), p.label.clone(), match &p.kind { Kind::File(t) => Some(t.clone()), _ => None }));
                         }
                         ui.end_row();
@@ -914,6 +1027,7 @@ impl App {
                 });
             });
         });
+        self.areas[OPTIONS] = first.or(apply).map(|id| (id, panel.response.rect));
         if let Some((key, title, file_type)) = pick.filter(|_| self.prop_pick.is_none()) {
             self.prop_pick = Some((key, spawn_pick(ctx.clone(), title, file_type)));
         }
@@ -924,7 +1038,8 @@ impl App {
 
     fn grid(&mut self, ctx: &egui::Context) {
         let mut clicked = None;
-        egui::CentralPanel::default().show(ctx, |ui| {
+        let mut entry = None;
+        let panel = egui::CentralPanel::default().show(ctx, |ui| {
             if self.items.is_empty() {
                 ui.label(format!("No wallpapers or Wallpaper Engine folder found. If it is installed somewhere else, pick its folder in Settings, for example {WE_EXAMPLE}"));
                 return;
@@ -964,10 +1079,19 @@ impl App {
                                     });
                                 })
                                 .response
-                                .interact(egui::Sense::click());
+                                .rect;
+                            let r = ui.interact(r, egui::Id::new(("card", &it.id)), egui::Sense::click());
                             r.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, it.supported, sel, &it.title));
+                            if sel || entry.is_none() {
+                                entry = Some(r.id);
+                            }
+                            if r.gained_focus() {
+                                r.scroll_to_me(None);
+                            }
                             if r.clicked() {
-                                clicked = Some((it.id.clone(), false));
+                                // Enter on a focused card plays it, as a double click does
+                                let enter = r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                clicked = Some((it.id.clone(), enter && it.supported));
                             }
                             if r.double_clicked() && it.supported {
                                 clicked = Some((it.id.clone(), true));
@@ -977,6 +1101,7 @@ impl App {
                 }
             });
         });
+        self.areas[GRID] = entry.map(|id| (id, panel.response.rect));
         if let Some((id, play)) = clicked {
             self.select(ctx, &id);
             if play {
@@ -987,8 +1112,111 @@ impl App {
     }
 }
 
+/// Whether a text field (or a number field being typed into) has focus; egui's `wants_keyboard_input` is true for any focused widget.
+fn typing(ctx: &egui::Context) -> bool {
+    ctx.memory(|m| m.focused()).is_some_and(|id| egui::text_edit::TextEditState::load(ctx, id).is_some())
+}
+
+impl App {
+    /// The area holding the focused widget, and whether it is inside that area's window.
+    /// Windows are found by layer; panels and buttons by the centre of the widget's visible part.
+    fn focused_area(&self, ctx: &egui::Context) -> Option<(usize, bool)> {
+        let r = ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id))?;
+        if let Some(&(i, _)) = self.windows.iter().find(|w| w.1 == r.layer_id) {
+            return Some((i, true));
+        }
+        let p = r.interact_rect.center();
+        (0..self.areas.len()).find(|&i| self.areas[i].is_some_and(|a| a.1.contains(p))).map(|i| (i, false))
+    }
+
+    fn act(&mut self, ctx: &egui::Context, a: Action) {
+        match a {
+            Action::NextArea | Action::PrevArea => {
+                let current = self.focused_area(ctx);
+                let present = self.areas.map(|a| a.is_some());
+                let target = match current {
+                    // From the top-bar button of an open window, Tab goes into the window.
+                    Some((i, false)) if a == Action::NextArea && self.windows.iter().any(|w| w.0 == i) => Some(i),
+                    _ => keys::next_area(&present, current.map(|c| c.0), a == Action::PrevArea),
+                };
+                if let Some(i) = target {
+                    let id = self.areas[i].unwrap().0;
+                    ctx.memory_mut(|m| m.request_focus(id));
+                }
+            }
+            Action::Back => match keys::back_step(self.inside.is_some(), typing(ctx), ctx.memory(|m| m.any_popup_open()), self.selected.is_some(), self.show_settings) {
+                BackStep::LeaveControl => self.inside = None,
+                BackStep::StopTyping => ctx.memory_mut(|m| {
+                    if let Some(id) = m.focused() {
+                        m.surrender_focus(id);
+                    }
+                }),
+                BackStep::ClosePopup => ctx.memory_mut(|m| m.close_popup()),
+                BackStep::ClosePanel => self.selected = None,
+                BackStep::CloseSettings => self.toggle_settings(false),
+                BackStep::OpenSettings => self.toggle_settings(true),
+            },
+            Action::StartDaemon => {
+                let r = self.start();
+                self.report(r);
+            }
+            Action::StopDaemon if self.status.running => {
+                let r = self.stop();
+                self.report(r);
+            }
+            _ => {}
+        }
+    }
+}
+
 impl eframe::App for App {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        if let Some(a) = self.capturing {
+            let key = raw.events.iter().find_map(|e| match e {
+                egui::Event::Key { key, pressed: true, modifiers, .. } => Some(Shortcut::new(*key, *modifiers)),
+                _ => None,
+            });
+            raw.events.retain(|e| !matches!(e, egui::Event::Key { .. } | egui::Event::Text(_)));
+            if let Some(s) = key {
+                self.settings.keys.bind(a, s);
+                self.capturing = None;
+            }
+            return;
+        }
+        for e in &raw.events {
+            match e {
+                egui::Event::Key { pressed: true, .. } => self.by_keys = true,
+                egui::Event::PointerButton { pressed: true, .. } => self.by_keys = false,
+                _ => {}
+            }
+        }
+        let focused = ctx.memory(|m| m.focused());
+        let f = keys::Focus {
+            typing: typing(ctx),
+            on_slider: focused.is_some_and(|id| self.sliders.contains(&id)),
+            inside: focused.is_some() && self.inside == focused,
+        };
+        let (acts, inside) = keys::translate(&mut raw.events, &self.keys, f);
+        // Outside the grid, Up/Down step through controls in order (egui's Tab), so spatial moves skip none.
+        if self.focused_area(ctx).map(|c| c.0) != Some(GRID) {
+            for e in &mut raw.events {
+                if let egui::Event::Key { key: k @ (egui::Key::ArrowUp | egui::Key::ArrowDown), modifiers, .. } = e {
+                    *modifiers = egui::Modifiers { shift: *k == egui::Key::ArrowUp, ..Default::default() };
+                    *k = egui::Key::Tab;
+                }
+            }
+        }
+        self.inside = if inside { focused } else { None };
+        self.queued.extend(acts);
+    }
+
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        for a in std::mem::take(&mut self.queued) {
+            self.act(ctx, a);
+        }
+        self.areas = [None; 8];
+        self.windows.clear();
+        self.sliders.clear();
         while let Ok((id, img)) = self.rx.try_recv() {
             let t = ctx.load_texture(&id, img, egui::TextureOptions::LINEAR);
             self.thumbs.insert(id, t);
@@ -1014,6 +1242,10 @@ impl eframe::App for App {
         self.playlists_window(ctx);
         self.details(ctx);
         self.grid(ctx);
+        if let Some(r) = ctx.memory(|m| m.focused()).filter(|_| self.by_keys).and_then(|id| ctx.read_response(id)) {
+            let stroke = egui::Stroke::new(2.0_f32, ctx.style().visuals.selection.stroke.color);
+            ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("focus_ring"))).rect_stroke(r.rect.expand(2.0), 3.0, stroke, egui::StrokeKind::Outside);
+        }
     }
 }
 

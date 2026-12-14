@@ -238,13 +238,15 @@ pub struct Settings {
     pub playback: [String; 5],
     pub playback_screens: String,
     pub displays: Value,
+    /// The app's own keys; the daemon ignores them.
+    pub keys: crate::keys::Keymap,
 }
 
 pub const PLAYBACK_KEYS: [&str; 5] = ["playback_focused", "playback_maximized", "playback_fullscreen", "playback_audio", "playback_battery"];
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { fix_for_kde: false, override_wallpaper: true, fps: 30.0, output: String::new(), discrete_gpu: false, wallpaper_engine: String::new(), muted: true, playback: ["play", "pause", "stop", "mute", "play"].map(String::from), playback_screens: "each".into(), displays: Value::Null }
+        Self { fix_for_kde: false, override_wallpaper: true, fps: 30.0, output: String::new(), discrete_gpu: false, wallpaper_engine: String::new(), muted: true, playback: ["play", "pause", "stop", "mute", "play"].map(String::from), playback_screens: "each".into(), displays: Value::Null, keys: Default::default() }
     }
 }
 
@@ -261,6 +263,7 @@ impl Settings {
             muted: v.get("muted").and_then(Value::as_bool).unwrap_or(d.muted),
             playback_screens: if v.get("playback_screens").and_then(Value::as_str) == Some("all") { "all".into() } else { d.playback_screens.clone() },
             displays: v.get("displays").filter(|d| d.is_object()).cloned().unwrap_or(Value::Null),
+            keys: crate::keys::Keymap::from_json(v.get("keys")),
             playback: {
                 let flag = |k: &str| v.get(k).and_then(Value::as_bool).unwrap_or(true);
                 let play = if flag("mute_fullscreen") { "mute" } else { "play" };
@@ -302,8 +305,14 @@ impl Settings {
             "playback_battery": self.playback[4],
             "playback_screens": self.playback_screens,
             "displays": self.displays,
+            "keys": self.keys.to_json(),
         })
     }
+}
+
+/// Whether saving `new` over `saved` changes anything the daemon reads; the app's keys are not.
+pub fn needs_restart(saved: &Settings, new: &Settings) -> bool {
+    Settings { keys: new.keys.clone(), ..saved.clone() } != *new
 }
 
 pub fn config_dir() -> PathBuf {
@@ -858,6 +867,27 @@ mod tests {
             assert!(condition_holds(vol.condition.as_deref().unwrap(), &vals(json!({"_sound": "/m/a.mp3"}))));
         }
         assert_eq!(layout_props("video", true, false, false, false, true, true).iter().find(|p| p.key == "_volume").unwrap().condition, None);
+    }
+
+    #[test]
+    fn only_key_changes_do_not_restart_the_daemon() {
+        let saved = Settings::default();
+        let mut s = saved.clone();
+        s.keys.bind(crate::keys::Action::StartDaemon, crate::keys::Shortcut::parse("Ctrl+P").unwrap());
+        assert!(!needs_restart(&saved, &s));
+        s.fps = 60.0;
+        assert!(needs_restart(&saved, &s));
+    }
+
+    #[test]
+    fn settings_keep_the_app_keys() {
+        use crate::keys::{Action, Keymap, Shortcut};
+        let mut s = Settings::default();
+        assert_eq!(s.keys, Keymap::default());
+        s.keys.bind(Action::StopDaemon, Shortcut::parse("Ctrl+Q").unwrap());
+        let j = s.to_json();
+        assert_eq!(j["keys"]["stop_daemon"], json!(["Ctrl+Q"]));
+        assert_eq!(Settings::from_json(&j).keys, s.keys);
     }
 
     #[test]
