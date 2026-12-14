@@ -25,7 +25,7 @@ Methods and full numbers: [docs/measurements.md](docs/measurements.md).
 - **Scenes:** image, text, particle, puppet and 3D model layers; Wallpaper Engine's shaders and effects; SceneScript; keyframe animation; lights and spot light shadows; bloom; camera shake; audio reactivity; mouse input and parallax.
 - **Videos and web wallpapers,** with their sound.
 - **Per-wallpaper options:** the wallpaper's own settings, scaling and position, volume or a custom sound, playback rate, flip, color and image filters.
-- **The app:** library with previews and search, playlists, multiple monitors, playback rules for fullscreen apps, audio and battery, now-playing info, start at login.
+- **The app:** library with previews and search, playlists, multiple monitors, playback rules for fullscreen apps, audio and battery, now-playing info, start at login, keyboard navigation with keys you can change.
 
 About 47% of Wallpaper Engine's features are done; most of what is missing is app settings such as hotkeys, profiles and a tray menu. See [docs/we-features.md](docs/we-features.md).
 
