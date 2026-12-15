@@ -43,7 +43,7 @@ struct Push {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct PosTex {
     pos: [f32; 3],
     uv: [f32; 2],
@@ -649,6 +649,42 @@ fn blend_att(blend: Blend, offscreen: bool) -> vk::PipelineColorBlendAttachmentS
     base.color_write_mask(mask)
 }
 
+/// Builds the two triangles for a `shape: "quad"` layer from its four corner points (`[0, 1]` UV space).
+fn shape_quad_verts(pts: [[f32; 2]; 4]) -> [PosTex; 6] {
+    let v = |i: usize| PosTex { pos: [pts[i][0] - 0.5, 0.5 - pts[i][1], 0.0], uv: pts[i] };
+    [v(0), v(1), v(2), v(0), v(2), v(3)]
+}
+
+/// Resolves `point0..point3` using override -> material -> shader parameter default precedence.
+fn resolve_shape_quad_points(
+    ov: &[(String, Value)],
+    mat: &[(String, Value)],
+    params: &[shader::ParamMeta],
+) -> Option<[[f32; 2]; 4]> {
+    let find_const = |pairs: &[(String, Value)], key: &str| {
+        pairs
+            .iter()
+            .rev()
+            .find(|(k, _)| k.trim().eq_ignore_ascii_case(key))
+            .map(|(_, v)| shader::parse_vec(v))
+            .filter(|v| v.len() >= 2)
+            .map(|v| [v[0], v[1]])
+    };
+    let mut out = [[0.0f32; 2]; 4];
+    for (i, key) in ["point0", "point1", "point2", "point3"].iter().enumerate() {
+        out[i] = find_const(ov, key)
+            .or_else(|| find_const(mat, key))
+            .or_else(|| {
+                params
+                    .iter()
+                    .find(|p| p.material_key.trim().eq_ignore_ascii_case(key))
+                    .filter(|p| p.default.len() >= 2)
+                    .map(|p| [p.default[0], p.default[1]])
+            })?;
+    }
+    Some(out)
+}
+
 fn make_pos_tex_vb(gpu: &Gpu, x0: f32, y0: f32, x1: f32, y1: f32, u1: f32, v1: f32) -> R<(vk::Buffer, vk::DeviceMemory)> {
     let verts = [
         PosTex { pos: [x0, y0, 0.0], uv: [0.0, 0.0] },
@@ -1095,6 +1131,7 @@ impl Renderer {
                                 puppet: None,
                                 anim_layers: vec![],
                                 model: None,
+                                shape_quad: false,
                             };
                             let tr = TextRender { tex_idx: ti, font, spec: tx.spec.clone(), current: init_txt, anchor: tx.anchor.clone() };
                             if let Err(e) = self.build_image_layer(gpu, sc, assets, &mut cache, &mut ubo_bytes, &img, Some(tr)) {
@@ -1470,7 +1507,9 @@ impl Renderer {
             None => None,
         };
 
-        let tex0 = if let Some(ref tr) = text_state {
+        let tex0 = if img.shape_quad {
+            None
+        } else if let Some(ref tr) = text_state {
             Some(tr.tex_idx)
         } else {
             let tex0_name = img.material.textures.first().filter(|t| !t.is_empty() && !t.starts_with("_rt_"));
@@ -1507,6 +1546,8 @@ impl Renderer {
 
         let dim = if img.fullscreen && img.passthrough {
             [0u32, 0u32]
+        } else if img.shape_quad {
+            [(sc.width * 0.5).round().max(1.0) as u32, (sc.height * 0.5).round().max(1.0) as u32]
         } else {
             [(size[0].round().max(1.0) as u32), (size[1].round().max(1.0) as u32)]
         };
@@ -1522,16 +1563,19 @@ impl Renderer {
             fx_id: Option<(usize, usize)>,
         }
 
-        let mut specs = vec![Spec {
-            dir: None,
-            mat: img.material.clone(),
-            target: None,
-            binds: vec![],
-            combos: vec![],
-            constants: vec![],
-            textures: vec![],
-            fx_id: None,
-        }];
+        let mut specs = Vec::new();
+        if !img.shape_quad {
+            specs.push(Spec {
+                dir: None,
+                mat: img.material.clone(),
+                target: None,
+                binds: vec![],
+                combos: vec![],
+                constants: vec![],
+                textures: vec![],
+                fx_id: None,
+            });
+        }
         let mut fbo_scales: HashMap<String, u32> = HashMap::new();
         for (fx_idx, fx) in img.effects.iter().enumerate() {
             for fb in &fx.fbos {
@@ -1550,7 +1594,10 @@ impl Renderer {
                 });
             }
         }
-        if img.color_blend > 0 || img.effects.iter().any(|e| e.visible.is_some()) {
+        if specs.is_empty() {
+            return Ok(());
+        }
+        if !img.shape_quad && (img.color_blend > 0 || img.effects.iter().any(|e| e.visible.is_some())) {
             if let Some(pm) = scene::material(assets, "materials/util/effectpassthrough.json", &Default::default()) {
                 specs.push(Spec {
                     dir: None,
@@ -1565,7 +1612,10 @@ impl Renderer {
             }
         }
         let m = specs.len();
-        if m > 1 {
+        if img.shape_quad {
+            // WE's ShapeLayer draws its final effect pass directly to the scene with additive blending.
+            specs[m - 1].mat.blend = Blend::Additive;
+        } else if m > 1 {
             specs[m - 1].mat.blend = specs[0].mat.blend;
             specs[0].mat.blend = Blend::Opaque;
         }
@@ -1875,7 +1925,11 @@ impl Renderer {
                 .collect();
 
             let custom_vb = if !quad_ndc && rig.is_none() && mesh.is_none() {
-                if let Some(TexRef::Asset(t0)) = slots[0] {
+                if img.shape_quad {
+                    resolve_shape_quad_points(&sp.constants, &sp.mat.constants, &sh.params)
+                        .map(|pts| gpu.buffer(bytes(&shape_quad_verts(pts)), vk::BufferUsageFlags::VERTEX_BUFFER))
+                        .transpose()?
+                } else if let Some(TexRef::Asset(t0)) = slots[0] {
                     let u = self.texs[t0].uv;
                     if (u[2] - 1.0).abs() > 1e-4 || (u[3] - 1.0).abs() > 1e-4 {
                         Some(make_pos_tex_vb(gpu, -0.5, 0.5, 0.5, -0.5, u[2], u[3])?)
@@ -3627,10 +3681,10 @@ fn check_mip_sizes(fmt: vk::Format, mips: &[tex::Mip]) -> R<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{layer_writes, shadow_atlas_size, shadow_caster_vp, Align, bloom_sizes, front_face, model_view_proj, scene_camera, shake_offset, anchor_offset, scene_insets, EffectFailed, Scaling, image_rect, cover, edge_blits, strip_layout, frame_uv, is_render_target, mip_count, scene_scratch, PassDst, TexRef, rgba_mips, screen_footprint, Cursor, cursor_events, cursor_world, layer_local, parallax_offset, parallax_step, persp_mvp, place, pointer_uv, refit, retry_without_failing_effects, write_field_slice};
+    use super::{layer_writes, resolve_shape_quad_points, shadow_atlas_size, shadow_caster_vp, shape_quad_verts, Align, bloom_sizes, front_face, model_view_proj, scene_camera, shake_offset, anchor_offset, scene_insets, EffectFailed, PosTex, Scaling, image_rect, cover, edge_blits, strip_layout, frame_uv, is_render_target, mip_count, scene_scratch, PassDst, TexRef, rgba_mips, screen_footprint, Cursor, cursor_events, cursor_world, layer_local, parallax_offset, parallax_step, persp_mvp, place, pointer_uv, refit, retry_without_failing_effects, write_field_slice};
     use ash::vk;
     use crate::scene::Xform;
-    use crate::shader::{UboField, UniformTy};
+    use crate::shader::{self, UboField, UniformTy};
     use glam::{Mat4, Vec3, Vec4};
 
     #[test]
@@ -3976,5 +4030,37 @@ mod tests {
         let atlases = [(8192, 8192), (8192, 4096)];
         let f = crate::tex::Frame { image: 1, time: 0.05, x: 1920.0, y: 1080.0, w: 1920.0, h: 1080.0 };
         assert_eq!(frame_uv(&f, &atlases), [1920.0 / 8192.0, 1080.0 / 4096.0, 1920.0 / 8192.0, 1080.0 / 4096.0]);
+    }
+
+    #[test]
+    fn shape_quad_verts_maps_points_to_centered_quad_and_triangulates() {
+        let pts = [[0.75, 0.25], [0.75, 0.75], [0.25, 0.75], [0.25, 0.25]];
+        let verts = shape_quad_verts(pts);
+        let v = |i: usize| PosTex { pos: [pts[i][0] - 0.5, 0.5 - pts[i][1], 0.0], uv: pts[i] };
+        assert_eq!(verts, [v(0), v(1), v(2), v(0), v(2), v(3)]);
+    }
+
+    #[test]
+    fn resolve_shape_quad_points_respects_precedence_and_completeness() {
+        use serde_json::json;
+        let p = |k: &str, d: Vec<f32>| shader::ParamMeta {
+            glsl_name: format!("g_{k}"),
+            material_key: k.to_string(),
+            ty: shader::UniformTy::Vec2,
+            default: d,
+        };
+        let params = vec![
+            p("point0", vec![0.1, 0.1]),
+            p("point1", vec![0.2, 0.2]),
+            p("point2", vec![0.3, 0.3]),
+            p("point3", vec![0.4, 0.4]),
+        ];
+        let mat = vec![("Point1".to_string(), json!("0.5 0.5")), ("point2".to_string(), json!("0.6 0.6"))];
+        let ov = vec![(" point2 ".to_string(), json!("0.7 0.8"))];
+        assert_eq!(
+            resolve_shape_quad_points(&ov, &mat, &params),
+            Some([[0.1, 0.1], [0.5, 0.5], [0.7, 0.8], [0.4, 0.4]]),
+        );
+        assert_eq!(resolve_shape_quad_points(&ov, &mat, &params[..3]), None);
     }
 }

@@ -31,12 +31,22 @@ A child's transform folds onto its parent's: origin offset scaled by the parent'
 | Sound | `sound` | listed as not played |
 | Light | `light` | listed as not drawn |
 | Model | `model` | listed as not drawn |
+| Shape | `shape` (`"quad"`) | drawn when `"quad"`, others skipped |
 
 ### Image keys
 
 `size` (falls back to the model's `width`/`height`, then the texture's size), `alpha`, `color`, `alignment`, `effects` (counted, not applied yet).
 
 Model JSON: `material`, `fullscreen` (layer fills the scene), `puppet` (noted, not animated yet), `width`, `height`.
+
+### Shape layers (`"shape": "quad"`)
+
+Confirmed in `wallpaper64.exe` (`0x14019075e`, `0x14025fac0`, `0x14025ff50`, `0x140260190`, `0x140260790`) and `assets/effects/lightshafts/`:
+
+- Layer size is always `[orthogonalprojection.height, orthogonalprojection.height]`.
+- Reads standard layer transforms, `visible`, `alpha`, `brightness`, `color`, scripts/timelines and `effects`.
+- No base image pass (`texture 0` unused): only the effect passes compile, with `DIRECTDRAW = 1` forced into every pass's combos (presets omit it). Any intermediate FBOs use `[scene.width / 2, scene.height / 2]`, and the final pass draws to the scene with `additive` blending (`SRC_ALPHA` + `ONE`, overriding the material's `normal` blend).
+- Vertex positions and UVs come from shader/material/override `point0`–`point3` (`pos = [(p.x - 0.5) * size.x, (0.5 - p.y) * size.y, 0]`, `uv = p`, triangulated `[0, 1, 2, 0, 2, 3]`), falling back to a unit quad if any corner is missing.
 
 ## Materials
 
