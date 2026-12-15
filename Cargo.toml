@@ -10,12 +10,14 @@ members = [".", "gui"]
 
 [dependencies]
 ash = "0.38"
-fontdue = "0.9"
 glam = "0.34.3"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
 lz4_flex = { version = "0.14.2", default-features = false, features = ["std", "safe-decode", "safe-encode"] }
 rquickjs = "0.15"
+rustybuzz = "0.20"
 serde_json = "1.0.157"
+swash = "0.2"
+unicode-bidi = "0.3"
 wayland-backend = { version = "0.3", features = ["client_system"] }
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "unstable"] }

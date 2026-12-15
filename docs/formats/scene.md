@@ -27,7 +27,7 @@ A child's transform folds onto its parent's: origin offset scaled by the parent'
 |---|---|---|
 | Image | `image` (a model JSON path) | drawn |
 | Particle system | `particle` (a particle JSON path) | drawn, see `particles.md` |
-| Text | `text` | listed as not drawn |
+| Text | `text` | drawn |
 | Sound | `sound` | listed as not played |
 | Light | `light` | listed as not drawn |
 | Model | `model` | listed as not drawn |
@@ -47,6 +47,13 @@ Confirmed in `wallpaper64.exe` (`0x14019075e`, `0x14025fac0`, `0x14025ff50`, `0x
 - Reads standard layer transforms, `visible`, `alpha`, `brightness`, `color`, scripts/timelines and `effects`.
 - No base image pass (`texture 0` unused): only the effect passes compile, with `DIRECTDRAW = 1` forced into every pass's combos (presets omit it). Any intermediate FBOs use `[scene.width / 2, scene.height / 2]`, and the final pass draws to the scene with `additive` blending (`SRC_ALPHA` + `ONE`, overriding the material's `normal` blend).
 - Vertex positions and UVs come from shader/material/override `point0`–`point3` (`pos = [(p.x - 0.5) * size.x, (0.5 - p.y) * size.y, 0]`, `uv = p`, triangulated `[0, 1, 2, 0, 2, 3]`), falling back to a unit quad if any corner is missing.
+
+### Text layers
+
+Confirmed in `wallpaper64.exe` (`0x1401ad400`, `0x1401ad670`, `0x1401b0462`, `0x140484cc0`, `0x140484c40`):
+
+- `systemfont_*` resolves to system fonts (`arial`, `calibri`, `cambria`, `comicsans`, `consolas`, `sansserif`, `segoe`, `verdana`); `wallpaper64.exe` falls back to `arial.ttf` when a font fails to load and searches `arial.ttf`, `seguiemj.ttf`, `arialuni.ttf`, `segoeui.ttf`, `fonts/TwemojiMozilla.ttf`, `seguisym.ttf`, `msyh.ttc`, `Malgun.ttf` per missing codepoint while keeping spaces and `U+200D` (ZWJ) sticky to the current run, then shapes runs with HarfBuzz.
+- Because `wallpaper64.exe` passes logical runs straight to `hb_buffer_guess_segment_properties` without Unicode BiDi (verified in WE 2.9.23: mixed Arabic/Latin in one font reverses Latin words or breaks Arabic joining, and `limitwidth` wraps hang on RTL), `rust-lwpe` resolves per-codepoint fallback fonts lazily via fontconfig (`emoji:charset=` for emoji, `:charset=` for scripts) and WE `assets/fonts/` (`NotoSans-Regular.ttf`, `TwemojiMozilla.ttf`), reorders runs with UAX #9 BiDi (`unicode-bidi`), shapes with `rustybuzz`, wraps and truncates (`limitwidth`, `maxrows`, `limituseellipsis`) at cluster boundaries, and rasterizes outlines and color emoji (`COLR`/`CBDT`) with `swash`.
 
 ## Materials
 

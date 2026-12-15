@@ -188,7 +188,7 @@ struct Shadows {
 
 struct TextRender {
     tex_idx: usize,
-    font: Option<fontdue::Font>,
+    font: Option<text::TextFont>,
     spec: text::TextSpec,
     current: String,
     anchor: String,
@@ -1073,7 +1073,8 @@ impl Renderer {
         self.draws_by_id.clear();
 
         let mut cache: HashMap<String, usize> = HashMap::new();
-        let mut font_cache: HashMap<String, Option<fontdue::Font>> = HashMap::new();
+        let mut font_bank: Option<text::SharedFontBank> = None;
+        let mut font_cache: HashMap<String, Option<text::TextFont>> = HashMap::new();
         let mut ubo_bytes: Vec<u8> = vec![];
         for (kind, name) in &sc.skipped {
             self.notes.push(format!("not drawn yet: {kind} '{name}'"));
@@ -1104,7 +1105,10 @@ impl Renderer {
                         .unwrap_or_else(|| tx.text.clone());
                     let font = font_cache
                         .entry(tx.spec.font_path.clone())
-                        .or_insert_with(|| text::load_font(assets, &tx.spec.font_path))
+                        .or_insert_with(|| {
+                            let bank = font_bank.get_or_insert_with(|| text::FontBank::shared(assets.global.clone()));
+                            text::load_font_shared(bank, assets, &tx.spec.font_path)
+                        })
                         .clone();
                     let (tw, th, rgba) = text::rasterize(font.as_ref(), &tx.spec, &init_txt);
                     match self.upload_rgba_tex(gpu, tw, th, &rgba) {
