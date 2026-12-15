@@ -461,6 +461,23 @@ pub fn edge_blits(full: vk::Extent2D, r: vk::Rect2D) -> Vec<([i32; 4], [i32; 4])
     v
 }
 
+/// Where each edge's 1 px source line sits in the scratch strip, and the strip's size: side columns
+/// first, then top and bottom rows beside them (free scaling can leave bars on all four sides).
+pub fn strip_layout(blits: &[([i32; 4], [i32; 4])]) -> ([u32; 2], Vec<[i32; 2]>) {
+    let cols = blits.iter().filter(|(b, t)| t[0] != b[0]).count() as i32;
+    let (mut c, mut r, mut size) = (0, 0, [0; 2]);
+    let at = blits
+        .iter()
+        .map(|(b, t)| {
+            let p = if t[0] != b[0] { (c, 0) } else { (cols, r) };
+            (c, r) = if t[0] != b[0] { (c + 1, r) } else { (c, r + 1) };
+            size = [size[0].max(p.0 + b[2] - b[0]), size[1].max(p.1 + b[3] - b[1])];
+            [p.0, p.1]
+        })
+        .collect();
+    (size.map(|v| v as u32), at)
+}
+
 /// The orthographic camera: `zoom` about the scene center, then the shake moves the camera, so the scene moves the other way.
 fn scene_camera(scene: [f32; 2], zoom: f32, shake: [f32; 2]) -> Mat4 {
     let c = Vec3::new(scene[0] / 2.0, scene[1] / 2.0, 0.0);
@@ -492,12 +509,12 @@ unsafe fn present(d: &ash::Device, cb: vk::CommandBuffer, img: vk::Image, [from,
     };
     let sub = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
     let off = |x: i32, y: i32, z: i32| vk::Offset3D { x, y, z };
-    let at = |k: usize, b: &[i32; 4]| if b[2] - b[0] == 1 { (k as i32, b[1]) } else { (b[0], k as i32) };
+    let (_, at) = strip_layout(&blits);
     let copies: Vec<_> = blits
         .iter()
         .enumerate()
         .map(|(k, (b, _))| {
-            let (x, y) = at(k, b);
+            let [x, y] = at[k];
             vk::ImageCopy::default().src_subresource(sub).dst_subresource(sub).src_offset(off(b[0], b[1], 0)).dst_offset(off(x, y, 0)).extent(vk::Extent3D { width: (b[2] - b[0]) as u32, height: (b[3] - b[1]) as u32, depth: 1 })
         })
         .collect();
@@ -505,7 +522,7 @@ unsafe fn present(d: &ash::Device, cb: vk::CommandBuffer, img: vk::Image, [from,
         .iter()
         .enumerate()
         .map(|(k, (b, t))| {
-            let (x, y) = at(k, b);
+            let [x, y] = at[k];
             vk::ImageBlit::default().src_subresource(sub).dst_subresource(sub).src_offsets([off(x, y, 0), off(x + b[2] - b[0], y + b[3] - b[1], 1)]).dst_offsets([off(t[0], t[1], 0), off(t[2], t[3], 1)])
         })
         .collect();
@@ -2526,10 +2543,11 @@ impl Renderer {
     }
 
     fn strip(&mut self, gpu: &Gpu, full: vk::Extent2D, r: vk::Rect2D) -> Option<vk::Image> {
-        if !self.edge || edge_blits(full, r).is_empty() {
+        let blits = edge_blits(full, r);
+        if !self.edge || blits.is_empty() {
             return None;
         }
-        let (w, h) = if r.extent.width < full.width { (2, full.height) } else { (full.width, 2) };
+        let ([w, h], _) = strip_layout(&blits);
         if self.edge_strip.as_ref().is_some_and(|t| (t.width, t.height) != (w, h)) {
             unsafe { gpu.device.device_wait_idle().ok()? };
             destroy_tex(gpu, self.edge_strip.take()?);
@@ -3609,7 +3627,7 @@ fn check_mip_sizes(fmt: vk::Format, mips: &[tex::Mip]) -> R<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{layer_writes, shadow_atlas_size, shadow_caster_vp, Align, bloom_sizes, front_face, model_view_proj, scene_camera, shake_offset, anchor_offset, scene_insets, EffectFailed, Scaling, image_rect, cover, edge_blits, frame_uv, is_render_target, mip_count, scene_scratch, PassDst, TexRef, rgba_mips, screen_footprint, Cursor, cursor_events, cursor_world, layer_local, parallax_offset, parallax_step, persp_mvp, place, pointer_uv, refit, retry_without_failing_effects, write_field_slice};
+    use super::{layer_writes, shadow_atlas_size, shadow_caster_vp, Align, bloom_sizes, front_face, model_view_proj, scene_camera, shake_offset, anchor_offset, scene_insets, EffectFailed, Scaling, image_rect, cover, edge_blits, strip_layout, frame_uv, is_render_target, mip_count, scene_scratch, PassDst, TexRef, rgba_mips, screen_footprint, Cursor, cursor_events, cursor_world, layer_local, parallax_offset, parallax_step, persp_mvp, place, pointer_uv, refit, retry_without_failing_effects, write_field_slice};
     use ash::vk;
     use crate::scene::Xform;
     use crate::shader::{UboField, UniformTy};
@@ -3834,6 +3852,23 @@ mod tests {
         let tall = vk::Extent2D { width: 1080, height: 1920 };
         assert_eq!(edge_blits(tall, rect(0, 656, 1080, 608)), vec![([0, 656, 1080, 657], [0, 0, 1080, 656]), ([0, 1263, 1080, 1264], [0, 1264, 1080, 1920])]);
         assert!(edge_blits(full, rect(0, 0, 2560, 1080)).is_empty());
+    }
+
+    #[test]
+    fn edge_strip_fits_bars_on_all_four_sides() {
+        // free scaling zoomed out: bars on every side (a 2 px strip lost the GPU device)
+        let full = vk::Extent2D { width: 1920, height: 1080 };
+        let blits = edge_blits(full, rect(900, 500, 120, 68));
+        let (size, at) = strip_layout(&blits);
+        assert_eq!((blits.len(), size), (4, [122, 68]));
+        let boxes: Vec<[i32; 4]> = blits.iter().zip(&at).map(|((b, _), p)| [p[0], p[1], p[0] + b[2] - b[0], p[1] + b[3] - b[1]]).collect();
+        for (i, a) in boxes.iter().enumerate() {
+            assert!(a[0] >= 0 && a[1] >= 0 && a[2] <= size[0] as i32 && a[3] <= size[1] as i32, "{a:?} outside {size:?}");
+            assert!(boxes[i + 1..].iter().all(|b| a[2] <= b[0] || b[2] <= a[0] || a[3] <= b[1] || b[3] <= a[1]), "{a:?} overlaps");
+        }
+        // one axis keeps the old 2 px strip
+        assert_eq!(strip_layout(&edge_blits(vk::Extent2D { width: 2560, height: 1080 }, rect(320, 0, 1920, 1080))).0, [2, 1080]);
+        assert_eq!(strip_layout(&edge_blits(vk::Extent2D { width: 1080, height: 1920 }, rect(0, 656, 1080, 608))).0, [1080, 2]);
     }
 
     #[test]
