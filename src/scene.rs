@@ -464,6 +464,23 @@ pub struct Image {
     pub puppet: Option<String>,
     pub anim_layers: Vec<crate::mdl::AnimLayer>,
     pub model: Option<Model>,
+    pub shape_quad: bool,
+}
+
+fn collect_layer_scripts(
+    scripts: &mut Vec<ScriptBinding>,
+    id: i64,
+    o: &Value,
+    alpha: f32,
+    color: [f32; 3],
+    local_xf: &Xform,
+) {
+    collect_script(scripts, ScriptTarget::Visible(id), o.get("visible"), ScriptVal::Bool);
+    collect_script(scripts, ScriptTarget::Alpha(id), o.get("alpha"), ScriptVal::Num(alpha));
+    collect_script(scripts, ScriptTarget::Color(id), o.get("color"), ScriptVal::Vec3(color));
+    collect_script(scripts, ScriptTarget::Origin(id), o.get("origin"), ScriptVal::Vec3(local_xf.origin));
+    collect_script(scripts, ScriptTarget::Scale(id), o.get("scale"), ScriptVal::Vec3(local_xf.scale));
+    collect_script(scripts, ScriptTarget::Angles(id), o.get("angles"), ScriptVal::Vec3(local_xf.angles));
 }
 
 /// A static mesh drawn with WE's perspective camera, and its material's depth and cull state.
@@ -923,12 +940,7 @@ pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>) -> Result
             if size == [0.0; 2] {
                 size = [f(model.get("width"), 0.0), f(model.get("height"), 0.0)];
             }
-            collect_script(&mut scripts, ScriptTarget::Visible(id), o.get("visible"), ScriptVal::Bool);
-            collect_script(&mut scripts, ScriptTarget::Alpha(id), o.get("alpha"), ScriptVal::Num(alpha));
-            collect_script(&mut scripts, ScriptTarget::Color(id), o.get("color"), ScriptVal::Vec3(color));
-            collect_script(&mut scripts, ScriptTarget::Origin(id), o.get("origin"), ScriptVal::Vec3(local_xf.origin));
-            collect_script(&mut scripts, ScriptTarget::Scale(id), o.get("scale"), ScriptVal::Vec3(local_xf.scale));
-            collect_script(&mut scripts, ScriptTarget::Angles(id), o.get("angles"), ScriptVal::Vec3(local_xf.angles));
+            collect_layer_scripts(&mut scripts, id, o, alpha, color, &local_xf);
             let effects = parse_effects_scripts(a, &user_props, o, id, &scene_src, Some((&mut scripts, &mut timelines)));
             let anim_layers = parse_anim_layers(o, id, &mut scripts);
             layers.push(Layer::Image(Image {
@@ -953,14 +965,10 @@ pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>) -> Result
                 puppet: model.get("puppet").and_then(Value::as_str).map(str::to_string),
                 anim_layers,
                 model: None,
+                shape_quad: false,
             }));
         } else if let Some(txt) = obj_text {
-            collect_script(&mut scripts, ScriptTarget::Visible(id), o.get("visible"), ScriptVal::Bool);
-            collect_script(&mut scripts, ScriptTarget::Alpha(id), o.get("alpha"), ScriptVal::Num(alpha));
-            collect_script(&mut scripts, ScriptTarget::Color(id), o.get("color"), ScriptVal::Vec3(color));
-            collect_script(&mut scripts, ScriptTarget::Origin(id), o.get("origin"), ScriptVal::Vec3(local_xf.origin));
-            collect_script(&mut scripts, ScriptTarget::Scale(id), o.get("scale"), ScriptVal::Vec3(local_xf.scale));
-            collect_script(&mut scripts, ScriptTarget::Angles(id), o.get("angles"), ScriptVal::Vec3(local_xf.angles));
+            collect_layer_scripts(&mut scripts, id, o, alpha, color, &local_xf);
             collect_script(&mut scripts, ScriptTarget::Text(id), o.get("text"), ScriptVal::Str);
             let effects = parse_effects_scripts(a, &user_props, o, id, &scene_src, Some((&mut scripts, &mut timelines)));
             let halign = match o.get("horizontalalign").and_then(Value::as_str) {
@@ -1105,6 +1113,54 @@ pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>) -> Result
                 puppet: None,
                 anim_layers: vec![],
                 model: Some(Model { path: path.into(), depth_test: on("depthtest"), depth_write: on("depthwrite"), cull: pass.get("cullmode").and_then(Value::as_str) != Some("nocull"), cast_shadow: b(o.get("castshadow"), false) }),
+                shape_quad: false,
+            }));
+        } else if let Some(shape) = o.get("shape").and_then(Value::as_str) {
+            if shape != "quad" {
+                skipped.push(("shape (unsupported)", name));
+                continue;
+            }
+            collect_layer_scripts(&mut scripts, id, o, alpha, color, &local_xf);
+            let mut effects = parse_effects_scripts(a, &user_props, o, id, &scene_src, Some((&mut scripts, &mut timelines)));
+            // WE ShapeLayer forces DIRECTDRAW=1 on every effect pass (presets omit it).
+            for fx in &mut effects {
+                for ep in &mut fx.passes {
+                    ep.combos.retain(|(k, _)| !k.eq_ignore_ascii_case("DIRECTDRAW"));
+                    ep.combos.push(("DIRECTDRAW".into(), 1));
+                }
+            }
+            layers.push(Layer::Image(Image {
+                id,
+                parent,
+                name,
+                visible: vis,
+                xform: world_xf,
+                local_xform: local_xf,
+                size: [height, height],
+                fullscreen: false,
+                passthrough: false,
+                solidlayer: false,
+                copy_background: false,
+                alignment: "center".into(),
+                alpha,
+                brightness: f(o.get("brightness"), 1.0),
+                color,
+                color_blend: 0,
+                material: Material {
+                    shader: String::new(),
+                    refract: false,
+                    refract_amount: 0.0,
+                    blend: Blend::Additive,
+                    overbright: 1.0,
+                    textures: vec![],
+                    combos: vec![],
+                    constants: vec![],
+                },
+                effects,
+                puppet: None,
+                anim_layers: vec![],
+                model: None,
+                shape_quad: true,
             }));
         }
     }
@@ -1438,5 +1494,49 @@ mod tests {
         ov.insert("dateandclock".into(), json!(true));
         let sc_on = load_with_props(&a, &ov).unwrap();
         assert!(!sc_on.scripts.is_empty());
+    }
+
+    #[test]
+    fn shape_quad_layers_use_scene_height_inject_directdraw_and_collect_scripts() {
+        let dir = std::env::temp_dir().join(format!("rust_lwpe_shape_{}", std::process::id()));
+        for d in ["effects/lightshafts", "materials/effects"] {
+            std::fs::create_dir_all(dir.join(d)).unwrap();
+        }
+        let w = |p: &str, v: Value| std::fs::write(dir.join(p), v.to_string()).unwrap();
+        w("project.json", json!({"type": "scene", "file": "scene.json"}));
+        w("effects/lightshafts/effect.json", json!({"passes": [{"material": "materials/effects/lightshafts.json"}]}));
+        w("materials/effects/lightshafts.json", json!({"passes": [{"shader": "effects/lightshafts", "blending": "normal"}]}));
+        let tl = |v: Value| json!({"animation": {"c0": [{"frame": 0, "value": 0.1}, {"frame": 5, "value": 0.5}], "options": {"fps": 10, "length": 10}}, "value": v});
+        w("scene.json", json!({
+            "general": {"orthogonalprojection": {"width": 1920, "height": 1080}},
+            "objects": [
+                {
+                    "id": 10, "name": "rays", "shape": "quad",
+                    "origin": "100 200 0", "scale": "2 2 1", "angles": "0 0 -0.25",
+                    "color": "0.5 0.6 0.7",
+                    "alpha": {"script": "'use strict'; export function update() { return 0.5; }", "value": 0.8},
+                    "effects": [
+                        {"file": "effects/lightshafts/effect.json", "visible": true, "passes": [{"combos": {"RAYMODE": 1, "DIRECTDRAW": 0}, "constantshadervalues": {"point0": "0.1 0.2", "rayradius": tl(json!(0.2))}}]},
+                        {"file": "effects/lightshafts/effect.json", "visible": true}
+                    ]
+                },
+                {"id": 11, "name": "bad", "shape": "sphere"}
+            ]
+        }));
+        let sc = load(&Assets::open(&dir, None).unwrap()).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(sc.skipped, vec![("shape (unsupported)", "bad".to_string())]);
+        let [Layer::Image(img)] = &sc.layers[..] else { panic!("one shape layer expected, got {:?}", sc.layers.len()) };
+        assert!(img.shape_quad);
+        assert_eq!(img.size, [1080.0, 1080.0]);
+        assert_eq!(img.effects.len(), 2);
+        for fx in &img.effects {
+            let combos = &fx.passes[0].combos;
+            assert_eq!(combos.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case("DIRECTDRAW")).map(|(_, v)| *v), Some(1));
+        }
+        assert!(img.effects[0].passes[0].combos.contains(&("RAYMODE".to_string(), 1)));
+        assert_eq!(sc.scripts.len(), 1);
+        assert_eq!(sc.timelines.len(), 1);
+        assert_eq!(crate::timeline::addr(&sc.timelines[0].target), Some((10, Some((0, 0)), "rayradius")));
     }
 }
