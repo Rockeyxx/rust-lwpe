@@ -150,6 +150,9 @@ pub struct Material {
     pub refract_amount: f32,
     pub blend: Blend,
     pub overbright: f32,
+    pub depth_test: bool,
+    pub depth_write: bool,
+    pub cull: bool,
     pub textures: Vec<String>,
     pub combos: Vec<(String, i32)>,
     pub constants: Vec<(String, Value)>,
@@ -179,6 +182,9 @@ pub fn material_in(a: &Assets, subdir: Option<&str>, path: &str, props: &HashMap
         refract_amount: f(pass.get("constantshadervalues").and_then(|c| c.get("ui_editor_properties_refract_amount")), 0.05),
         blend: Blend::parse(pass.get("blending").and_then(Value::as_str)),
         overbright: f(pass.get("constantshadervalues").and_then(|c| c.get("ui_editor_properties_overbright")), 1.0),
+        depth_test: pass.get("depthtest").and_then(Value::as_str) == Some("enabled"),
+        depth_write: pass.get("depthwrite").and_then(Value::as_str) == Some("enabled"),
+        cull: pass.get("cullmode").and_then(Value::as_str) == Some("normal"),
         textures: pass_textures(pass),
         combos,
         constants,
@@ -366,6 +372,9 @@ fn parse_effects_scripts(a: &Assets, props: &HashMap<String, Value>, obj: &Value
                             refract_amount: 0.0,
                             blend: Blend::Opaque,
                             overbright: 1.0,
+                            depth_test: false,
+                            depth_write: false,
+                            cull: false,
                             textures: vec![],
                             combos: vec![],
                             constants: vec![],
@@ -465,6 +474,7 @@ pub struct Image {
     pub anim_layers: Vec<crate::mdl::AnimLayer>,
     pub model: Option<Model>,
     pub shape_quad: bool,
+    pub perspective: bool,
 }
 
 fn collect_layer_scripts(
@@ -511,6 +521,7 @@ pub struct TextLayer {
     pub effects: Vec<EffectSpec>,
     pub spec: TextSpec,
     pub text: String,
+    pub perspective: bool,
 }
 
 pub struct ParticleChild {
@@ -966,6 +977,7 @@ pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>) -> Result
                 anim_layers,
                 model: None,
                 shape_quad: false,
+                perspective: b(o.get("perspective"), false),
             }));
         } else if let Some(txt) = obj_text {
             collect_layer_scripts(&mut scripts, id, o, alpha, color, &local_xf);
@@ -1013,6 +1025,9 @@ pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>) -> Result
                     refract_amount: 0.0,
                     blend: Blend::Translucent,
                     overbright: 1.0,
+                    depth_test: false,
+                    depth_write: false,
+                    cull: false,
                     textures: vec![],
                     combos: vec![("VERSION".into(), 2)],
                     constants: vec![],
@@ -1020,6 +1035,7 @@ pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>) -> Result
                 effects,
                 spec,
                 text: txt,
+                perspective: b(o.get("perspective"), false),
             }));
         } else if let Some(p) = o.get("particle").and_then(Value::as_str) {
             if !particles {
@@ -1114,6 +1130,7 @@ pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>) -> Result
                 anim_layers: vec![],
                 model: Some(Model { path: path.into(), depth_test: on("depthtest"), depth_write: on("depthwrite"), cull: pass.get("cullmode").and_then(Value::as_str) != Some("nocull"), cast_shadow: b(o.get("castshadow"), false) }),
                 shape_quad: false,
+                perspective: true,
             }));
         } else if let Some(shape) = o.get("shape").and_then(Value::as_str) {
             if shape != "quad" {
@@ -1152,6 +1169,9 @@ pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>) -> Result
                     refract_amount: 0.0,
                     blend: Blend::Additive,
                     overbright: 1.0,
+                    depth_test: false,
+                    depth_write: false,
+                    cull: false,
                     textures: vec![],
                     combos: vec![],
                     constants: vec![],
@@ -1161,6 +1181,7 @@ pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>) -> Result
                 anim_layers: vec![],
                 model: None,
                 shape_quad: true,
+                perspective: b(o.get("perspective"), false),
             }));
         }
     }
@@ -1538,5 +1559,41 @@ mod tests {
         assert_eq!(sc.scripts.len(), 1);
         assert_eq!(sc.timelines.len(), 1);
         assert_eq!(crate::timeline::addr(&sc.timelines[0].target), Some((10, Some((0, 0)), "rayradius")));
+    }
+
+    #[test]
+    fn perspective_image_layers_parse_perspective_and_material_depth_cull() {
+        let dir = std::env::temp_dir().join(format!("rust_lwpe_persp_img_{}", std::process::id()));
+        for d in ["models", "materials", "effects/blur", "materials/effects"] {
+            std::fs::create_dir_all(dir.join(d)).unwrap();
+        }
+        let w = |p: &str, v: Value| std::fs::write(dir.join(p), v.to_string()).unwrap();
+        w("project.json", json!({"type": "scene", "file": "scene.json"}));
+        w("models/card.json", json!({"material": "materials/card.json", "width": 400, "height": 300}));
+        w("materials/card.json", json!({"passes": [{"shader": "genericimage2", "depthtest": "enabled", "depthwrite": "disabled", "cullmode": "normal"}]}));
+        w("models/flat.json", json!({"material": "materials/flat.json", "width": 200, "height": 100}));
+        w("materials/flat.json", json!({"passes": [{"shader": "genericimage2"}]}));
+        w("effects/blur/effect.json", json!({"passes": [{"material": "materials/effects/blur.json"}]}));
+        w("materials/effects/blur.json", json!({"passes": [{"shader": "effects/blur"}]}));
+        w("scene.json", json!({
+            "general": {"orthogonalprojection": {"width": 1920, "height": 1080}},
+            "objects": [
+                {"id": 1, "name": "card", "image": "models/card.json", "perspective": true, "origin": "960 540 -200", "angles": "0.3 0.4 0.1"},
+                {"id": 2, "name": "flat", "image": "models/flat.json"},
+                {"id": 3, "name": "rays", "shape": "quad", "perspective": true, "effects": [{"file": "effects/blur/effect.json", "visible": true}]}
+            ]
+        }));
+        let sc = load(&Assets::open(&dir, None).unwrap()).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let [Layer::Image(card), Layer::Image(flat), Layer::Image(rays)] = &sc.layers[..] else {
+            panic!("three layers expected");
+        };
+        assert!(card.perspective);
+        assert_eq!(card.xform.origin, [960.0, 540.0, -200.0]);
+        assert_eq!(card.xform.angles, [0.3, 0.4, 0.1]);
+        assert!((card.material.depth_test, card.material.depth_write, card.material.cull) == (true, false, true));
+        assert!(!flat.perspective);
+        assert!((flat.material.depth_test, flat.material.depth_write, flat.material.cull) == (false, false, false));
+        assert!(rays.perspective);
     }
 }

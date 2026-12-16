@@ -167,12 +167,11 @@ struct PuppetRig {
     alpha_buf: Vec<f32>,
 }
 
-/// A perspective model's static mesh (48-byte vertices) and whether it draws with the depth buffer.
+/// A perspective model's static mesh (48-byte vertices).
 struct StaticMesh {
     vb: (vk::Buffer, vk::DeviceMemory),
     ib: (vk::Buffer, vk::DeviceMemory),
     index_count: u32,
-    depth: bool,
     cast_shadow: bool,
 }
 
@@ -202,6 +201,7 @@ struct ShaderPass {
     custom_vb: Option<(vk::Buffer, vk::DeviceMemory)>,
     rig: Option<PuppetRig>,
     mesh: Option<StaticMesh>,
+    depth_cull: Option<(bool, bool, bool)>,
     fx_id: Option<(usize, usize)>,
     fx_fields: Vec<(String, UboField)>,
     model: Mat4,
@@ -226,6 +226,7 @@ enum Draw {
         base_size: [f32; 2],
         alignment: String,
         fullscreen: bool,
+        perspective: bool,
         alpha: f32,
         brightness: f32,
         overbright: f32,
@@ -264,8 +265,9 @@ struct PipeKey {
     blend: u8,
     offscreen: bool,
     skinned: bool,
-    /// a static mesh's depth test, depth write and back-face cull
-    mesh: Option<(bool, bool, bool)>,
+    mesh_verts: bool,
+    /// depth test, depth write and back-face cull on the scene pass
+    depth_cull: Option<(bool, bool, bool)>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -439,6 +441,37 @@ fn anchor_offset(anchor: &str, [l, t, r, b]: [f32; 4]) -> [f32; 2] {
 fn layer_local(world: [f32; 2], model: Mat4, size: [f32; 2]) -> Option<[f32; 2]> {
     let l = model.inverse().transform_point3(Vec3::new(world[0], world[1], 0.0));
     (l.x.abs() <= size[0] / 2.0 && l.y.abs() <= size[1] / 2.0).then_some([l.x, l.y])
+}
+
+/// Intersects the screen ray at `ndc` (`-1..1`) with a perspective layer's `z = 0` plane in local coordinates.
+fn layer_local_persp(ndc: [f32; 2], mvp: Mat4, size: [f32; 2]) -> Option<[f32; 2]> {
+    let inv = mvp.inverse();
+    let p0 = inv.project_point3(Vec3::new(ndc[0], ndc[1], 0.0));
+    let p1 = inv.project_point3(Vec3::new(ndc[0], ndc[1], 1.0));
+    let dz = p1.z - p0.z;
+    if dz.abs() <= 1e-6 {
+        return None;
+    }
+    let t = -p0.z / dz;
+    if !t.is_finite() || t < 0.0 {
+        return None;
+    }
+    let (x, y) = (p0.x + t * (p1.x - p0.x), p0.y + t * (p1.y - p0.y));
+    (x.abs() <= size[0] / 2.0 && y.abs() <= size[1] / 2.0).then_some([x, y])
+}
+
+/// Builds an image layer's model matrix and scaled quad size; perspective layers rotate in 3D about `origin` before applying local alignment offsets.
+fn image_model(x: Xform, perspective: bool, base_size: [f32; 2], alignment: &str, pivot: [f32; 2]) -> (Mat4, [f32; 2]) {
+    let (w, h) = (base_size[0] * x.scale[0], base_size[1] * x.scale[1]);
+    let dx = pivot[0] * x.scale[0] + if alignment.contains("left") { w / 2.0 } else if alignment.contains("right") { -w / 2.0 } else { 0.0 };
+    let dy = pivot[1] * x.scale[1] + if alignment.contains("top") { -h / 2.0 } else if alignment.contains("bottom") { h / 2.0 } else { 0.0 };
+    let model = if perspective {
+        let rot = Mat4::from_rotation_z(x.angle) * Mat4::from_rotation_y(-x.angles[1]) * Mat4::from_rotation_x(-x.angles[0]);
+        Mat4::from_translation(Vec3::from(x.origin)) * rot * Mat4::from_translation(Vec3::new(dx, dy, 0.0))
+    } else {
+        Mat4::from_translation(Vec3::from(x.origin) + Vec3::new(dx, dy, 0.0)) * Mat4::from_rotation_z(x.angle)
+    };
+    (model, [w, h])
 }
 
 pub fn edge_blits(full: vk::Extent2D, r: vk::Rect2D) -> Vec<([i32; 4], [i32; 4])> {
@@ -932,14 +965,15 @@ impl Renderer {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn fx_pipeline(&mut self, gpu: &Gpu, vspv: &[u8], fspv: &[u8], blend: Blend, offscreen: bool, skinned: bool, mesh: Option<(bool, bool, bool)>) -> R<vk::Pipeline> {
+    fn fx_pipeline(&mut self, gpu: &Gpu, vspv: &[u8], fspv: &[u8], blend: Blend, offscreen: bool, skinned: bool, mesh_verts: bool, depth_cull: Option<(bool, bool, bool)>) -> R<vk::Pipeline> {
         let key = PipeKey {
             vert: vspv.to_vec(),
             frag: fspv.to_vec(),
             blend: match blend { Blend::Opaque => 0, Blend::Translucent => 1, Blend::Additive => 2 },
             offscreen,
             skinned,
-            mesh,
+            mesh_verts,
+            depth_cull,
         };
         if let Some(&p) = self.fx_pipelines.get(&key) {
             return Ok(p);
@@ -974,23 +1008,23 @@ impl Renderer {
             ];
             let vi = if skinned {
                 vk::PipelineVertexInputStateCreateInfo::default().vertex_binding_descriptions(&vb_skin).vertex_attribute_descriptions(&va_skin)
-            } else if mesh.is_some() {
+            } else if mesh_verts {
                 vk::PipelineVertexInputStateCreateInfo::default().vertex_binding_descriptions(&vb_mesh).vertex_attribute_descriptions(&va_mesh)
             } else {
                 vk::PipelineVertexInputStateCreateInfo::default().vertex_binding_descriptions(&vb_quad).vertex_attribute_descriptions(&va_quad)
             };
             let ia = vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::TRIANGLE_LIST);
             let vp = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
-            let cull = if mesh.is_some_and(|m| m.2) { vk::CullModeFlags::BACK } else { vk::CullModeFlags::NONE };
+            let cull = if depth_cull.is_some_and(|m| m.2) { vk::CullModeFlags::BACK } else { vk::CullModeFlags::NONE };
             let rs = vk::PipelineRasterizationStateCreateInfo::default().cull_mode(cull).line_width(1.0);
             let ms = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
-            // a mesh's winding on screen depends on the camera flip, so its front face is set per draw
+            // a perspective draw's winding on screen depends on the camera flip, so its front face is set per draw
             let dyns = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR, vk::DynamicState::FRONT_FACE];
-            let ds = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyns[..if mesh.is_some() { 3 } else { 2 }]);
+            let ds = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyns[..if depth_cull.is_some() { 3 } else { 2 }]);
             let formats = [self.format];
             let atts = [blend_att(blend, offscreen)];
             let cb = vk::PipelineColorBlendStateCreateInfo::default().attachments(&atts);
-            let (dtest, dwrite) = mesh.map_or((false, false), |m| (m.0, m.1));
+            let (dtest, dwrite) = depth_cull.map_or((false, false), |m| (m.0, m.1));
             let dss = vk::PipelineDepthStencilStateCreateInfo::default().depth_test_enable(dtest).depth_write_enable(dwrite).depth_compare_op(vk::CompareOp::LESS_OR_EQUAL);
             let depth_fmt = if dtest || dwrite { vk::Format::D32_SFLOAT } else { vk::Format::UNDEFINED };
             let mut rendering = vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&formats).depth_attachment_format(depth_fmt);
@@ -1136,6 +1170,7 @@ impl Renderer {
                                 anim_layers: vec![],
                                 model: None,
                                 shape_quad: false,
+                                perspective: tx.perspective,
                             };
                             let tr = TextRender { tex_idx: ti, font, spec: tx.spec.clone(), current: init_txt, anchor: tx.anchor.clone() };
                             if let Err(e) = self.build_image_layer(gpu, sc, assets, &mut cache, &mut ubo_bytes, &img, Some(tr)) {
@@ -1535,18 +1570,13 @@ impl Renderer {
         let t0_size = tex0.map(|i| self.texs[i].size).unwrap_or([100.0, 100.0]);
         let mut size = if img.size[0] > 0.0 && img.size[1] > 0.0 { img.size } else { t0_size };
         let base_size = size;
-        let x = img.xform;
-        let mut origin = Vec3::from(x.origin);
+        let mut x = img.xform;
         if img.fullscreen {
             size = [sc.width, sc.height];
-            origin = Vec3::new(sc.width / 2.0, sc.height / 2.0, 0.0);
+            x.origin = [sc.width / 2.0, sc.height / 2.0, 0.0];
         }
-        let (w, h) = (size[0] * x.scale[0], size[1] * x.scale[1]);
-        let a = &img.alignment;
-        let [gx, gy] = text_state.as_ref().map_or([0.0; 2], |t| t.spec.pivot_offset(size));
-        let dx = gx * x.scale[0] + if a.contains("left") { w / 2.0 } else if a.contains("right") { -w / 2.0 } else { 0.0 };
-        let dy = gy * x.scale[1] + if a.contains("top") { -h / 2.0 } else if a.contains("bottom") { h / 2.0 } else { 0.0 };
-        let model = Mat4::from_translation(origin + Vec3::new(dx, dy, 0.0)) * Mat4::from_rotation_z(x.angle);
+        let pivot = text_state.as_ref().map_or([0.0; 2], |t| t.spec.pivot_offset(size));
+        let (model, [w, h]) = image_model(x, img.perspective, size, &img.alignment, pivot);
 
         let dim = if img.fullscreen && img.passthrough {
             [0u32, 0u32]
@@ -1621,6 +1651,9 @@ impl Renderer {
             specs[m - 1].mat.blend = Blend::Additive;
         } else if m > 1 {
             specs[m - 1].mat.blend = specs[0].mat.blend;
+            specs[m - 1].mat.depth_test = specs[0].mat.depth_test;
+            specs[m - 1].mat.depth_write = specs[0].mat.depth_write;
+            specs[m - 1].mat.cull = specs[0].mat.cull;
             specs[0].mat.blend = Blend::Opaque;
         }
 
@@ -1793,8 +1826,15 @@ impl Renderer {
             }
 
             let offscreen = !matches!(dst, PassDst::Scene);
-            let mesh_key = mesh_data.as_ref().filter(|_| is_mesh).map(|(m, _)| (m.depth_test, m.depth_write, m.cull));
-            let pipe = self.fx_pipeline(gpu, &sh.vert_spv, &sh.frag_spv, sp.mat.blend, offscreen, skinned, mesh_key)?;
+            let depth_cull = if is_mesh {
+                mesh_data.as_ref().map(|(m, _)| (m.depth_test, m.depth_write, m.cull))
+            } else if img.perspective && !offscreen && (sp.mat.depth_test || sp.mat.depth_write || sp.mat.cull) {
+                self.needs_depth |= sp.mat.depth_test || sp.mat.depth_write;
+                Some((sp.mat.depth_test, sp.mat.depth_write, sp.mat.cull))
+            } else {
+                None
+            };
+            let pipe = self.fx_pipeline(gpu, &sh.vert_spv, &sh.frag_spv, sp.mat.blend, offscreen, skinned, is_mesh, depth_cull)?;
 
             let align = gpu.ubo_align as usize;
             let aligned = sh.ubo_size.next_multiple_of(align);
@@ -1879,7 +1919,7 @@ impl Renderer {
                     let vb = gpu.buffer(&verts, vk::BufferUsageFlags::VERTEX_BUFFER)?;
                     let ib = gpu.buffer(bytes(&mesh.indices), vk::BufferUsageFlags::INDEX_BUFFER)?;
                     self.needs_depth |= m.depth_test || m.depth_write;
-                    Some(StaticMesh { vb, ib, index_count: mesh.indices.len() as u32, depth: m.depth_test || m.depth_write, cast_shadow: m.cast_shadow })
+                    Some(StaticMesh { vb, ib, index_count: mesh.indices.len() as u32, cast_shadow: m.cast_shadow })
                 }
                 None => None,
             };
@@ -1914,8 +1954,8 @@ impl Renderer {
                 pointer_state: find_f("g_PointerState"),
                 parallax: find_f("g_ParallaxPosition"),
                 model: find_f("g_ModelMatrix").filter(|_| lit || is_mesh),
-                eye: find_f("g_EyePosition").filter(|_| is_mesh),
-                normal: find_f("g_NormalModelMatrix").filter(|_| is_mesh),
+                eye: find_f("g_EyePosition").filter(|_| is_mesh || (img.perspective && matches!(dst, PassDst::Scene))),
+                normal: find_f("g_NormalModelMatrix").filter(|_| is_mesh || (img.perspective && matches!(dst, PassDst::Scene))),
             };
             if dyn_f.time.is_some() {
                 self.animated = true;
@@ -1960,6 +2000,7 @@ impl Renderer {
                 rig,
                 model: if mesh.is_some() { x.matrix() } else { model },
                 mesh,
+                depth_cull,
                 fx_id: sp.fx_id,
                 fx_fields,
                 size: pass_size,
@@ -1999,6 +2040,7 @@ impl Renderer {
             base_size,
             alignment: img.alignment.clone(),
             fullscreen: img.fullscreen,
+            perspective: img.perspective,
             alpha: img.alpha,
             brightness: img.brightness,
             overbright: img.material.overbright,
@@ -2266,9 +2308,9 @@ impl Renderer {
         }
     }
 
-    fn hit_box(&self, di: usize) -> Option<(Mat4, [f32; 2])> {
+    fn hit_box(&self, di: usize) -> Option<(Mat4, [f32; 2], bool)> {
         match &self.draws[di] {
-            Draw::ImageLayer { passes, .. } => passes.first().map(|p| (self.par_shift(di) * p.model * self.anchor_shift(di), p.size)),
+            Draw::ImageLayer { perspective, passes, .. } => passes.first().map(|p| (self.par_shift(di) * p.model * self.anchor_shift(di), p.size, *perspective || p.mesh.is_some())),
             Draw::Particles { .. } => None,
         }
     }
@@ -2401,21 +2443,18 @@ impl Renderer {
                 };
                 let (wvis, wxf) = self.resolve_meta(parent, lvis, lxf);
                 match &mut self.draws[idx] {
-                    Draw::ImageLayer { world_visible, base_size, alignment, fullscreen, passes, text_state, .. } => {
+                    Draw::ImageLayer { world_visible, base_size, alignment, fullscreen, perspective, passes, text_state, .. } => {
                         *world_visible = wvis;
                         if !*fullscreen {
-                            let (w, h) = (base_size[0] * wxf.scale[0], base_size[1] * wxf.scale[1]);
-                            let [gx, gy] = text_state.as_ref().map_or([0.0; 2], |t| t.spec.pivot_offset(*base_size));
-                            let dx = gx * wxf.scale[0] + if alignment.contains("left") { w / 2.0 } else if alignment.contains("right") { -w / 2.0 } else { 0.0 };
-                            let dy = gy * wxf.scale[1] + if alignment.contains("top") { -h / 2.0 } else if alignment.contains("bottom") { h / 2.0 } else { 0.0 };
-                            let model = Mat4::from_translation(Vec3::from(wxf.origin) + Vec3::new(dx, dy, 0.0)) * Mat4::from_rotation_z(wxf.angle);
+                            let pivot = text_state.as_ref().map_or([0.0; 2], |t| t.spec.pivot_offset(*base_size));
+                            let (model, size) = image_model(wxf, *perspective, *base_size, alignment, pivot);
                             for p in passes.iter_mut() {
                                 if p.mesh.is_some() {
                                     p.model = wxf.matrix();
                                     continue;
                                 }
                                 p.model = model;
-                                p.size = if p.rig.is_some() { [wxf.scale[0], wxf.scale[1]] } else { [w, h] };
+                                p.size = if p.rig.is_some() { [wxf.scale[0], wxf.scale[1]] } else { size };
                             }
                         }
                     }
@@ -2715,6 +2754,8 @@ impl Renderer {
             (Some(p), Some(v)) => p.patch(v),
             _ => ScriptPatch::default(),
         };
+        let shake = self.shake.map_or([0.0; 2], |s| shake_offset(s, self.scene_size[1], time));
+        let (model_cam, eye) = model_view_proj(self.scene_size, out_sz, self.persp_fov, self.zoom, shake);
         if let Some(mut rt) = self.scripts.take() {
             if let (Some(p), Some(v)) = (&self.timelines, &tl_vals) {
                 rt.sync_timelines(p, v, &mut tl_patch);
@@ -2727,9 +2768,14 @@ impl Renderer {
             }
             if !rt.cursor_ids.is_empty() {
                 let world = cursor_world(screen_pointer, self.scene_size, out_sz, place_n);
+                let ndc = [screen_pointer[0] * 2.0 - 1.0, screen_pointer[1] * 2.0 - 1.0];
+                let persp_vp = place_n * model_cam;
                 let mut cursor = std::mem::take(&mut self.cursor);
                 let local = |id: i64, size: Option<[f32; 2]>| {
-                    self.draws_by_id.get(&id)?.iter().find_map(|&di| self.hit_box(di)).and_then(|(m, s)| layer_local(world, m, size.unwrap_or(s)))
+                    self.draws_by_id.get(&id)?.iter().find_map(|&di| self.hit_box(di)).and_then(|(m, s, persp)| {
+                        let s = size.unwrap_or(s);
+                        if persp { layer_local_persp(ndc, persp_vp * m, s) } else { layer_local(world, m, s) }
+                    })
                 };
                 let mut hits: Vec<i64> = match self.pointer {
                     Some(_) => self.draw_id.iter().rev().copied().filter(|&id| rt.takes_cursor(id) && local(id, None).is_some()).collect(),
@@ -2766,7 +2812,6 @@ impl Renderer {
         let strip = self.strip(gpu, full, rect);
         self.update_video_texs(gpu, cb);
         let d = &gpu.device;
-        let shake = self.shake.map_or([0.0; 2], |s| shake_offset(s, self.scene_size[1], time));
         let view_proj = place_n * cover(self.scene_size, out_sz) * scene_camera(self.scene_size, self.zoom, shake);
         let (scene_img, scene_view) = self.scene_fb.as_ref().map_or((swap_image, swap_view), |t| (t.image, t.view));
         let res_dim = |w: u32, h: u32| ((if w == 0 { extent.width } else { w }).max(1), (if h == 0 { extent.height } else { h }).max(1));
@@ -2776,7 +2821,6 @@ impl Renderer {
             let mut scene_cleared = false;
             let mut in_scene_rp = false;
             let mut depth_cleared = false;
-            let (model_cam, eye) = model_view_proj(self.scene_size, out_sz, self.persp_fov, self.zoom, shake);
             // models see the 2D camera's parallax shift through the perspective camera
             let model_vp = place_n * model_cam * view_proj.inverse();
 
@@ -2824,7 +2868,7 @@ impl Renderer {
             for (di, dr) in self.draws.iter_mut().enumerate() {
                 let vp = par_vp.get(di).copied().unwrap_or(view_proj);
                 match dr {
-                    Draw::ImageLayer { world_visible, manual_tex_frame, snapshot_before, passes, fx_hidden, .. } => {
+                    Draw::ImageLayer { world_visible, perspective, manual_tex_frame, snapshot_before, passes, fx_hidden, .. } => {
                         if !*world_visible {
                             continue;
                         }
@@ -2913,7 +2957,7 @@ impl Renderer {
                                     vk::Extent2D { width: rw, height: rh }
                                 }
                             };
-                            let vp = if p.mesh.is_some() { model_vp * vp } else { vp };
+                            let vp = if *perspective || p.mesh.is_some() { model_vp * vp } else { vp };
                             let world = p.model * anchors[di] * Mat4::from_scale(Vec3::new(p.size[0], p.size[1], 1.0));
                             let scene_mvp = if p.fullscreen_passthrough { Mat4::IDENTITY } else { vp * world };
                             let mvp = match &p.dst {
@@ -3002,9 +3046,10 @@ impl Renderer {
                                     gen_mips(d, cb, t);
                                 }
                             }
-                            let depth_fb = p.mesh.as_ref().filter(|m| m.depth).map(|_| self.depth_fb.as_ref());
+                            let depth_fb = p.depth_cull.filter(|&(dt, dw, _)| dt || dw).map(|_| self.depth_fb.as_ref());
+                            let separate_rp = p.mesh.is_some() || p.depth_cull.is_some();
                             match &p.dst {
-                                PassDst::Scene if p.mesh.is_some() => {
+                                PassDst::Scene if separate_rp => {
                                     if matches!(depth_fb, Some(None)) {
                                         continue; // the depth buffer failed to allocate
                                     }
@@ -3058,10 +3103,12 @@ impl Renderer {
                                 d.cmd_bind_vertex_buffers(cb, 0, &[m.vb.0], &[0]);
                                 d.cmd_bind_index_buffer(cb, m.ib.0, 0, vk::IndexType::UINT16);
                                 d.cmd_draw_indexed(cb, m.index_count, 1, 0, 0, 0);
-                                d.cmd_end_rendering(cb);
                             } else {
                                 d.cmd_bind_vertex_buffers(cb, 0, &[vb], &[0]);
                                 d.cmd_draw(cb, 6, 1, 0, 0);
+                            }
+                            if matches!(p.dst, PassDst::Scene) && separate_rp {
+                                d.cmd_end_rendering(cb);
                             }
 
                             match &p.dst {
@@ -3685,7 +3732,7 @@ fn check_mip_sizes(fmt: vk::Format, mips: &[tex::Mip]) -> R<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{layer_writes, resolve_shape_quad_points, shadow_atlas_size, shadow_caster_vp, shape_quad_verts, Align, bloom_sizes, front_face, model_view_proj, scene_camera, shake_offset, anchor_offset, scene_insets, EffectFailed, PosTex, Scaling, image_rect, cover, edge_blits, strip_layout, frame_uv, is_render_target, mip_count, scene_scratch, PassDst, TexRef, rgba_mips, screen_footprint, Cursor, cursor_events, cursor_world, layer_local, parallax_offset, parallax_step, persp_mvp, place, pointer_uv, refit, retry_without_failing_effects, write_field_slice};
+    use super::{image_model, layer_local_persp, layer_writes, resolve_shape_quad_points, shadow_atlas_size, shadow_caster_vp, shape_quad_verts, Align, bloom_sizes, front_face, model_view_proj, scene_camera, shake_offset, anchor_offset, scene_insets, EffectFailed, PosTex, Scaling, image_rect, cover, edge_blits, strip_layout, frame_uv, is_render_target, mip_count, scene_scratch, PassDst, TexRef, rgba_mips, screen_footprint, Cursor, cursor_events, cursor_world, layer_local, parallax_offset, parallax_step, persp_mvp, place, pointer_uv, refit, retry_without_failing_effects, write_field_slice};
     use ash::vk;
     use crate::scene::Xform;
     use crate::shader::{self, UboField, UniformTy};
@@ -4066,5 +4113,32 @@ mod tests {
             Some([[0.1, 0.1], [0.5, 0.5], [0.7, 0.8], [0.4, 0.4]]),
         );
         assert_eq!(resolve_shape_quad_points(&ov, &mat, &params[..3]), None);
+    }
+
+    #[test]
+    fn perspective_image_model_rotates_in_3d_and_cursor_intersects_tilted_plane() {
+        let xf = Xform { origin: [960.0, 540.0, 0.0], scale: [1.0; 3], angle: 0.0, angles: [0.0, 0.6, 0.0] };
+        let (model, size) = image_model(xf, true, [400.0, 200.0], "left", [0.0, 0.0]);
+        assert_eq!(size, [400.0, 200.0]);
+        // left-aligned pivot: origin itself stays at (960, 540, 0); +x edge rotates into depth (-z via -y rotation)
+        let left_edge = model * Vec4::new(-200.0, 0.0, 0.0, 1.0);
+        assert!((left_edge.x - 960.0).abs() < 1e-3 && left_edge.z.abs() < 1e-3, "{left_edge:?}");
+        let right_edge = model * Vec4::new(200.0, 0.0, 0.0, 1.0);
+        assert!(right_edge.x < 1360.0 && right_edge.z.abs() > 100.0, "{right_edge:?}");
+
+        // Under WE's perspective camera, an unrotated z=0 quad projects identically to 2D, and ray intersection hits the tilted plane
+        let (cam, _) = model_view_proj([1920.0, 1080.0], [1920.0, 1080.0], 50.0, 1.0, [0.0, 0.0]);
+        let world = model * Mat4::from_scale(Vec3::new(size[0], size[1], 1.0));
+        let mvp = cam * model;
+        let center_clip = mvp * Vec4::new(0.0, 0.0, 0.0, 1.0);
+        let center_ndc = [center_clip.x / center_clip.w, center_clip.y / center_clip.w];
+        let hit = layer_local_persp(center_ndc, mvp, size).expect("tilted plane center hit");
+        assert!(hit[0].abs() < 0.05 && hit[1].abs() < 0.05, "{hit:?}");
+        let edge_clip = world * Vec4::new(0.45, 0.0, 0.0, 1.0); // x = 0.45 * size.x = 180
+        let p_clip = cam * edge_clip;
+        let edge_ndc = [p_clip.x / p_clip.w, p_clip.y / p_clip.w];
+        let edge_hit = layer_local_persp(edge_ndc, mvp, size).expect("tilted plane interior hit");
+        assert!((edge_hit[0] - 180.0).abs() < 0.1 && edge_hit[1].abs() < 0.1, "{edge_hit:?}");
+        assert_eq!(layer_local_persp([0.99, 0.99], mvp, size), None);
     }
 }
