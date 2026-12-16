@@ -28,10 +28,13 @@ The headless session has no input devices; test mouse and app clicks on a real d
 
 ## 3. Compare with main
 
-1. Build main in a separate worktree and the branch in its own.
-2. Run `tools/baseline.py` once per build on the same ids and GPU.
-3. `tools/compare.py <main-dir> <branch-dir>` lists the wallpapers whose screenshot changed and makes a contact sheet.
-4. Pass: the same load errors, only intended image changes, and no memory increase without a reason given in the PR.
+`tools/check.sh <out> <main-binary|ref-dir> <branch-binary> <ids>` does all of this in one call: it starts the private sway, runs `tools/baseline.py` on each build and prints `tools/compare.py`'s verdict. Set `WLR_RENDER_DRM_DEVICE` and `RUST_LWPE_GPU` to pick the GPUs.
+
+- Builds run on a test clock (`RUST_LWPE_TEST_TIME`, 5 s) and hold that frame, so most scenes give the same pixels every run and compare exactly. Video, web and clock wallpapers keep moving; they are "live" and compare by a fuzzy threshold.
+- Memory compares once the wallpaper has settled, not at the load peak, which swings by about 50 MB between runs of one build.
+- Look only at what is flagged: each flagged item gets `<out>/crops/<id>.png` (Workshop preview, then old and new cropped to the changed area).
+- Approved shots stand in for main: `tools/compare.py <ref-dir> <run-dir> --approve <ids>` copies a run's shots into the reference, and later checks pass `<ref-dir>` instead of a main binary. A wallpaper that changes on purpose gets approved once.
+- Pass: nothing flagged, or only the intended changes, and no memory increase without a reason given in the PR.
 
 ## 4. Clean up
 

@@ -114,11 +114,24 @@ fn semaphores(gpu: &Gpu, n: usize) -> R<Vec<vk::Semaphore>> {
     Ok((0..n).map(|_| unsafe { gpu.device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None) }).collect::<Result<_, _>>()?)
 }
 
+/// `RUST_LWPE_TEST_TIME=<seconds>`: every wallpaper runs on fixed 1/30 s steps and holds its frame at that time, so screenshots repeat exactly (tools/baseline.py).
+fn test_time() -> Option<f32> {
+    static T: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+    *T.get_or_init(|| std::env::var("RUST_LWPE_TEST_TIME").ok()?.parse().ok())
+}
+
+/// The next test-clock step from `clock` toward `end`: 1/30 s, less at the end, 0 once there.
+fn fixed_step(clock: f32, end: f32) -> f32 {
+    if end - clock < 1e-4 { 0.0 } else { (end - clock).min(1.0 / 30.0) }
+}
+
 /// What one group has loaded: today's single-screen engine state, per group.
 struct Wallpaper {
     renderer: Renderer,
     start: Instant,
     last: Instant,
+    /// Seconds on the test clock (`test_time`).
+    clock: f32,
     dirty: bool,
     web: Vec<std::process::Child>,
     web_muted: bool,
@@ -142,6 +155,7 @@ impl Wallpaper {
             renderer,
             start: now,
             last: now,
+            clock: 0.0,
             dirty: true,
             web: Vec::new(),
             web_muted: false,
@@ -542,6 +556,7 @@ impl Engine {
         }
         w.start = Instant::now();
         w.last = w.start;
+        w.clock = 0.0;
         w.current = Some(dir.file_name().unwrap_or_default().to_string_lossy().into_owned());
         w.loaded = Some((dir.to_owned(), global_assets.map(Path::to_owned)));
         w.stopped = false;
@@ -819,7 +834,11 @@ impl Engine {
         let w = &mut self.groups[gi].w;
         if (animated || w.dirty) && ready {
             let now = Instant::now();
-            let dt = (now - w.last).as_secs_f32().min(0.25);
+            let dt = match test_time() {
+                Some(end) => fixed_step(w.clock, end),
+                None => (now - w.last).as_secs_f32().min(0.25),
+            };
+            w.clock += dt;
             w.last = now;
             if animated {
                 w.renderer.update(dt * w.rate);
@@ -837,7 +856,7 @@ impl Engine {
         let d = &gpu.device;
         let run = &mut self.groups[gi];
         let Some(anchor) = self.screens.get(&run.group.members[0].0) else { return Ok(()) };
-        let time = run.w.start.elapsed().as_secs_f32() * run.w.rate;
+        let time = if test_time().is_some() { run.w.clock } else { run.w.start.elapsed().as_secs_f32() } * run.w.rate;
         unsafe {
             d.wait_for_fences(&[anchor.fence], true, u64::MAX)?;
             let mut targets = Vec::new();
@@ -943,6 +962,17 @@ mod tests {
 
     fn scr(id: u32, name: &str, x: i32) -> ScreenInfo {
         ScreenInfo { id, name: name.into(), make: "Acme".into(), model: name.into(), pos: [x, 0], size: [1920, 1080] }
+    }
+
+    #[test]
+    fn test_clock_steps_to_the_end_and_holds() {
+        let (mut clock, mut steps) = (0.0, 0);
+        while fixed_step(clock, 0.1) > 0.0 {
+            clock += fixed_step(clock, 0.1);
+            steps += 1;
+        }
+        assert!((clock - 0.1f32).abs() < 1e-6 && steps == 3, "{clock} {steps}");
+        assert_eq!(fixed_step(5.0, 5.0), 0.0);
     }
 
     #[test]
