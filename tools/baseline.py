@@ -12,6 +12,10 @@ Usage:
 
 --engine is a command template; {id} and {output} are substituted. Default is
 the reference linux-wallpaperengine.
+
+rust-lwpe runs on its test clock (RUST_LWPE_TEST_TIME, --test-time seconds) and
+holds that frame. A second shot one second later sets "frozen" when nothing moved;
+video, web and clock wallpapers stay live.
 """
 import argparse, json, os, re, shlex, subprocess, sys, time
 from pathlib import Path
@@ -77,9 +81,11 @@ def run_one(wid, args, outdir):
     errpath = outdir / f"{wid}.log"
     t0 = time.time()
     with open(errpath, "wb") as log:
-        p = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
-        peak_rss = peak_pd = peak_tree_pd = 0
-        gpu0, gpu_last, shot_taken = None, {}, False
+        env = {**os.environ, "RUST_LWPE_TEST_TIME": str(args.test_time)}
+        p = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, start_new_session=True, env=env)
+        peak_rss = peak_pd = peak_tree_pd = last_tree_pd = 0
+        gpu0, gpu_last, shots = None, {}, 0
+        shot, again = outdir / f"{wid}.png", outdir / f"{wid}.again.png"
         while p.poll() is None and time.time() - t0 < args.seconds:
             time.sleep(0.5)
             try:
@@ -92,7 +98,7 @@ def run_one(wid, args, outdir):
                         tree += kb(Path(f"/proc/{c}/smaps_rollup").read_text(), "Private_Dirty")
                     except OSError:
                         pass
-                peak_tree_pd = max(peak_tree_pd, tree)
+                peak_tree_pd, last_tree_pd = max(peak_tree_pd, tree), tree
                 u = drm_usage(p.pid)
                 if u:
                     if gpu0 is None:
@@ -100,9 +106,9 @@ def run_one(wid, args, outdir):
                     gpu_last = (time.time(), u)
             except OSError:
                 pass
-            if not shot_taken and time.time() - t0 >= args.shot_at:
-                subprocess.run(["grim", "-o", args.output, str(outdir / f"{wid}.png")])
-                shot_taken = True
+            if shots < 2 and time.time() - t0 >= args.shot_at + shots:
+                subprocess.run(["grim", "-o", args.output, str(again if shots else shot)])
+                shots += 1
         alive = p.poll() is None
         if alive:
             os.killpg(p.pid, 15)
@@ -110,6 +116,8 @@ def run_one(wid, args, outdir):
                 p.wait(5)
             except subprocess.TimeoutExpired:
                 os.killpg(p.pid, 9); p.wait()
+    frozen = shot.exists() and again.exists() and shot.read_bytes() == again.read_bytes()
+    again.unlink(missing_ok=True)
     text = errpath.read_text(errors="replace")
     gpu = {}
     if gpu0 and gpu_last and gpu_last[0] > gpu0[0]:
@@ -129,11 +137,13 @@ def run_one(wid, args, outdir):
         "type": meta.get("type", "?").lower(),
         "title": meta.get("title", "?"),
         "survived": alive,
+        "frozen": frozen,
         "exit": None if alive else p.returncode,
         "seconds": round(time.time() - t0, 1),
         "peak_rss_mb": round(peak_rss / 1024, 1),
         "peak_private_dirty_mb": round(peak_pd / 1024, 1),
         "peak_tree_private_dirty_mb": round(peak_tree_pd / 1024, 1),
+        "tree_private_dirty_mb": round(last_tree_pd / 1024, 1),
         "gpu_busy_pct": gpu,
         "issues": [k for k, rx in issues.items() if re.search(rx, text)],
         "log_lines": text.count("\n"),
@@ -147,6 +157,7 @@ def main():
     ap.add_argument("--engine", default=REF)
     ap.add_argument("--seconds", type=float, default=20)
     ap.add_argument("--shot-at", type=float, default=15)
+    ap.add_argument("--test-time", type=float, default=5)
     ap.add_argument("ids", nargs="*")
     args = ap.parse_args()
     if "HEADLESS" not in args.output and os.environ.get("BASELINE_ALLOW_REAL_OUTPUT") != "1":
