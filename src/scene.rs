@@ -882,7 +882,11 @@ pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>) -> Result
     let width = f(ortho.and_then(|o| o.get("width")), 1920.0);
     let height = f(ortho.and_then(|o| o.get("height")), 1080.0);
     let fov = f(g.get("fov"), 50.0);
-    let persp_fov = f(g.get("perspectiveoverridefov"), fov);
+    let persp_fov = if ortho.is_some_and(Value::is_object) {
+        f(g.get("perspectiveoverridefov"), 95.0)
+    } else {
+        f(g.get("perspectiveoverridefov"), fov)
+    };
     let clear = if b(g.get("clearenabled"), true) { vec(g.get("clearcolor"), [0.0; 3]) } else { [0.0; 3] };
     let empty = vec![];
     let objs = j.get("objects").and_then(Value::as_array).unwrap_or(&empty);
@@ -1281,7 +1285,8 @@ mod tests {
             let sc = load(&Assets::open(&dir, None).unwrap()).unwrap();
             (sc.fov, sc.persp_fov)
         };
-        assert_eq!(fovs(r#"{"fov":50,"perspectiveoverridefov":21}"#), (50.0, 21.0));
+        assert_eq!(fovs(r#"{"fov":50,"perspectiveoverridefov":21,"orthogonalprojection":{"width":1920,"height":1080}}"#), (50.0, 21.0));
+        assert_eq!(fovs(r#"{"fov":40,"orthogonalprojection":{"width":1920,"height":1080}}"#), (40.0, 95.0));
         assert_eq!(fovs(r#"{"fov":40}"#), (40.0, 40.0));
         let _ = std::fs::remove_dir_all(&dir);
     }

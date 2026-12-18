@@ -466,7 +466,7 @@ fn image_model(x: Xform, perspective: bool, base_size: [f32; 2], alignment: &str
     let dx = pivot[0] * x.scale[0] + if alignment.contains("left") { w / 2.0 } else if alignment.contains("right") { -w / 2.0 } else { 0.0 };
     let dy = pivot[1] * x.scale[1] + if alignment.contains("top") { -h / 2.0 } else if alignment.contains("bottom") { h / 2.0 } else { 0.0 };
     let model = if perspective {
-        let rot = Mat4::from_rotation_z(x.angle) * Mat4::from_rotation_y(-x.angles[1]) * Mat4::from_rotation_x(-x.angles[0]);
+        let rot = Mat4::from_rotation_z(x.angle) * Mat4::from_rotation_y(x.angles[1]) * Mat4::from_rotation_x(x.angles[0]);
         Mat4::from_translation(Vec3::from(x.origin)) * rot * Mat4::from_translation(Vec3::new(dx, dy, 0.0))
     } else {
         Mat4::from_translation(Vec3::from(x.origin) + Vec3::new(dx, dy, 0.0)) * Mat4::from_rotation_z(x.angle)
@@ -3076,7 +3076,7 @@ impl Renderer {
                                     d.cmd_begin_rendering(cb, &if depth_fb.is_some() { info.depth_attachment(&datt) } else { info });
                                     d.cmd_set_viewport(cb, 0, &[viewport(rect)]);
                                     d.cmd_set_scissor(cb, 0, &[rect]);
-                                    d.cmd_set_front_face(cb, front_face(vp * world));
+                                    d.cmd_set_front_face(cb, persp_front_face(vp, world, p.mesh.is_some()));
                                 }
                                 PassDst::Scene => begin_scene(d, &mut scene_cleared, &mut in_scene_rp),
                                 PassDst::Scratch(w, h, idx) => {
@@ -3426,6 +3426,17 @@ fn front_face(vp: Mat4) -> vk::FrontFace {
     if area < 0.0 { vk::FrontFace::COUNTER_CLOCKWISE } else { vk::FrontFace::CLOCKWISE }
 }
 
+/// Front face for a perspective draw: camera mirroring from `vp`, scale parity from `world`, and `quad_unit`'s CW winding.
+fn persp_front_face(vp: Mat4, world: Mat4, is_mesh: bool) -> vk::FrontFace {
+    let flip = (world.determinant() < 0.0) ^ !is_mesh;
+    match (front_face(vp), flip) {
+        (f, false) => f,
+        (vk::FrontFace::COUNTER_CLOCKWISE, true) => vk::FrontFace::CLOCKWISE,
+        (vk::FrontFace::CLOCKWISE, true) => vk::FrontFace::COUNTER_CLOCKWISE,
+        (f, true) => f,
+    }
+}
+
 fn bytes<T: Copy>(v: &[T]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) }
 }
@@ -3732,7 +3743,7 @@ fn check_mip_sizes(fmt: vk::Format, mips: &[tex::Mip]) -> R<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{image_model, layer_local_persp, layer_writes, resolve_shape_quad_points, shadow_atlas_size, shadow_caster_vp, shape_quad_verts, Align, bloom_sizes, front_face, model_view_proj, scene_camera, shake_offset, anchor_offset, scene_insets, EffectFailed, PosTex, Scaling, image_rect, cover, edge_blits, strip_layout, frame_uv, is_render_target, mip_count, scene_scratch, PassDst, TexRef, rgba_mips, screen_footprint, Cursor, cursor_events, cursor_world, layer_local, parallax_offset, parallax_step, persp_mvp, place, pointer_uv, refit, retry_without_failing_effects, write_field_slice};
+    use super::{image_model, layer_local_persp, layer_writes, persp_front_face, resolve_shape_quad_points, shadow_atlas_size, shadow_caster_vp, shape_quad_verts, Align, bloom_sizes, front_face, model_view_proj, scene_camera, shake_offset, anchor_offset, scene_insets, EffectFailed, PosTex, Scaling, image_rect, cover, edge_blits, strip_layout, frame_uv, is_render_target, mip_count, scene_scratch, PassDst, TexRef, rgba_mips, screen_footprint, Cursor, cursor_events, cursor_world, layer_local, parallax_offset, parallax_step, persp_mvp, place, pointer_uv, refit, retry_without_failing_effects, write_field_slice};
     use ash::vk;
     use crate::scene::Xform;
     use crate::shader::{self, UboField, UniformTy};
@@ -4120,11 +4131,14 @@ mod tests {
         let xf = Xform { origin: [960.0, 540.0, 0.0], scale: [1.0; 3], angle: 0.0, angles: [0.0, 0.6, 0.0] };
         let (model, size) = image_model(xf, true, [400.0, 200.0], "left", [0.0, 0.0]);
         assert_eq!(size, [400.0, 200.0]);
-        // left-aligned pivot: origin itself stays at (960, 540, 0); +x edge rotates into depth (-z via -y rotation)
+        // left-aligned pivot: origin stays at (960, 540, 0); +x edge rotates away (-z via +y rotation)
         let left_edge = model * Vec4::new(-200.0, 0.0, 0.0, 1.0);
         assert!((left_edge.x - 960.0).abs() < 1e-3 && left_edge.z.abs() < 1e-3, "{left_edge:?}");
         let right_edge = model * Vec4::new(200.0, 0.0, 0.0, 1.0);
-        assert!(right_edge.x < 1360.0 && right_edge.z.abs() > 100.0, "{right_edge:?}");
+        assert!(right_edge.x < 1360.0 && right_edge.z < -100.0, "{right_edge:?}");
+        // +x rotation rotates +y toward +z (closer to viewer)
+        let (rx, _) = image_model(Xform { origin: [0.0; 3], scale: [1.0; 3], angle: 0.0, angles: [0.6, 0.0, 0.0] }, true, [200.0, 200.0], "center", [0.0, 0.0]);
+        assert!((rx * Vec4::new(0.0, 100.0, 0.0, 1.0)).z > 50.0);
 
         // Under WE's perspective camera, an unrotated z=0 quad projects identically to 2D, and ray intersection hits the tilted plane
         let (cam, _) = model_view_proj([1920.0, 1080.0], [1920.0, 1080.0], 50.0, 1.0, [0.0, 0.0]);
@@ -4140,5 +4154,12 @@ mod tests {
         let edge_hit = layer_local_persp(edge_ndc, mvp, size).expect("tilted plane interior hit");
         assert!((edge_hit[0] - 180.0).abs() < 0.1 && edge_hit[1].abs() < 0.1, "{edge_hit:?}");
         assert_eq!(layer_local_persp([0.99, 0.99], mvp, size), None);
+
+        // Back-face culling front_face ignores object rotation so 180° rotated quads get culled instead of flipping FrontFace
+        let turned_back = Mat4::from_rotation_y(std::f32::consts::PI) * Mat4::from_scale(Vec3::new(300.0, 300.0, 1.0));
+        assert_eq!(persp_front_face(cam, turned_back, false), vk::FrontFace::CLOCKWISE);
+        assert_eq!(persp_front_face(cam, turned_back, true), vk::FrontFace::COUNTER_CLOCKWISE);
+        let neg_scale = Mat4::from_scale(Vec3::new(-300.0, 300.0, 1.0));
+        assert_eq!(persp_front_face(cam, neg_scale, false), vk::FrontFace::COUNTER_CLOCKWISE);
     }
 }
