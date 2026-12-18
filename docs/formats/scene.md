@@ -35,9 +35,16 @@ A child's transform folds onto its parent's: origin offset scaled by the parent'
 
 ### Image keys
 
-`size` (falls back to the model's `width`/`height`, then the texture's size), `alpha`, `color`, `alignment`, `effects` (counted, not applied yet).
+`size` (falls back to the model's `width`/`height`, then the texture's size), `alpha`, `color`, `alignment`, `perspective`, `effects` (counted, not applied yet).
 
 Model JSON: `material`, `fullscreen` (layer fills the scene), `puppet` (noted, not animated yet), `width`, `height`.
+
+### Perspective image layers (`"perspective": true`)
+
+Confirmed in `wallpaper64.exe` (`0x1401791ec`, `0x1401ae680`, `0x140245f80`, `0x1402463e8`, `0x1402494a2`):
+
+- Draws the scene pass through WE's perspective camera (`model_view_proj` using `perspectiveoverridefov`, defaulting to `95.0` in 2D scenes, keeping 2D zoom, shake, and parallax) with full 3D ZYX Euler rotation (`angles`) and local alignment offset applied after rotation.
+- Intermediate effect passes stay in normalized quad space; scene passes honour material `depthtest`, `depthwrite`, and `cullmode`. Cursor hit-testing intersects the screen ray with the layer's 3D plane.
 
 ### Shape layers (`"shape": "quad"`)
 
