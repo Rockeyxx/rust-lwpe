@@ -1009,6 +1009,7 @@ pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>) -> Result
                 ellipsis: b(o.get("limituseellipsis"), false),
                 opaque_bg: b(o.get("opaquebackground"), false),
                 bg_color: vec(o.get("backgroundcolor"), [0.0; 3]),
+                block_align: b(o.get("blockalign"), false),
             };
             layers.push(Layer::Text(TextLayer {
                 id,
@@ -1600,5 +1601,27 @@ mod tests {
         assert!(!flat.perspective);
         assert!((flat.material.depth_test, flat.material.depth_write, flat.material.cull) == (false, false, false));
         assert!(rays.perspective);
+    }
+
+    #[test]
+    fn text_layer_parses_blockalign() {
+        let dir = std::env::temp_dir().join(format!("rust_lwpe_blockalign_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let w = |p: &str, v: Value| std::fs::write(dir.join(p), v.to_string()).unwrap();
+        w("project.json", json!({"type": "scene", "file": "scene.json"}));
+        w("scene.json", json!({
+            "general": {"orthogonalprojection": {"width": 1920, "height": 1080}},
+            "objects": [
+                {"id": 1, "name": "default_text", "text": "hello world", "limitwidth": true, "maxwidth": 300},
+                {"id": 2, "name": "justified_text", "text": "hello world", "limitwidth": true, "maxwidth": 300, "blockalign": true}
+            ]
+        }));
+        let sc = load(&Assets::open(&dir, None).unwrap()).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let [Layer::Text(t1), Layer::Text(t2)] = &sc.layers[..] else {
+            panic!("two text layers expected");
+        };
+        assert!(!t1.spec.block_align);
+        assert!(t2.spec.block_align);
     }
 }
