@@ -198,6 +198,7 @@ struct ShaderPass {
     dst: PassDst,
     quad_ndc: bool,
     passthrough_copy: bool,
+    passthrough_final: bool,
     custom_vb: Option<(vk::Buffer, vk::DeviceMemory)>,
     rig: Option<PuppetRig>,
     mesh: Option<StaticMesh>,
@@ -1595,6 +1596,7 @@ impl Renderer {
             constants: Vec<(String, Value)>,
             textures: Vec<(usize, String)>,
             fx_id: Option<(usize, usize)>,
+            passthrough_final: bool,
         }
 
         let mut specs = Vec::new();
@@ -1608,6 +1610,7 @@ impl Renderer {
                 constants: vec![],
                 textures: vec![],
                 fx_id: None,
+                passthrough_final: false,
             });
         }
         let mut fbo_scales: HashMap<String, u32> = HashMap::new();
@@ -1625,6 +1628,7 @@ impl Renderer {
                     constants: ep.constants.clone(),
                     textures: ep.textures.clone(),
                     fx_id: Some((fx_idx, pass_idx)),
+                    passthrough_final: false,
                 });
             }
         }
@@ -1633,15 +1637,17 @@ impl Renderer {
         }
         if !img.shape_quad && (img.color_blend > 0 || img.effects.iter().any(|e| e.visible.is_some())) {
             if let Some(pm) = scene::material(assets, "materials/util/effectpassthrough.json", &Default::default()) {
+                let (combo_blend, _) = passthrough_blend(img.color_blend, pm.blend);
                 specs.push(Spec {
                     dir: None,
                     mat: pm,
                     target: None,
                     binds: vec![],
-                    combos: vec![("BLENDMODE".into(), img.color_blend)],
+                    combos: vec![("BLENDMODE".into(), combo_blend)],
                     constants: vec![],
                     textures: vec![],
                     fx_id: None,
+                    passthrough_final: true,
                 });
             }
         }
@@ -1650,7 +1656,8 @@ impl Renderer {
             // WE's ShapeLayer draws its final effect pass directly to the scene with additive blending.
             specs[m - 1].mat.blend = Blend::Additive;
         } else if m > 1 {
-            specs[m - 1].mat.blend = specs[0].mat.blend;
+            let (_, final_blend) = passthrough_blend(img.color_blend, specs[0].mat.blend);
+            specs[m - 1].mat.blend = if specs[m - 1].passthrough_final { final_blend } else { specs[0].mat.blend };
             specs[m - 1].mat.depth_test = specs[0].mat.depth_test;
             specs[m - 1].mat.depth_write = specs[0].mat.depth_write;
             specs[m - 1].mat.cull = specs[0].mat.cull;
@@ -1842,7 +1849,7 @@ impl Renderer {
             ubo_bytes.resize(ubo_off + aligned, 0);
             let mut ubo_init = vec![0u8; sh.ubo_size];
 
-            write_static_uniforms(&sh, &mut ubo_init, sc, img, &sp.mat.constants, &sp.constants);
+            write_static_uniforms(&sh, &mut ubo_init, sc, img, sp.passthrough_final, &sp.mat.constants, &sp.constants);
             for (idx, tr) in slots.iter().enumerate() {
                 if let Some(TexRef::Asset(ti)) = tr {
                     sh.write_f32(&mut ubo_init, &format!("g_Texture{idx}Resolution"), &self.texs[*ti].res);
@@ -1996,6 +2003,7 @@ impl Renderer {
                 dst: std::mem::replace(&mut dst, PassDst::Scene), // moved into Pass
                 quad_ndc,
                 passthrough_copy: img.passthrough && k == 0,
+                passthrough_final: sp.passthrough_final,
                 custom_vb,
                 rig,
                 model: if mesh.is_some() { x.matrix() } else { model },
@@ -2417,7 +2425,7 @@ impl Renderer {
                             for p in passes.iter() {
                                 let dst_slice = unsafe { std::slice::from_raw_parts_mut(self.ubo_ptr.add(p.ubo_off), p.ubo_init.len()) };
                                 for (f, v) in [(&p.dyn_f.alpha, &[*alpha][..]), (&p.dyn_f.user_alpha, &[*alpha]), (&p.dyn_f.color, &c), (&p.dyn_f.color4, &c4), (&p.dyn_f.brightness, &[*brightness])] {
-                                    if let Some(f) = f.as_ref().filter(|f| layer_writes(p.fx_id, &p.fx_fields, f)) {
+                                    if let Some(f) = f.as_ref().filter(|f| layer_writes(p.fx_id, p.passthrough_final, &p.fx_fields, f)) {
                                         write_field_slice(dst_slice, f, v);
                                     }
                                 }
@@ -3297,10 +3305,18 @@ fn write_field_slice(buf: &mut [u8], f: &UboField, vals: &[f32]) {
     tmp.write_f32(buf, &f.name, vals);
 }
 
+/// `effectpassthrough` blend mode combo and hardware blend state matching wallpaper64.exe
+/// (`0x1401ebc96..0x1401ebcab`, `0x1401ea096..0x1401ea0b6`): additive (31) clears `BLENDMODE`
+/// and uses hardware additive blending.
+fn passthrough_blend(color_blend: i32, base_blend: Blend) -> (i32, Blend) {
+    if color_blend == 31 { (0, Blend::Additive) } else { (color_blend, base_blend) }
+}
+
 /// Layer alpha, color and brightness reach a pass's uniform unless an effect binds it to its own constant
-/// (the opacity effect's `g_UserAlpha` is its `alpha`), as at load where the effect's constants win.
-fn layer_writes(fx_id: Option<(usize, usize)>, fx_fields: &[(String, UboField)], f: &UboField) -> bool {
-    fx_id.is_none() || !fx_fields.iter().any(|(_, x)| x.name == f.name)
+/// (the opacity effect's `g_UserAlpha` is its `alpha`), or the pass is `effectpassthrough`, which wallpaper64.exe
+/// (`0x1401ea030..0x1401ea063`) draws with unit `g_Color4` so the layer tint and alpha are not squared.
+fn layer_writes(fx_id: Option<(usize, usize)>, passthrough_final: bool, fx_fields: &[(String, UboField)], f: &UboField) -> bool {
+    !passthrough_final && (fx_id.is_none() || !fx_fields.iter().any(|(_, x)| x.name == f.name))
 }
 
 fn write_static_uniforms(
@@ -3308,15 +3324,20 @@ fn write_static_uniforms(
     buf: &mut [u8],
     sc: &Scene,
     img: &scene::Image,
+    passthrough_final: bool,
     mat_c: &[(String, Value)],
     ov_c: &[(String, Value)],
 ) {
-    let ob = img.material.overbright;
-    let c = [img.color[0] * ob, img.color[1] * ob, img.color[2] * ob];
-    let c4 = [c[0] * img.brightness, c[1] * img.brightness, c[2] * img.brightness, img.alpha];
-    sh.write_f32(buf, "g_Brightness", &[img.brightness]);
-    sh.write_f32(buf, "g_UserAlpha", &[img.alpha]);
-    sh.write_f32(buf, "g_Alpha", &[img.alpha]);
+    let (c, c4, brightness, alpha) = if passthrough_final {
+        ([1.0, 1.0, 1.0], [1.0, 1.0, 1.0, 1.0], 1.0, 1.0)
+    } else {
+        let ob = img.material.overbright;
+        let c = [img.color[0] * ob, img.color[1] * ob, img.color[2] * ob];
+        (c, [c[0] * img.brightness, c[1] * img.brightness, c[2] * img.brightness, img.alpha], img.brightness, img.alpha)
+    };
+    sh.write_f32(buf, "g_Brightness", &[brightness]);
+    sh.write_f32(buf, "g_UserAlpha", &[alpha]);
+    sh.write_f32(buf, "g_Alpha", &[alpha]);
     sh.write_f32(buf, "g_Color", &c);
     sh.write_f32(buf, "g_Color4", &c4);
     sh.write_f32(buf, "g_CompositeColor", &[1.0, 1.0, 1.0]);
@@ -3743,7 +3764,8 @@ fn check_mip_sizes(fmt: vk::Format, mips: &[tex::Mip]) -> R<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{image_model, layer_local_persp, layer_writes, persp_front_face, resolve_shape_quad_points, shadow_atlas_size, shadow_caster_vp, shape_quad_verts, Align, bloom_sizes, front_face, model_view_proj, scene_camera, shake_offset, anchor_offset, scene_insets, EffectFailed, PosTex, Scaling, image_rect, cover, edge_blits, strip_layout, frame_uv, is_render_target, mip_count, scene_scratch, PassDst, TexRef, rgba_mips, screen_footprint, Cursor, cursor_events, cursor_world, layer_local, parallax_offset, parallax_step, persp_mvp, place, pointer_uv, refit, retry_without_failing_effects, write_field_slice};
+    use super::{image_model, layer_local_persp, layer_writes, passthrough_blend, persp_front_face, resolve_shape_quad_points, shadow_atlas_size, shadow_caster_vp, shape_quad_verts, Align, bloom_sizes, front_face, model_view_proj, scene_camera, shake_offset, anchor_offset, scene_insets, EffectFailed, PosTex, Scaling, image_rect, cover, edge_blits, strip_layout, frame_uv, is_render_target, mip_count, scene_scratch, PassDst, TexRef, rgba_mips, screen_footprint, Cursor, cursor_events, cursor_world, layer_local, parallax_offset, parallax_step, persp_mvp, place, pointer_uv, refit, retry_without_failing_effects, write_field_slice};
+    use crate::scene::Blend;
     use ash::vk;
     use crate::scene::Xform;
     use crate::shader::{self, UboField, UniformTy};
@@ -3753,9 +3775,17 @@ mod tests {
     fn layer_properties_leave_effect_constants_alone() {
         let f = |n: &str| UboField { name: n.into(), ty: UniformTy::Float, offset: 0, size: 4, stride: 0 };
         let opacity = vec![("alpha".to_string(), f("g_UserAlpha"))];
-        assert!(layer_writes(None, &opacity, &f("g_UserAlpha")), "the layer's own material takes its alpha");
-        assert!(!layer_writes(Some((0, 0)), &opacity, &f("g_UserAlpha")), "an opacity effect keeps its alpha constant");
-        assert!(layer_writes(Some((0, 0)), &opacity, &f("g_Alpha")));
+        assert!(layer_writes(None, false, &opacity, &f("g_UserAlpha")), "the layer's own material takes its alpha");
+        assert!(!layer_writes(Some((0, 0)), false, &opacity, &f("g_UserAlpha")), "an opacity effect keeps its alpha constant");
+        assert!(layer_writes(Some((0, 0)), false, &opacity, &f("g_Alpha")));
+        assert!(!layer_writes(None, true, &[], &f("g_Color4")), "effectpassthrough keeps unit g_Color4 instead of squaring layer tint/alpha");
+    }
+
+    #[test]
+    fn effect_passthrough_uses_hardware_additive_for_blend_mode_31() {
+        assert_eq!(passthrough_blend(31, Blend::Translucent), (0, Blend::Additive));
+        assert_eq!(passthrough_blend(32, Blend::Translucent), (32, Blend::Translucent));
+        assert_eq!(passthrough_blend(0, Blend::Translucent), (0, Blend::Translucent));
     }
 
     #[test]
