@@ -1461,6 +1461,40 @@ mod tests {
     }
 
     #[test]
+    fn legacy_lit_shaders_compile_with_expected_light_uniforms() {
+        let Some(a) = we_assets() else { return };
+        let combos = [
+            ("LIGHTING".into(), 1),
+            ("LIGHTS_POINT".into(), 1),
+            ("LIGHTS_SPOT".into(), 1),
+            ("LIGHTS_TUBE".into(), 1),
+            ("LIGHTS_DIRECTIONAL".into(), 1),
+        ];
+        for s in ["genericimage3", "generic3"] {
+            let c = compile_shader(&a, None, s, &combos, &[(0, 0)], 0, 0).unwrap_or_else(|e| panic!("{s}: {e}"));
+            assert!(c.vert_spv.starts_with(&[0x03, 0x02, 0x23, 0x07]), "{s} vert not SPIR-V");
+            assert!(c.frag_spv.starts_with(&[0x03, 0x02, 0x23, 0x07]), "{s} frag not SPIR-V");
+            let ty = |n: &str| c.ubo_fields.iter().find(|f| f.name == n).map(|f| f.ty.clone());
+            assert_eq!(ty("g_LPoint_Color"), Some(UniformTy::Vec4Arr(1)), "{s}");
+            assert_eq!(ty("g_LPoint_Origin"), Some(UniformTy::Vec4Arr(1)), "{s}");
+            assert_eq!(ty("g_LSpot_Color"), Some(UniformTy::Vec4Arr(1)), "{s}");
+            assert_eq!(ty("g_LSpot_Origin"), Some(UniformTy::Vec4Arr(1)), "{s}");
+            assert_eq!(ty("g_LSpot_Direction"), Some(UniformTy::Vec4Arr(1)), "{s}");
+            assert_eq!(ty("g_LTube_Color"), Some(UniformTy::Vec4Arr(1)), "{s}");
+            assert_eq!(ty("g_LTube_OriginA"), Some(UniformTy::Vec4Arr(1)), "{s}");
+            assert_eq!(ty("g_LTube_OriginB"), Some(UniformTy::Vec4Arr(1)), "{s}");
+            assert_eq!(ty("g_LDirectional_Color"), Some(UniformTy::Vec4Arr(1)), "{s}");
+            assert_eq!(ty("g_LDirectional_Direction"), Some(UniformTy::Vec4Arr(1)), "{s}");
+            // common_pbr_legacy.h ignores spot exponent and shadows
+            assert_eq!(ty("g_LSpot_Exponent"), None, "{s}");
+            assert_eq!(ty("g_LFeature_ShadowProjection"), None, "{s}");
+        }
+        let g2 = compile_shader(&a, None, "genericimage2", &[("LIGHTING".into(), 1)], &[(0, 0)], 0, 0).expect("lit genericimage2");
+        assert!(g2.vert_spv.starts_with(&[0x03, 0x02, 0x23, 0x07]));
+        assert!(g2.frag_spv.starts_with(&[0x03, 0x02, 0x23, 0x07]));
+    }
+
+    #[test]
     fn shadowed_spot_lights_compile_with_the_atlas_and_projection_uniforms() {
         let Some(a) = we_assets() else { return };
         let combos = [("LIGHTS_SPOT".into(), 2), ("LIGHTS_SPOT_SHADOW".into(), 1), ("LIGHTS_SHADOW_MAPPING".into(), 1), ("LIGHTS_SHADOW_MAPPING_QUALITY".into(), 2)];

@@ -1517,6 +1517,19 @@ mod tests {
     }
 
     #[test]
+    fn tube_light_controlpoint_uses_positive_x_angle_matching_we() {
+        let near = |a: [f32; 3], b: [f32; 3]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-3);
+        let a = std::f32::consts::FRAC_PI_3;
+        let obj = json!({"light": "ltube", "controlpoint": "0 200 0", "radius": 500.0});
+        // WE 2.9.23 lg_gi3_tubex / lg_gi4_tubex: +60 deg moves end away (+Z), -60 deg moves end closer (-Z)
+        let pos = parse_light(&obj, &Xform { origin: [560.0, 440.0, 220.0], scale: [1.0; 3], angle: 0.0, angles: [a, 0.0, 0.0] }).unwrap();
+        let neg = parse_light(&obj, &Xform { origin: [1360.0, 440.0, 220.0], scale: [1.0; 3], angle: 0.0, angles: [-a, 0.0, 0.0] }).unwrap();
+        let dz = 200.0 * a.sin();
+        assert!(near(pos.end, [560.0, 540.0, 220.0 + dz]), "{:?}", pos.end);
+        assert!(near(neg.end, [1360.0, 540.0, 220.0 - dz]), "{:?}", neg.end);
+    }
+
+    #[test]
     fn dateandclock_override_enables_hidden_clock_in_3803482159() {
         let dir = crate::ctl::workshop().unwrap_or_default().join("3803482159");
         let global = crate::ctl::assets().unwrap_or_default();
