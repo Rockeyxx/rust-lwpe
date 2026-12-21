@@ -411,14 +411,13 @@ pub struct Xform {
 
 impl Xform {
     /// World matrix; the Euler angles turn X first, then Y, then Z, the order wallpaper64.exe composes them in.
-    /// X and Y turn the other way from glam's right-handed rotations, as a left-handed frame mirrored in z would;
-    /// 3437487219's lit Earth matches its preview only this way.
+    /// Uses positive right-handed X and Y rotations matching `render::image_model` (verified in WE 2.9.3/2.9.23).
     pub fn matrix(&self) -> glam::Mat4 {
         use glam::{Mat4, Vec3};
         Mat4::from_translation(Vec3::from(self.origin))
             * Mat4::from_rotation_z(self.angle)
-            * Mat4::from_rotation_y(-self.angles[1])
-            * Mat4::from_rotation_x(-self.angles[0])
+            * Mat4::from_rotation_y(self.angles[1])
+            * Mat4::from_rotation_x(self.angles[0])
             * Mat4::from_scale(Vec3::from(self.scale))
     }
 }
@@ -1500,10 +1499,21 @@ mod tests {
         let [sun, lamp, holder] = &sc.lights[..] else { panic!("{} lights", sc.lights.len()) };
         assert_eq!((sun.kind, lamp.kind, holder.kind), (LightKind::Directional, LightKind::Spot, LightKind::Point));
         // the option value wins over the saved intensity, and the light shines along its rotated +X axis:
-        // Y = 90 degrees turns it toward the camera, so 3437487219's "backlight" lights the Earth's far side as in its preview
-        assert!(near(sun.color, [0.2, 0.225, 0.25]) && near(sun.axis, [0.0, 0.0, 1.0]), "{sun:?}");
+        // positive Euler Y = +90 degrees maps +X to -Z (so -axis = +Z, shining from the camera onto Earth's front side, matching WE 2.9.23)
+        assert!(near(sun.color, [0.2, 0.225, 0.25]) && near(sun.axis, [0.0, 0.0, -1.0]), "{sun:?}");
         assert!(near(lamp.origin, [1000.0, 510.0, -5.0]) && near(lamp.axis, [0.0, 1.0, 0.0]), "{lamp:?}");
         assert_eq!((lamp.color, lamp.radius, lamp.exponent, lamp.cones), ([2.0; 3], 600.0, 0.5, [20.0, 30.0]));
+    }
+
+    #[test]
+    fn xform_matrix_uses_positive_euler_angles_matching_image_model() {
+        let near = |a: [f32; 3], b: [f32; 3]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-4);
+        let q = std::f32::consts::FRAC_PI_2;
+        let xf_y = Xform { origin: [0.0; 3], scale: [1.0; 3], angle: 0.0, angles: [0.0, q, 0.0] };
+        let xf_x = Xform { origin: [0.0; 3], scale: [1.0; 3], angle: 0.0, angles: [q, 0.0, 0.0] };
+        let v = |m: glam::Mat4, p: [f32; 3]| m.transform_vector3(glam::Vec3::from(p)).to_array();
+        assert!(near(v(xf_y.matrix(), [1.0, 0.0, 0.0]), [0.0, 0.0, -1.0]), "{:?}", v(xf_y.matrix(), [1.0, 0.0, 0.0]));
+        assert!(near(v(xf_x.matrix(), [0.0, 1.0, 0.0]), [0.0, 0.0, 1.0]), "{:?}", v(xf_x.matrix(), [0.0, 1.0, 0.0]));
     }
 
     #[test]

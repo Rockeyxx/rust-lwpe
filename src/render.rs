@@ -1656,12 +1656,14 @@ impl Renderer {
             // WE's ShapeLayer draws its final effect pass directly to the scene with additive blending.
             specs[m - 1].mat.blend = Blend::Additive;
         } else if m > 1 {
-            let (_, final_blend) = passthrough_blend(img.color_blend, specs[0].mat.blend);
-            specs[m - 1].mat.blend = if specs[m - 1].passthrough_final { final_blend } else { specs[0].mat.blend };
+            let passthrough_final = specs[m - 1].passthrough_final;
+            let base_blend = specs[0].mat.blend;
+            let (_, final_blend) = passthrough_blend(img.color_blend, base_blend);
+            specs[m - 1].mat.blend = if passthrough_final { final_blend } else { base_blend };
             specs[m - 1].mat.depth_test = specs[0].mat.depth_test;
             specs[m - 1].mat.depth_write = specs[0].mat.depth_write;
             specs[m - 1].mat.cull = specs[0].mat.cull;
-            specs[0].mat.blend = Blend::Opaque;
+            specs[0].mat.blend = pass0_blend(img.color_blend, passthrough_final, base_blend);
         }
 
         let mut pp_write = 0usize;
@@ -3312,6 +3314,14 @@ fn passthrough_blend(color_blend: i32, base_blend: Blend) -> (i32, Blend) {
     if color_blend == 31 { (0, Blend::Additive) } else { (color_blend, base_blend) }
 }
 
+/// Pass 0 blend mode when rendering a multi-pass layer into a cleared `(0,0,0,0)` target.
+/// Hardware-additive `effectpassthrough` (`colorBlendMode == 31`) keeps the base pass blend
+/// (verified against WE 2.9.23 on `3437487219`: `Rim glow` matches `rgb * a^2` and `Planet sky`
+/// blend 32 stays unpremultiplied `Opaque`).
+fn pass0_blend(color_blend: i32, passthrough_final: bool, base_blend: Blend) -> Blend {
+    if passthrough_final && color_blend == 31 { base_blend } else { Blend::Opaque }
+}
+
 /// Layer alpha, color and brightness reach a pass's uniform unless an effect binds it to its own constant
 /// (the opacity effect's `g_UserAlpha` is its `alpha`), or the pass is `effectpassthrough`, which wallpaper64.exe
 /// (`0x1401ea030..0x1401ea063`) draws with unit `g_Color4` so the layer tint and alpha are not squared.
@@ -3786,6 +3796,14 @@ mod tests {
         assert_eq!(passthrough_blend(31, Blend::Translucent), (0, Blend::Additive));
         assert_eq!(passthrough_blend(32, Blend::Translucent), (32, Blend::Translucent));
         assert_eq!(passthrough_blend(0, Blend::Translucent), (0, Blend::Translucent));
+    }
+
+    #[test]
+    fn effect_passthrough_preserves_base_blend_into_cleared_target_for_additive_31() {
+        assert_eq!(super::pass0_blend(31, true, Blend::Translucent), Blend::Translucent);
+        assert_eq!(super::pass0_blend(31, true, Blend::Opaque), Blend::Opaque);
+        assert_eq!(super::pass0_blend(32, true, Blend::Translucent), Blend::Opaque);
+        assert_eq!(super::pass0_blend(0, false, Blend::Translucent), Blend::Opaque);
     }
 
     #[test]
