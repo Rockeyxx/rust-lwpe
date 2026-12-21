@@ -39,8 +39,6 @@ Each feature counts as 1 when it is done, as 0.5 when only part of it is done, a
 | Reflections | missing | |
 | HDR output to the screen | missing | |
 
-Not yet traced to a feature: in 3437487219 the unlit night side of Earth is dimmer than Wallpaper Engine's (`[1,1,1]..[1,1,4]` vs `[1,2,7]..[9,11,13]` with layers 80 and 114 hidden), and the rim arc sits 3–11 px left of Wallpaper Engine's. (The "Planet sky" blend-32 double-tint bug was fixed in `effectpassthrough`.)
-
 ## Wallpaper types and options
 
 | Feature | Status | Not done yet |
