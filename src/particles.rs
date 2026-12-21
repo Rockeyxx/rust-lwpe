@@ -109,6 +109,8 @@ pub struct Sim {
     rng: u64,
     time: f32,
     // instanceoverride multipliers
+    o_rate: f32,
+    o_count: f32,
     o_alpha: f32,
     o_size: f32,
     o_speed: f32,
@@ -161,8 +163,6 @@ impl Sim {
     pub fn new(sys: &Value, over: &Value, seed: u64) -> Sim {
         let arr = |k: &str| sys.get(k).and_then(Value::as_array).cloned().unwrap_or_default();
         let o = |k: &str, d: f32| f(over.get(k), d);
-        let count = o("count", 1.0);
-        let rate = o("rate", 1.0);
         let flags = f(sys.get("flags"), 0.0) as u32;
         let mut unknown = vec![];
 
@@ -191,7 +191,7 @@ impl Sim {
                     speed_min: f(e.get("speedmin"), 0.0),
                     speed_max: f(e.get("speedmax"), 0.0),
                     cp,
-                    rate: f(e.get("rate"), 5.0) * rate,
+                    rate: f(e.get("rate"), 5.0),
                     instant: f(e.get("instantaneous"), 0.0) as u32,
                     flags: f(e.get("flags"), 0.0) as u32,
                     delay: f(e.get("delay"), 0.0),
@@ -245,7 +245,7 @@ impl Sim {
             })
             .collect();
 
-        let max = ((f(sys.get("maxcount"), 100.0) * count).round().max(1.0) as usize).min(20_000);
+        let max = (f(sys.get("maxcount"), 100.0).round().max(1.0) as usize).min(20_000);
         let mut s = Sim {
             ps: Vec::with_capacity(max),
             max,
@@ -258,6 +258,8 @@ impl Sim {
             follow_anchors: vec![],
             rng,
             time: 0.0,
+            o_rate: o("rate", 1.0).max(0.0),
+            o_count: o("count", 1.0).max(0.0),
             o_alpha: o("alpha", 1.0),
             o_size: o("size", 1.0),
             o_speed: o("speed", 1.0),
@@ -270,11 +272,11 @@ impl Sim {
             renderer,
             unknown,
         };
-        // Pre-warm: run `starttime` seconds before the first frame.
+        // Pre-warm: run `starttime` seconds before the first frame, unscaled by the rate override as in Wallpaper Engine.
         let warm = f(sys.get("starttime"), 0.0).min(30.0);
         let mut t = 0.0;
         while t < warm {
-            s.step(0.1);
+            s.advance(0.1, None);
             t += 0.1;
         }
         s
@@ -480,11 +482,16 @@ impl Sim {
         self.ps.iter().map(|p| p.pos).collect()
     }
 
+    #[cfg(test)]
     pub fn step(&mut self, dt: f32) {
         self.step_with_anchors(dt, None);
     }
 
     pub fn step_with_anchors(&mut self, dt: f32, anchors: Option<&[[f32; 3]]>) {
+        self.advance(dt * self.o_rate, anchors);
+    }
+
+    fn advance(&mut self, dt: f32, anchors: Option<&[[f32; 3]]>) {
         if let Some(a) = anchors {
             self.follow_anchors.clear();
             self.follow_anchors.extend_from_slice(a);
@@ -534,7 +541,7 @@ impl Sim {
             let n = if em.instant > 0 {
                 if em.fired { 0 } else { em.fired = true; em.instant as usize }
             } else if em.rate > 0.0 {
-                em.acc += em.rate * dt;
+                em.acc += em.rate * self.o_count * dt;
                 let mut n = em.acc.floor() as usize;
                 em.acc -= n as f32;
                 if em.flags & 2 != 0 && n > 1 {
@@ -1100,18 +1107,56 @@ mod tests {
             "initializer": [{"name": "lifetimerandom", "min": 1, "max": 1}],
             "operator": [{"name": "movement", "gravity": "0 -100 0"}, {"name": "alphafade", "fadeintime": 0.5, "fadeouttime": 0.5}]
         });
-        let mut s = Sim::new(&sys, &json!({"count": 0.5}), 7);
-        s.step(1.0 / 30.0);
-        s.step(1.0 / 30.0);
+        let mut s = Sim::new(&sys, &Value::Null, 7);
         let mut out = vec![];
-        s.instances(&mut out);
-        assert!(!out.is_empty() && out.len() <= 5, "count override halves maxcount: {}", out.len());
         for _ in 0..90 {
             s.step(1.0 / 30.0);
         }
         s.instances(&mut out);
+        assert!(!out.is_empty() && out.len() <= 10, "{}", out.len());
         assert!(out.iter().all(|(_, c, t)| *t < 1.0 && c[3] <= 1.0));
         assert!(s.unknown.is_empty());
+    }
+
+    /// One particle a second rising 60 px/s for 8 s, as in the scenes measured in Wallpaper Engine 2.9.23.
+    fn column(maxcount: u32, starttime: f32, over: Value, secs: f32) -> Vec<f32> {
+        let sys = json!({
+            "maxcount": maxcount, "starttime": starttime,
+            "emitter": [{"name": "boxrandom", "rate": 1, "distancemax": "0 0 0"}],
+            "initializer": [{"name": "lifetimerandom", "min": 8, "max": 8}, {"name": "velocityrandom", "min": "0 60 0", "max": "0 60 0"}],
+            "operator": [{"name": "movement"}]
+        });
+        let mut s = Sim::new(&sys, &over, 1);
+        for _ in 0..(secs * 64.0) as usize {
+            s.step(1.0 / 64.0);
+        }
+        s.positions().iter().map(|p| p[1]).collect()
+    }
+
+    fn spacing(ys: &[f32]) -> f32 {
+        (ys[0] - ys[ys.len() - 1]) / (ys.len() - 1) as f32
+    }
+
+    #[test]
+    fn rate_override_scales_the_whole_simulation_clock() {
+        let ys = column(100, 0.0, json!({"rate": 2.0}), 3.0);
+        assert_eq!(ys.len(), 6);
+        assert!((spacing(&ys) - 60.0).abs() < 2.0, "{ys:?}");
+        assert_eq!(column(100, 0.0, json!({"rate": 2.0}), 20.0).len(), 8, "particles age twice as fast too");
+        assert_eq!(column(100, 0.0, json!({"rate": 0.4}), 8.2).len(), 3);
+        assert_eq!(column(100, 4.0, json!({"rate": 2.0}), 0.0).len(), column(100, 4.0, Value::Null, 0.0).len(), "starttime is not scaled");
+    }
+
+    #[test]
+    fn count_override_multiplies_emission_only() {
+        let ys = column(100, 0.0, json!({"count": 2.0}), 4.0);
+        assert_eq!(ys.len(), 8);
+        assert!((spacing(&ys) - 30.0).abs() < 2.0, "{ys:?}");
+        assert_eq!(column(5, 0.0, json!({"count": 2.0}), 7.0).len(), 5, "maxcount stays");
+        let burst = json!({"maxcount": 100, "emitter": [{"name": "boxrandom", "instantaneous": 4, "rate": 0}]});
+        let mut s = Sim::new(&burst, &json!({"count": 3.0}), 1);
+        s.step(0.1);
+        assert_eq!(s.positions().len(), 4, "one-shot emitters ignore it");
     }
 
     #[test]

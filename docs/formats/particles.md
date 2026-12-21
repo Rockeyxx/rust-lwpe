@@ -31,7 +31,7 @@ Read and simulated on the CPU by `src/particles.rs`. Positions are in the system
 | `oscillateposition` | `frequencymin/max`, `scalemax` |
 | renderer `sprite` | quad per particle |
 
-Instance overrides on the scene object (`instanceoverride`): `count`, `rate`, `speed`, `size`, `lifetime`, `alpha` multiply; `color` replaces.
+Instance overrides on the scene object (`instanceoverride`): `speed`, `size`, `lifetime`, `alpha` and `colorn` multiply each particle as it spawns; `color` replaces. `rate` scales the simulation clock, so particles also move and age faster, but not the `starttime` warm-up. `count` multiplies the emission rate; `maxcount` and `instantaneous` emitters ignore it. Checked in Wallpaper Engine 2.9.23.
 
 Defaults (lifetime 1 s, size 20, white, alpha 1) and the block meanings above are written from the keys in the user's library and the reference's `ObjectParser.cpp` key list. They are approximations: on 1998201410 rust-lwpe shows more leaves than the reference; the cause is not identified yet.
 
