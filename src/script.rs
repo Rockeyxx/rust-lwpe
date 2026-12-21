@@ -1522,7 +1522,7 @@ mod tests {
         let a = Assets::open(&dir, Some(global)).unwrap();
         let mut ov = std::collections::HashMap::new();
         ov.insert("use24hclock".into(), serde_json::json!(true));
-        let sc = crate::scene::load_with_props(&a, &ov).unwrap();
+        let sc = crate::scene::load_with_props(&a, &ov, Default::default()).unwrap();
         let rt = ScriptRuntime::new(&sc, &a).unwrap();
         let val: bool = rt.ctx.with(|ctx| ctx.eval("Boolean(engine.userProperties.use24hclock)")).unwrap();
         assert!(val);

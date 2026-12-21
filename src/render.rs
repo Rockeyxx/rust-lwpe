@@ -5,7 +5,7 @@ use crate::audio::AudioMonitor;
 use crate::mdl;
 use crate::media::{self, MediaEvent, MediaInfo};
 use crate::particles::{Inst, Sim};
-use crate::scene::{self, Assets, Blend, Layer, Light, LightKind, Material, Scene, Xform};
+use crate::scene::{self, Assets, Blend, Bloom, HdrBloom, Layer, Light, LightKind, Material, Scene, Xform};
 use crate::script::{ScriptPatch, ScriptRuntime, SoundCmd};
 use crate::shader::{self, CompiledShader, UboField};
 use crate::tex::{self, Format};
@@ -16,6 +16,7 @@ use crate::vk::{self as gvk, Gpu, R, Texture};
 use ash::vk;
 use glam::{Mat3, Mat4, Vec3, Vec4};
 use serde_json::Value;
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Child;
@@ -27,6 +28,7 @@ const FRAG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/quad.frag.spv"));
 const REFRACT_VERT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/refract.vert.spv"));
 const REFRACT_FRAG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/refract.frag.spv"));
 const VIDEO_VERT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/video.vert.spv"));
+const BLOOM_FRAG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/bloom.frag.spv"));
 const VIDEO_FRAG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/video.frag.spv"));
 const SHADOW_VERT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shadow.vert.spv"));
 const INST_BYTES: u64 = 64;
@@ -71,7 +73,7 @@ enum TexRef {
     Asset(usize),
     FullFb,
     Scratch(u32, u32, usize),
-    Named(String, u32, u32),
+    Named(String, u32, u32, vk::Format),
     ShadowAtlas,
 }
 
@@ -79,7 +81,7 @@ enum TexRef {
 enum PassDst {
     Scene,
     Scratch(u32, u32, usize),
-    Named(String, u32, u32),
+    Named(String, u32, u32, vk::Format),
 }
 
 struct DynUbo {
@@ -261,6 +263,7 @@ enum Draw {
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct PipeKey {
+    format: vk::Format,
     vert: Vec<u8>,
     frag: Vec<u8>,
     blend: u8,
@@ -541,6 +544,47 @@ fn bloom_sizes(full: vk::Extent2D) -> [(u32, u32); 3] {
     [q, e, e]
 }
 
+/// What an HDR scene is drawn in: WE's `rgba_backbuffer` at Post-processing Ultra.
+const HDR_FORMAT: vk::Format = vk::Format::R16G16B16A16_SFLOAT;
+const HDR_LEVELS: u32 = 8;
+
+/// The HDR bloom targets: half the frame, then half again for every iteration while the short side has a pixel left.
+fn hdr_bloom_sizes(full: vk::Extent2D, iterations: u32) -> Vec<(u32, u32)> {
+    let levels = full.width.min(full.height).max(2).ilog2().min(HDR_LEVELS);
+    (1..=iterations.clamp(1, levels)).map(|k| ((full.width >> k).max(1), (full.height >> k).max(1))).collect()
+}
+
+/// The first pass's constants for `levels` targets: [threshold, knee] and the tint times the strength each level gets.
+fn hdr_threshold(b: &HdrBloom, levels: usize) -> ([f32; 2], [f32; 3]) {
+    let strength = b.strength / (b.scatter.powi(levels.max(2) as i32 - 2) + 1.0);
+    ([b.threshold, b.threshold * b.feather], b.tint.map(|t| t * strength))
+}
+
+/// One pass of the HDR bloom chain: `src` 0 is the scene, `src` k the target k - 1.
+struct HdrPass {
+    src: usize,
+    dst: usize,
+    /// Tap offset in frame texels.
+    scale: f32,
+    /// As in bloom.frag: 0 threshold, 1 down, 2 up, 3 up with a bicubic filter.
+    mode: f32,
+}
+
+fn hdr_passes(levels: usize) -> Vec<HdrPass> {
+    let scale = |k: usize| (1u32 << k) as f32;
+    let down = (0..levels).map(|k| HdrPass { src: k, dst: k, scale: scale(k), mode: if k == 0 { 0.0 } else { 1.0 } });
+    let up = (1..levels).rev().map(|k| HdrPass { src: k + 1, dst: k - 1, scale: scale(k), mode: if k + 2 >= levels { 3.0 } else { 2.0 } });
+    down.chain(up).collect()
+}
+
+/// Pipelines that draw into 16-bit float, built only while an HDR scene is loaded.
+struct HdrPipelines {
+    quads: [vk::Pipeline; 3],
+    refract: vk::Pipeline,
+    bloom: vk::Pipeline,
+    bloom_add: vk::Pipeline,
+}
+
 fn viewport(r: vk::Rect2D) -> vk::Viewport {
     vk::Viewport { x: r.offset.x as f32, y: r.offset.y as f32, width: r.extent.width as f32, height: r.extent.height as f32, min_depth: 0.0, max_depth: 1.0 }
 }
@@ -580,6 +624,8 @@ unsafe fn present(d: &ash::Device, cb: vk::CommandBuffer, img: vk::Image, [from,
 pub struct Renderer {
     pub final_layout: vk::ImageLayout,
     format: vk::Format,
+    /// What the scene and its effect buffers are drawn in: `format`, or `HDR_FORMAT` in an HDR scene.
+    scene_format: vk::Format,
     layout: vk::PipelineLayout,
     set_layout: vk::DescriptorSetLayout,
     pipelines: [vk::Pipeline; 3],
@@ -607,7 +653,7 @@ pub struct Renderer {
     shadow: Option<Shadows>,
     edge_strip: Option<Texture>,
     pp_targets: HashMap<(u32, u32), [Texture; 2]>,
-    named_targets: HashMap<(String, u32, u32), Texture>,
+    named_targets: HashMap<(String, u32, u32, vk::Format), Texture>,
     target_extent: (vk::Extent2D, vk::Extent2D),
     target_gen: u64,
     needs_full_fb: bool,
@@ -622,10 +668,12 @@ pub struct Renderer {
     insets: [f32; 4],
     lut: Option<usize>,
     post_set: vk::DescriptorSet,
-    bloom: Option<[f32; 5]>,
+    bloom: Option<Bloom>,
     bloom_rts: Vec<Texture>,
-    bloom_sets: [vk::DescriptorSet; 4],
+    /// Reads the scene, then each of `bloom_rts`.
+    bloom_sets: Vec<vk::DescriptorSet>,
     bloom_add: vk::Pipeline,
+    hdr: Option<HdrPipelines>,
     pub edge: bool,
     pub animated: bool,
     pub uses_pointer: bool,
@@ -773,7 +821,7 @@ impl Renderer {
 
             let pipelines = Self::build_quad_pipelines(d, format, layout, VERT, FRAG, false)?;
             let refract_pipe = Self::build_quad_pipelines(d, format, refract_layout, REFRACT_VERT, REFRACT_FRAG, true)?[1];
-            let video_pipe = Self::build_video_pipeline(d, format, refract_layout, Blend::Opaque)?;
+            let video_pipe = Self::build_video_pipeline(d, format, refract_layout, VIDEO_FRAG, Blend::Opaque)?;
 
             let mut samplers = [vk::Sampler::null(); 4];
             for (i, s) in samplers.iter_mut().enumerate() {
@@ -799,6 +847,7 @@ impl Renderer {
             Ok(Renderer {
                 final_layout: vk::ImageLayout::PRESENT_SRC_KHR,
                 format,
+                scene_format: format,
                 layout,
                 set_layout,
                 pipelines,
@@ -843,8 +892,9 @@ impl Renderer {
                 post_set: vk::DescriptorSet::null(),
                 bloom: None,
                 bloom_rts: vec![],
-                bloom_sets: [vk::DescriptorSet::null(); 4],
+                bloom_sets: vec![],
                 bloom_add: vk::Pipeline::null(),
+                hdr: None,
                 edge: false,
                 animated: false,
                 uses_pointer: false,
@@ -932,9 +982,9 @@ impl Renderer {
         }
     }
 
-    unsafe fn build_video_pipeline(d: &ash::Device, format: vk::Format, layout: vk::PipelineLayout, blend: Blend) -> R<vk::Pipeline> {
+    unsafe fn build_video_pipeline(d: &ash::Device, format: vk::Format, layout: vk::PipelineLayout, fspv: &[u8], blend: Blend) -> R<vk::Pipeline> {
         unsafe {
-            let (vs, fs) = (shader(d, VIDEO_VERT)?, shader(d, VIDEO_FRAG)?);
+            let (vs, fs) = (shader(d, VIDEO_VERT)?, shader(d, fspv)?);
             let stages = [
                 vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(vs).name(c"main"),
                 vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).module(fs).name(c"main"),
@@ -974,8 +1024,9 @@ impl Renderer {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn fx_pipeline(&mut self, gpu: &Gpu, vspv: &[u8], fspv: &[u8], blend: Blend, offscreen: bool, skinned: bool, mesh_verts: bool, depth_cull: Option<(bool, bool, bool)>) -> R<vk::Pipeline> {
+    fn fx_pipeline(&mut self, gpu: &Gpu, format: vk::Format, vspv: &[u8], fspv: &[u8], blend: Blend, offscreen: bool, skinned: bool, mesh_verts: bool, depth_cull: Option<(bool, bool, bool)>) -> R<vk::Pipeline> {
         let key = PipeKey {
+            format,
             vert: vspv.to_vec(),
             frag: fspv.to_vec(),
             blend: match blend { Blend::Opaque => 0, Blend::Translucent => 1, Blend::Additive => 2 },
@@ -1030,7 +1081,7 @@ impl Renderer {
             // a perspective draw's winding on screen depends on the camera flip, so its front face is set per draw
             let dyns = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR, vk::DynamicState::FRONT_FACE];
             let ds = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyns[..if depth_cull.is_some() { 3 } else { 2 }]);
-            let formats = [self.format];
+            let formats = [format];
             let atts = [blend_att(blend, offscreen)];
             let cb = vk::PipelineColorBlendStateCreateInfo::default().attachments(&atts);
             let (dtest, dwrite) = depth_cull.map_or((false, false), |m| (m.0, m.1));
@@ -1066,7 +1117,7 @@ impl Renderer {
             Layer::Image(im) => 2 + im.effects.iter().map(|e| e.passes.len()).sum::<usize>(),
             Layer::Text(tx) => 2 + tx.effects.iter().map(|e| e.passes.len()).sum::<usize>(),
             Layer::Particles(p) => 2 + p.children.len(),
-        }).sum::<usize>() + 16 + 4 * sc.bloom.is_some() as usize;
+        }).sum::<usize>() + 16 + if sc.bloom.is_some() { HDR_LEVELS as usize + 1 } else { 0 };
         let tex_est = sc.layers.len() * 4 + 32;
         unsafe {
             let sizes = [
@@ -1076,13 +1127,27 @@ impl Renderer {
             self.pool = d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets((pass_est + tex_est * 2 + 8) as u32).pool_sizes(&sizes), None)?;
         }
         self.bloom = sc.bloom;
-        if self.bloom.is_some() {
+        self.scene_format = if matches!(self.bloom, Some(Bloom::Hdr(_))) { HDR_FORMAT } else { self.format };
+        if let Some(b) = self.bloom {
             unsafe {
-                let sets = d.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(self.pool).set_layouts(&[self.fx_set_layout; 4]))?;
-                self.bloom_sets.copy_from_slice(&sets);
-                self.bloom_add = Self::build_video_pipeline(d, self.format, self.refract_layout, Blend::Additive)?;
+                let sets = match b {
+                    Bloom::Standard { .. } => {
+                        self.bloom_add = Self::build_video_pipeline(d, self.format, self.refract_layout, VIDEO_FRAG, Blend::Additive)?;
+                        4
+                    }
+                    Bloom::Hdr(_) => {
+                        self.hdr = Some(HdrPipelines {
+                            quads: Self::build_quad_pipelines(d, HDR_FORMAT, self.layout, VERT, FRAG, false)?,
+                            refract: Self::build_quad_pipelines(d, HDR_FORMAT, self.refract_layout, REFRACT_VERT, REFRACT_FRAG, true)?[1],
+                            bloom: Self::build_video_pipeline(d, HDR_FORMAT, self.refract_layout, BLOOM_FRAG, Blend::Opaque)?,
+                            bloom_add: Self::build_video_pipeline(d, HDR_FORMAT, self.refract_layout, BLOOM_FRAG, Blend::Additive)?,
+                        });
+                        HDR_LEVELS as usize + 1
+                    }
+                };
+                self.bloom_sets = d.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(self.pool).set_layouts(&vec![self.fx_set_layout; sets]))?;
             }
-            for set in self.bloom_sets {
+            for &set in &self.bloom_sets {
                 for b in 0..3 {
                     self.write_set(gpu, set, b, self.dummy.view);
                 }
@@ -1352,12 +1417,13 @@ impl Renderer {
     }
 
     fn post(&self) -> bool {
-        self.video.is_none() && (self.grade.color.is_some() || self.lut.is_some())
+        self.video.is_none() && (self.hdr.is_some() || self.grade.color.is_some() || self.lut.is_some())
     }
 
-    fn grade_push(&self, rgb: bool) -> ([f32; 4], [f32; 2]) {
+    /// `source` is what video.frag reads: 0 a video, 2 the scene, 32 an HDR scene and its bloom.
+    fn grade_push(&self, source: u8) -> ([f32; 4], [f32; 2]) {
         let amount = self.lut.and(self.grade.lut.as_ref()).map_or(0.0, |l| l.1);
-        (self.grade.color.unwrap_or([1.0, 1.0, 1.0, 0.0]), [amount, (self.grade.color.is_some() as u8 | (rgb as u8) << 1) as f32])
+        (self.grade.color.unwrap_or([1.0, 1.0, 1.0, 0.0]), [amount, (self.grade.color.is_some() as u8 | source) as f32])
     }
 
     fn write_set(&self, gpu: &Gpu, set: vk::DescriptorSet, binding: u32, view: vk::ImageView) {
@@ -1621,10 +1687,10 @@ impl Renderer {
                 passthrough_final: false,
             });
         }
-        let mut fbo_scales: HashMap<String, u32> = HashMap::new();
+        let mut fbos: HashMap<String, (u32, vk::Format)> = HashMap::new();
         for (fx_idx, fx) in img.effects.iter().enumerate() {
             for fb in &fx.fbos {
-                fbo_scales.insert(fb.name.clone(), fb.scale);
+                fbos.insert(fb.name.clone(), (fb.scale, if fb.wide { self.scene_format } else { self.format }));
             }
             for (pass_idx, ep) in fx.passes.iter().enumerate() {
                 specs.push(Spec {
@@ -1707,8 +1773,8 @@ impl Renderer {
                     effect_input = as_input.clone();
                     in_target_seq = true;
                 }
-                let s = fbo_scales.get(tname).copied().unwrap_or(1).max(1);
-                PassDst::Named(tname.clone(), dim[0] / s, dim[1] / s)
+                let (s, format) = fbos.get(tname).copied().unwrap_or((1, self.scene_format));
+                PassDst::Named(tname.clone(), dim[0] / s, dim[1] / s, format)
             } else if k == m - 1 {
                 PassDst::Scene
             } else {
@@ -1740,16 +1806,16 @@ impl Renderer {
             for i in slot_ids {
                 // a PBR mask's painted components ride on its .tex flags
                 let r = slot_names.get(&i).filter(|_| i < FX_SLOTS).and_then(|n| {
-                    self.resolve_tex_ref(gpu, assets, cache, n, &self_comp_a, &self_comp_b, &fbo_scales, dim, &effect_input, &as_input)
+                    self.resolve_tex_ref(gpu, assets, cache, n, &self_comp_a, &self_comp_b, &fbos, dim, &effect_input, &as_input)
                 });
                 bound_slots.push((i, if let Some(TexRef::Asset(t)) = r { self.texs[t].components } else { 0 }));
             }
 
             let slot0_ref = slot_names.get(&0).and_then(|n| {
-                self.resolve_tex_ref(gpu, assets, cache, n, &self_comp_a, &self_comp_b, &fbo_scales, dim, &effect_input, &as_input)
+                self.resolve_tex_ref(gpu, assets, cache, n, &self_comp_a, &self_comp_b, &fbos, dim, &effect_input, &as_input)
             }).or_else(|| as_input.clone());
             let slot1_ref = slot_names.get(&1).and_then(|n| {
-                self.resolve_tex_ref(gpu, assets, cache, n, &self_comp_a, &self_comp_b, &fbo_scales, dim, &effect_input, &as_input)
+                self.resolve_tex_ref(gpu, assets, cache, n, &self_comp_a, &self_comp_b, &fbos, dim, &effect_input, &as_input)
             });
             let fmt0 = match slot0_ref { Some(TexRef::Asset(i)) => self.texs[i].fmt_code, _ => 0 };
             let fmt1 = match slot1_ref { Some(TexRef::Asset(i)) => self.texs[i].fmt_code, _ => 0 };
@@ -1807,6 +1873,10 @@ impl Renderer {
             if sp.mat.shader == "passthrough" && !quad_ndc {
                 combos.insert("TRANSFORM".into(), 1);
             }
+            if self.hdr.is_some() {
+                // only defined in HDR scenes: some shaders test it with #ifdef
+                combos.insert("HDR".into(), 1);
+            }
             let combo_vec: Vec<_> = combos.into_iter().collect();
 
             let sh = match shader::compile_shader(assets, sp.dir.as_deref(), &sp.mat.shader, &combo_vec, &bound_slots, fmt0, fmt1) {
@@ -1832,7 +1902,7 @@ impl Renderer {
                     if *idx == 0 && slots[0].is_some() && !sp.binds.iter().any(|(bi, _)| *bi == 0) && sp.textures.iter().all(|(ti, _)| *ti != 0) && sp.mat.textures.first().is_none_or(String::is_empty) {
                         continue;
                     }
-                    if let Some(tr) = self.resolve_tex_ref(gpu, assets, cache, name, &self_comp_a, &self_comp_b, &fbo_scales, dim, &effect_input, &as_input) {
+                    if let Some(tr) = self.resolve_tex_ref(gpu, assets, cache, name, &self_comp_a, &self_comp_b, &fbos, dim, &effect_input, &as_input) {
                         slots[*idx] = Some(tr);
                     }
                 }
@@ -1854,7 +1924,8 @@ impl Renderer {
             } else {
                 None
             };
-            let pipe = self.fx_pipeline(gpu, &sh.vert_spv, &sh.frag_spv, sp.mat.blend, offscreen, skinned, is_mesh, depth_cull)?;
+            let format = if let PassDst::Named(.., f) = dst { f } else { self.scene_format };
+            let pipe = self.fx_pipeline(gpu, format, &sh.vert_spv, &sh.frag_spv, sp.mat.blend, offscreen, skinned, is_mesh, depth_cull)?;
 
             let align = gpu.ubo_align as usize;
             let aligned = sh.ubo_size.next_multiple_of(align);
@@ -2038,8 +2109,8 @@ impl Renderer {
 
             // Advance ping-pong / target state for subsequent pass
             match &compiled_passes.last().unwrap().dst {
-                PassDst::Named(n, nw, nh) => {
-                    as_input = Some(TexRef::Named(n.clone(), *nw, *nh));
+                PassDst::Named(n, nw, nh, format) => {
+                    as_input = Some(TexRef::Named(n.clone(), *nw, *nh, *format));
                 }
                 PassDst::Scratch(sw, sh, pw) => {
                     as_input = Some(TexRef::Scratch(*sw, *sh, *pw));
@@ -2119,7 +2190,7 @@ impl Renderer {
         name: &str,
         self_a: &str,
         self_b: &str,
-        fbo_scales: &HashMap<String, u32>,
+        fbos: &HashMap<String, (u32, vk::Format)>,
         dim: [u32; 2],
         effect_input: &Option<TexRef>,
         as_input: &Option<TexRef>,
@@ -2136,9 +2207,9 @@ impl Renderer {
         if name.starts_with("_alias_") {
             return None;
         }
-        if is_render_target(name, fbo_scales) {
-            let s = fbo_scales.get(name).copied().unwrap_or(1).max(1);
-            return Some(TexRef::Named(name.to_string(), dim[0] / s, dim[1] / s));
+        if is_render_target(name, fbos) {
+            let (s, format) = fbos.get(name).copied().unwrap_or((1, self.scene_format));
+            return Some(TexRef::Named(name.to_string(), dim[0] / s, dim[1] / s, format));
         }
         self.texture(gpu, assets, cache, name).map(TexRef::Asset)
     }
@@ -2273,13 +2344,17 @@ impl Renderer {
             if self.bloom_add != vk::Pipeline::null() {
                 d.destroy_pipeline(self.bloom_add, None);
             }
+            if let Some(h) = self.hdr.take() {
+                h.quads.into_iter().chain([h.refract, h.bloom, h.bloom_add]).for_each(|p| d.destroy_pipeline(p, None));
+            }
+            self.scene_format = self.format;
             if let Some(s) = self.shadow.take() {
                 d.destroy_pipeline(s.pipe, None);
                 d.destroy_pipeline_layout(s.layout, None);
                 d.destroy_sampler(s.sampler, None);
                 destroy_tex(gpu, s.atlas);
             }
-            (self.bloom, self.bloom_sets, self.bloom_add) = (None, [vk::DescriptorSet::null(); 4], vk::Pipeline::null());
+            (self.bloom, self.bloom_sets, self.bloom_add) = (None, vec![], vk::Pipeline::null());
             for v in self.video.take().into_iter().chain(self.video_texs.drain(..).map(|mut v| {
                 if let Some((mut c, cache)) = v.convert.take() {
                     let _ = c.kill();
@@ -2417,11 +2492,11 @@ impl Renderer {
                                         let old = base_size.map(|v| v.round().max(1.0) as u32);
                                         *base_size = [nw as f32, nh as f32];
                                         for p in passes.iter_mut() {
-                                            if let PassDst::Scratch(w, h, _) | PassDst::Named(_, w, h) = &mut p.dst {
+                                            if let PassDst::Scratch(w, h, _) | PassDst::Named(_, w, h, _) = &mut p.dst {
                                                 refit(w, h, old, [nw, nh]);
                                             }
                                             for t in p.slots.iter_mut().flatten() {
-                                                if let TexRef::Scratch(w, h, _) | TexRef::Named(_, w, h) = t {
+                                                if let TexRef::Scratch(w, h, _) | TexRef::Named(_, w, h, _) = t {
                                                     refit(w, h, old, [nw, nh]);
                                                 }
                                             }
@@ -2433,12 +2508,12 @@ impl Renderer {
                         }
 
                         if !self.ubo_ptr.is_null() {
-                            let c = [color[0] * *overbright, color[1] * *overbright, color[2] * *overbright];
-                            let c4 = [c[0] * *brightness, c[1] * *brightness, c[2] * *brightness, *alpha];
+                            let hdr = self.hdr.is_some();
+                            let (c, c4) = layer_color(*color, *overbright, *brightness, *alpha, hdr);
                             for p in passes.iter() {
                                 let dst_slice = unsafe { std::slice::from_raw_parts_mut(self.ubo_ptr.add(p.ubo_off), p.ubo_init.len()) };
-                                for (f, v) in [(&p.dyn_f.alpha, &[*alpha][..]), (&p.dyn_f.user_alpha, &[*alpha]), (&p.dyn_f.color, &c), (&p.dyn_f.color4, &c4), (&p.dyn_f.brightness, &[*brightness])] {
-                                    if let Some(f) = f.as_ref().filter(|f| layer_writes(p.fx_id, p.passthrough_final, &p.fx_fields, f)) {
+                                for (f, v) in [(&p.dyn_f.alpha, &[*alpha][..]), (&p.dyn_f.user_alpha, &[*alpha]), (&p.dyn_f.color, &c), (&p.dyn_f.color4, &c4), (&p.dyn_f.brightness, &[*brightness][..!hdr as usize])] {
+                                    if let Some(f) = f.as_ref().filter(|f| !v.is_empty() && layer_writes(p.fx_id, p.passthrough_final, &p.fx_fields, f)) {
                                         write_field_slice(dst_slice, f, v);
                                     }
                                 }
@@ -2589,9 +2664,9 @@ impl Renderer {
                         let res = |w: u32, h: u32| ((if w == 0 { extent.width } else { w }).max(1), (if h == 0 { extent.height } else { h }).max(1));
                         match &p.dst {
                             PassDst::Scratch(w, h, _) if !self.pp_targets.contains_key(&res(*w, *h)) => missing = true,
-                            PassDst::Named(n, w, h) => {
+                            PassDst::Named(n, w, h, f) => {
                                 let (rw, rh) = res(*w, *h);
-                                if !self.named_targets.contains_key(&(n.clone(), rw, rh)) {
+                                if !self.named_targets.contains_key(&(n.clone(), rw, rh, *f)) {
                                     missing = true;
                                 }
                             }
@@ -2610,24 +2685,32 @@ impl Renderer {
             self.target_extent = (full, extent);
         }
         if scene_fb && self.scene_fb.is_none() {
-            let fb = Texture::target(gpu, self.format, full.width, full.height, 1)?;
+            let fb = Texture::target(gpu, self.scene_format, full.width, full.height, 1)?;
             if self.post_set != vk::DescriptorSet::null() {
                 self.write_set(gpu, self.post_set, 0, fb.view);
+            }
+            if self.hdr.is_some() {
+                self.write_set(gpu, self.bloom_sets[0], 0, fb.view);
             }
             self.scene_fb = Some(fb);
         }
         if self.needs_full_fb && self.full_fb.is_none() {
-            self.full_fb = Some(Texture::target(gpu, self.format, extent.width, extent.height, 1)?);
+            self.full_fb = Some(Texture::target(gpu, self.scene_format, extent.width, extent.height, 1)?);
         }
         if self.needs_depth && self.depth_fb.is_none() {
             self.depth_fb = Some(Texture::depth(gpu, full.width, full.height, false)?);
         }
-        if self.bloom.is_some() && self.bloom_rts.is_empty() {
-            for (w, h) in bloom_sizes(full) {
-                self.bloom_rts.push(Texture::target(gpu, self.format, w, h, 1)?);
-            }
-            for i in 0..3 {
+        if let (Some(b), true) = (self.bloom, self.bloom_rts.is_empty()) {
+            let sizes = match b {
+                Bloom::Standard { .. } => bloom_sizes(full).to_vec(),
+                Bloom::Hdr(b) => hdr_bloom_sizes(full, b.iterations),
+            };
+            for (i, (w, h)) in sizes.into_iter().enumerate() {
+                self.bloom_rts.push(Texture::target(gpu, self.scene_format, w, h, 1)?);
                 self.write_set(gpu, self.bloom_sets[i + 1], 0, self.bloom_rts[i].view);
+            }
+            if self.hdr.is_some() && self.post_set != vk::DescriptorSet::null() {
+                self.write_set(gpu, self.post_set, 1, self.bloom_rts[0].view);
             }
         }
         let mut need_pp = vec![];
@@ -2638,13 +2721,13 @@ impl Renderer {
                 for p in passes {
                     match &p.dst {
                         PassDst::Scratch(w, h, _) => need_pp.push(res_dim(*w, *h)),
-                        PassDst::Named(n, w, h) => need_named.push((n.clone(), res_dim(*w, *h))),
+                        PassDst::Named(n, w, h, f) => need_named.push((n.clone(), res_dim(*w, *h), *f)),
                         PassDst::Scene => {}
                     }
                     for s in p.slots.iter().flatten() {
                         match s {
                             TexRef::Scratch(w, h, _) => need_pp.push(res_dim(*w, *h)),
-                            TexRef::Named(n, w, h) => need_named.push((n.clone(), res_dim(*w, *h))),
+                            TexRef::Named(n, w, h, f) => need_named.push((n.clone(), res_dim(*w, *h), *f)),
                             _ => {}
                         }
                     }
@@ -2653,15 +2736,14 @@ impl Renderer {
         }
         for (rw, rh) in need_pp {
             if !self.pp_targets.contains_key(&(rw, rh)) {
-                let a = Texture::target(gpu, self.format, rw, rh, mip_count(rw, rh))?;
-                let b = Texture::target(gpu, self.format, rw, rh, mip_count(rw, rh))?;
+                let a = Texture::target(gpu, self.scene_format, rw, rh, mip_count(rw, rh))?;
+                let b = Texture::target(gpu, self.scene_format, rw, rh, mip_count(rw, rh))?;
                 self.pp_targets.insert((rw, rh), [a, b]);
             }
         }
-        for (n, (rw, rh)) in need_named {
-            let k = (n, rw, rh);
-            if !self.named_targets.contains_key(&k) {
-                self.named_targets.insert(k, Texture::target(gpu, self.format, rw, rh, 1)?);
+        for (n, (rw, rh), format) in need_named {
+            if let Entry::Vacant(e) = self.named_targets.entry((n, rw, rh, format)) {
+                e.insert(Texture::target(gpu, format, rw, rh, 1)?);
             }
         }
         self.target_gen = self.target_gen.wrapping_add(1);
@@ -2735,7 +2817,7 @@ impl Renderer {
         self.last_time = time;
         if let Some((w, h)) = self.video.as_ref().map(|v| (v.player.width as f32, v.player.height as f32)) {
             let (msz, r, n) = place(self.scaling, self.align, [w, h], [extent.width as f32, extent.height as f32]);
-            let (grade, mode) = self.grade_push(false);
+            let (grade, mode) = self.grade_push(0);
             let n = n * Mat4::from_scale(Vec3::new(if self.grade.flip { -1.0 } else { 1.0 }, 1.0, 1.0));
             let strip = self.strip(gpu, extent, r);
             let v = self.video.as_mut().expect("video");
@@ -2838,6 +2920,10 @@ impl Renderer {
             self.apply_patch(gpu, &tl_patch);
         }
         let _ = self.ensure_targets(gpu, full, extent);
+        if self.hdr.is_some() && (self.scene_fb.is_none() || self.bloom_rts.is_empty() || self.post_set == vk::DescriptorSet::null()) {
+            // out of memory or a failed load: the 16-bit pipelines can't draw on the screen image itself
+            return gvk::barrier(&gpu.device, cb, swap_image, vk::ImageLayout::UNDEFINED, to, 1);
+        }
         let strip = self.strip(gpu, full, rect);
         self.update_video_texs(gpu, cb);
         let d = &gpu.device;
@@ -2911,14 +2997,14 @@ impl Renderer {
                             if p.fx_id.is_some_and(|(f, _)| fx_hidden.get(f) == Some(&true)) {
                                 let rt = |t: &TexRef| match t {
                                     TexRef::Scratch(w, h, i) => Some(&self.pp_targets[&res_dim(*w, *h)][*i]),
-                                    TexRef::Named(n, w, h) => self.named_targets.get(&(n.clone(), res_dim(*w, *h).0, res_dim(*w, *h).1)),
+                                    TexRef::Named(n, w, h, f) => self.named_targets.get(&(n.clone(), res_dim(*w, *h).0, res_dim(*w, *h).1, *f)),
                                     TexRef::FullFb => self.full_fb.as_ref(),
                                     TexRef::ShadowAtlas => None,
                                     TexRef::Asset(i) => self.texs[*i].images.first(),
                                 };
                                 let dst = match &p.dst {
                                     PassDst::Scratch(w, h, i) => Some(TexRef::Scratch(*w, *h, *i)),
-                                    PassDst::Named(n, w, h) => Some(TexRef::Named(n.clone(), *w, *h)),
+                                    PassDst::Named(n, w, h, f) => Some(TexRef::Named(n.clone(), *w, *h, *f)),
                                     PassDst::Scene => None,
                                 };
                                 if let (Some(src), Some(dst)) = (p.slots[0].as_ref().and_then(rt), dst.as_ref().and_then(rt)) {
@@ -2966,9 +3052,9 @@ impl Renderer {
                                             let t = &self.pp_targets[&(rw, rh)][*idx];
                                             (if p.dst == PassDst::Scene { t.view } else { t.rt_view }, self.samplers[2])
                                         }
-                                        Some(TexRef::Named(n, w, h)) => {
+                                        Some(TexRef::Named(n, w, h, f)) => {
                                             let (rw, rh) = res_dim(*w, *h);
-                                            (self.named_targets[&(n.clone(), rw, rh)].view, self.samplers[2])
+                                            (self.named_targets[&(n.clone(), rw, rh, *f)].view, self.samplers[2])
                                         }
                                         None => (self.dummy.view, self.samplers[2]),
                                     };
@@ -2981,7 +3067,7 @@ impl Renderer {
 
                             let dst_ext = match &p.dst {
                                 PassDst::Scene => extent,
-                                PassDst::Scratch(w, h, _) | PassDst::Named(_, w, h) => {
+                                PassDst::Scratch(w, h, _) | PassDst::Named(_, w, h, _) => {
                                     let (rw, rh) = res_dim(*w, *h);
                                     vk::Extent2D { width: rw, height: rh }
                                 }
@@ -3040,7 +3126,7 @@ impl Renderer {
                                     if let Some(fld) = fld {
                                         let r = match &p.slots[*si] {
                                             Some(TexRef::FullFb) => [px[0], px[1], px[0], px[1]],
-                                            Some(TexRef::Scratch(w, h, _)) | Some(TexRef::Named(_, w, h)) => {
+                                            Some(TexRef::Scratch(w, h, _)) | Some(TexRef::Named(_, w, h, _)) => {
                                                 let (rw, rh) = res_dim(*w, *h);
                                                 [rw as f32, rh as f32, rw as f32, rh as f32]
                                             }
@@ -3112,13 +3198,13 @@ impl Renderer {
                                     end_scene(d, &mut in_scene_rp);
                                     let (rw, rh) = res_dim(*w, *h);
                                     let tgt = &self.pp_targets[&(rw, rh)][*idx];
-                                    begin_offscreen(d, cb, tgt, dst_ext);
+                                    begin_offscreen(d, cb, tgt, dst_ext, vk::AttachmentLoadOp::CLEAR);
                                 }
-                                PassDst::Named(n, w, h) => {
+                                PassDst::Named(n, w, h, f) => {
                                     end_scene(d, &mut in_scene_rp);
                                     let (rw, rh) = res_dim(*w, *h);
-                                    let tgt = &self.named_targets[&(n.clone(), rw, rh)];
-                                    begin_offscreen(d, cb, tgt, dst_ext);
+                                    let tgt = &self.named_targets[&(n.clone(), rw, rh, *f)];
+                                    begin_offscreen(d, cb, tgt, dst_ext, vk::AttachmentLoadOp::CLEAR);
                                 }
                             }
 
@@ -3146,17 +3232,18 @@ impl Renderer {
                                     let (rw, rh) = res_dim(*w, *h);
                                     end_offscreen(d, cb, self.pp_targets[&(rw, rh)][*idx].image);
                                 }
-                                PassDst::Named(n, w, h) => {
+                                PassDst::Named(n, w, h, f) => {
                                     let (rw, rh) = res_dim(*w, *h);
-                                    end_offscreen(d, cb, self.named_targets[&(n.clone(), rw, rh)].image);
+                                    end_offscreen(d, cb, self.named_targets[&(n.clone(), rw, rh, *f)].image);
                                 }
                             }
                         }
                     }
-                    Draw::Particles { world_visible, tex, norm_tex, refract_amount, xform, flags, overbright, blend, buf, count, .. } => {
+                    Draw::Particles { world_visible, tex, norm_tex, refract_amount, xform, flags, overbright, sim, blend, buf, count, .. } => {
                         if !*world_visible || *count == 0 {
                             continue;
                         }
+                        let light = *overbright * if self.hdr.is_some() { sim.brightness } else { 1.0 };
                         if let Some((ni, rset, tgen)) = norm_tex {
                             if let Some(full) = &self.full_fb {
                                 end_scene(d, &mut in_scene_rp);
@@ -3181,8 +3268,8 @@ impl Renderer {
                             let m = particle_mvp(self.scene_size, out_sz, place_n, vp, self.fov, *flags, *xform);
                             let t0 = &self.texs[*tex];
                             let tn = &self.texs[*ni];
-                            let push = Push { mvp: m.to_cols_array(), uv: t0.uv, color: [*overbright, *overbright, *overbright, 1.0], size: [1.0, 1.0], extra: [*refract_amount, tn.fmt_code as f32] };
-                            d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, self.refract_pipe);
+                            let push = Push { mvp: m.to_cols_array(), uv: t0.uv, color: [light, light, light, 1.0], size: [1.0, 1.0], extra: [*refract_amount, tn.fmt_code as f32] };
+                            d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, self.hdr.as_ref().map_or(self.refract_pipe, |h| h.refract));
                             d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::GRAPHICS, self.refract_layout, 0, &[*rset], &[]);
                             d.cmd_push_constants(cb, self.refract_layout, vk::ShaderStageFlags::VERTEX, 0, bytes(std::slice::from_ref(&push)));
                             d.cmd_bind_vertex_buffers(cb, 0, &[*buf], &[0]);
@@ -3191,9 +3278,9 @@ impl Renderer {
                             begin_scene(d, &mut scene_cleared, &mut in_scene_rp);
                             let m = particle_mvp(self.scene_size, out_sz, place_n, vp, self.fov, *flags, *xform);
                             let t = &self.texs[*tex];
-                            let push = Push { mvp: m.to_cols_array(), uv: t.uv, color: [*overbright, *overbright, *overbright, 1.0], size: [1.0, 1.0], extra: [0.0; 2] };
+                            let push = Push { mvp: m.to_cols_array(), uv: t.uv, color: [light, light, light, 1.0], size: [1.0, 1.0], extra: [0.0; 2] };
                             let bi = match blend { Blend::Opaque => 0, Blend::Translucent => 1, Blend::Additive => 2 };
-                            d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, self.pipelines[bi]);
+                            d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, self.hdr.as_ref().map_or(self.pipelines, |h| h.quads)[bi]);
                             d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::GRAPHICS, self.layout, 0, &[t.sets[0]], &[]);
                             d.cmd_push_constants(cb, self.layout, vk::ShaderStageFlags::VERTEX, 0, bytes(std::slice::from_ref(&push)));
                             d.cmd_bind_vertex_buffers(cb, 0, &[*buf], &[0]);
@@ -3204,7 +3291,7 @@ impl Renderer {
             }
 
             end_scene(d, &mut in_scene_rp);
-            if let (Some([strength, threshold, r, g, b]), [q, e, bl]) = (self.bloom, &self.bloom_rts[..]) {
+            if let (Some(Bloom::Standard { strength, threshold, tint: [r, g, b] }), [q, e, bl]) = (self.bloom, &self.bloom_rts[..]) {
                 // WE's standard bloom: threshold to 1/4, blur x to 1/8, blur y, then add onto the scene.
                 gvk::barrier(d, cb, scene_img, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, 1);
                 self.write_set(gpu, self.bloom_sets[0], 0, scene_view);
@@ -3212,7 +3299,7 @@ impl Renderer {
                 d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, self.video_pipe);
                 d.cmd_bind_vertex_buffers(cb, 0, &[self.quad_ndc.0], &[0]);
                 for (i, (dst, mode)) in [(q, 4.0), (e, 8.0), (bl, 16.0)].into_iter().enumerate() {
-                    begin_offscreen(d, cb, dst, vk::Extent2D { width: dst.width, height: dst.height });
+                    begin_offscreen(d, cb, dst, vk::Extent2D { width: dst.width, height: dst.height }, vk::AttachmentLoadOp::CLEAR);
                     let color = if i == 0 { [r, g, b, 1.0] } else { [1.0; 4] };
                     let push = Push { mvp: Mat4::IDENTITY.to_cols_array(), uv: [texel[0], texel[1], threshold, strength], color, size: [1.0, 1.0], extra: [0.0, mode] };
                     d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::GRAPHICS, self.refract_layout, 0, &[self.bloom_sets[i]], &[]);
@@ -3233,15 +3320,34 @@ impl Renderer {
                 d.cmd_draw(cb, 6, 1, 0, 0);
                 d.cmd_end_rendering(cb);
             }
+            if let (Some(Bloom::Hdr(b)), Some(pipes)) = (self.bloom, &self.hdr) {
+                gvk::barrier(d, cb, scene_img, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, 1);
+                let ([threshold, knee], tint) = hdr_threshold(&b, self.bloom_rts.len());
+                d.cmd_bind_vertex_buffers(cb, 0, &[self.quad_ndc.0], &[0]);
+                for p in hdr_passes(self.bloom_rts.len()) {
+                    let dst = &self.bloom_rts[p.dst];
+                    let ext = vk::Extent2D { width: dst.width, height: dst.height };
+                    begin_offscreen(d, cb, dst, ext, if p.mode < 2.0 { vk::AttachmentLoadOp::CLEAR } else { vk::AttachmentLoadOp::LOAD });
+                    let texel = [p.scale / full.width as f32, p.scale / full.height as f32];
+                    let push = Push { mvp: Mat4::IDENTITY.to_cols_array(), uv: [texel[0], texel[1], threshold, knee], color: [tint[0], tint[1], tint[2], 1.0], size: [1.0, 1.0], extra: [b.scatter, p.mode] };
+                    d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, if p.mode < 2.0 { pipes.bloom } else { pipes.bloom_add });
+                    d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::GRAPHICS, self.refract_layout, 0, &[self.bloom_sets[p.src]], &[]);
+                    d.cmd_push_constants(cb, self.refract_layout, vk::ShaderStageFlags::VERTEX, 0, bytes(std::slice::from_ref(&push)));
+                    d.cmd_draw(cb, 6, 1, 0, 0);
+                    end_offscreen(d, cb, dst.image);
+                }
+                gvk::barrier(d, cb, scene_img, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, 1);
+            }
             if self.post() && scene_img != swap_image {
                 gvk::barrier(d, cb, scene_img, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, 1);
                 gvk::barrier(d, cb, swap_image, vk::ImageLayout::UNDEFINED, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, 1);
-                let att = [vk::RenderingAttachmentInfo::default().image_view(swap_view).image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL).load_op(vk::AttachmentLoadOp::DONT_CARE).store_op(vk::AttachmentStoreOp::STORE)];
+                let att = [vk::RenderingAttachmentInfo::default().image_view(swap_view).image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL).load_op(vk::AttachmentLoadOp::CLEAR).store_op(vk::AttachmentStoreOp::STORE)];
                 let area = vk::Rect2D { offset: vk::Offset2D::default(), extent: full };
                 d.cmd_begin_rendering(cb, &vk::RenderingInfo::default().render_area(area).layer_count(1).color_attachments(&att));
                 d.cmd_set_viewport(cb, 0, &[viewport(area)]);
-                d.cmd_set_scissor(cb, 0, &[area]);
-                let (grade, mode) = self.grade_push(true);
+                // the glow would reach past the picture
+                d.cmd_set_scissor(cb, 0, &[if self.hdr.is_some() { rect } else { area }]);
+                let (grade, mode) = self.grade_push(if self.hdr.is_some() { 32 } else { 2 });
                 let push = Push { mvp: Mat4::IDENTITY.to_cols_array(), uv: grade, color: [1.0; 4], size: [1.0, 1.0], extra: mode };
                 d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, self.video_pipe);
                 d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::GRAPHICS, self.refract_layout, 0, &[self.post_set], &[]);
@@ -3264,12 +3370,13 @@ impl Renderer {
     }
 }
 
-unsafe fn begin_offscreen(d: &ash::Device, cb: vk::CommandBuffer, tgt: &Texture, ext: vk::Extent2D) {
-    gvk::barrier(d, cb, tgt.image, vk::ImageLayout::UNDEFINED, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, 1);
+unsafe fn begin_offscreen(d: &ash::Device, cb: vk::CommandBuffer, tgt: &Texture, ext: vk::Extent2D, load: vk::AttachmentLoadOp) {
+    let from = if load == vk::AttachmentLoadOp::LOAD { vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL } else { vk::ImageLayout::UNDEFINED };
+    gvk::barrier(d, cb, tgt.image, from, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, 1);
     let att = [vk::RenderingAttachmentInfo::default()
         .image_view(tgt.rt_view)
         .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-        .load_op(vk::AttachmentLoadOp::CLEAR)
+        .load_op(load)
         .store_op(vk::AttachmentStoreOp::STORE)
         .clear_value(vk::ClearValue { color: vk::ClearColorValue { float32: [0.0, 0.0, 0.0, 0.0] } })];
     let area = vk::Rect2D { offset: vk::Offset2D::default(), extent: ext };
@@ -3341,6 +3448,13 @@ fn pass0_blend(color_blend: i32, passthrough_final: bool, base_blend: Blend) -> 
     if passthrough_final && color_blend == 31 { base_blend } else { Blend::Opaque }
 }
 
+/// `g_Color` and `g_Color4` of a layer. In HDR scenes the brightness is part of the color, as in WE, so it reaches every shader and `g_Brightness` stays the material's own.
+fn layer_color(color: [f32; 3], overbright: f32, brightness: f32, alpha: f32, hdr: bool) -> ([f32; 3], [f32; 4]) {
+    let c = color.map(|v| v * overbright);
+    let [r, g, b] = c.map(|v| v * brightness);
+    (if hdr { [r, g, b] } else { c }, [r, g, b, alpha])
+}
+
 /// Layer alpha, color and brightness reach a pass's uniform unless an effect binds it to its own constant
 /// (the opacity effect's `g_UserAlpha` is its `alpha`), or the pass is `effectpassthrough`, which wallpaper64.exe
 /// (`0x1401ea030..0x1401ea063`) draws with unit `g_Color4` so the layer tint and alpha are not squared.
@@ -3361,8 +3475,8 @@ fn write_static_uniforms(
         ([1.0, 1.0, 1.0], [1.0, 1.0, 1.0, 1.0], 1.0, 1.0)
     } else {
         let ob = img.material.overbright;
-        let c = [img.color[0] * ob, img.color[1] * ob, img.color[2] * ob];
-        (c, [c[0] * img.brightness, c[1] * img.brightness, c[2] * img.brightness, img.alpha], img.brightness, img.alpha)
+        let (c, c4) = layer_color(img.color, ob, img.brightness, img.alpha, matches!(sc.bloom, Some(Bloom::Hdr(_))));
+        (c, c4, img.brightness, img.alpha)
     };
     sh.write_f32(buf, "g_Brightness", &[brightness]);
     sh.write_f32(buf, "g_UserAlpha", &[alpha]);
@@ -3583,7 +3697,7 @@ fn frame_uv(f: &tex::Frame, atlases: &[(u32, u32)]) -> [f32; 4] {
     [f.x / w, f.y / h, f.w / w, f.h / h]
 }
 
-fn is_render_target(name: &str, fbos: &HashMap<String, u32>) -> bool {
+fn is_render_target<T>(name: &str, fbos: &HashMap<String, T>) -> bool {
     name.starts_with("_rt_") || fbos.contains_key(name)
 }
 
@@ -3793,8 +3907,8 @@ fn check_mip_sizes(fmt: vk::Format, mips: &[tex::Mip]) -> R<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{image_model, layer_local_persp, layer_writes, pass0_blend, passthrough_blend, persp_front_face, resolve_shape_quad_points, shadow_atlas_size, shadow_caster_vp, shape_quad_verts, Align, bloom_sizes, front_face, model_view_proj, scene_camera, shake_offset, anchor_offset, scene_insets, EffectFailed, PosTex, Scaling, image_rect, cover, edge_blits, strip_layout, frame_uv, is_render_target, mip_count, scene_scratch, PassDst, TexRef, rgba_mips, screen_footprint, Cursor, cursor_events, cursor_world, layer_local, parallax_offset, parallax_step, persp_mvp, place, pointer_uv, refit, retry_without_failing_effects, write_field_slice};
-    use crate::scene::Blend;
+    use super::{image_model, layer_color, layer_local_persp, layer_writes, pass0_blend, passthrough_blend, persp_front_face, resolve_shape_quad_points, shadow_atlas_size, shadow_caster_vp, shape_quad_verts, Align, bloom_sizes, hdr_bloom_sizes, hdr_passes, hdr_threshold, front_face, model_view_proj, scene_camera, shake_offset, anchor_offset, scene_insets, EffectFailed, PosTex, Scaling, image_rect, cover, edge_blits, strip_layout, frame_uv, is_render_target, mip_count, scene_scratch, PassDst, TexRef, rgba_mips, screen_footprint, Cursor, cursor_events, cursor_world, layer_local, parallax_offset, parallax_step, persp_mvp, place, pointer_uv, refit, retry_without_failing_effects, write_field_slice};
+    use crate::scene::{Blend, HdrBloom};
     use ash::vk;
     use crate::scene::Xform;
     use crate::shader::{self, UboField, UniformTy};
@@ -3850,6 +3964,41 @@ mod tests {
     fn bloom_targets_are_quarter_eighth_and_eighth_of_the_frame() {
         assert_eq!(bloom_sizes(vk::Extent2D { width: 1920, height: 1080 }), [(480, 270), (240, 135), (240, 135)]);
         assert_eq!(bloom_sizes(vk::Extent2D { width: 3840, height: 2160 }), [(960, 540), (480, 270), (480, 270)]);
+    }
+
+    #[test]
+    fn hdr_bloom_halves_the_frame_once_per_iteration() {
+        let e = |width, height| vk::Extent2D { width, height };
+        assert_eq!(hdr_bloom_sizes(e(1920, 1080), 8), [(960, 540), (480, 270), (240, 135), (120, 67), (60, 33), (30, 16), (15, 8), (7, 4)]);
+        assert_eq!(hdr_bloom_sizes(e(1920, 1080), 3), [(960, 540), (480, 270), (240, 135)]);
+        assert_eq!(hdr_bloom_sizes(e(1920, 1080), 20).len(), 8);
+        assert_eq!(hdr_bloom_sizes(e(1920, 1080), 0), [(960, 540)]);
+        assert_eq!(hdr_bloom_sizes(e(1920, 9), 8), [(960, 4), (480, 2), (240, 1)], "stops when the short side is one pixel");
+        assert_eq!(hdr_bloom_sizes(e(1, 1), 8), [(1, 1)]);
+    }
+
+    #[test]
+    fn hdr_bloom_strength_is_shared_over_the_scattered_levels() {
+        let b = HdrBloom { strength: 2.0, threshold: 1.0, feather: 0.1, scatter: 1.619, iterations: 8, tint: [1.0, 0.5, 0.0] };
+        let (blend, tint) = hdr_threshold(&b, 8);
+        assert_eq!(blend, [1.0, 0.1]);
+        let k = 2.0 / (1.619f32.powi(6) + 1.0);
+        assert!((tint[0] - k).abs() < 1e-6 && (tint[1] - k / 2.0).abs() < 1e-6 && tint[2] == 0.0);
+        assert_eq!(hdr_threshold(&b, 1).1[0], 1.0, "one or two levels: scatter^0 + 1");
+        assert_eq!(hdr_threshold(&b, 2).1[0], 1.0);
+    }
+
+    #[test]
+    fn layer_brightness_is_part_of_the_color_in_hdr_scenes() {
+        assert_eq!(layer_color([0.5, 1.0, 0.25], 1.0, 2.0, 0.5, false), ([0.5, 1.0, 0.25], [1.0, 2.0, 0.5, 0.5]));
+        assert_eq!(layer_color([0.5, 1.0, 0.25], 1.0, 2.0, 0.5, true), ([1.0, 2.0, 0.5], [1.0, 2.0, 0.5, 0.5]));
+    }
+
+    #[test]
+    fn hdr_bloom_passes_go_down_then_add_back_up() {
+        let p = hdr_passes(4);
+        assert_eq!(p.iter().map(|p| (p.src, p.dst, p.scale, p.mode)).collect::<Vec<_>>(), [(0, 0, 1.0, 0.0), (1, 1, 2.0, 1.0), (2, 2, 4.0, 1.0), (3, 3, 8.0, 1.0), (4, 2, 8.0, 3.0), (3, 1, 4.0, 3.0), (2, 0, 2.0, 2.0)]);
+        assert_eq!(hdr_passes(1).len(), 1);
     }
 
     #[test]
@@ -3946,7 +4095,7 @@ mod tests {
     #[test]
     fn scene_passes_build_mips_for_every_scratch_input() {
         let mut slots: [Option<TexRef>; super::FX_SLOTS] = Default::default();
-        (slots[0], slots[2], slots[3]) = (Some(TexRef::Named("_rt_QuarterCompoBuffer1".into(), 960, 540)), Some(TexRef::Scratch(3840, 2160, 0)), Some(TexRef::Scratch(3840, 2160, 0)));
+        (slots[0], slots[2], slots[3]) = (Some(TexRef::Named("_rt_QuarterCompoBuffer1".into(), 960, 540, vk::Format::B8G8R8A8_UNORM)), Some(TexRef::Scratch(3840, 2160, 0)), Some(TexRef::Scratch(3840, 2160, 0)));
         assert_eq!(scene_scratch(&PassDst::Scene, &slots), vec![(3840, 2160, 0)]);
         assert!(scene_scratch(&PassDst::Scratch(3840, 2160, 1), &slots).is_empty());
     }
