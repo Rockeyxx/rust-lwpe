@@ -21,7 +21,7 @@ Each feature counts as 1 when it is done, as 0.5 when only part of it is done, a
 | Mouse input and camera parallax | done | |
 | User options of a wallpaper | done | |
 | SceneScript | partly | 359 of the 626 API members exist |
-| Keyframe animation (timelines) | partly | `visible` timelines, particle timelines |
+| Keyframe animation (timelines) | partly | `visible` timelines |
 | Bloom | partly | HDR bloom (Post-processing Ultra) |
 | Camera shake and zoom | partly | shake in 3D scenes |
 | Lights on image layers | done | |

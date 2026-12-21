@@ -478,6 +478,20 @@ impl Sim {
         self.ps.truncate(self.max);
     }
 
+    /// Set an `instanceoverride` value while running: `rate` and `count` act at once, the rest on particles spawned from now on.
+    pub fn set_override(&mut self, name: &str, v: [f32; 4]) {
+        match name {
+            "alpha" => self.o_alpha = v[0],
+            "size" => self.o_size = v[0],
+            "speed" => self.o_speed = v[0],
+            "lifetime" => self.o_life = v[0],
+            "rate" => self.o_rate = v[0].max(0.0),
+            "count" => self.o_count = v[0].max(0.0),
+            "colorn" => self.o_colorn = [v[0], v[1], v[2]],
+            _ => {}
+        }
+    }
+
     pub fn positions(&self) -> Vec<[f32; 3]> {
         self.ps.iter().map(|p| p.pos).collect()
     }
@@ -1157,6 +1171,24 @@ mod tests {
         let mut s = Sim::new(&burst, &json!({"count": 3.0}), 1);
         s.step(0.1);
         assert_eq!(s.positions().len(), 4, "one-shot emitters ignore it");
+    }
+
+    #[test]
+    fn live_overrides_change_new_particles_only() {
+        let sys = json!({"maxcount": 100, "emitter": [{"name": "boxrandom", "rate": 1, "distancemax": "0 0 0"}],
+                         "initializer": [{"name": "lifetimerandom", "min": 8, "max": 8}, {"name": "sizerandom", "min": 100, "max": 100}]});
+        let mut s = Sim::new(&sys, &Value::Null, 1);
+        s.step(1.0);
+        for (k, v) in [("alpha", [0.25, 0.0, 0.0, 0.0]), ("size", [2.0, 0.0, 0.0, 0.0]), ("colorn", [1.0, 0.0, 0.0, 0.0]), ("unknown", [9.0; 4])] {
+            s.set_override(k, v);
+        }
+        s.step(1.0);
+        let mut out = vec![];
+        s.instances(&mut out);
+        assert_eq!(out.iter().map(|p| (p.0[2], p.1)).collect::<Vec<_>>(), vec![(50.0, [1.0; 4]), (100.0, [1.0, 0.0, 0.0, 0.25])]);
+        s.set_override("rate", [0.0; 4]);
+        s.step(5.0);
+        assert_eq!(s.positions().len(), 2, "rate acts on the running simulation");
     }
 
     #[test]

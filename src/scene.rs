@@ -253,6 +253,9 @@ fn plain_values(props: &Value) -> Value {
 /// `FxConst` effect index for scripts on the constants of a layer's own material.
 pub const MATERIAL_PASS: usize = usize::MAX;
 
+/// `FxConst` effect index for a particle object's `instanceoverride` values.
+pub const INSTANCE_PASS: usize = usize::MAX - 1;
+
 fn collect_const_scripts(scripts: &mut Vec<ScriptBinding>, timelines: &mut Vec<Track>, csv: Option<&Value>, obj_id: i64, fx_idx: usize, pass_idx: usize) {
     for (ck, cv) in csv.and_then(Value::as_object).into_iter().flatten() {
         let v = val(cv);
@@ -1050,6 +1053,7 @@ pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>) -> Result
             collect_script(&mut scripts, ScriptTarget::Origin(id), o.get("origin"), ScriptVal::Vec3(local_xf.origin));
             collect_script(&mut scripts, ScriptTarget::Scale(id), o.get("scale"), ScriptVal::Vec3(local_xf.scale));
             collect_script(&mut scripts, ScriptTarget::Angles(id), o.get("angles"), ScriptVal::Vec3(local_xf.angles));
+            collect_const_scripts(&mut scripts, &mut timelines, o.get("instanceoverride"), id, INSTANCE_PASS, 0);
             let mat = sys.get("material").and_then(Value::as_str).and_then(|m| material(a, m, &user_props));
             let children = sys
                 .get("children")

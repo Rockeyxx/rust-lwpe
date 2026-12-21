@@ -2,7 +2,7 @@
 
 use crate::audio::Spectrum;
 use crate::media::MediaEvent;
-use crate::scene::{Assets, Layer, Scene, ScriptTarget, ScriptVal};
+use crate::scene::{self, Assets, Image, Layer, Scene, ScriptTarget, ScriptVal};
 use crate::timeline::{self, Cmd, Player};
 use rquickjs::{Array, Context, Object, Runtime, Value};
 use std::collections::{HashMap, HashSet};
@@ -106,6 +106,7 @@ globalThis.console = globalThis.console || { log() {}, info() {}, warn() {}, err
 globalThis.shared = globalThis.shared || Object.create(null);
 globalThis.__modules = Object.create(null);
 globalThis.__layers = Object.create(null);
+globalThis.__order = [];
 globalThis.__layersByName = Object.create(null);
 globalThis.__watchedSet = new Set();
 globalThis.__watchedIds = [];
@@ -115,8 +116,50 @@ globalThis.__watchId = function(id) {
     globalThis.__watchedIds.push(id);
   }
 };
+// Watch a listed layer only once a script writes to it, so listing a whole scene stays cheap.
+globalThis.__watchOnWrite = function(l) {
+  if (globalThis.__watchedSet.has(l.id) || l.__lazy) return l;
+  const vals = {};
+  Object.defineProperty(l, '__lazy', { value: true, configurable: true });
+  for (const k of ['visible', 'alpha', 'color', 'origin', 'scale', 'angles', 'text']) {
+    vals[k] = l[k];
+    Object.defineProperty(l, k, {
+      get() { return vals[k]; },
+      set(v) {
+        vals[k] = v;
+        for (const n in vals) Object.defineProperty(l, n, { value: vals[n], writable: true, enumerable: true, configurable: true });
+        delete l.__lazy;
+        globalThis.__watchId(l.id);
+      },
+      enumerable: true, configurable: true
+    });
+  }
+  return l;
+};
 globalThis.__fxSlots = Object.create(null);
 globalThis.__fxList = [];
+// One value of an effect pass, of a model's own material (fxIdx -1) or of a particle instance (fxIdx -2).
+globalThis.__fxKey = (objId, fxIdx, passIdx, name) => objId + ':' + fxIdx + ':' + passIdx + ':' + name.toLowerCase();
+globalThis.__fxSlot = function(objId, fxIdx, passIdx, name, val) {
+  const k = __fxKey(objId, fxIdx, passIdx, name);
+  return __fxSlots[k] || (__fxSlots[k] = __fxList[__fxList.push({ objId, fxIdx, passIdx, name, isVec: typeof val === 'object', val, dirty: false }) - 1]);
+};
+// IMaterial or IParticleSystemInstance: those values as properties. `bound` is the property getAnimation() means without a name.
+globalThis.__fxObject = function(objId, fxIdx, passIdx, vals, bound) {
+  for (const n in vals) __fxSlot(objId, fxIdx, passIdx, n, vals[n]);
+  const own = { getAnimation(n) { return globalThis.__tlFind(n === undefined ? bound : n, objId, fxIdx, passIdx); } };
+  return new Proxy(own, {
+    get(t, n) {
+      if (n in t || typeof n !== 'string') return t[n];
+      const s = __fxSlots[__fxKey(objId, fxIdx, passIdx, n)];
+      return s && s.val;
+    },
+    set(t, n, v) {
+      if (v !== undefined && v !== null) __writeFx(__fxSlot(objId, fxIdx, passIdx, String(n), typeof v === 'object' ? new Vec3(0, 0, 0) : 0), v);
+      return true;
+    }
+  });
+};
 globalThis.__fxvList = [];
 globalThis.__fxByName = {};
 globalThis.__fxvByKey = {};
@@ -179,7 +222,7 @@ globalThis.thisScene = {
     return null;
   },
   enumerateLayers() {
-    return Object.values(globalThis.__layers);
+    return globalThis.__order.map(l => globalThis.__watchOnWrite(l));
   },
   getAnimation(n) { return globalThis.__tlFind(n); },
   getInitialLayerConfig(name) {
@@ -252,6 +295,7 @@ globalThis.__makeLayer = function(id, name, visible, alpha, c, o, s, a, sz, text
   };
   Object.defineProperty(l, 'solid', { get() { return solid; }, set(v) { solid = !!v; globalThis.__solidDirty = true; }, enumerable: true });
   globalThis.__layers[id] = l;
+  globalThis.__order.push(l);
   if (name && !globalThis.__layersByName[name]) globalThis.__layersByName[name] = l;
   return l;
 };
@@ -355,6 +399,11 @@ function __readSlot(s) {
   if (s.kind === 3) return s.fxv.visible;
   return undefined;
 }
+function __writeFx(fx, v) {
+  if (fx.isVec || (typeof v === 'object')) fx.val = __toVec3(v, fx.val);
+  else { const n = Number(v); if (Number.isFinite(n)) fx.val = n; }
+  fx.dirty = true;
+}
 function __writeSlot(s, v) {
   if (v === undefined || v === null) return;
   if (s.kind === 0) {
@@ -364,9 +413,7 @@ function __writeSlot(s, v) {
     else if (p === 'text') s.layer.text = String(v);
     else s.layer[p] = __toVec3(v, s.layer[p]);
   } else if (s.kind === 1) {
-    if (s.fx.isVec || (typeof v === 'object')) s.fx.val = __toVec3(v, s.fx.val);
-    else { const n = Number(v); if (Number.isFinite(n)) s.fx.val = n; }
-    s.fx.dirty = true;
+    __writeFx(s.fx, v);
   } else if (s.kind === 3) {
     s.fxv.visible = v;
   } else if (s.kind === 2) {
@@ -574,6 +621,47 @@ fn prop_vec3<'a>(obj: &Object<'a>, k: &str, def: [f32; 3]) -> [f32; 3] {
     [prop_f32(&v, "x", def[0]), prop_f32(&v, "y", def[1]), prop_f32(&v, "z", def[2])]
 }
 
+/// The values a script can read on an effect pass, a model's own material or a particle instance, as a JS object.
+fn fx_values(sc: &Scene, obj_id: i64, fx_idx: usize, pass_idx: usize) -> String {
+    let mut vals: Vec<(&str, &serde_json::Value)> = vec![];
+    let mut defaults = "";
+    for l in &sc.layers {
+        match l {
+            Layer::Particles(p) if p.id == obj_id && fx_idx == scene::INSTANCE_PASS => {
+                defaults = "alpha: 1, size: 1, count: 1, speed: 1, lifetime: 1, rate: 1, colorn: new Vec3(1, 1, 1),";
+                vals.extend(p.over.as_object().into_iter().flatten().filter(|(k, _)| *k != "id").map(|(k, v)| (k.as_str(), scene::val(v))));
+            }
+            Layer::Image(Image { id, effects, material, .. }) if *id == obj_id => {
+                let pass = effects.get(fx_idx).and_then(|e| e.passes.get(pass_idx));
+                let mats = if fx_idx == scene::MATERIAL_PASS { Some(material) } else { pass.map(|p| &p.material) };
+                let consts = pass.into_iter().flat_map(|p| &p.constants).chain(mats.into_iter().flat_map(|m| &m.constants));
+                vals.extend(consts.map(|(k, v)| (k.as_str(), v)));
+            }
+            Layer::Text(t) if t.id == obj_id => {
+                let pass = t.effects.get(fx_idx).and_then(|e| e.passes.get(pass_idx));
+                vals.extend(pass.into_iter().flat_map(|p| p.constants.iter().chain(&p.material.constants)).map(|(k, v)| (k.as_str(), v)));
+            }
+            _ => {}
+        }
+    }
+    let mut out = format!("{{{defaults}");
+    for (i, &(k, v)) in vals.iter().enumerate() {
+        // the scene's value comes before the material file's
+        if vals[..i].iter().any(|(n, _)| n.eq_ignore_ascii_case(k)) {
+            continue;
+        }
+        let _ = match v.as_f64() {
+            Some(n) => write!(out, "{}: {n},", serde_json::Value::from(k)),
+            None => {
+                let [x, y, z] = scene::vec(Some(v), [0.0; 3]);
+                write!(out, "{}: new Vec3({x}, {y}, {z}),", serde_json::Value::from(k))
+            }
+        };
+    }
+    out.push('}');
+    out
+}
+
 impl ScriptRuntime {
     pub fn new(sc: &Scene, assets: &Assets) -> Result<Self, String> {
         let rt = Runtime::new().map_err(|e| format!("quickjs runtime: {e}"))?;
@@ -655,6 +743,13 @@ impl ScriptRuntime {
                     .collect();
                 eval_str(&format!("globalThis.__tl = {};", serde_json::Value::from(reg)), "timelines")?;
             }
+            if sc.scripts.iter().any(|b| b.source.contains(".instance")) {
+                for l in &sc.layers {
+                    let Layer::Particles(p) = l else { continue };
+                    let vals = fx_values(sc, p.id, scene::INSTANCE_PASS, 0);
+                    eval_str(&format!("__layers[{0}].instance = __fxObject({0}, {1}, 0, {vals});", p.id, scene::INSTANCE_PASS as i64), "particle instance")?;
+                }
+            }
             let mut watched = HashSet::new();
             for b in &sc.scripts {
                 let body = strip_es_module(&b.source, None);
@@ -689,21 +784,12 @@ impl ScriptRuntime {
                         (0, *id, "prop: 'text'".to_string())
                     }
                     ScriptTarget::FxConst { obj_id, fx_idx, pass_idx, name } => {
-                        let nj = serde_json::to_string(name).unwrap_or_else(|_| "\"\"".into());
-                        let (is_vec, init_expr) = match b.initial {
-                            ScriptVal::Num(n) => ("false", format!("{n}")),
-                            ScriptVal::Vec3(v) => ("true", format!("new Vec3({}, {}, {})", v[0], v[1], v[2])),
-                            _ => ("false", "0".into()),
+                        let init_expr = match b.initial {
+                            ScriptVal::Num(n) => format!("{n}"),
+                            ScriptVal::Vec3(v) => format!("new Vec3({}, {}, {})", v[0], v[1], v[2]),
+                            _ => "0".into(),
                         };
-                        let key = format!("{obj_id}:{fx_idx}:{pass_idx}:{name}");
-                        let kj = serde_json::to_string(&key).unwrap();
-                        (
-                            1,
-                            *obj_id,
-                            format!(
-                                "fx: (__fxSlots[{kj}] || (__fxSlots[{kj}] = globalThis.__fxList[globalThis.__fxList.push({{ objId: {obj_id}, fxIdx: {fx_idx}, passIdx: {pass_idx}, name: {nj}, isVec: {is_vec}, val: {init_expr}, dirty: false }}) - 1]))"
-                            ),
-                        )
+                        (1, *obj_id, format!("fx: __fxSlot({obj_id}, {}, {pass_idx}, {}, {init_expr})", *fx_idx as i64, serde_json::Value::from(name.as_str())))
                     }
                     ScriptTarget::FxVisible { obj_id, fx_idx } => {
                         let iv = matches!(b.initial, ScriptVal::Num(n) if n != 0.0);
@@ -738,6 +824,10 @@ impl ScriptRuntime {
                 }
                 // getAnimation() with no name means the bound property
                 let this_obj = match (&b.target, timeline::addr(&b.target)) {
+                    (ScriptTarget::FxConst { obj_id, fx_idx, pass_idx, name }, _) if b.source.contains("thisObject") => {
+                        let vals = fx_values(sc, *obj_id, *fx_idx, *pass_idx);
+                        format!("__fxObject({obj_id}, {}, {pass_idx}, {vals}, {})", *fx_idx as i64, serde_json::Value::from(name.as_str()))
+                    }
                     (_, Some((obj, fx, prop))) if b.source.contains("getAnimation") => {
                         let (f, p) = fx.map_or((-1, -1), |(f, p)| (f as i64, p as i64));
                         let pj = serde_json::to_string(prop).unwrap_or_default();
@@ -792,8 +882,7 @@ impl ScriptRuntime {
             .iter()
             .map(|t| match &t.target {
                 ScriptTarget::FxConst { obj_id, fx_idx, pass_idx, name } if bound.contains(&t.target) => {
-                    let kj = serde_json::to_string(&format!("{obj_id}:{fx_idx}:{pass_idx}:{name}")).ok()?;
-                    Some((None, format!("__fxSlots[{kj}].val")))
+                    Some((None, format!("__fxSlots[__fxKey({obj_id}, {}, {pass_idx}, {})].val", *fx_idx as i64, serde_json::Value::from(name.as_str()))))
                 }
                 tg => timeline::addr(tg).filter(|a| a.1.is_none()).map(|(id, _, prop)| (Some(id), format!("__layers[{id}].{prop}"))),
             })
@@ -982,7 +1071,7 @@ impl ScriptRuntime {
                         };
                         out.fx.push(FxPatch {
                             obj_id: fx.get::<_, i64>("objId").unwrap_or(-1),
-                            fx_idx: fx.get::<_, usize>("fxIdx").unwrap_or(0),
+                            fx_idx: fx.get::<_, i64>("fxIdx").unwrap_or(0) as usize,
                             pass_idx: fx.get::<_, usize>("passIdx").unwrap_or(0),
                             name: prop_str(&fx, "name").unwrap_or_default(),
                             vals,
@@ -1027,7 +1116,6 @@ impl ScriptRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scene::{self, Layer};
     use crate::timeline::Cmd;
 
     fn load_ws(wid: &str) -> Option<(Scene, Assets)> {
@@ -1042,8 +1130,17 @@ mod tests {
     }
 
     fn fixture(tag: &str, objects: serde_json::Value) -> (Scene, Assets) {
+        fixture_with(tag, &[], objects)
+    }
+
+    fn fixture_with(tag: &str, files: &[(&str, &str)], objects: serde_json::Value) -> (Scene, Assets) {
         let dir = std::env::temp_dir().join(format!("rust_lwpe_script_{tag}_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
+        for (path, text) in files {
+            let path = dir.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
         std::fs::write(dir.join("project.json"), r#"{"type": "scene", "file": "scene.json"}"#).unwrap();
         std::fs::write(dir.join("scene.json"), serde_json::json!({"general": {}, "objects": objects}).to_string()).unwrap();
         let a = Assets::open(&dir, None).unwrap();
@@ -1091,6 +1188,94 @@ mod tests {
         js::<bool>(&rt, "thisScene.getLayer('b').solid = true");
         rt.tick(0.2, 0.1);
         assert!(rt.takes_cursor(2));
+    }
+
+    #[test]
+    fn enumerated_layers_come_in_scene_order_and_their_writes_reach_the_renderer() {
+        let (sc, a) = fixture("enum", serde_json::json!([
+            {"id": 9, "name": "first", "text": {"value": "x", "script": "
+                let all;
+                export function init(v) { all = thisScene.enumerateLayers(); shared.names = all.map(l => l.name).join(); return v; }
+                export function update(v) { if (shared.go) { all[1].alpha = 0.25; all[1].scale = new Vec3(1, 2, 1); } return v; }"}},
+            {"id": 5, "name": "second", "alpha": 0.5, "origin": "3 4 0", "text": {"value": "y"}},
+            {"id": 7, "name": "third", "text": {"value": "z"}}
+        ]));
+        let mut rt = ScriptRuntime::new(&sc, &a).unwrap();
+        assert_eq!(js::<String>(&rt, "shared.names"), "first,second,third");
+        let ids = |p: &ScriptPatch| p.layers.iter().map(|l| l.id).collect::<Vec<_>>();
+        assert_eq!(ids(&rt.tick(0.1, 0.1)), vec![9], "listing layers alone costs no patches");
+        js::<bool>(&rt, "shared.go = true");
+        let p = rt.tick(0.2, 0.1);
+        assert_eq!(ids(&p), vec![9, 5]);
+        let l = &p.layers[1];
+        assert_eq!((l.alpha, l.scale, l.origin, l.visible), (0.25, [1.0, 2.0, 1.0], [3.0, 4.0, 0.0], true));
+        assert!(js::<bool>(&rt, "thisScene.enumerateLayers()[1] === thisScene.getLayer('second') && thisScene.getLayer('second').alpha === 0.25"));
+    }
+
+    #[test]
+    fn this_object_of_a_constant_script_is_the_material() {
+        let (sc, a) = fixture_with("material", &[
+            ("effects/t/effect.json", r#"{"passes": [{"material": "materials/t.json"}]}"#),
+            ("materials/t.json", r#"{"passes": [{"shader": "t", "constantshadervalues": {"Alpha": 0.9}}]}"#),
+            ("models/i.json", r#"{"material": "materials/t.json"}"#),
+        ], serde_json::json!([{"id": 1, "name": "i", "image": "models/i.json", "size": "8 8", "effects": [{"file": "effects/t/effect.json", "passes": [{"constantshadervalues": {
+            "alpha": 0.5,
+            "color": {"value": "1 0 0", "script": "
+                export function init(v) { shared.s = c => [c.x, c.y, c.z].join(' '); shared.seen = [shared.s(thisObject.color), thisObject.alpha, thisObject === thisLayer, typeof thisObject.nope].join('|'); }
+                export function update(v) { shared.value = shared.s(v); if (shared.go) { thisObject.color = new Vec3(0, 1, 0); thisObject.Alpha = 0.25; thisObject.speed = 3; shared.go = false; } }"}
+        }}]}]}]));
+        let mut rt = ScriptRuntime::new(&sc, &a).unwrap();
+        assert_eq!(js::<String>(&rt, "shared.seen"), "1 0 0|0.5|false|undefined");
+        rt.tick(0.1, 0.1);
+        js::<bool>(&rt, "shared.go = true");
+        let p = rt.tick(0.2, 0.1);
+        let mut got: Vec<_> = p.fx.iter().map(|f| (f.obj_id, f.fx_idx, f.pass_idx, f.name.to_lowercase(), f.vals, f.len)).collect();
+        got.sort_by(|a, b| a.3.cmp(&b.3));
+        assert_eq!(got, vec![
+            (1, 0, 0, "alpha".into(), [0.25, 0.0, 0.0, 0.0], 1),
+            (1, 0, 0, "color".into(), [0.0, 1.0, 0.0, 0.0], 3),
+            (1, 0, 0, "speed".into(), [3.0, 0.0, 0.0, 0.0], 1),
+        ]);
+        assert!(p.layers.iter().all(|l| l.color == [1.0; 3]), "the layer keeps its color");
+        rt.tick(0.3, 0.1);
+        assert_eq!(js::<String>(&rt, "shared.value"), "0 1 0", "update() gets the written value");
+    }
+
+    #[test]
+    fn particle_instance_overrides_take_scripts_and_timelines() {
+        let fade = serde_json::json!({"c0": [{"frame": 0, "value": 0}, {"frame": 10, "value": 1}], "options": {"fps": 10, "length": 10, "mode": "single"}});
+        let (sc, a) = fixture_with("instance", &[("particles/p.json", "{}")], serde_json::json!([
+            {"id": 1, "name": "p", "particle": "particles/p.json", "instanceoverride": {"id": 2, "size": 1.5,
+                "alpha": {"value": 0.5, "script": "
+                    export function init(v) { shared.seen = [v, thisObject.alpha, thisObject.size, thisObject.rate, thisLayer.instance.size].join(); return v; }
+                    export function update(v) { return engine.runtime > 4 ? 0.25 : 1; }"}}},
+            {"id": 3, "name": "q", "particle": "particles/p.json", "instanceoverride": {"alpha": {"value": 1, "animation": fade}}},
+            {"id": 4, "name": "w", "text": {"value": "x", "script": "export function update(v) { if (engine.runtime > 4) thisScene.getLayer('q').instance.colorn = new Vec3(1, 0, 0); return v; }"}}
+        ]));
+        let mut rt = ScriptRuntime::new(&sc, &a).unwrap();
+        assert_eq!(js::<String>(&rt, "shared.seen"), "0.5,0.5,1.5,1,1.5");
+        let inst = |p: &ScriptPatch| p.fx.iter().map(|f| { assert_eq!((f.fx_idx, f.pass_idx), (scene::INSTANCE_PASS, 0)); (f.obj_id, f.name.clone(), f.vals[0], f.len) }).collect::<Vec<_>>();
+        assert_eq!(inst(&rt.tick(1.0, 0.1)), vec![(1, "alpha".into(), 1.0, 1)]);
+        assert_eq!(inst(&rt.tick(5.0, 0.1)), vec![(1, "alpha".into(), 0.25, 1), (3, "colorn".into(), 1.0, 3)]);
+        let mut player = Player::new(&sc.timelines, &sc.all_layers).unwrap();
+        let vals = player.advance(0.5);
+        let p = player.patch(&vals);
+        assert_eq!(inst(&p), vec![(3, "alpha".into(), vals[0].1[0], 1)]);
+        assert!(vals[0].1[0] > 0.0 && vals[0].1[0] < 1.0);
+    }
+
+    #[test]
+    fn material_constant_scripts_of_a_model_reach_its_own_pass() {
+        let (sc, a) = fixture_with("ownmat", &[], serde_json::json!([{"id": 1, "name": "t", "text": {"value": "x"}}]));
+        let mut sc = sc;
+        sc.scripts.push(crate::scene::ScriptBinding {
+            target: ScriptTarget::FxConst { obj_id: 1, fx_idx: scene::MATERIAL_PASS, pass_idx: 0, name: "glow".into() },
+            initial: ScriptVal::Num(1.0),
+            source: "export function update(v) { return 2; }".into(),
+            props: serde_json::Value::Null,
+        });
+        let mut rt = ScriptRuntime::new(&sc, &a).unwrap();
+        assert_eq!(rt.tick(0.1, 0.1).fx.iter().map(|f| f.fx_idx).collect::<Vec<_>>(), vec![scene::MATERIAL_PASS]);
     }
 
     #[test]
