@@ -445,19 +445,28 @@ fn layer_local(world: [f32; 2], model: Mat4, size: [f32; 2]) -> Option<[f32; 2]>
 }
 
 /// Intersects the screen ray at `ndc` (`-1..1`) with a perspective layer's `z = 0` plane in local coordinates.
+/// Solves the 2x2 planar homography directly in `f64` to avoid `f32` `mvp.inverse()` near/far conditioning error.
 fn layer_local_persp(ndc: [f32; 2], mvp: Mat4, size: [f32; 2]) -> Option<[f32; 2]> {
-    let inv = mvp.inverse();
-    let p0 = inv.project_point3(Vec3::new(ndc[0], ndc[1], 0.0));
-    let p1 = inv.project_point3(Vec3::new(ndc[0], ndc[1], 1.0));
-    let dz = p1.z - p0.z;
-    if dz.abs() <= 1e-6 {
+    let m = mvp.to_cols_array_2d();
+    let (nx, ny) = (ndc[0] as f64, ndc[1] as f64);
+    let a00 = m[0][0] as f64 - nx * m[0][3] as f64;
+    let a01 = m[1][0] as f64 - nx * m[1][3] as f64;
+    let b0 = nx * m[3][3] as f64 - m[3][0] as f64;
+    let a10 = m[0][1] as f64 - ny * m[0][3] as f64;
+    let a11 = m[1][1] as f64 - ny * m[1][3] as f64;
+    let b1 = ny * m[3][3] as f64 - m[3][1] as f64;
+    let det = a00 * a11 - a01 * a10;
+    if det.abs() <= 1e-12 {
         return None;
     }
-    let t = -p0.z / dz;
-    if !t.is_finite() || t < 0.0 {
+    let x = (b0 * a11 - a01 * b1) / det;
+    let y = (a00 * b1 - b0 * a10) / det;
+    let w = m[0][3] as f64 * x + m[1][3] as f64 * y + m[3][3] as f64;
+    let z = m[0][2] as f64 * x + m[1][2] as f64 * y + m[3][2] as f64;
+    if !w.is_finite() || w <= 0.0 || z < 0.0 {
         return None;
     }
-    let (x, y) = (p0.x + t * (p1.x - p0.x), p0.y + t * (p1.y - p0.y));
+    let (x, y) = (x as f32, y as f32);
     (x.abs() <= size[0] / 2.0 && y.abs() <= size[1] / 2.0).then_some([x, y])
 }
 

@@ -882,11 +882,7 @@ pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>) -> Result
     let width = f(ortho.and_then(|o| o.get("width")), 1920.0);
     let height = f(ortho.and_then(|o| o.get("height")), 1080.0);
     let fov = f(g.get("fov"), 50.0);
-    let persp_fov = if ortho.is_some_and(Value::is_object) {
-        f(g.get("perspectiveoverridefov"), 95.0)
-    } else {
-        f(g.get("perspectiveoverridefov"), fov)
-    };
+    let persp_fov = f(g.get("perspectiveoverridefov"), if ortho.is_some_and(Value::is_object) { 95.0 } else { fov });
     let clear = if b(g.get("clearenabled"), true) { vec(g.get("clearcolor"), [0.0; 3]) } else { [0.0; 3] };
     let empty = vec![];
     let objs = j.get("objects").and_then(Value::as_array).unwrap_or(&empty);

@@ -686,8 +686,7 @@ fn wrap_lines_in_bank(
             continue;
         }
         let mut cur = String::new();
-        let mut words = raw.split_inclusive(' ').peekable();
-        while let Some(word) = words.next() {
+        for word in raw.split_inclusive(' ') {
             let cand = format!("{cur}{word}");
             if !cur.is_empty() && measure_line_in_bank(bank, primary, cand.trim_end(), para_level, px) > limit {
                 out.push(FittedLine { text: cur.trim_end().to_string(), para_level, wrapped: true });
@@ -763,24 +762,25 @@ fn fit_lines_in_bank(
     if let Some(rows) = spec.max_rows.filter(|&n| lines.len() > n) {
         lines.truncate(rows);
     }
-    if spec.ellipsis && (was_cut || spec.max_rows.is_some_and(|r| text.split('\n').count() > r)) {
-        if let Some(last) = lines.last_mut() {
-            let dots = if bank.resolve_char_font(primary, '…', false).is_some_and(|fid| bank.has_glyph(fid, '…')) {
-                "…"
-            } else {
-                "..."
-            };
-            let mut kept = last.text.trim_end().to_string();
-            while !kept.is_empty()
-                && wrap_w.is_some_and(|w| {
-                    measure_line_in_bank(bank, primary, &format!("{kept}{dots}"), last.para_level, px) > w
-                })
-            {
-                pop_cluster(&mut kept);
-                kept.truncate(kept.trim_end().len());
-            }
-            last.text = format!("{kept}{dots}");
+    if spec.ellipsis
+        && (was_cut || spec.max_rows.is_some_and(|r| text.split('\n').count() > r))
+        && let Some(last) = lines.last_mut()
+    {
+        let dots = if bank.resolve_char_font(primary, '…', false).is_some_and(|fid| bank.has_glyph(fid, '…')) {
+            "…"
+        } else {
+            "..."
+        };
+        let mut kept = last.text.trim_end().to_string();
+        while !kept.is_empty()
+            && wrap_w.is_some_and(|w| {
+                measure_line_in_bank(bank, primary, &format!("{kept}{dots}"), last.para_level, px) > w
+            })
+        {
+            pop_cluster(&mut kept);
+            kept.truncate(kept.trim_end().len());
         }
+        last.text = format!("{kept}{dots}");
     }
     if let Some(last) = lines.last_mut() {
         last.wrapped = false;
