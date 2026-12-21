@@ -1,7 +1,7 @@
 #version 450
 
 layout(set = 0, binding = 0) uniform sampler2D tex_y;
-layout(set = 0, binding = 1) uniform sampler2D tex_uv;
+layout(set = 0, binding = 1) uniform sampler2D tex_uv; // or the HDR bloom
 layout(set = 0, binding = 2) uniform sampler2D tex_lut;
 
 layout(location = 0) in vec2 v_uv;
@@ -43,6 +43,15 @@ vec3 blur(vec2 s) {
     return c;
 }
 
+vec3 to_linear(vec3 c) {
+    return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(0.04045, c));
+}
+
+vec3 to_srgb(vec3 c) {
+    c = clamp(c, 0.0, 1.0);
+    return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, c));
+}
+
 void main() {
     int mode = int(v_mode.y + 0.5);
     vec2 t = v_grade.xy;
@@ -56,9 +65,16 @@ void main() {
     }
     if ((mode & 8) != 0) { o = vec4(blur(vec2(t.x * 8.0, 0.0)), 1.0); return; }
     if ((mode & 16) != 0) { o = vec4(blur(vec2(0.0, t.y * 8.0)), 1.0); return; }
+    bool hdr = (mode & 32) != 0, graded = (mode & 1) != 0 || v_mode.x > 0.0;
     vec3 rgb;
     if ((mode & 2) != 0) {
         rgb = texture(tex_y, v_uv).rgb;
+    } else if (hdr) {
+        // combine_hdr: the 16-bit scene plus its bloom. WE's screen buffer is linear at Ultra, so color options act on linear light.
+        vec2 d = 1.0 / vec2(textureSize(tex_y, 0));
+        vec3 bloom = (texture(tex_uv, v_uv + d).rgb + texture(tex_uv, v_uv - d).rgb + texture(tex_uv, v_uv + vec2(d.x, -d.y)).rgb + texture(tex_uv, v_uv + vec2(-d.x, d.y)).rgb) * 0.25;
+        rgb = clamp(texture(tex_y, v_uv).rgb + bloom, 0.0, 1.0);
+        if (graded) rgb = to_linear(rgb);
     } else {
         // BT.709 limited-range NV12 -> RGB
         float y = (texture(tex_y, v_uv).r - (16.0 / 255.0)) * (255.0 / 219.0);
@@ -76,5 +92,6 @@ void main() {
     if (v_mode.x > 0.0) {
         rgb = mix(rgb, lut(rgb), v_mode.x);
     }
+    if (hdr && graded) rgb = to_srgb(rgb);
     o = vec4(rgb, 1.0) * v_col;
 }

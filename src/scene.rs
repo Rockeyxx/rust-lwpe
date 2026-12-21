@@ -210,6 +210,8 @@ pub fn material(a: &Assets, path: &str, props: &HashMap<String, Value>) -> Optio
 pub struct EffectFbo {
     pub name: String,
     pub scale: u32,
+    /// Takes the screen's format (16-bit float in an HDR scene); the others stay 8-bit.
+    pub wide: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -302,6 +304,10 @@ fn parse_anim_layers(obj: &Value, obj_id: i64, scripts: &mut Vec<ScriptBinding>)
         .collect()
 }
 
+fn wide_fbo(fbo: &Value) -> bool {
+    fbo.get("format").and_then(Value::as_str).is_none_or(|f| f.contains("backbuffer") || f.ends_with("16f") || f.ends_with("32f") || f.contains("16161616"))
+}
+
 fn parse_effects_scripts(a: &Assets, props: &HashMap<String, Value>, obj: &Value, obj_id: i64, scene_src: &str, mut scripts: Option<(&mut Vec<ScriptBinding>, &mut Vec<Track>)>) -> Vec<EffectSpec> {
     let mut out = vec![];
     for fx in obj.get("effects").and_then(Value::as_array).into_iter().flatten() {
@@ -326,6 +332,7 @@ fn parse_effects_scripts(a: &Assets, props: &HashMap<String, Value>, obj: &Value
                         Some(EffectFbo {
                             name: fb.get("name").and_then(Value::as_str)?.to_string(),
                             scale: (f(fb.get("scale"), 1.0).round() as u32).max(1),
+                            wide: wide_fbo(fb),
                         })
                     })
                     .collect()
@@ -647,10 +654,48 @@ pub struct Scene {
     pub lights: Vec<Light>,
     pub ambient: [f32; 3],
     pub skylight: [f32; 3],
-    pub bloom: Option<[f32; 5]>,
+    pub bloom: Option<Bloom>,
     /// Orthographic scenes only: [speed, amplitude, roughness].
     pub camera_shake: Option<[f32; 3]>,
     pub zoom: f32,
+}
+
+/// Wallpaper Engine's Post-processing setting.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PostProcessing {
+    /// No bloom at all.
+    Disabled,
+    #[default]
+    Enabled,
+    /// HDR bloom in the scenes made for it.
+    Ultra,
+}
+
+impl PostProcessing {
+    pub fn parse(v: Option<&Value>) -> Self {
+        match v.and_then(Value::as_str) {
+            Some("disabled") => Self::Disabled,
+            Some("ultra") => Self::Ultra,
+            _ => Self::Enabled,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Bloom {
+    Standard { strength: f32, threshold: f32, tint: [f32; 3] },
+    /// The scene is drawn in 16-bit float and shaders get the `HDR` combo.
+    Hdr(HdrBloom),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HdrBloom {
+    pub strength: f32,
+    pub threshold: f32,
+    pub feather: f32,
+    pub scatter: f32,
+    pub iterations: u32,
+    pub tint: [f32; 3],
 }
 
 /// A light object as wallpaper64.exe packs it for the shader; missing values take its light constructor's defaults.
@@ -828,7 +873,7 @@ fn referenced_layer_names(v: &Value, out: &mut HashSet<String>) {
 
 #[cfg(test)]
 pub fn load(a: &Assets) -> Result<Scene, String> {
-    load_with_props(a, &HashMap::new())
+    load_with_props(a, &HashMap::new(), PostProcessing::Enabled)
 }
 
 pub fn uses(a: &Assets) -> (bool, bool, Option<f32>, bool, bool) {
@@ -865,13 +910,21 @@ fn camera_shake(g: &Value) -> Option<[f32; 3]> {
     b(g.get("camerashake"), false).then(|| [f(g.get("camerashakespeed"), 3.0), f(g.get("camerashakeamplitude"), 0.5), f(g.get("camerashakeroughness"), 1.0)])
 }
 
-/// Standard bloom as WE draws it at Post-processing "Enabled": [strength, threshold, tint rgb], defaults from `downsample_quarter_bloom`.
-fn bloom(g: &Value) -> Option<[f32; 5]> {
-    let [r, gr, bl] = vec(g.get("bloomtint"), [1.0; 3]);
-    b(g.get("bloom"), false).then(|| [f(g.get("bloomstrength"), 2.0), f(g.get("bloomthreshold"), 0.65), r, gr, bl])
+/// The bloom WE draws at this Post-processing level; defaults from `downsample_quarter_bloom` and wallpaper64.exe's scene constructor.
+fn bloom(g: &Value, level: PostProcessing) -> Option<Bloom> {
+    if level == PostProcessing::Disabled || !b(g.get("bloom"), false) {
+        return None;
+    }
+    let tint = vec(g.get("bloomtint"), [1.0; 3]);
+    let v = |k: &str, d: f32| f(g.get(k), d);
+    Some(if level == PostProcessing::Ultra && b(g.get("hdr"), false) {
+        Bloom::Hdr(HdrBloom { strength: v("bloomhdrstrength", 2.0), threshold: v("bloomhdrthreshold", 1.0), feather: v("bloomhdrfeather", 0.1), scatter: v("bloomhdrscatter", 1.619), iterations: v("bloomhdriterations", 8.0) as u32, tint })
+    } else {
+        Bloom::Standard { strength: v("bloomstrength", 2.0), threshold: v("bloomthreshold", 0.65), tint }
+    })
 }
 
-pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>) -> Result<Scene, String> {
+pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>, level: PostProcessing) -> Result<Scene, String> {
     let mut j = a.json(&a.scene_file).ok_or_else(|| format!("{} missing or not JSON", a.scene_file))?;
     let mut user_props = project_default_props(&a.dir);
     for (k, v) in overrides {
@@ -1195,7 +1248,7 @@ pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>) -> Result
     lights.iter_mut().for_each(|l| l.shadow &= casters);
     lights.sort_by_key(|l| !l.shadow);
     let (ambient, skylight) = (vec(g.get("ambientcolor"), [0.3; 3]), vec(g.get("skylightcolor"), [0.3; 3]));
-    Ok(Scene { width, height, fov, persp_fov, clear, layers, all_layers, scripts, timelines, user_props, skipped, sounds, parallax: parallax(&g), lights, ambient, skylight, bloom: bloom(&g), camera_shake: camera_shake(&g).filter(|_| ortho.is_some_and(Value::is_object)), zoom: ortho_zoom(&g) })
+    Ok(Scene { width, height, fov, persp_fov, clear, layers, all_layers, scripts, timelines, user_props, skipped, sounds, parallax: parallax(&g), lights, ambient, skylight, bloom: bloom(&g, level), camera_shake: camera_shake(&g).filter(|_| ortho.is_some_and(Value::is_object)), zoom: ortho_zoom(&g) })
 }
 
 #[cfg(test)]
@@ -1301,7 +1354,7 @@ mod tests {
         assert!(uses(&a).3);
         assert_eq!(load(&a).unwrap().skipped, [("particle (file missing)", "snow".to_string())]);
         let off = HashMap::from([("_particles".to_string(), json!(false))]);
-        assert!(load_with_props(&a, &off).unwrap().skipped.is_empty());
+        assert!(load_with_props(&a, &off, PostProcessing::Enabled).unwrap().skipped.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1327,10 +1380,36 @@ mod tests {
     #[test]
     fn bloom_reads_strength_threshold_and_tint_only_when_on() {
         let g = json!({"bloom": {"user": "b", "value": true}, "bloomstrength": 0.5, "bloomthreshold": {"user": "t", "value": 0.0}, "bloomtint": "1.00000 0.77647 0.63137"});
-        assert_eq!(bloom(&g), Some([0.5, 0.0, 1.0, 0.77647, 0.63137]));
-        assert_eq!(bloom(&json!({"bloom": true})), Some([2.0, 0.65, 1.0, 1.0, 1.0]));
-        assert_eq!(bloom(&json!({"bloom": false, "bloomstrength": 10.0})), None);
-        assert_eq!(bloom(&Value::Null), None);
+        let on = |g: &Value| bloom(g, PostProcessing::Enabled);
+        assert_eq!(on(&g), Some(Bloom::Standard { strength: 0.5, threshold: 0.0, tint: [1.0, 0.77647, 0.63137] }));
+        assert_eq!(on(&json!({"bloom": true})), Some(Bloom::Standard { strength: 2.0, threshold: 0.65, tint: [1.0; 3] }));
+        assert_eq!(on(&json!({"bloom": false, "bloomstrength": 10.0})), None);
+        assert_eq!(on(&Value::Null), None);
+    }
+
+    #[test]
+    fn hdr_bloom_needs_ultra_and_a_scene_with_bloom_and_hdr() {
+        let hdr = json!({"bloom": true, "hdr": true});
+        assert_eq!(bloom(&hdr, PostProcessing::Ultra), Some(Bloom::Hdr(HdrBloom { strength: 2.0, threshold: 1.0, feather: 0.1, scatter: 1.619, iterations: 8, tint: [1.0; 3] })));
+        assert!(matches!(bloom(&hdr, PostProcessing::Enabled), Some(Bloom::Standard { .. })));
+        assert_eq!(bloom(&hdr, PostProcessing::Disabled), None, "WE's Disabled turns bloom off");
+        assert!(matches!(bloom(&json!({"bloom": true}), PostProcessing::Ultra), Some(Bloom::Standard { .. })));
+        assert_eq!(bloom(&json!({"bloom": false, "hdr": true}), PostProcessing::Ultra), None);
+        let set = json!({"bloom": true, "hdr": true, "bloomhdrstrength": {"user": "h", "value": 0.5}, "bloomhdrthreshold": 0.75, "bloomhdrfeather": 0.9, "bloomhdrscatter": 1, "bloomhdriterations": 5, "bloomtint": "1 0.5 0.25"});
+        assert_eq!(bloom(&set, PostProcessing::Ultra), Some(Bloom::Hdr(HdrBloom { strength: 0.5, threshold: 0.75, feather: 0.9, scatter: 1.0, iterations: 5, tint: [1.0, 0.5, 0.25] })));
+        let bad = json!({"bloom": true, "hdr": true, "bloomhdriterations": -3});
+        assert!(matches!(bloom(&bad, PostProcessing::Ultra), Some(Bloom::Hdr(HdrBloom { iterations: 0, .. }))));
+    }
+
+    #[test]
+    fn effect_buffers_follow_the_screen_format_unless_they_name_an_8_bit_one() {
+        for f in ["rgba_backbuffer", "rgb_backbuffer", "r16f", "rg1616f", "rgba16161616f"] {
+            assert!(wide_fbo(&json!({"format": f})), "{f}");
+        }
+        for f in ["rgba8888", "r8", "rg88", "rg88n", "normalmap"] {
+            assert!(!wide_fbo(&json!({"format": f})), "{f}");
+        }
+        assert!(wide_fbo(&json!({"name": "a"})));
     }
 
     #[test]
@@ -1543,7 +1622,7 @@ mod tests {
 
         let mut ov = HashMap::new();
         ov.insert("dateandclock".into(), json!(true));
-        let sc_on = load_with_props(&a, &ov).unwrap();
+        let sc_on = load_with_props(&a, &ov, PostProcessing::Enabled).unwrap();
         assert!(!sc_on.scripts.is_empty());
     }
 

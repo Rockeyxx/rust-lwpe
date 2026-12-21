@@ -117,6 +117,8 @@ pub struct Sim {
     o_life: f32,
     o_color: Option<[f32; 3]>,
     o_colorn: [f32; 3],
+    /// Multiplies the drawn color, in HDR scenes only as in WE.
+    pub brightness: f32,
     pub flags: u32,
     pub seq_mul: f32,
     pub anim_mode: AnimMode,
@@ -265,6 +267,7 @@ impl Sim {
             o_speed: o("speed", 1.0),
             o_life: o("lifetime", 1.0),
             o_color: over.get("color").map(|c| vec(Some(c), [1.0; 3])),
+            brightness: o("brightness", 1.0),
             o_colorn: over.get("colorn").map_or([1.0; 3], |c| vec(Some(c), [1.0; 3])),
             flags,
             seq_mul: f(sys.get("sequencemultiplier"), 1.0).max(1e-3),
@@ -478,7 +481,7 @@ impl Sim {
         self.ps.truncate(self.max);
     }
 
-    /// Set an `instanceoverride` value while running: `rate` and `count` act at once, the rest on particles spawned from now on.
+    /// Set an `instanceoverride` value while running: `rate`, `count` and `brightness` act at once, the rest on particles spawned from now on.
     pub fn set_override(&mut self, name: &str, v: [f32; 4]) {
         match name {
             "alpha" => self.o_alpha = v[0],
@@ -488,6 +491,7 @@ impl Sim {
             "rate" => self.o_rate = v[0].max(0.0),
             "count" => self.o_count = v[0].max(0.0),
             "colorn" => self.o_colorn = [v[0], v[1], v[2]],
+            "brightness" => self.brightness = v[0],
             _ => {}
         }
     }
@@ -1171,6 +1175,16 @@ mod tests {
         let mut s = Sim::new(&burst, &json!({"count": 3.0}), 1);
         s.step(0.1);
         assert_eq!(s.positions().len(), 4, "one-shot emitters ignore it");
+    }
+
+    #[test]
+    fn instance_brightness_is_read_and_set_while_running() {
+        let sys = json!({"maxcount": 1});
+        assert_eq!(Sim::new(&sys, &Value::Null, 1).brightness, 1.0);
+        let mut s = Sim::new(&sys, &json!({"brightness": 1.5}), 1);
+        assert_eq!(s.brightness, 1.5);
+        s.set_override("brightness", [0.25, 0.0, 0.0, 0.0]);
+        assert_eq!(s.brightness, 0.25);
     }
 
     #[test]

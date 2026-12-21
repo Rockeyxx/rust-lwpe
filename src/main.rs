@@ -93,6 +93,7 @@ fn run(id: &str, output: Option<&str>, fps: f32, layer: wl::LayerLevel, sound: &
     let mut eng = engine::Engine::new(output, layer, &sound.displays, sound.playback_each)?;
     eng.set_fps(fps);
     eng.set_sound(sound.muted, sound.rules);
+    eng.post_processing = sound.post_processing;
     eng.load(None, &dir, ctl::assets().as_deref())?;
     loop {
         std::thread::sleep(eng.tick(fps)?);

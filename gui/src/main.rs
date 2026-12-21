@@ -776,6 +776,20 @@ impl App {
             });
             self.displays_ui(ui);
             ui.checkbox(&mut self.settings.discrete_gpu, "Use discrete GPU");
+            ui.horizontal(|ui| {
+                let l = ui.label("Post-processing");
+                let cur = &mut self.settings.post_processing;
+                egui::ComboBox::from_id_salt("post_processing")
+                    .selected_text(model::POST_PROCESSING.iter().find(|p| p.0 == cur.as_str()).map_or("Enabled", |p| p.1))
+                    .show_ui(ui, |ui| {
+                        for (v, n) in model::POST_PROCESSING {
+                            ui.selectable_value(cur, v.to_string(), n);
+                        }
+                    })
+                    .response
+                    .labelled_by(l.id);
+            });
+            ui.label(egui::RichText::new("Ultra adds a glow around bright lights (HDR bloom) in wallpapers made for it, and uses more memory and GPU. Disabled turns all bloom off.").small().weak());
             ui.checkbox(&mut self.settings.muted, "Mute all wallpapers");
             ui.label(egui::RichText::new("Each wallpaper has its own Volume in its options.").small().weak());
             ui.label("Playback");

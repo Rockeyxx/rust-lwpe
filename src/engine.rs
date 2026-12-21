@@ -244,6 +244,7 @@ pub struct Engine {
     playback_each: bool,
     layer_level: LayerLevel,
     fps: f32,
+    pub post_processing: scene::PostProcessing,
     muted: bool,
     rules: Rules,
     listener: Option<crate::sound::Listener>,
@@ -299,6 +300,7 @@ impl Engine {
             playback_each,
             layer_level,
             fps: 30.0,
+            post_processing: Default::default(),
             muted: true,
             rules: Rules { focused: Action::Run, maximized: Action::Run, fullscreen: Action::Run, audio: Action::Run, battery: Action::Run },
             listener: None,
@@ -481,7 +483,7 @@ impl Engine {
     fn load_group(&mut self, gi: usize, dir: &Path, global_assets: Option<&Path>) -> R<()> {
         let t0 = Instant::now();
         let out = self.out_size(gi);
-        let (muted, fps, level) = (self.muted, self.fps, self.layer_level);
+        let (muted, fps, level, post_processing) = (self.muted, self.fps, self.layer_level, self.post_processing);
         let gpu = self.gpu.as_ref().ok_or("no gpu")?;
         let run = &mut self.groups[gi];
         run.w.set_paused(false);
@@ -538,7 +540,7 @@ impl Engine {
             }
             _ => {
                 let assets = Assets::open(&content, global_assets.map(Path::to_owned))?;
-                let sc = scene::load_with_props(&assets, &overrides)?;
+                let sc = scene::load_with_props(&assets, &overrides, post_processing)?;
                 w.renderer.load(gpu, &sc, &assets, out, fps)?;
                 w.renderer.load_grade(gpu)?;
                 if !muted {
