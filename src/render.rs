@@ -2487,6 +2487,14 @@ impl Renderer {
             }
         }
 
+        for fp in patch.fx.iter().filter(|fp| fp.fx_idx == scene::INSTANCE_PASS) {
+            for &di in self.draws_by_id.get(&fp.obj_id).into_iter().flatten() {
+                if let Draw::Particles { sim, .. } = &mut self.draws[di] {
+                    sim.set_override(&fp.name, fp.vals);
+                }
+            }
+        }
+
         if !self.ubo_ptr.is_null() {
             for fp in &patch.fx {
                 if let Some(idxs) = self.draws_by_id.get(&fp.obj_id) {
