@@ -467,8 +467,7 @@ fn image_model(x: Xform, perspective: bool, base_size: [f32; 2], alignment: &str
     let dx = pivot[0] * x.scale[0] + if alignment.contains("left") { w / 2.0 } else if alignment.contains("right") { -w / 2.0 } else { 0.0 };
     let dy = pivot[1] * x.scale[1] + if alignment.contains("top") { -h / 2.0 } else if alignment.contains("bottom") { h / 2.0 } else { 0.0 };
     let model = if perspective {
-        let rot = Mat4::from_rotation_z(x.angle) * Mat4::from_rotation_y(x.angles[1]) * Mat4::from_rotation_x(x.angles[0]);
-        Mat4::from_translation(Vec3::from(x.origin)) * rot * Mat4::from_translation(Vec3::new(dx, dy, 0.0))
+        Mat4::from_translation(Vec3::from(x.origin)) * x.rotation() * Mat4::from_translation(Vec3::new(dx, dy, 0.0))
     } else {
         Mat4::from_translation(Vec3::from(x.origin) + Vec3::new(dx, dy, 0.0)) * Mat4::from_rotation_z(x.angle)
     };
@@ -1635,21 +1634,23 @@ impl Renderer {
         if specs.is_empty() {
             return Ok(());
         }
-        if !img.shape_quad && (img.color_blend > 0 || img.effects.iter().any(|e| e.visible.is_some())) {
-            if let Some(pm) = scene::material(assets, "materials/util/effectpassthrough.json", &Default::default()) {
-                let (combo_blend, _) = passthrough_blend(img.color_blend, pm.blend);
-                specs.push(Spec {
-                    dir: None,
-                    mat: pm,
-                    target: None,
-                    binds: vec![],
-                    combos: vec![("BLENDMODE".into(), combo_blend)],
-                    constants: vec![],
-                    textures: vec![],
-                    fx_id: None,
-                    passthrough_final: true,
-                });
-            }
+        if !img.shape_quad
+            && (img.color_blend > 0 || img.effects.iter().any(|e| e.visible.is_some()))
+            && let Some(mut pm) = scene::material(assets, "materials/util/effectpassthrough.json", &Default::default())
+        {
+            let (combo_blend, final_blend) = passthrough_blend(img.color_blend, specs[0].mat.blend);
+            pm.blend = final_blend;
+            specs.push(Spec {
+                dir: None,
+                mat: pm,
+                target: None,
+                binds: vec![],
+                combos: vec![("BLENDMODE".into(), combo_blend)],
+                constants: vec![],
+                textures: vec![],
+                fx_id: None,
+                passthrough_final: true,
+            });
         }
         let m = specs.len();
         if img.shape_quad {
@@ -1658,8 +1659,9 @@ impl Renderer {
         } else if m > 1 {
             let passthrough_final = specs[m - 1].passthrough_final;
             let base_blend = specs[0].mat.blend;
-            let (_, final_blend) = passthrough_blend(img.color_blend, base_blend);
-            specs[m - 1].mat.blend = if passthrough_final { final_blend } else { base_blend };
+            if !passthrough_final {
+                specs[m - 1].mat.blend = base_blend;
+            }
             specs[m - 1].mat.depth_test = specs[0].mat.depth_test;
             specs[m - 1].mat.depth_write = specs[0].mat.depth_write;
             specs[m - 1].mat.cull = specs[0].mat.cull;
@@ -3774,7 +3776,7 @@ fn check_mip_sizes(fmt: vk::Format, mips: &[tex::Mip]) -> R<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{image_model, layer_local_persp, layer_writes, passthrough_blend, persp_front_face, resolve_shape_quad_points, shadow_atlas_size, shadow_caster_vp, shape_quad_verts, Align, bloom_sizes, front_face, model_view_proj, scene_camera, shake_offset, anchor_offset, scene_insets, EffectFailed, PosTex, Scaling, image_rect, cover, edge_blits, strip_layout, frame_uv, is_render_target, mip_count, scene_scratch, PassDst, TexRef, rgba_mips, screen_footprint, Cursor, cursor_events, cursor_world, layer_local, parallax_offset, parallax_step, persp_mvp, place, pointer_uv, refit, retry_without_failing_effects, write_field_slice};
+    use super::{image_model, layer_local_persp, layer_writes, pass0_blend, passthrough_blend, persp_front_face, resolve_shape_quad_points, shadow_atlas_size, shadow_caster_vp, shape_quad_verts, Align, bloom_sizes, front_face, model_view_proj, scene_camera, shake_offset, anchor_offset, scene_insets, EffectFailed, PosTex, Scaling, image_rect, cover, edge_blits, strip_layout, frame_uv, is_render_target, mip_count, scene_scratch, PassDst, TexRef, rgba_mips, screen_footprint, Cursor, cursor_events, cursor_world, layer_local, parallax_offset, parallax_step, persp_mvp, place, pointer_uv, refit, retry_without_failing_effects, write_field_slice};
     use crate::scene::Blend;
     use ash::vk;
     use crate::scene::Xform;
@@ -3800,10 +3802,10 @@ mod tests {
 
     #[test]
     fn effect_passthrough_preserves_base_blend_into_cleared_target_for_additive_31() {
-        assert_eq!(super::pass0_blend(31, true, Blend::Translucent), Blend::Translucent);
-        assert_eq!(super::pass0_blend(31, true, Blend::Opaque), Blend::Opaque);
-        assert_eq!(super::pass0_blend(32, true, Blend::Translucent), Blend::Opaque);
-        assert_eq!(super::pass0_blend(0, false, Blend::Translucent), Blend::Opaque);
+        assert_eq!(pass0_blend(31, true, Blend::Translucent), Blend::Translucent);
+        assert_eq!(pass0_blend(31, true, Blend::Opaque), Blend::Opaque);
+        assert_eq!(pass0_blend(32, true, Blend::Translucent), Blend::Opaque);
+        assert_eq!(pass0_blend(0, false, Blend::Translucent), Blend::Opaque);
     }
 
     #[test]

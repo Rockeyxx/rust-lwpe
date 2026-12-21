@@ -410,15 +410,16 @@ pub struct Xform {
 }
 
 impl Xform {
-    /// World matrix; the Euler angles turn X first, then Y, then Z, the order wallpaper64.exe composes them in.
-    /// Uses positive right-handed X and Y rotations matching `render::image_model` (verified in WE 2.9.3/2.9.23).
+    /// Right-handed ZYX rotation matching wallpaper64.exe (X first, then Y, then Z; verified in WE 2.9.3/2.9.23).
+    pub fn rotation(&self) -> glam::Mat4 {
+        use glam::Mat4;
+        Mat4::from_rotation_z(self.angle) * Mat4::from_rotation_y(self.angles[1]) * Mat4::from_rotation_x(self.angles[0])
+    }
+
+    /// World matrix using `Self::rotation` so 3D models, lights, and perspective image layers share one convention.
     pub fn matrix(&self) -> glam::Mat4 {
         use glam::{Mat4, Vec3};
-        Mat4::from_translation(Vec3::from(self.origin))
-            * Mat4::from_rotation_z(self.angle)
-            * Mat4::from_rotation_y(self.angles[1])
-            * Mat4::from_rotation_x(self.angles[0])
-            * Mat4::from_scale(Vec3::from(self.scale))
+        Mat4::from_translation(Vec3::from(self.origin)) * self.rotation() * Mat4::from_scale(Vec3::from(self.scale))
     }
 }
 
