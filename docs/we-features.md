@@ -2,7 +2,7 @@
 
 This list compares rust-lwpe with Wallpaper Engine 2.8.42 (its settings, its SceneScript API and the scenes in one Workshop library). It was last counted after v1.6.0.
 
-After v1.6.1 (plus Perspective image layers): 58 features, 24 done, 10 partly done and 24 missing, so 50% is done and 50% is still to do. Most of the missing features are app settings; the scene features that installed wallpapers use are mostly done.
+After v1.6.1 (plus Perspective image layers and Text layer `blockalign`): 58 features, 25 done, 9 partly done and 24 missing, so 51% is done and 49% is still to do. Most of the missing features are app settings; the scene features that installed wallpapers use are mostly done.
 
 Each feature counts as 1 when it is done, as 0.5 when only part of it is done, and as 0 when it is missing. Not counted: Windows-only settings, the editor, browsing the Workshop (Steam does that), application wallpapers, Take screenshot and the wallpaper and lock screen image.
 
@@ -13,7 +13,7 @@ Each feature counts as 1 when it is done, as 0.5 when only part of it is done, a
 | Image and solid colour layers | done | |
 | Effects and materials (Wallpaper Engine shaders, several passes) | done | |
 | Particle systems | done | |
-| Text layers | partly | `blockalign` |
+| Text layers | done | |
 | Puppet warp and bone animation | done | |
 | Sound layers | done | |
 | Audio reactivity | done | |

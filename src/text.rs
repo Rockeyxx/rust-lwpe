@@ -40,6 +40,7 @@ pub struct TextSpec {
     pub ellipsis: bool,
     pub opaque_bg: bool,
     pub bg_color: [f32; 3],
+    pub block_align: bool,
 }
 
 impl TextSpec {
@@ -482,6 +483,14 @@ struct ShapedGlyph {
     y_adv: f32,
     x_off: f32,
     y_off: f32,
+    is_justify_space: bool,
+}
+
+struct FittedLine {
+    text: String,
+    para_level: Option<Level>,
+    /// True only when the line auto-wrapped at `max_width` (matching WE's `[line+0x20]`).
+    wrapped: bool,
 }
 
 struct ShapedLine {
@@ -593,13 +602,11 @@ fn shape_line_in_bank(
                 let Ok(gid) = u16::try_from(info.glyph_id) else {
                     continue;
                 };
-                if gid == 0 {
-                    if let Some(orig) = sub_str.get(info.cluster as usize..).and_then(|s| s.chars().next()) {
-                        if is_default_ignorable(orig) {
-                            continue;
-                        }
-                    }
+                let orig_ch = sub_str.get(info.cluster as usize..).and_then(|s| s.chars().next());
+                if gid == 0 && orig_ch.is_some_and(is_default_ignorable) {
+                    continue;
                 }
+                let is_justify_space = matches!(orig_ch, Some(' ' | '\t' | '\r'));
                 let x_adv = pos.x_advance as f32 * scale;
                 let y_adv = pos.y_advance as f32 * scale;
                 let x_off = pos.x_offset as f32 * scale;
@@ -612,6 +619,7 @@ fn shape_line_in_bank(
                     y_adv,
                     x_off,
                     y_off,
+                    is_justify_space,
                 });
             }
         }
@@ -651,8 +659,8 @@ fn wrap_lines_in_bank(
     px: f32,
     max_w: Option<f32>,
     max_rows: Option<usize>,
-) -> Vec<(String, Option<Level>, bool)> {
-    let mut out: Vec<(String, Option<Level>, bool)> = Vec::new();
+) -> (Vec<FittedLine>, bool) {
+    let mut out: Vec<FittedLine> = Vec::new();
     let max_rows = max_rows.filter(|&n| n > 0);
     let mut paragraphs = text.split('\n').peekable();
 
@@ -664,19 +672,16 @@ fn wrap_lines_in_bank(
             BidiInfo::new(raw, None).paragraphs.first().map(|p| p.level)
         };
         let Some(limit) = max_w else {
-            out.push((raw.to_string(), para_level, paragraphs.peek().is_some()));
+            out.push(FittedLine { text: raw.to_string(), para_level, wrapped: false });
             if max_rows.is_some_and(|m| out.len() >= m) {
-                return out;
+                return (out, paragraphs.peek().is_some());
             }
             continue;
         };
         if raw.is_empty() || measure_line_in_bank(bank, primary, raw, para_level, px) <= limit {
-            out.push((raw.to_string(), para_level, false));
+            out.push(FittedLine { text: raw.to_string(), para_level, wrapped: false });
             if max_rows.is_some_and(|m| out.len() >= m) {
-                if let Some(last) = out.last_mut() {
-                    last.2 = paragraphs.peek().is_some();
-                }
-                return out;
+                return (out, paragraphs.peek().is_some());
             }
             continue;
         }
@@ -685,9 +690,9 @@ fn wrap_lines_in_bank(
         while let Some(word) = words.next() {
             let cand = format!("{cur}{word}");
             if !cur.is_empty() && measure_line_in_bank(bank, primary, cand.trim_end(), para_level, px) > limit {
-                out.push((cur.trim_end().to_string(), para_level, true));
+                out.push(FittedLine { text: cur.trim_end().to_string(), para_level, wrapped: true });
                 if max_rows.is_some_and(|m| out.len() >= m) {
-                    return out;
+                    return (out, true);
                 }
                 cur = word.trim_start().to_string();
             } else {
@@ -714,25 +719,24 @@ fn wrap_lines_in_bank(
                 if end == 0 || end >= cur.trim_end().len() {
                     break;
                 }
-                out.push((cur[..end].to_string(), para_level, true));
+                out.push(FittedLine { text: cur[..end].to_string(), para_level, wrapped: true });
                 if max_rows.is_some_and(|m| out.len() >= m) {
-                    return out;
+                    return (out, true);
                 }
                 cur = cur[end..].to_string();
             }
         }
         if !cur.is_empty() || out.is_empty() {
-            let overflow = paragraphs.peek().is_some();
-            out.push((cur.trim_end().to_string(), para_level, overflow));
+            out.push(FittedLine { text: cur.trim_end().to_string(), para_level, wrapped: false });
             if max_rows.is_some_and(|m| out.len() >= m) {
-                return out;
+                return (out, paragraphs.peek().is_some());
             }
         }
     }
     if out.is_empty() {
-        out.push((String::new(), None, false));
+        out.push(FittedLine { text: String::new(), para_level: None, wrapped: false });
     }
-    out
+    (out, false)
 }
 
 /// The lines of `text` as the layer draws them.
@@ -743,7 +747,7 @@ fn fit_lines(font: &TextFont, spec: &TextSpec, text: &str, px: f32) -> Vec<Strin
     };
     fit_lines_in_bank(&mut bank, font.primary, spec, text, px)
         .into_iter()
-        .map(|(s, _)| s)
+        .map(|l| l.text)
         .collect()
 }
 
@@ -753,33 +757,35 @@ fn fit_lines_in_bank(
     spec: &TextSpec,
     text: &str,
     px: f32,
-) -> Vec<(String, Option<Level>)> {
+) -> Vec<FittedLine> {
     let wrap_w = spec.limit_width.then_some(spec.max_width.max(1.0));
-    let mut lines = wrap_lines_in_bank(bank, primary, text, px, wrap_w, spec.max_rows);
-    let was_cut = lines.last().is_some_and(|l| l.2);
+    let (mut lines, was_cut) = wrap_lines_in_bank(bank, primary, text, px, wrap_w, spec.max_rows);
     if let Some(rows) = spec.max_rows.filter(|&n| lines.len() > n) {
         lines.truncate(rows);
     }
     if spec.ellipsis && (was_cut || spec.max_rows.is_some_and(|r| text.split('\n').count() > r)) {
-        if let Some((last, para_level, _)) = lines.last_mut() {
+        if let Some(last) = lines.last_mut() {
             let dots = if bank.resolve_char_font(primary, '…', false).is_some_and(|fid| bank.has_glyph(fid, '…')) {
                 "…"
             } else {
                 "..."
             };
-            let mut kept = last.trim_end().to_string();
+            let mut kept = last.text.trim_end().to_string();
             while !kept.is_empty()
                 && wrap_w.is_some_and(|w| {
-                    measure_line_in_bank(bank, primary, &format!("{kept}{dots}"), *para_level, px) > w
+                    measure_line_in_bank(bank, primary, &format!("{kept}{dots}"), last.para_level, px) > w
                 })
             {
                 pop_cluster(&mut kept);
                 kept.truncate(kept.trim_end().len());
             }
-            *last = format!("{kept}{dots}");
+            last.text = format!("{kept}{dots}");
         }
     }
-    lines.into_iter().map(|(s, lvl, _)| (s, lvl)).collect()
+    if let Some(last) = lines.last_mut() {
+        last.wrapped = false;
+    }
+    lines
 }
 
 fn unpremultiply_color_outline(src: swash::scale::Source, px: [u8; 4]) -> [u8; 4] {
@@ -867,8 +873,21 @@ pub fn rasterize(font: Option<&TextFont>, spec: &TextSpec, text: &str) -> (u32, 
         Some(fid) => bank.fonts[fid].line_metrics(px),
         None => (px * 0.85, -px * 0.2, px * 0.05),
     };
-    for (line, para_level) in &fitted {
-        let sl = shape_line_in_bank(&mut bank, font.primary, line, *para_level, px);
+    for fl in &fitted {
+        let mut sl = shape_line_in_bank(&mut bank, font.primary, &fl.text, fl.para_level, px);
+        if spec.block_align && spec.limit_width && fl.wrapped {
+            let spaces = sl.glyphs.iter().filter(|g| g.is_justify_space).count();
+            if spaces > 0 {
+                let target_w = spec.max_width.max(1.0);
+                let extra = (target_w - sl.width) / spaces as f32;
+                for g in &mut sl.glyphs {
+                    if g.is_justify_space {
+                        g.x_adv += extra;
+                    }
+                }
+                sl.width = target_w;
+            }
+        }
         ascent = ascent.max(sl.ascent);
         descent = descent.min(sl.descent);
         line_gap = line_gap.max(sl.line_gap);
@@ -1006,6 +1025,7 @@ mod tests {
             ellipsis: false,
             opaque_bg: false,
             bg_color: [0.0; 3],
+            block_align: false,
         };
         let (w1, h1, p1) = rasterize(Some(&font), &spec, "TUESDAY");
         assert!(w1 > 100 && (150..=260).contains(&h1), "got {w1}x{h1}");
@@ -1037,6 +1057,7 @@ mod tests {
             ellipsis,
             opaque_bg: false,
             bg_color: [0.0; 3],
+            block_align: false,
         }
     }
 
@@ -1101,6 +1122,7 @@ mod tests {
             ellipsis: false,
             opaque_bg: false,
             bg_color: [0.0; 3],
+            block_align: false,
         };
         let (we, he, pe) = rasterize(font.as_ref(), &spec, "");
         assert!(we >= 4 && he >= 4 && pe.len() == (we * he * 4) as usize);
@@ -1133,6 +1155,7 @@ mod tests {
             ellipsis: false,
             opaque_bg: false,
             bg_color: [0.0; 3],
+            block_align: false,
         }
     }
 
@@ -1320,5 +1343,181 @@ mod tests {
         assert!(has_ink(&pa) && has_ink(&pb));
         assert!(wa <= 600 && wb <= 600);
         assert!(wa != wb || ha != hb || pa != pb);
+    }
+
+    fn line_ink_span(w: u32, h: u32, rgba: &[u8], y0: u32, y1: u32) -> (u32, u32) {
+        let mut min_x = w;
+        let mut max_x = 0u32;
+        for y in y0.min(h)..y1.min(h) {
+            for x in 0..w {
+                let a = rgba[((y * w + x) * 4 + 3) as usize];
+                if a > 32 {
+                    min_x = min_x.min(x);
+                    max_x = max_x.max(x);
+                }
+            }
+        }
+        assert!(min_x <= max_x, "no inked pixels in rows {y0}..{y1}");
+        (min_x, max_x)
+    }
+
+    fn ink_row_bands(w: u32, h: u32, rgba: &[u8]) -> Vec<(u32, u32)> {
+        let mut bands = Vec::new();
+        let mut start: Option<u32> = None;
+        for y in 0..h {
+            let inked = (0..w).any(|x| rgba[((y * w + x) * 4 + 3) as usize] > 32);
+            match (start, inked) {
+                (None, true) => start = Some(y),
+                (Some(s), false) => {
+                    bands.push((s, y));
+                    start = None;
+                }
+                _ => {}
+            }
+        }
+        if let Some(s) = start {
+            bands.push((s, h));
+        }
+        bands
+    }
+
+    #[test]
+    fn blockalign_justifies_wrapped_lines_and_keeps_last_line_halign() {
+        let Some(font) = system_font() else { return };
+        let sample = "alpha beta gamma delta epsilon";
+        let mut spec = limited(None, false);
+        spec.point_size = 10.0;
+        spec.padding = [16.0, 16.0];
+        spec.max_width = 360.0;
+        spec.block_align = false;
+        let (wu, hu, pu) = rasterize(Some(&font), &spec, sample);
+        let bands_u = ink_row_bands(wu, hu, &pu);
+        assert_eq!(bands_u.len(), 2, "expected 2 wrapped lines for sample, got {bands_u:?}");
+        let (u0_l, u0_r) = line_ink_span(wu, hu, &pu, bands_u[0].0, bands_u[0].1);
+        let (u1_l, u1_r) = line_ink_span(wu, hu, &pu, bands_u[1].0, bands_u[1].1);
+
+        // Verify with blockalign=true across left, center, right
+        for halign in [HAlign::Left, HAlign::Center, HAlign::Right] {
+            spec.halign = halign;
+            spec.block_align = true;
+            let (wj, hj, pj) = rasterize(Some(&font), &spec, sample);
+            assert_eq!(hj, hu, "height must not change for {halign:?}");
+            let expected_w = (spec.max_width.ceil() + 2.0 * spec.padding[0]).round() as u32;
+            assert_eq!(wj, expected_w, "quad width should equal max_width + padding for {halign:?}");
+
+            let bands = ink_row_bands(wj, hj, &pj);
+            assert_eq!(bands.len(), 2, "expected 2 bands for {halign:?}, got {bands:?}");
+            let (j0_l, j0_r) = line_ink_span(wj, hj, &pj, bands[0].0, bands[0].1);
+            let (j1_l, j1_r) = line_ink_span(wj, hj, &pj, bands[1].0, bands[1].1);
+
+            // First (wrapped) line stretches past its unjustified right edge to fill max_width
+            assert!(
+                j0_r > u0_r + 10 && j0_l <= spec.padding[0] as u32 + 6 && j0_r >= wj - spec.padding[0] as u32 - 8,
+                "{halign:?}: first line ({j0_l}..{j0_r}) should justify across max_width (unjustified {u0_l}..{u0_r}, w={wj})"
+            );
+            // Last (non-wrapped) line preserves its natural width and aligns per halign within wj
+            let u1_w = u1_r - u1_l;
+            let j1_w = j1_r - j1_l;
+            assert!((j1_w as i32 - u1_w as i32).abs() <= 2, "{halign:?}: last line width changed ({j1_w} vs {u1_w})");
+            match halign {
+                HAlign::Left => assert!(j1_l <= j0_l + 4, "left last line {j1_l}..{j1_r} vs {j0_l}..{j0_r}"),
+                HAlign::Center => {
+                    let c1 = (j1_l + j1_r) as i32 / 2;
+                    let cw = wj as i32 / 2;
+                    assert!((c1 - cw).abs() <= 4, "center last line midpoint {c1} vs {cw}");
+                }
+                HAlign::Right => assert!((j1_r as i32 - j0_r as i32).abs() <= 4, "right last line {j1_l}..{j1_r} vs {j0_l}..{j0_r}"),
+            }
+        }
+    }
+
+    #[test]
+    fn blockalign_noop_without_limitwidth_newlines_single_line_or_spaces() {
+        let Some(font) = system_font() else { return };
+        // Without limitwidth
+        let mut s = base_spec("systemfont_arial");
+        s.point_size = 10.0;
+        s.padding = [16.0, 16.0];
+        s.limit_width = false;
+        s.max_width = 500.0;
+        s.block_align = false;
+        let a = rasterize(Some(&font), &s, "one two\nthree four five six");
+        s.block_align = true;
+        let b = rasterize(Some(&font), &s, "one two\nthree four five six");
+        assert_eq!(a, b, "blockalign must be a no-op when limitwidth is false");
+
+        // Hard newline inside limitwidth (short line before \n does not wrap)
+        s.limit_width = true;
+        s.max_width = 400.0;
+        s.block_align = false;
+        let a = rasterize(Some(&font), &s, "short line\nsecond short");
+        s.block_align = true;
+        let b = rasterize(Some(&font), &s, "short line\nsecond short");
+        assert_eq!(a, b, "blockalign must not justify hard-newline or final lines");
+
+        // Unbreakable single token without spaces
+        s.max_width = 180.0;
+        s.block_align = false;
+        let a = rasterize(Some(&font), &s, "Supercalifragilisticexpialidocious");
+        s.block_align = true;
+        let b = rasterize(Some(&font), &s, "Supercalifragilisticexpialidocious");
+        assert_eq!(a, b, "blockalign must be a no-op on wrapped lines with zero spaces");
+    }
+
+    #[test]
+    fn blockalign_with_limitrows_ellipsis_and_bidi_wrapped_line() {
+        let Some(font) = system_font() else { return };
+        // limitrows=2, ellipsis=true: first line wrapped -> justified; second line truncated with ellipsis -> not justified
+        let sample = "alpha beta gamma delta epsilon zeta eta theta";
+        let mut s = limited(Some(2), true);
+        s.point_size = 10.0;
+        s.padding = [16.0, 16.0];
+        s.max_width = 360.0;
+        s.block_align = false;
+        let (wu, hu, pu) = rasterize(Some(&font), &s, sample);
+        let bands_u = ink_row_bands(wu, hu, &pu);
+        assert_eq!(bands_u.len(), 2);
+        let (_, u0_r) = line_ink_span(wu, hu, &pu, bands_u[0].0, bands_u[0].1);
+
+        s.block_align = true;
+        let (wj, hj, pj) = rasterize(Some(&font), &s, sample);
+        let bands_j = ink_row_bands(wj, hj, &pj);
+        assert_eq!(bands_j.len(), 2);
+        let (_, j0_r) = line_ink_span(wj, hj, &pj, bands_j[0].0, bands_j[0].1);
+        assert!(j0_r > u0_r + 10, "wrapped line before ellipsis cut should justify ({j0_r} vs {u0_r})");
+        assert_eq!(s.pivot_offset([wj as f32, hj as f32]), [wj as f32 / 2.0, 0.0]);
+
+        // limitrows=2, ellipsis=false: WE clears wrapped on the final displayed row (never justifies it)
+        s.ellipsis = false;
+        s.halign = HAlign::Center;
+        s.block_align = false;
+        let (wu2, hu2, pu2) = rasterize(Some(&font), &s, sample);
+        let b_u2 = ink_row_bands(wu2, hu2, &pu2);
+        let (u2_l, u2_r) = line_ink_span(wu2, hu2, &pu2, b_u2[1].0, b_u2[1].1);
+        s.block_align = true;
+        let (wj2, hj2, pj2) = rasterize(Some(&font), &s, sample);
+        let b_j2 = ink_row_bands(wj2, hj2, &pj2);
+        let (j2_l, j2_r) = line_ink_span(wj2, hj2, &pj2, b_j2[1].0, b_j2[1].1);
+        let (u2_w, j2_w) = (u2_r - u2_l, j2_r - j2_l);
+        assert!(
+            (j2_w as i32 - u2_w as i32).abs() <= 2,
+            "limitrows-truncated last row (ellipsis=false) must not justify ({j2_w} vs {u2_w})"
+        );
+
+        // Mixed BiDi / RTL wrapped line should stretch to max_width without collapsing
+        let bidi = "بدر اليوتيوبي | البث التجريبي | قاع الإنترنت";
+        let mut sb = base_spec("systemfont_arial");
+        sb.point_size = 12.0;
+        sb.padding = [16.0, 16.0];
+        sb.limit_width = true;
+        sb.max_width = 420.0;
+        sb.block_align = false;
+        let (w_bu, h_bu, _) = rasterize(Some(&font), &sb, bidi);
+        sb.block_align = true;
+        let (w_bj, h_bj, p_bj) = rasterize(Some(&font), &sb, bidi);
+        assert!(has_ink(&p_bj));
+        assert_eq!(h_bj, h_bu);
+        let expected_bw = (sb.max_width.ceil() + 2.0 * sb.padding[0]).round() as u32;
+        assert_eq!(w_bj, expected_bw, "bidi wrapped line should expand to max_width (got {w_bj} vs {w_bu})");
     }
 }
