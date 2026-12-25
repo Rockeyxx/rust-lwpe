@@ -29,6 +29,9 @@ How to use rust-lwpe once it is installed. Installation is in the [README](../RE
 | `rust-lwpe play <id or folder> [--output NAME]` | play a scene, video, or web wallpaper, on the first screen or on screen NAME |
 | `rust-lwpe playlist <name> [--output NAME]` | play a saved playlist, on the first screen or on screen NAME |
 | `rust-lwpe stop [--output NAME]` | show nothing on the first screen or on screen NAME |
+| `rust-lwpe pause [on\|off\|toggle] [--output NAME]` | pause or resume wallpapers (default: toggle), on all screens or on screen NAME |
+| `rust-lwpe mute [on\|off\|toggle] [--output NAME]` | mute or unmute wallpaper sound (default: toggle), on all screens or on screen NAME |
+| `rust-lwpe next [--output NAME]` | play the next wallpaper in the active playlist, or the next supported Workshop item |
 | `rust-lwpe status [--json]` | what each screen shows and the daemon's memory |
 | `rust-lwpe quit` | stop the daemon |
 | `rust-lwpe autostart [on\|off]` | start the daemon at login; without an argument, print `on` or `off` |
@@ -36,6 +39,8 @@ How to use rust-lwpe once it is installed. Installation is in the [README](../RE
 | `rust-lwpe run <id or folder> [--output NAME] [--fps N] [--layer background\|bottom\|above]` | play in the foreground, for testing |
 
 Each screen's last played wallpaper comes back when the daemon restarts.
+
+Bind `pause`, `mute`, `next` or `stop` in your Wayland compositor config (for example Hyprland `bind` or Sway `bindsym`) to control wallpapers with global hotkeys without running an extra background process. `pause` and `mute` apply to every screen when `--output` is omitted; `next` acts on the first screen (or the screen given to `--output`), clears a manual pause on that screen, and returns an error on a time-of-day playlist. Manual `pause` and `mute` are runtime state and reset when the daemon restarts. Unmuting from the command line starts audio for currently loaded wallpapers without reloading the scene.
 
 ## Playlists
 

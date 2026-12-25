@@ -28,6 +28,9 @@ const USAGE: &str = "usage: rust-lwpe <command>
   play <id|folder> [--output NAME]   tell the daemon to play a wallpaper (on one screen)
   playlist <name> [--output NAME]   tell the daemon to play a saved playlist (on one screen)
   stop [--output NAME]          tell the daemon to show nothing (on one screen)
+  pause [on|off|toggle] [--output NAME]   pause or resume wallpapers (default: toggle)
+  mute [on|off|toggle] [--output NAME]    mute or unmute wallpaper sound (default: toggle)
+  next [--output NAME]          play the next wallpaper (in the playlist or library)
   status [--json]               what the daemon is playing, its memory
   quit                          stop the daemon
   autostart [on|off]            start the daemon at login (no argument: show on/off)
@@ -67,6 +70,20 @@ fn main() {
         (Some("play"), Some(id)) => ctl::send(format!("play {id} {}", opt(&args, "--output").unwrap_or_default()).trim_end(), json),
         (Some("playlist"), Some(name)) => ctl::send(&format!("playlist {} {name}", opt(&args, "--output").unwrap_or("-".into())), json),
         (Some("stop"), _) => ctl::send(format!("stop {}", opt(&args, "--output").unwrap_or_default()).trim_end(), json),
+        (Some(c @ ("pause" | "mute")), _) => match toggle_cmd(c, &args) {
+            Ok(cmd) => ctl::send(&cmd, json),
+            Err(e) => {
+                eprintln!("rust-lwpe: {e}");
+                std::process::exit(2);
+            }
+        },
+        (Some("next"), _) => match next_cmd(&args) {
+            Ok(cmd) => ctl::send(&cmd, json),
+            Err(e) => {
+                eprintln!("rust-lwpe: {e}");
+                std::process::exit(2);
+            }
+        },
         (Some(c @ ("status" | "quit")), _) => ctl::send(c, json),
         (Some("daemon"), _) => ctl::daemon(output.as_deref(), fps, layer, &settings),
         (Some("run"), Some(id)) => run(id, output.as_deref(), fps, layer, &settings),
@@ -86,6 +103,53 @@ fn main() {
 
 fn opt(args: &[String], name: &str) -> Option<String> {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1).cloned())
+}
+
+fn toggle_cmd(cmd: &str, args: &[String]) -> Result<String, String> {
+    let (mut mode, mut output, mut i) = (None, None, 1);
+    while i < args.len() {
+        match args[i].as_str() {
+            "--output" => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err(format!("{cmd}: --output requires a screen name"));
+                };
+                output = Some(val.as_str());
+                i += 2;
+            }
+            "--json" => i += 1,
+            a if mode.is_none() => {
+                mode = Some(a);
+                i += 1;
+            }
+            a => return Err(format!("{cmd}: unexpected argument {a:?}")),
+        }
+    }
+    let t = ctl::Switch::parse(mode).ok_or_else(|| format!("{cmd} takes on, off or toggle, not {:?}", mode.unwrap_or_default()))?;
+    Ok(match output {
+        Some(out) => format!("{cmd} {} {out}", t.as_str()),
+        None => format!("{cmd} {}", t.as_str()),
+    })
+}
+
+fn next_cmd(args: &[String]) -> Result<String, String> {
+    let (mut output, mut i) = (None, 1);
+    while i < args.len() {
+        match args[i].as_str() {
+            "--output" => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err("next: --output requires a screen name".into());
+                };
+                output = Some(val.as_str());
+                i += 2;
+            }
+            "--json" => i += 1,
+            a => return Err(format!("next: unexpected argument {a:?}")),
+        }
+    }
+    Ok(match output {
+        Some(out) => format!("next {out}"),
+        None => "next".into(),
+    })
 }
 
 fn run(id: &str, output: Option<&str>, fps: f32, layer: wl::LayerLevel, sound: &ctl::Settings) -> R<()> {
@@ -166,4 +230,24 @@ fn inspect(path: &std::path::Path) -> R<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(v: &[&str]) -> Vec<String> {
+        v.iter().map(|x| (*x).to_string()).collect()
+    }
+
+    #[test]
+    fn cli_builds_toggle_and_next_commands() {
+        assert_eq!(toggle_cmd("pause", &s(&["pause"])), Ok("pause toggle".into()));
+        assert_eq!(toggle_cmd("pause", &s(&["pause", "on", "--output", "DP-1"])), Ok("pause on DP-1".into()));
+        assert_eq!(toggle_cmd("mute", &s(&["mute", "--output", "eDP-1", "--json"])), Ok("mute toggle eDP-1".into()));
+        assert_eq!(toggle_cmd("mute", &s(&["mute", "off"])), Ok("mute off".into()));
+        assert!(toggle_cmd("pause", &s(&["pause", "--output"])).is_err());
+        assert!(toggle_cmd("mute", &s(&["mute", "loud"])).is_err());
+        assert!(toggle_cmd("pause", &s(&["pause", "on", "extra"])).is_err());
+    }
 }
