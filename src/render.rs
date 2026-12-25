@@ -228,7 +228,6 @@ struct DynUbo {
     user_alpha: Option<UboField>,
     color: Option<UboField>,
     color4: Option<UboField>,
-    brightness: Option<UboField>,
     audio16_l: Option<UboField>,
     audio16_r: Option<UboField>,
     audio32_l: Option<UboField>,
@@ -2111,7 +2110,6 @@ impl Renderer {
                 user_alpha: find_f("g_UserAlpha"),
                 color: find_f("g_Color"),
                 color4: find_f("g_Color4"),
-                brightness: find_f("g_Brightness"),
                 audio16_l: find_f("g_AudioSpectrum16Left"),
                 audio16_r: find_f("g_AudioSpectrum16Right"),
                 audio32_l: find_f("g_AudioSpectrum32Left"),
@@ -2590,7 +2588,7 @@ impl Renderer {
                             let (c, c4) = layer_color(*color, *overbright, *brightness, *alpha, hdr);
                             for p in passes.iter() {
                                 let dst_slice = unsafe { std::slice::from_raw_parts_mut(self.ubo_ptr.add(p.ubo_off), p.ubo_init.len()) };
-                                for (f, v) in [(&p.dyn_f.alpha, &[*alpha][..]), (&p.dyn_f.user_alpha, &[*alpha]), (&p.dyn_f.color, &c), (&p.dyn_f.color4, &c4), (&p.dyn_f.brightness, &[*brightness][..!hdr as usize])] {
+                                for (f, v) in [(&p.dyn_f.alpha, &[*alpha][..]), (&p.dyn_f.user_alpha, &[*alpha]), (&p.dyn_f.color, &c), (&p.dyn_f.color4, &c4)] {
                                     if let Some(f) = f.as_ref().filter(|f| !v.is_empty() && layer_writes(p.fx_id, p.passthrough_final, &p.fx_fields, f)) {
                                         write_field_slice(dst_slice, f, v);
                                     }
@@ -3750,11 +3748,16 @@ fn pass0_blend(color_blend: i32, passthrough_final: bool, base_blend: Blend) -> 
     if passthrough_final && color_blend == 31 { base_blend } else { Blend::Opaque }
 }
 
-/// `g_Color` and `g_Color4` of a layer. In HDR scenes the brightness is part of the color, as in WE, so it reaches every shader and `g_Brightness` stays the material's own.
+/// `g_Color` and `g_Color4` of a layer. In WE, layer `brightness` applies only in HDR scenes at Ultra;
+/// there it is baked into `g_Color` and `g_Color4` so it reaches every shader while `g_Brightness` stays the material's own.
 fn layer_color(color: [f32; 3], overbright: f32, brightness: f32, alpha: f32, hdr: bool) -> ([f32; 3], [f32; 4]) {
     let c = color.map(|v| v * overbright);
-    let [r, g, b] = c.map(|v| v * brightness);
+    let [r, g, b] = c.map(|v| v * layer_brightness(brightness, hdr));
     (if hdr { [r, g, b] } else { c }, [r, g, b, alpha])
+}
+
+fn layer_brightness(brightness: f32, hdr: bool) -> f32 {
+    if hdr { brightness } else { 1.0 }
 }
 
 /// Layer alpha, color and brightness reach a pass's uniform unless an effect binds it to its own constant
@@ -3773,14 +3776,15 @@ fn write_static_uniforms(
     mat_c: &[(String, Value)],
     ov_c: &[(String, Value)],
 ) {
+    let hdr = matches!(sc.bloom, Some(Bloom::Hdr(_)));
     let (c, c4, brightness, alpha) = if passthrough_final {
         ([1.0, 1.0, 1.0], [1.0, 1.0, 1.0, 1.0], 1.0, 1.0)
     } else {
         let ob = img.material.overbright;
-        let (c, c4) = layer_color(img.color, ob, img.brightness, img.alpha, matches!(sc.bloom, Some(Bloom::Hdr(_))));
+        let (c, c4) = layer_color(img.color, ob, img.brightness, img.alpha, hdr);
         (c, c4, img.brightness, img.alpha)
     };
-    sh.write_f32(buf, "g_Brightness", &[brightness]);
+    sh.write_f32(buf, "g_Brightness", &[layer_brightness(brightness, hdr)]);
     sh.write_f32(buf, "g_UserAlpha", &[alpha]);
     sh.write_f32(buf, "g_Alpha", &[alpha]);
     sh.write_f32(buf, "g_Color", &c);
@@ -4209,7 +4213,7 @@ fn check_mip_sizes(fmt: vk::Format, mips: &[tex::Mip]) -> R<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{image_model, layer_color, layer_local_persp, layer_writes, pass0_blend, passthrough_blend, persp_front_face, resolve_shape_quad_points, shadow_atlas_size, shadow_caster_vp, shape_quad_verts, Align, bloom_sizes, hdr_bloom_sizes, hdr_passes, hdr_threshold, front_face, model_view_proj, scene_camera, shake_offset, anchor_offset, scene_insets, EffectFailed, PosTex, Scaling, image_rect, cover, edge_blits, strip_layout, frame_uv, is_render_target, mip_count, scene_scratch, PassDst, TexRef, rgba_mips, screen_footprint, Cursor, cursor_events, cursor_world, layer_local, parallax_offset, parallax_step, persp_mvp, place, pointer_uv, refit, retry_without_failing_effects, write_field_slice};
+    use super::{image_model, layer_brightness, layer_color, layer_local_persp, layer_writes, pass0_blend, passthrough_blend, persp_front_face, resolve_shape_quad_points, shadow_atlas_size, shadow_caster_vp, shape_quad_verts, Align, bloom_sizes, hdr_bloom_sizes, hdr_passes, hdr_threshold, front_face, model_view_proj, scene_camera, shake_offset, anchor_offset, scene_insets, EffectFailed, PosTex, Scaling, image_rect, cover, edge_blits, strip_layout, frame_uv, is_render_target, mip_count, scene_scratch, PassDst, TexRef, rgba_mips, screen_footprint, Cursor, cursor_events, cursor_world, layer_local, parallax_offset, parallax_step, persp_mvp, place, pointer_uv, refit, retry_without_failing_effects, write_field_slice};
     use crate::scene::{Blend, HdrBloom};
     use ash::vk;
     use crate::scene::Xform;
@@ -4292,8 +4296,9 @@ mod tests {
 
     #[test]
     fn layer_brightness_is_part_of_the_color_in_hdr_scenes() {
-        assert_eq!(layer_color([0.5, 1.0, 0.25], 1.0, 2.0, 0.5, false), ([0.5, 1.0, 0.25], [1.0, 2.0, 0.5, 0.5]));
+        assert_eq!(layer_color([0.5, 1.0, 0.25], 1.0, 2.0, 0.5, false), ([0.5, 1.0, 0.25], [0.5, 1.0, 0.25, 0.5]));
         assert_eq!(layer_color([0.5, 1.0, 0.25], 1.0, 2.0, 0.5, true), ([1.0, 2.0, 0.5], [1.0, 2.0, 0.5, 0.5]));
+        assert_eq!((layer_brightness(2.0, false), layer_brightness(2.0, true)), (1.0, 2.0));
     }
 
     #[test]
