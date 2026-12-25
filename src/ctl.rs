@@ -335,7 +335,12 @@ pub fn scaling(props: &HashMap<String, Value>) -> (Scaling, bool, Align) {
 pub fn grade(props: &HashMap<String, Value>, assets: Option<&Path>) -> Grade {
     let pct = |k: &str, d: f64| props.get(k).and_then(Value::as_f64).unwrap_or(d).clamp(0.0, 100.0) as f32;
     let on = |k: &str| props.get(k).and_then(Value::as_bool).unwrap_or(false);
-    let color = on("_color").then(|| [pct("_brightness", 50.0) / 50.0, pct("_contrast", 50.0) / 50.0, pct("_saturation", 50.0) / 50.0, pct("_hue", 50.0) / 100.0 - 0.5]);
+    let color = on("_color").then(|| {
+        let brightness = pct("_brightness", 50.0) / 50.0;
+        let contrast = pct("_contrast", 50.0) / 50.0;
+        let saturation = pct("_saturation", 50.0) / 50.0;
+        [brightness * brightness, contrast.sqrt(), saturation.sqrt(), pct("_hue", 50.0) / 100.0 - 0.5]
+    });
     let lut = props
         .get("_filter")
         .and_then(Value::as_str)
@@ -925,8 +930,9 @@ mod tests {
         assert_eq!(grade(&HashMap::new(), Some(&assets)), Grade::default());
         assert_eq!(grade(&props(json!({"_brightness": 100})), Some(&assets)).color, None);
         let g = grade(&props(json!({"_flip": true, "_color": true, "_brightness": 100, "_contrast": 0, "_saturation": 25, "_hue": 75})), Some(&assets));
-        assert_eq!((g.flip, g.color), (true, Some([2.0, 0.0, 0.5, 0.25])));
+        assert_eq!((g.flip, g.color), (true, Some([4.0, 0.0, std::f32::consts::FRAC_1_SQRT_2, 0.25])));
         assert_eq!(grade(&props(json!({"_color": true})), None).color, Some([1.0, 1.0, 1.0, 0.0]));
+        assert_eq!(grade(&props(json!({"_color": true, "_brightness": 25, "_contrast": 25, "_saturation": 100})), None).color, Some([0.25, std::f32::consts::FRAC_1_SQRT_2, std::f32::consts::SQRT_2, 0.0]));
         assert_eq!(grade(&props(json!({"_filter": "lutx32_amber", "_filter_amount": 40})), Some(&assets)).lut, Some((assets.join("materials/lut/lutx32_amber.tex"), 0.4)));
         assert_eq!(grade(&props(json!({"_filter": "lutx32_amber"})), Some(&assets)).lut.map(|l| l.1), Some(1.0));
         for bad in ["", "../lut/lutx32_amber", "missing"] {
