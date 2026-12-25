@@ -843,7 +843,8 @@ impl Engine {
             w.clock += dt;
             w.last = now;
             if animated {
-                w.renderer.update(dt * w.rate);
+                let gpu = self.gpu.as_ref().expect("gpu");
+                w.renderer.update(gpu, dt * w.rate);
             }
             self.draw(gi)?;
             let w = &mut self.groups[gi].w;
