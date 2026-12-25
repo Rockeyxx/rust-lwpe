@@ -1509,7 +1509,7 @@ mod tests {
     #[test]
     fn spot_shadow_projection_covers_the_cone_out_to_the_radius() {
         use crate::scene::{Light, LightKind};
-        let l = Light { kind: LightKind::Spot, color: [1.0; 3], radius: 600.0, exponent: 2.0, cones: [20.0, 30.0], origin: [10.0, 20.0, 30.0], axis: [0.0, 0.0, -1.0], end: [0.0; 3], shadow: true };
+        let l = Light { id: 0, kind: LightKind::Spot, color: [1.0; 3], intensity: 1.0, radius: 600.0, exponent: 2.0, cones: [20.0, 30.0], origin: [10.0, 20.0, 30.0], axis: [0.0, 0.0, -1.0], end: [0.0; 3], shadow: true };
         let m = spot_shadow_matrix(&l);
         // CalculateProjectedCoords in common_pbr_2.h
         let uvz = |p: glam::Vec3| {
@@ -1533,7 +1533,7 @@ mod tests {
     #[test]
     fn shadowed_spot_lights_get_their_projection_and_atlas_tile() {
         use crate::scene::{Light, LightKind};
-        let spot = |shadow| Light { kind: LightKind::Spot, color: [1.0; 3], radius: 600.0, exponent: 2.0, cones: [20.0, 30.0], origin: [0.0; 3], axis: [1.0, 0.0, 0.0], end: [0.0; 3], shadow };
+        let spot = |shadow| Light { id: 0, kind: LightKind::Spot, color: [1.0; 3], intensity: 1.0, radius: 600.0, exponent: 2.0, cones: [20.0, 30.0], origin: [0.0; 3], axis: [1.0, 0.0, 0.0], end: [0.0; 3], shadow };
         let u = light_uniforms(&[spot(true), spot(true), spot(false)]);
         let get = |n: &str| u.iter().find(|(k, _)| *k == n).map(|(_, v)| v.clone()).unwrap_or_default();
         let proj = get("g_LFeature_ShadowProjection");
@@ -1563,7 +1563,7 @@ mod tests {
     #[test]
     fn light_uniforms_pack_like_wallpaper_engine() {
         use crate::scene::{Light, LightKind};
-        let light = |kind| Light { kind, color: [1.0, 0.5, 0.25], radius: 600.0, exponent: 2.0, cones: [60.0, 90.0], origin: [1.0, 2.0, 3.0], axis: [0.0, 0.0, -1.0], end: [4.0, 5.0, 6.0], shadow: false };
+        let light = |kind| Light { id: 0, kind, color: [1.0, 0.5, 0.25], intensity: 1.0, radius: 600.0, exponent: 2.0, cones: [60.0, 90.0], origin: [1.0, 2.0, 3.0], axis: [0.0, 0.0, -1.0], end: [4.0, 5.0, 6.0], shadow: false };
         let u = light_uniforms(&[light(LightKind::Spot), light(LightKind::Directional), light(LightKind::Point), light(LightKind::Tube)]);
         let get = |n: &str| u.iter().find(|(k, _)| *k == n).map(|(_, v)| v.clone()).unwrap_or_default();
         let near = |n: &str, b: [f32; 4]| {

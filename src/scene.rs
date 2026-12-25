@@ -444,9 +444,11 @@ pub enum LightKind {
 /// A scene light with the values wallpaper64.exe hands to the lighting shader.
 #[derive(Clone, Debug)]
 pub struct Light {
+    pub id: i64,
     pub kind: LightKind,
     /// Color times intensity.
     pub color: [f32; 3],
+    pub intensity: f32,
     pub radius: f32,
     pub exponent: f32,
     /// Spot cone half-angles in degrees: inner, outer.
@@ -711,7 +713,7 @@ pub struct HdrBloom {
 }
 
 /// A light object as wallpaper64.exe packs it for the shader; missing values take its light constructor's defaults.
-fn parse_light(o: &Value, world: &Xform) -> Option<Light> {
+fn parse_light(o: &Value, world: &Xform, id: i64) -> Option<Light> {
     let kind = match o.get("light").map(val).and_then(Value::as_str)? {
         "lpoint" => LightKind::Point,
         "lspot" => LightKind::Spot,
@@ -722,8 +724,10 @@ fn parse_light(o: &Value, world: &Xform) -> Option<Light> {
     let m = world.matrix();
     let intensity = f(o.get("intensity"), 1.0);
     Some(Light {
+        id,
         kind,
         color: vec(o.get("color"), [1.0; 3]).map(|c| c * intensity),
+        intensity,
         radius: f(o.get("radius"), 1.0),
         exponent: f(o.get("exponent"), 2.0),
         cones: [f(o.get("innercone"), 20.0), f(o.get("outercone"), 30.0)],
@@ -1182,8 +1186,11 @@ pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>, level: Po
         } else if o.get("sound").is_some() {
             sounds.extend(parse_sound(o));
         } else if o.get("light").is_some() {
-            match parse_light(o, &world_xf) {
-                Some(l) => lights.push(l),
+            match parse_light(o, &world_xf, id) {
+                Some(l) => {
+                    collect_script(&mut scripts, ScriptTarget::Color(id), o.get("color"), ScriptVal::Vec3(color));
+                    lights.push(l);
+                }
                 None => skipped.push(("light", name)),
             }
         } else if let Some(path) = o.get("model").and_then(Value::as_str) {
@@ -1707,8 +1714,8 @@ mod tests {
         let a = std::f32::consts::FRAC_PI_3;
         let obj = json!({"light": "ltube", "controlpoint": "0 200 0", "radius": 500.0});
         // WE 2.9.23 lg_gi3_tubex / lg_gi4_tubex: +60 deg moves end away (+Z), -60 deg moves end closer (-Z)
-        let pos = parse_light(&obj, &Xform { origin: [560.0, 440.0, 220.0], scale: [1.0; 3], angle: 0.0, angles: [a, 0.0, 0.0] }).unwrap();
-        let neg = parse_light(&obj, &Xform { origin: [1360.0, 440.0, 220.0], scale: [1.0; 3], angle: 0.0, angles: [-a, 0.0, 0.0] }).unwrap();
+        let pos = parse_light(&obj, &Xform { origin: [560.0, 440.0, 220.0], scale: [1.0; 3], angle: 0.0, angles: [a, 0.0, 0.0] }, 1).unwrap();
+        let neg = parse_light(&obj, &Xform { origin: [1360.0, 440.0, 220.0], scale: [1.0; 3], angle: 0.0, angles: [-a, 0.0, 0.0] }, 2).unwrap();
         let dz = 200.0 * a.sin();
         assert!(near(pos.end, [560.0, 540.0, 220.0 + dz]), "{:?}", pos.end);
         assert!(near(neg.end, [1360.0, 540.0, 220.0 - dz]), "{:?}", neg.end);
@@ -1831,5 +1838,26 @@ mod tests {
         };
         assert!(!t1.spec.block_align);
         assert!(t2.spec.block_align);
+    }
+
+    #[test]
+    fn light_color_scripts_are_collected_with_id_and_intensity() {
+        let dir = std::env::temp_dir().join(format!("rust_lwpe_light_script_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let scene = json!({"objects": [{
+            "id": 84,
+            "name": "Tube",
+            "light": "lspot",
+            "intensity": 3.0,
+            "color": {"script": "export function update(v) { return new Vec3(0.784, 0.784, 1.0); }", "value": "1 1 1"}
+        }]});
+        std::fs::write(dir.join("project.json"), json!({"type": "scene", "file": "scene.json"}).to_string()).unwrap();
+        std::fs::write(dir.join("scene.json"), scene.to_string()).unwrap();
+        let sc = load(&Assets::open(&dir, None).unwrap()).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(sc.lights.len(), 1);
+        assert_eq!(sc.lights[0].id, 84);
+        assert_eq!(sc.lights[0].intensity, 3.0);
+        assert!(sc.scripts.iter().any(|s| s.target == ScriptTarget::Color(84)), "light color script must be collected");
     }
 }

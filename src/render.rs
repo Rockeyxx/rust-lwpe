@@ -323,6 +323,8 @@ struct TextRender {
     anchor: String,
 }
 
+const LIGHT_COLOR_UNIFORMS: [&str; 4] = ["g_LPoint_Color", "g_LSpot_Color", "g_LTube_Color", "g_LDirectional_Color"];
+
 struct ShaderPass {
     pipeline: vk::Pipeline,
     dst: PassDst,
@@ -335,6 +337,7 @@ struct ShaderPass {
     depth_cull: Option<(bool, bool, bool)>,
     fx_id: Option<(usize, usize)>,
     fx_fields: Vec<(String, UboField)>,
+    light_fields: [Option<UboField>; 4],
     model: Mat4,
     size: [f32; 2],
     fullscreen_passthrough: bool,
@@ -892,6 +895,7 @@ pub struct Renderer {
     last_time: f32,
     meta_state: HashMap<i64, (Option<i64>, bool, Xform)>,
     draws_by_id: HashMap<i64, Vec<usize>>,
+    lights: Vec<scene::Light>,
     scratch: Vec<Inst>,
     pub notes: Vec<String>,
 }
@@ -1114,6 +1118,7 @@ impl Renderer {
                 last_time: 0.0,
                 meta_state: HashMap::new(),
                 draws_by_id: HashMap::new(),
+                lights: vec![],
                 scratch: vec![],
                 notes: vec![],
             })
@@ -1345,6 +1350,7 @@ impl Renderer {
             }
         }
         self.shadow = build_shadows(gpu, &sc.lights)?;
+        self.lights = sc.lights.clone();
         self.clear = sc.clear;
         self.scene_size = [sc.width, sc.height];
         self.fov = sc.fov;
@@ -2219,6 +2225,7 @@ impl Renderer {
             let tex0_anim = matches!(slots[0], Some(TexRef::Asset(ti)) if self.texs[ti].frames.len() > 1);
             let pass_size = if rig.is_some() { [x.scale[0], x.scale[1]] } else if mesh.is_some() { [1.0, 1.0] } else { [w, h] };
 
+            let light_fields = LIGHT_COLOR_UNIFORMS.map(find_f);
             compiled_passes.push(ShaderPass {
                 pipeline: pipe,
                 dst: std::mem::replace(&mut dst, PassDst::Scene), // moved into Pass
@@ -2232,6 +2239,7 @@ impl Renderer {
                 depth_cull,
                 fx_id: sp.fx_id,
                 fx_fields,
+                light_fields,
                 size: pass_size,
                 fullscreen_passthrough: img.fullscreen && img.passthrough,
                 slots,
@@ -2516,6 +2524,7 @@ impl Renderer {
         self.media_art = None;
         self.meta_state.clear();
         self.draws_by_id.clear();
+        self.lights.clear();
         self.last_time = 0.0;
         self.notes.clear();
     }
@@ -2582,6 +2591,7 @@ impl Renderer {
     fn apply_patch(&mut self, gpu: &Gpu, patch: &ScriptPatch) {
         self.sound_cmds.extend_from_slice(&patch.sounds);
         let mut dirty_ids: Vec<i64> = Vec::with_capacity(patch.layers.len());
+        let mut lights_dirty = false;
         for lp in &patch.layers {
             dirty_ids.push(lp.id);
             if let Some(meta) = self.meta_state.get_mut(&lp.id) {
@@ -2592,6 +2602,13 @@ impl Renderer {
                     angle: lp.angles[2],
                     angles: lp.angles,
                 };
+            }
+            if let Some(l) = self.lights.iter_mut().find(|l| l.id == lp.id) {
+                let nc = lp.color.map(|c| c * l.intensity);
+                if nc != l.color {
+                    l.color = nc;
+                    lights_dirty = true;
+                }
             }
             let Some(idxs) = self.draws_by_id.get(&lp.id) else {
                 continue;
@@ -2663,6 +2680,24 @@ impl Renderer {
                         local_xform.scale = lp.scale;
                         local_xform.angles = lp.angles;
                         local_xform.angle = lp.angles[2];
+                    }
+                }
+            }
+        }
+
+        if lights_dirty && !self.ubo_ptr.is_null() {
+            let u = shader::light_uniforms(&self.lights);
+            for dr in &self.draws {
+                let Draw::ImageLayer { passes, .. } = dr else { continue };
+                for p in passes {
+                    if p.light_fields.iter().all(Option::is_none) {
+                        continue;
+                    }
+                    let dst_slice = unsafe { std::slice::from_raw_parts_mut(self.ubo_ptr.add(p.ubo_off), p.ubo_init.len()) };
+                    for (name, vals) in &u {
+                        if let Some(fld) = LIGHT_COLOR_UNIFORMS.iter().position(|n| n == name).and_then(|i| p.light_fields[i].as_ref()) {
+                            write_field_slice(dst_slice, fld, vals);
+                        }
                     }
                 }
             }
@@ -3483,7 +3518,7 @@ impl Renderer {
                                     wr(dst_slice, &p.dyn_f.vp, &(mvp * world.inverse()).to_cols_array());
                                 }
                                 wr(dst_slice, &p.dyn_f.eye, &eye.to_array());
-                                wr(dst_slice, &p.dyn_f.normal, &Mat3::from_mat4(world).inverse().transpose().to_cols_array());
+                                wr(dst_slice, &p.dyn_f.normal, &normal_matrix(world).to_cols_array());
                                 wr(dst_slice, &p.dyn_f.time, &[time]);
                                 wr(dst_slice, &p.dyn_f.daytime, &[0.5]);
                                 wr(dst_slice, &p.dyn_f.pointer, &pointer);
@@ -3833,6 +3868,15 @@ fn layer_color(color: [f32; 3], overbright: f32, brightness: f32, alpha: f32, hd
     let c = color.map(|v| v * overbright);
     let [r, g, b] = c.map(|v| v * layer_brightness(brightness, hdr));
     (if hdr { [r, g, b] } else { c }, [r, g, b, alpha])
+}
+
+/// Inverse-transpose of the model's upper-left 3x3 scaled by its largest column length so
+/// uniformly scaled models keep unit normals in shaders that omit `normalize(worldNormal)`
+/// (such as `chroma4.vert`'s `ApplyAmbientLighting`) while non-uniform scales stay perpendicular.
+fn normal_matrix(world: Mat4) -> Mat3 {
+    let m = Mat3::from_mat4(world).inverse().transpose();
+    let max_len = m.x_axis.length().max(m.y_axis.length()).max(m.z_axis.length());
+    if max_len > 0.0 { m / max_len } else { m }
 }
 
 fn layer_brightness(brightness: f32, hdr: bool) -> f32 {
@@ -4292,7 +4336,7 @@ fn check_mip_sizes(fmt: vk::Format, mips: &[tex::Mip]) -> R<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{event_to_parent, image_model, layer_brightness, layer_color, layer_local_persp, layer_writes, particle_cursor_local, particle_mvp, pass0_blend, passthrough_blend, persp_front_face, resolve_shape_quad_points, shadow_atlas_size, shadow_caster_vp, shape_quad_verts, Align, bloom_sizes, hdr_bloom_sizes, hdr_passes, hdr_threshold, front_face, model_view_proj, scene_camera, shake_offset, anchor_offset, scene_insets, EffectFailed, PosTex, Scaling, image_rect, cover, edge_blits, strip_layout, frame_uv, is_render_target, mip_count, scene_scratch, PassDst, TexRef, rgba_mips, screen_footprint, Cursor, cursor_events, cursor_world, layer_local, parallax_offset, parallax_step, persp_mvp, place, pointer_uv, refit, retry_without_failing_effects, write_field_slice};
+    use super::{event_to_parent, image_model, layer_brightness, layer_color, layer_local_persp, layer_writes, normal_matrix, particle_cursor_local, particle_mvp, pass0_blend, passthrough_blend, persp_front_face, resolve_shape_quad_points, shadow_atlas_size, shadow_caster_vp, shape_quad_verts, Align, bloom_sizes, hdr_bloom_sizes, hdr_passes, hdr_threshold, front_face, model_view_proj, scene_camera, shake_offset, anchor_offset, scene_insets, EffectFailed, PosTex, Scaling, image_rect, cover, edge_blits, strip_layout, frame_uv, is_render_target, mip_count, scene_scratch, PassDst, TexRef, rgba_mips, screen_footprint, Cursor, cursor_events, cursor_world, layer_local, parallax_offset, parallax_step, persp_mvp, place, pointer_uv, refit, retry_without_failing_effects, write_field_slice};
     use crate::scene::{Blend, HdrBloom};
     use ash::vk;
     use crate::scene::Xform;
@@ -4674,7 +4718,7 @@ mod tests {
     #[test]
     fn shadow_casters_write_the_atlas_texel_receivers_read() {
         use crate::scene::{Light, LightKind};
-        let l = Light { kind: LightKind::Spot, color: [1.0; 3], radius: 900.0, exponent: 2.0, cones: [20.0, 40.0], origin: [100.0, 50.0, 400.0], axis: [0.3, -0.2, -1.0], end: [0.0; 3], shadow: true };
+        let l = Light { id: 0, kind: LightKind::Spot, color: [1.0; 3], intensity: 1.0, radius: 900.0, exponent: 2.0, cones: [20.0, 40.0], origin: [100.0, 50.0, 400.0], axis: [0.3, -0.2, -1.0], end: [0.0; 3], shadow: true };
         let (k, n) = (1usize, 3usize);
         let p = Vec4::new(150.0, 20.0, 0.0, 1.0);
         // receiver: CalculateProjectedCoords, then PerformShadowMapping's tile transform
@@ -4815,5 +4859,24 @@ mod tests {
         let fuv = to_uv(particle_mvp(scene, out, flip_n, flip_vp, 50.0, 0, xf), [10.0, 20.0, 0.0]);
         let flocal = particle_cursor_local(fuv, scene, out, flip_n, flip_vp, 50.0, 0, xf, None).expect("flipped cursor");
         assert!((flocal[0] - 10.0).abs() < 0.05 && (flocal[1] - 20.0).abs() < 0.05, "{flocal:?}");
+    }
+
+    #[test]
+    fn normal_matrix_preserves_unit_normals_under_scale() {
+        // Cloud_Cover is uniformly scaled by 65.1; chroma4.vert passes worldNormal straight into
+        // ApplyAmbientLighting without normalizing it, so g_NormalModelMatrix must not shrink normals by 1/scale.
+        let world = Mat4::from_translation(Vec3::new(3840.0, -4226.7, -3000.0))
+            * Mat4::from_rotation_z(std::f32::consts::FRAC_PI_2)
+            * Mat4::from_rotation_x(-0.01745)
+            * Mat4::from_scale(Vec3::splat(65.1));
+        let n = normal_matrix(world) * Vec3::Y;
+        assert!((n.length() - 1.0).abs() < 1e-4, "expected unit normal, got len={} ({n:?})", n.length());
+
+        // Non-uniform scale must keep normals perpendicular to transformed tangents.
+        let non_uniform = Mat4::from_scale(Vec3::new(2.0, 1.0, 1.0));
+        let nt = normal_matrix(non_uniform) * Vec3::new(1.0, 1.0, 0.0);
+        let tt = (non_uniform * Vec4::new(-1.0, 1.0, 0.0, 0.0)).truncate();
+        assert!(nt.dot(tt).abs() < 1e-4, "normal {nt:?} not perpendicular to tangent {tt:?}");
+        assert!((nt.x.abs() - 0.5).abs() < 1e-4 || (nt.y.abs() - 1.0).abs() < 1e-4);
     }
 }
