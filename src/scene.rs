@@ -985,6 +985,27 @@ fn bloom(g: &Value, level: PostProcessing) -> Option<Bloom> {
     })
 }
 
+pub fn load_sounds(a: &Assets, overrides: &HashMap<String, Value>) -> Vec<Sound> {
+    let Some(mut j) = a.json(&a.scene_file) else { return Vec::new() };
+    let mut user_props = project_default_props(&a.dir);
+    for (k, v) in overrides {
+        user_props.insert(k.clone(), v.clone());
+    }
+    apply_user_props(&mut j, &user_props);
+    let Some(objs) = j.get("objects").and_then(Value::as_array) else { return Vec::new() };
+    let mut referenced = HashSet::new();
+    for o in objs {
+        referenced_layer_names(o, &mut referenced);
+    }
+    objs.iter()
+        .filter(|o| {
+            let name = o.get("name").and_then(Value::as_str).unwrap_or("");
+            b(o.get("visible"), true) || script_of(o.get("visible")).is_some() || referenced.contains(name)
+        })
+        .filter_map(parse_sound)
+        .collect()
+}
+
 pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>, level: PostProcessing) -> Result<Scene, String> {
     let mut j = a.json(&a.scene_file).ok_or_else(|| format!("{} missing or not JSON", a.scene_file))?;
     let mut user_props = project_default_props(&a.dir);
@@ -1859,5 +1880,26 @@ mod tests {
         assert_eq!(sc.lights[0].id, 84);
         assert_eq!(sc.lights[0].intensity, 3.0);
         assert!(sc.scripts.iter().any(|s| s.target == ScriptTarget::Color(84)), "light color script must be collected");
+    }
+
+    #[test]
+    fn load_sounds_applies_overrides_and_skips_invisible_unscripted() {
+        let dir = std::env::temp_dir().join(format!("rust_lwpe_sounds_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let scene = json!({"objects": [
+            {"id": 1, "name": "bgm", "sound": ["sounds/bgm.mp3"], "volume": {"user": "vol", "value": 0.2}},
+            {"id": 2, "name": "hidden", "visible": false, "sound": ["sounds/hidden.mp3"]},
+            {"id": 3, "name": "scripted_hidden", "visible": {"script": "export function update(v) { return v; }", "value": false}, "sound": ["sounds/s.mp3"]},
+            {"id": 4, "name": "empty", "sound": []}
+        ]});
+        std::fs::write(dir.join("project.json"), json!({"type": "scene", "file": "scene.json", "general": {"properties": {"vol": {"value": 0.3}}}}).to_string()).unwrap();
+        std::fs::write(dir.join("scene.json"), scene.to_string()).unwrap();
+        let overrides = HashMap::from([("vol".into(), json!(0.8))]);
+        let sounds = load_sounds(&Assets::open(&dir, None).unwrap(), &overrides);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(sounds.len(), 2);
+        assert_eq!(sounds[0].id, 1);
+        assert!((sounds[0].volume - 0.8).abs() < 1e-6, "got {}", sounds[0].volume);
+        assert_eq!(sounds[1].id, 3);
     }
 }

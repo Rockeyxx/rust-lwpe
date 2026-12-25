@@ -138,6 +138,8 @@ struct Wallpaper {
     mouse: bool,
     volume: f32,
     rate: f32,
+    paused: bool,
+    muted: bool,
     paused_at: Option<Instant>,
     frozen: Vec<i32>,
     loaded: Option<(PathBuf, Option<PathBuf>)>,
@@ -162,6 +164,8 @@ impl Wallpaper {
             mouse: false,
             volume: 0.5,
             rate: 1.0,
+            paused: false,
+            muted: false,
             paused_at: None,
             frozen: Vec::new(),
             loaded: None,
@@ -284,6 +288,61 @@ fn out_size(g: &Group, screens: &HashMap<u32, Screen>) -> [f32; 2] {
 /// Pointer position on a member's surface, in its group's picture.
 fn to_picture(p: [f32; 2], rect: [f32; 4], surface: [u32; 2]) -> [f32; 2] {
     [rect[0] + p[0] * rect[2] / surface[0].max(1) as f32, rect[1] + p[1] * rect[3] / surface[1].max(1) as f32]
+}
+
+fn effective_action(action: Action, manual_paused: bool) -> Action {
+    if manual_paused { action.max(Action::Pause) } else { action }
+}
+
+fn next_item<'a>(items: &'a [String], current: Option<&str>) -> Option<&'a str> {
+    if items.is_empty() {
+        return None;
+    }
+    let idx = current.and_then(|cur| items.iter().position(|id| id == cur)).map_or(0, |i| (i + 1) % items.len());
+    Some(items[idx].as_str())
+}
+
+fn apply_pause(per_group: &mut [bool], target: Option<usize>, mode: crate::ctl::Switch) -> bool {
+    match target {
+        Some(gi) => {
+            per_group[gi] = mode.apply(per_group[gi]);
+            per_group[gi]
+        }
+        None => {
+            let next = mode.apply(!per_group.is_empty() && per_group.iter().all(|&p| p));
+            per_group.fill(next);
+            next
+        }
+    }
+}
+
+fn apply_mute(global: &mut bool, per_group: &mut [bool], target: Option<usize>, mode: crate::ctl::Switch) -> bool {
+    match target {
+        Some(gi) => {
+            let next = mode.apply(*global || per_group[gi]);
+            if next {
+                per_group[gi] = true;
+            } else {
+                if *global {
+                    *global = false;
+                    for (i, m) in per_group.iter_mut().enumerate() {
+                        *m = i != gi;
+                    }
+                } else {
+                    per_group[gi] = false;
+                }
+            }
+            next
+        }
+        None => {
+            let next = mode.apply(*global);
+            *global = next;
+            if !next {
+                per_group.fill(false);
+            }
+            next
+        }
+    }
 }
 
 impl Engine {
@@ -483,9 +542,10 @@ impl Engine {
     fn load_group(&mut self, gi: usize, dir: &Path, global_assets: Option<&Path>) -> R<()> {
         let t0 = Instant::now();
         let out = self.out_size(gi);
-        let (muted, fps, level, post_processing) = (self.muted, self.fps, self.layer_level, self.post_processing);
+        let (fps, level, post_processing) = (self.fps, self.layer_level, self.post_processing);
         let gpu = self.gpu.as_ref().ok_or("no gpu")?;
         let run = &mut self.groups[gi];
+        let muted = self.muted || run.w.muted;
         run.w.set_paused(false);
         kill_web(run, &mut self.wl, &self.screens);
         run.w.drop_sound();
@@ -636,10 +696,115 @@ impl Engine {
         Ok(target(&self.infos(), &groups, name)?)
     }
 
+    pub fn all_paused(&self) -> bool {
+        !self.groups.is_empty() && self.groups.iter().all(|g| g.w.paused)
+    }
+
+    pub fn is_muted(&self) -> bool {
+        self.muted
+    }
+
+    pub fn set_paused(&mut self, name: Option<&str>, mode: crate::ctl::Switch) -> R<bool> {
+        let gi = match name {
+            Some(_) => Some(self.target(name)?),
+            None if self.groups.is_empty() => return Err("no screens connected".into()),
+            None => None,
+        };
+        let mut flags: Vec<bool> = self.groups.iter().map(|g| g.w.paused).collect();
+        let paused = apply_pause(&mut flags, gi, mode);
+        for (g, p) in self.groups.iter_mut().zip(flags) {
+            g.w.paused = p;
+        }
+        Ok(paused)
+    }
+
+    pub fn set_muted(&mut self, name: Option<&str>, mode: crate::ctl::Switch) -> R<bool> {
+        let gi = match name {
+            Some(_) => Some(self.target(name)?),
+            None => None,
+        };
+        let mut flags: Vec<bool> = self.groups.iter().map(|g| g.w.muted).collect();
+        let muted = apply_mute(&mut self.muted, &mut flags, gi, mode);
+        for (g, m) in self.groups.iter_mut().zip(flags) {
+            g.w.muted = m;
+        }
+        if !self.muted {
+            if self.rules.audio >= Action::Mute && self.listener.is_none() {
+                self.listener = Some(crate::sound::Listener::start());
+            }
+            for i in 0..self.groups.len() {
+                if !self.groups[i].w.muted {
+                    self.ensure_tracks(i);
+                }
+            }
+        }
+        Ok(muted)
+    }
+
+    fn ensure_tracks(&mut self, gi: usize) {
+        let w = &self.groups[gi].w;
+        if self.muted || w.muted || w.stopped || !w.tracks.is_empty() {
+            return;
+        }
+        let Some((dir, global_assets)) = w.loaded.clone() else { return };
+        let (kind, file, _) = crate::ctl::project_meta(&dir);
+        let content = crate::ctl::content_dir(&dir);
+        let overrides = crate::ctl::load_wallpaper_props(&dir);
+        let tracks = if let Some(path) = crate::ctl::custom_sound(&overrides) {
+            crate::sound::video_track(&path)
+        } else {
+            match kind.as_str() {
+                "video" => crate::sound::video_track(&content.join(&file)),
+                "web" => Vec::new(),
+                _ => Assets::open(&content, global_assets).ok().map(|a| crate::sound::tracks(&scene::load_sounds(&a, &overrides), &a)).unwrap_or_default(),
+            }
+        };
+        self.groups[gi].w.tracks = tracks;
+    }
+
+    /// Advance to the next wallpaper in the active playlist, or in the supported Workshop library.
+    pub fn next(&mut self, name: Option<&str>) -> R<String> {
+        let gi = self.target(name)?;
+        if let Some(mut p) = self.groups[gi].playlist.take() {
+            if p.list.daytime {
+                let pname = p.name.clone();
+                self.groups[gi].playlist = Some(p);
+                return Err(format!("playlist {pname} changes by time of day").into());
+            }
+            let next = p.list.pick(Some(p.at), 0.0, playlist::random());
+            match self.show(gi, &p.list, next) {
+                Ok(i) => {
+                    p.at = i;
+                    p.since = Instant::now();
+                    self.groups[gi].w.paused = false;
+                    let id = self.groups[gi].w.current.clone().unwrap_or_default();
+                    self.groups[gi].playlist = Some(p);
+                    self.remember(gi);
+                    self.changed = true;
+                    return Ok(id);
+                }
+                Err(e) => {
+                    self.groups[gi].playlist = Some(p);
+                    return Err(e);
+                }
+            }
+        }
+        let ids: Vec<String> = crate::ctl::items().into_iter().filter(crate::ctl::Item::supported).map(|i| i.id).collect();
+        let next_id = next_item(&ids, self.groups[gi].w.current.as_deref()).ok_or("no supported wallpapers found")?.to_string();
+        let dir = crate::ctl::resolve(&next_id)?;
+        let assets = self.assets.clone();
+        self.load_group(gi, &dir, assets.as_deref())?;
+        self.groups[gi].w.paused = false;
+        self.remember(gi);
+        self.changed = true;
+        Ok(next_id)
+    }
+
     /// Play a wallpaper folder on screen `name` (None: the first screen). Returns the monitor key it is saved under.
     pub fn load(&mut self, name: Option<&str>, dir: &Path, global_assets: Option<&Path>) -> R<String> {
         let gi = self.target(name)?;
         self.load_group(gi, dir, global_assets)?;
+        self.groups[gi].w.paused = false;
         self.groups[gi].playlist = None;
         Ok(self.remember(gi))
     }
@@ -649,6 +814,7 @@ impl Engine {
         let gpu = self.gpu.as_ref().expect("gpu");
         let run = &mut self.groups[gi];
         run.w.set_paused(false);
+        run.w.paused = false;
         kill_web(run, &mut self.wl, &self.screens);
         run.w.drop_sound();
         run.w.renderer.unload(gpu);
@@ -701,6 +867,8 @@ impl Engine {
                     "anchor": g.and_then(|g| name(g.group.members[0].0)),
                     "playing": g.and_then(|g| g.w.current.clone()),
                     "playlist": g.and_then(|g| g.playlist.as_ref().map(|p| p.name.clone())),
+                    "paused": g.is_some_and(|g| g.w.paused),
+                    "muted": g.is_some_and(|g| self.muted || g.w.muted),
                     "size": s.size,
                     "position": s.pos,
                 })
@@ -789,16 +957,17 @@ impl Engine {
     fn tick_group(&mut self, gi: usize, action: Action, fps: f32) -> R<Duration> {
         let idle = Duration::from_millis(250);
         let w = &mut self.groups[gi].w;
-        let web_muted = self.muted || action >= Action::Mute;
+        let effective = effective_action(action, w.paused);
+        let group_muted = self.muted || w.muted || effective >= Action::Mute;
         if let Some(ch) = w.web.first_mut()
-            && web_muted != w.web_muted
+            && group_muted != w.web_muted
         {
-            crate::web::set_muted(ch, web_muted);
-            w.web_muted = web_muted;
+            crate::web::set_muted(ch, group_muted);
+            w.web_muted = group_muted;
         }
-        let fading = w.update_sound(action >= Action::Mute);
-        if action >= Action::Pause {
-            match (fading, action) {
+        let fading = w.update_sound(group_muted);
+        if effective >= Action::Pause {
+            match (fading, effective) {
                 (true, _) => {}
                 (_, Action::Stop) => self.stop_group(gi),
                 _ => w.set_paused(true),
@@ -1030,5 +1199,73 @@ mod tests {
         signal_all(&frozen, 9);
         let _ = b.kill();
         let _ = (a.wait(), b.wait());
+    }
+
+    #[test]
+    fn effective_action_respects_manual_pause() {
+        assert_eq!(effective_action(Action::Run, false), Action::Run);
+        assert_eq!(effective_action(Action::Mute, false), Action::Mute);
+        assert_eq!(effective_action(Action::Pause, false), Action::Pause);
+        assert_eq!(effective_action(Action::Stop, false), Action::Stop);
+        assert_eq!(effective_action(Action::Run, true), Action::Pause);
+        assert_eq!(effective_action(Action::Mute, true), Action::Pause);
+        assert_eq!(effective_action(Action::Pause, true), Action::Pause);
+        assert_eq!(effective_action(Action::Stop, true), Action::Stop);
+    }
+
+    #[test]
+    fn next_item_cycles_and_wraps_around_library() {
+        let ids: Vec<String> = ["100", "200", "300"].into_iter().map(String::from).collect();
+        assert_eq!(next_item(&ids, None), Some("100"));
+        assert_eq!(next_item(&ids, Some("100")), Some("200"));
+        assert_eq!(next_item(&ids, Some("300")), Some("100"));
+        assert_eq!(next_item(&ids, Some("999")), Some("100"));
+        assert_eq!(next_item(&[], None), None);
+        assert_eq!(next_item(&["100".into()], Some("100")), Some("100"));
+    }
+
+    #[test]
+    fn pause_state_tracks_global_and_per_screen_toggles() {
+        let mut s = [false, false];
+        assert!(apply_pause(&mut s, None, crate::ctl::Switch::Toggle));
+        assert_eq!(s, [true, true]);
+        assert!(!apply_pause(&mut s, Some(1), crate::ctl::Switch::Toggle));
+        assert_eq!(s, [true, false]);
+        assert!(apply_pause(&mut s, None, crate::ctl::Switch::Toggle));
+        assert_eq!(s, [true, true]);
+        assert!(!apply_pause(&mut s, None, crate::ctl::Switch::Toggle));
+        assert_eq!(s, [false, false]);
+        assert!(apply_pause(&mut s, Some(0), crate::ctl::Switch::On));
+        assert_eq!(s, [true, false]);
+        assert!(!apply_pause(&mut s, None, crate::ctl::Switch::Off));
+        assert_eq!(s, [false, false]);
+    }
+
+    #[test]
+    fn mute_state_tracks_global_and_per_screen_toggles() {
+        let (mut global, mut per) = (true, [false]);
+        assert!(!apply_mute(&mut global, &mut per, None, crate::ctl::Switch::Toggle));
+        assert_eq!((global, per), (false, [false]));
+        assert!(apply_mute(&mut global, &mut per, None, crate::ctl::Switch::Toggle));
+        assert_eq!((global, per), (true, [false]));
+
+        let (mut global, mut per) = (false, [false, false]);
+        assert!(apply_mute(&mut global, &mut per, Some(0), crate::ctl::Switch::Toggle));
+        assert_eq!((global, per), (false, [true, false]));
+        assert!(!apply_mute(&mut global, &mut per, Some(0), crate::ctl::Switch::Toggle));
+        assert_eq!((global, per), (false, [false, false]));
+
+        let (mut global, mut per) = (true, [false, false]);
+        assert!(!apply_mute(&mut global, &mut per, Some(0), crate::ctl::Switch::Toggle));
+        assert_eq!((global, per), (false, [false, true]));
+        assert!(apply_mute(&mut global, &mut per, None, crate::ctl::Switch::Toggle));
+        assert_eq!((global, per), (true, [false, true]));
+        assert!(!apply_mute(&mut global, &mut per, None, crate::ctl::Switch::Toggle));
+        assert_eq!((global, per), (false, [false, false]));
+
+        assert!(apply_mute(&mut global, &mut per, Some(1), crate::ctl::Switch::On));
+        assert_eq!((global, per), (false, [false, true]));
+        assert!(!apply_mute(&mut global, &mut per, Some(1), crate::ctl::Switch::Off));
+        assert_eq!((global, per), (false, [false, false]));
     }
 }

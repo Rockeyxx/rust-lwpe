@@ -166,6 +166,40 @@ pub struct Settings {
     pub post_processing: PostProcessing,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Switch {
+    Toggle,
+    On,
+    Off,
+}
+
+impl Switch {
+    pub fn parse(arg: Option<&str>) -> Option<Self> {
+        match arg {
+            None | Some("toggle") => Some(Self::Toggle),
+            Some("on") => Some(Self::On),
+            Some("off") => Some(Self::Off),
+            _ => None,
+        }
+    }
+
+    pub fn apply(self, current: bool) -> bool {
+        match self {
+            Self::Toggle => !current,
+            Self::On => true,
+            Self::Off => false,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Toggle => "toggle",
+            Self::On => "on",
+            Self::Off => "off",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Action {
     Run,
@@ -512,9 +546,29 @@ fn status_lines(v: &Value) -> Vec<String> {
             },
             _ => "idle".into(),
         };
-        out.push(format!("  {name} ({key}): {what}"));
+        let mut flags = Vec::new();
+        if s["paused"] == true {
+            flags.push("paused");
+        }
+        if s["muted"] == true {
+            flags.push("muted");
+        }
+        let suffix = if flags.is_empty() { String::new() } else { format!(" ({})", flags.join(", ")) };
+        out.push(format!("  {name} ({key}): {what}{suffix}"));
     }
     out
+}
+
+fn parse_toggle_cmd(line: &str) -> Result<(Switch, Option<&str>), String> {
+    let mut it = line.split_whitespace();
+    let cmd = it.next().unwrap_or("");
+    let mode = it.next().ok_or_else(|| format!("usage: {cmd} <on|off|toggle> [output]"))?;
+    let toggle = Switch::parse(Some(mode)).ok_or_else(|| format!("{cmd} takes on, off or toggle, not {mode:?}"))?;
+    let output = it.next();
+    if let Some(extra) = it.next() {
+        return Err(format!("{cmd}: unexpected argument {extra:?}"));
+    }
+    Ok((toggle, output))
 }
 
 /// `playlist <screen|-> <name>`; the name may hold spaces.
@@ -597,11 +651,28 @@ fn handle(eng: &mut Engine, s: UnixStream, assets: Option<&Path>, output: Option
             }
             Err(e) => json!({"error": e.to_string()}),
         },
+        (Some("pause"), ..) => match parse_toggle_cmd(&line).and_then(|(mode, name)| eng.set_paused(name, mode).map_err(|e| e.to_string())) {
+            Ok(paused) => json!({"ok": true, "paused": paused}),
+            Err(e) => json!({"error": e}),
+        },
+        (Some("mute"), ..) => match parse_toggle_cmd(&line).and_then(|(mode, name)| eng.set_muted(name, mode).map_err(|e| e.to_string())) {
+            Ok(muted) => json!({"ok": true, "muted": muted}),
+            Err(e) => json!({"error": e}),
+        },
+        (Some("next"), name, None) => match eng.next(name) {
+            Ok(id) => {
+                save_state(eng);
+                json!({"ok": true, "playing": id})
+            }
+            Err(e) => json!({"error": e.to_string()}),
+        },
         (Some("status"), None, None) => json!({
             "playing": eng.first().0,
             "output": output,
             "screen": eng.first().1,
             "screens": eng.status(),
+            "paused": eng.all_paused(),
+            "muted": eng.is_muted(),
             "fps": fps,
             "layer": layer.as_str(),
             "pid": std::process::id(),
@@ -984,5 +1055,45 @@ mod tests {
         assert!(assets_from(None, None, Some(ws)).is_some_and(|p| p.is_dir()));
         assert_eq!(assets_from(None, Some(Path::new("/nonexistent")), None), None);
         let _ = std::fs::remove_dir_all(lib.parent().unwrap());
+    }
+
+    #[test]
+    fn toggle_parses_and_applies_on_off_and_toggle() {
+        assert_eq!(Switch::parse(None), Some(Switch::Toggle));
+        assert_eq!(Switch::parse(Some("toggle")), Some(Switch::Toggle));
+        assert_eq!(Switch::parse(Some("on")), Some(Switch::On));
+        assert_eq!(Switch::parse(Some("off")), Some(Switch::Off));
+        assert_eq!(Switch::parse(Some("bogus")), None);
+        assert!(Switch::Toggle.apply(false));
+        assert!(!Switch::Toggle.apply(true));
+        assert!(Switch::On.apply(false) && Switch::On.apply(true));
+        assert!(!Switch::Off.apply(false) && !Switch::Off.apply(true));
+    }
+
+    #[test]
+    fn toggle_command_parses_mode_and_optional_output() {
+        assert_eq!(parse_toggle_cmd("pause toggle\n"), Ok((Switch::Toggle, None)));
+        assert_eq!(parse_toggle_cmd("pause on DP-1\n"), Ok((Switch::On, Some("DP-1"))));
+        assert_eq!(parse_toggle_cmd("mute off"), Ok((Switch::Off, None)));
+        assert!(parse_toggle_cmd("pause bogus").is_err());
+        assert!(parse_toggle_cmd("pause on DP-1 extra").is_err());
+        assert!(parse_toggle_cmd("pause").is_err());
+    }
+
+    #[test]
+    fn status_marks_paused_and_muted_screens_only_when_set() {
+        let v = json!({"playing": "42", "output": null, "layer": "background", "rss_kb": 1, "private_dirty_kb": 2, "screens": [
+            {"name": "eDP-1", "key": "Acme A", "anchor": "eDP-1", "playing": "42", "paused": false, "muted": false},
+            {"name": "DP-1", "key": "Acme B", "anchor": "DP-1", "playing": "7", "paused": true, "muted": false},
+            {"name": "DP-2", "key": "Acme C", "anchor": "DP-2", "playing": "8", "paused": false, "muted": true},
+            {"name": "DP-3", "key": "Acme D", "anchor": "DP-3", "playing": "9", "paused": true, "muted": true},
+        ]});
+        assert_eq!(status_lines(&v), [
+            "playing 42 on default screen (background)  rss 1 kB  private_dirty 2 kB",
+            "  eDP-1 (Acme A): playing 42",
+            "  DP-1 (Acme B): playing 7 (paused)",
+            "  DP-2 (Acme C): playing 8 (muted)",
+            "  DP-3 (Acme D): playing 9 (paused, muted)",
+        ]);
     }
 }
