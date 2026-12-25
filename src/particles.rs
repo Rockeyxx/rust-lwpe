@@ -34,8 +34,15 @@ pub struct Inst {
     pub v_span: [f32; 2],
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ParticleEvent {
+    pub id: u64,
+    pub pos: [f32; 3],
+}
+
 #[derive(Clone, Default)]
 struct P {
+    id: u64,
     pos: [f32; 3],
     vel: [f32; 3],
     life: f32,
@@ -78,6 +85,7 @@ struct Emitter {
     instant: u32,
     flags: u32,
     delay: f32,
+    delay0: f32,
     duration: f32,
     min_per_dur: f32,
     max_per_dur: f32,
@@ -105,7 +113,14 @@ pub struct Sim {
     cps: Vec<ControlPoint>,
     turb_state: Vec<Option<TurbState>>,
     seq_cp_idx: usize,
-    follow_anchors: Vec<[f32; 3]>,
+    next_id: u64,
+    id_prefix: u64,
+    origin_offset: [f32; 3],
+    spawn_scale: [f32; 3],
+    emitters_stopped: bool,
+    spawned_events: Vec<ParticleEvent>,
+    dead_events: Vec<ParticleEvent>,
+    warm: f32,
     rng: u64,
     time: f32,
     // instanceoverride multipliers
@@ -197,6 +212,7 @@ impl Sim {
                     instant: f(e.get("instantaneous"), 0.0) as u32,
                     flags: f(e.get("flags"), 0.0) as u32,
                     delay: f(e.get("delay"), 0.0),
+                    delay0: f(e.get("delay"), 0.0),
                     duration: f(e.get("duration"), 0.0),
                     min_per_dur: f(e.get("minperiodicduration"), 0.0),
                     max_per_dur: f(e.get("maxperiodicduration"), 0.0),
@@ -247,6 +263,7 @@ impl Sim {
             })
             .collect();
 
+        let warm = f(sys.get("starttime"), 0.0).min(30.0);
         let max = (f(sys.get("maxcount"), 100.0).round().max(1.0) as usize).min(20_000);
         let mut s = Sim {
             ps: Vec::with_capacity(max),
@@ -257,7 +274,14 @@ impl Sim {
             cps,
             turb_state,
             seq_cp_idx: 0,
-            follow_anchors: vec![],
+            next_id: 1,
+            id_prefix: 0,
+            origin_offset: [0.0; 3],
+            spawn_scale: [1.0; 3],
+            emitters_stopped: false,
+            spawned_events: vec![],
+            dead_events: vec![],
+            warm,
             rng,
             time: 0.0,
             o_rate: o("rate", 1.0).max(0.0),
@@ -275,14 +299,19 @@ impl Sim {
             renderer,
             unknown,
         };
+        s.prewarm();
+        s
+    }
+
+    fn prewarm(&mut self) {
         // Pre-warm: run `starttime` seconds before the first frame, unscaled by the rate override as in Wallpaper Engine.
-        let warm = f(sys.get("starttime"), 0.0).min(30.0);
         let mut t = 0.0;
-        while t < warm {
-            s.advance(0.1, None);
+        while t < self.warm {
+            self.advance(0.1);
             t += 0.1;
         }
-        s
+        self.spawned_events.clear();
+        self.dead_events.clear();
     }
 
     fn rand(&mut self) -> f32 {
@@ -339,16 +368,22 @@ impl Sim {
             }
         }
 
+        let local_id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        let id = (self.id_prefix << 32) | (local_id & 0xFFFF_FFFF);
+        let ws = self.is_worldspace();
+        let off = if ws {
+            [offset[0] * self.spawn_scale[0], offset[1] * self.spawn_scale[1], offset[2] * self.spawn_scale[2]]
+        } else {
+            offset
+        };
         let mut p = P {
-            pos: {
-                let mut base = [origin[0] + cp_off[0] + offset[0], origin[1] + cp_off[1] + offset[1], origin[2] + cp_off[2] + offset[2]];
-                if !self.follow_anchors.is_empty() {
-                    let ai = (self.rand() * self.follow_anchors.len() as f32) as usize % self.follow_anchors.len();
-                    let a = self.follow_anchors[ai];
-                    base = [a[0] + offset[0], a[1] + offset[1], a[2] + offset[2]];
-                }
-                base
-            },
+            id,
+            pos: [
+                self.origin_offset[0] + origin[0] + cp_off[0] + off[0],
+                self.origin_offset[1] + origin[1] + cp_off[1] + off[1],
+                self.origin_offset[2] + origin[2] + cp_off[2] + off[2],
+            ],
             vel: [0.0; 3],
             life: 1.0,
             age: 0.0,
@@ -473,12 +508,82 @@ impl Sim {
         if matches!(self.renderer, Renderer::RopeTrail { .. }) {
             p.trail.push(p.pos);
         }
+        self.spawned_events.push(ParticleEvent { id: p.id, pos: p.pos });
         self.ps.push(p);
     }
 
-    pub fn set_max_override(&mut self, cap: u32) {
-        self.max = (cap as usize).clamp(1, 20_000);
-        self.ps.truncate(self.max);
+    pub fn set_id_prefix(&mut self, prefix: u64) {
+        self.id_prefix = prefix;
+    }
+
+    pub fn set_origin_offset(&mut self, off: [f32; 3]) {
+        self.origin_offset = off;
+    }
+
+    pub fn set_spawn_scale(&mut self, scale: [f32; 3]) {
+        self.spawn_scale = scale;
+    }
+
+    pub fn is_worldspace(&self) -> bool {
+        self.flags & 1 != 0
+    }
+
+    pub fn stop_emitting(&mut self) {
+        self.emitters_stopped = true;
+    }
+
+    pub fn has_active_emitters(&self) -> bool {
+        if self.emitters_stopped {
+            return false;
+        }
+        self.emitters.iter().any(|em| {
+            let within_dur = em.duration <= 0.0 || em.elapsed < em.duration;
+            let can_emit = em.rate > 0.0 || (em.instant > 0 && !em.fired);
+            within_dur && can_emit
+        })
+    }
+
+    pub fn is_alive(&self) -> bool {
+        !self.ps.is_empty() || self.has_active_emitters()
+    }
+
+    pub fn spawned_events(&self) -> &[ParticleEvent] {
+        &self.spawned_events
+    }
+
+    pub fn dead_events(&self) -> &[ParticleEvent] {
+        &self.dead_events
+    }
+
+    pub fn live_events(&self) -> Vec<ParticleEvent> {
+        self.ps.iter().map(|p| ParticleEvent { id: p.id, pos: p.pos }).collect()
+    }
+
+    pub fn pos_of(&self, id: u64) -> Option<[f32; 3]> {
+        self.ps.binary_search_by_key(&id, |p| p.id).ok().map(|i| self.ps[i].pos)
+    }
+
+    pub fn reset_for_reuse(&mut self, seed: u64) {
+        self.ps.clear();
+        self.spawned_events.clear();
+        self.dead_events.clear();
+        self.seq_cp_idx = 0;
+        self.next_id = 1;
+        self.origin_offset = [0.0; 3];
+        self.spawn_scale = [1.0; 3];
+        self.emitters_stopped = false;
+        self.rng = seed | 1;
+        self.time = 0.0;
+        for em in &mut self.emitters {
+            em.delay = em.delay0;
+            em.elapsed = 0.0;
+            em.per_timer = 0.0;
+            em.per_target = 0.0;
+            em.emitting = false;
+            em.acc = 0.0;
+            em.fired = false;
+        }
+        self.prewarm();
     }
 
     /// Set an `instanceoverride` value while running: `rate`, `count` and `brightness` act at once, the rest on particles spawned from now on.
@@ -496,82 +601,59 @@ impl Sim {
         }
     }
 
+    #[cfg(test)]
     pub fn positions(&self) -> Vec<[f32; 3]> {
         self.ps.iter().map(|p| p.pos).collect()
     }
 
-    #[cfg(test)]
     pub fn step(&mut self, dt: f32) {
-        self.step_with_anchors(dt, None);
+        self.spawned_events.clear();
+        self.dead_events.clear();
+        self.advance(dt * self.o_rate);
     }
 
-    pub fn step_with_anchors(&mut self, dt: f32, anchors: Option<&[[f32; 3]]>) {
-        self.advance(dt * self.o_rate, anchors);
-    }
-
-    fn advance(&mut self, dt: f32, anchors: Option<&[[f32; 3]]>) {
-        if let Some(a) = anchors {
-            self.follow_anchors.clear();
-            self.follow_anchors.extend_from_slice(a);
-            if self.emitters.iter().all(|e| e.rate == 0.0) {
-                // e.g. shootingstarglow: one glow attached per parent particle
-                while self.ps.len() < a.len().min(self.max) {
-                    if self.emitters.is_empty() {
-                        break;
-                    }
-                    self.spawn(0);
-                }
-                for (i, p) in self.ps.iter_mut().enumerate() {
-                    if let Some(&pos) = a.get(i) {
-                        p.pos = pos;
-                        p.age = (p.age + dt) % p.life.max(1e-3);
-                    } else {
-                        p.age = p.life + 1.0;
-                    }
-                }
-                self.ps.retain(|p| p.age < p.life);
-                return;
-            }
-        }
+    fn advance(&mut self, dt: f32) {
         self.time += dt;
-        for e in 0..self.emitters.len() {
-            let em = &mut self.emitters[e];
-            if em.delay > 0.0 {
-                em.delay -= dt;
-                continue;
-            }
-            em.elapsed += dt;
-            if em.duration > 0.0 && em.elapsed >= em.duration {
-                continue;
-            }
-            if em.flags & 4 != 0 {
-                em.per_timer += dt;
-                if em.per_timer >= em.per_target {
-                    em.emitting = !em.emitting;
-                    em.per_timer = 0.0;
-                    let (lo, hi) = if em.emitting { (em.min_per_dur, em.max_per_dur) } else { (em.min_per_del, em.max_per_del) };
-                    em.per_target = lo + (hi - lo) * rng_f32(&mut self.rng);
-                }
-                if !em.emitting {
+        if !self.emitters_stopped {
+            for e in 0..self.emitters.len() {
+                let em = &mut self.emitters[e];
+                if em.delay > 0.0 {
+                    em.delay -= dt;
                     continue;
                 }
-            }
-            let n = if em.instant > 0 {
-                if em.fired { 0 } else { em.fired = true; em.instant as usize }
-            } else if em.rate > 0.0 {
-                em.acc += em.rate * self.o_count * dt;
-                let mut n = em.acc.floor() as usize;
-                em.acc -= n as f32;
-                if em.flags & 2 != 0 && n > 1 {
-                    n = 1;
+                em.elapsed += dt;
+                if em.duration > 0.0 && em.elapsed >= em.duration {
+                    continue;
                 }
-                n
-            } else {
-                0
-            };
-            for _ in 0..n {
-                if self.ps.len() < self.max {
-                    self.spawn(e);
+                if em.flags & 4 != 0 {
+                    em.per_timer += dt;
+                    if em.per_timer >= em.per_target {
+                        em.emitting = !em.emitting;
+                        em.per_timer = 0.0;
+                        let (lo, hi) = if em.emitting { (em.min_per_dur, em.max_per_dur) } else { (em.min_per_del, em.max_per_del) };
+                        em.per_target = lo + (hi - lo) * rng_f32(&mut self.rng);
+                    }
+                    if !em.emitting {
+                        continue;
+                    }
+                }
+                let n = if em.instant > 0 {
+                    if em.fired { 0 } else { em.fired = true; em.instant as usize }
+                } else if em.rate > 0.0 {
+                    em.acc += em.rate * self.o_count * dt;
+                    let mut n = em.acc.floor() as usize;
+                    em.acc -= n as f32;
+                    if em.flags & 2 != 0 && n > 1 {
+                        n = 1;
+                    }
+                    n
+                } else {
+                    0
+                };
+                for _ in 0..n {
+                    if self.ps.len() < self.max {
+                        self.spawn(e);
+                    }
                 }
             }
         }
@@ -691,6 +773,11 @@ impl Sim {
                     "controlpointattract" => {
                         let cp_i = f(o.get("controlpoint"), 0.0) as usize;
                         if let Some(cp) = self.cps.get(cp_i) {
+                            if cp.flags & 1 != 0 {
+                                // `flags & 1` marks a mouse-linked control point in WE; without a live cursor
+                                // position here, treating it as [0,0,0] traps local-space trails on the emitter.
+                                continue;
+                            }
                             let org = vec(o.get("origin"), [0.0; 3]);
                             let sc = f(o.get("scale"), 100.0);
                             let thr = f(o.get("threshold"), 1000.0) * 0.5;
@@ -831,7 +918,15 @@ impl Sim {
             }
         }
         self.ops = ops;
-        self.ps.retain(|p| p.age < p.life);
+        let dead = &mut self.dead_events;
+        self.ps.retain(|p| {
+            if p.age < p.life {
+                true
+            } else {
+                dead.push(ParticleEvent { id: p.id, pos: p.pos });
+                false
+            }
+        });
     }
 
     /// Legacy 2D tuple helper kept for unit tests.
@@ -846,6 +941,21 @@ impl Sim {
     /// Emit 3D/trail render instances for the GPU vertex buffer.
     pub fn draw_instances(&self, tex_ratio: f32, tex_frames: usize, out: &mut Vec<Inst>) {
         out.clear();
+        self.append_draw_instances(tex_ratio, tex_frames, [0.0; 3], [1.0; 3], 0.0, out);
+    }
+
+    /// Append 3D/trail render instances into `out`, applying `pos_offset` / `scale` / `rot_offset`
+    /// for localspace child instances and `scale` for worldspace child instances.
+    pub fn append_draw_instances(
+        &self,
+        tex_ratio: f32,
+        tex_frames: usize,
+        pos_offset: [f32; 3],
+        scale: [f32; 3],
+        rot_offset: f32,
+        out: &mut Vec<Inst>,
+    ) {
+        let start = out.len();
         let frame_for = |p: &P| -> f32 {
             let t = (p.age / p.life).min(1.0);
             match self.anim_mode {
@@ -978,6 +1088,25 @@ impl Sim {
                 }
             }
         }
+
+        if pos_offset != [0.0; 3] || scale != [1.0; 3] || rot_offset != 0.0 {
+            let ws = self.is_worldspace();
+            let (s, c) = rot_offset.sin_cos();
+            let (sx, sy) = (scale[0].abs(), scale[1].abs());
+            for inst in &mut out[start..] {
+                if !ws {
+                    let (px, py) = (inst.pos[0] * scale[0], inst.pos[1] * scale[1]);
+                    inst.pos = [
+                        pos_offset[0] + px * c - py * s,
+                        pos_offset[1] + px * s + py * c,
+                        pos_offset[2] + inst.pos[2] * scale[2],
+                    ];
+                    inst.rot += rot_offset;
+                }
+                inst.size[0] *= sx;
+                inst.size[1] *= sy;
+            }
+        }
     }
 
     pub fn capacity(&self) -> usize {
@@ -1011,7 +1140,7 @@ fn parse_renderer(rends: &[Value]) -> Renderer {
     }
 }
 
-fn rng_f32(rng: &mut u64) -> f32 {
+pub fn rng_f32(rng: &mut u64) -> f32 {
     *rng ^= *rng << 13;
     *rng ^= *rng >> 7;
     *rng ^= *rng << 17;
@@ -1303,5 +1432,126 @@ mod tests {
         let mut draw = vec![];
         s.draw_instances(1.0, 0, &mut draw);
         assert!(draw.len() >= 2, "expected multiple ribbon segments for moving ropetrail, got {}", draw.len());
+    }
+
+    #[test]
+    fn particle_events_track_spawn_live_pos_and_death() {
+        let sys = json!({
+            "maxcount": 4,
+            "emitter": [{"name": "boxrandom", "instantaneous": 1, "rate": 0, "distancemax": "0 0 0"}],
+            "initializer": [
+                {"name": "lifetimerandom", "min": 1.0, "max": 1.0},
+                {"name": "velocityrandom", "min": "100 0 0", "max": "100 0 0"}
+            ],
+            "operator": [{"name": "movement"}]
+        });
+        let mut s = Sim::new(&sys, &Value::Null, 1);
+        s.step(0.25);
+        let sp = s.spawned_events();
+        assert_eq!(sp.len(), 1);
+        assert!(s.dead_events().is_empty());
+        let id = sp[0].id;
+        assert!((s.pos_of(id).unwrap()[0] - 25.0).abs() < 1e-2);
+        s.step(0.25);
+        assert!(s.spawned_events().is_empty());
+        assert!((s.pos_of(id).unwrap()[0] - 50.0).abs() < 1e-2);
+        assert_eq!(s.live_events().len(), 1);
+        s.step(0.6);
+        assert_eq!(s.dead_events().len(), 1);
+        assert_eq!(s.dead_events()[0].id, id);
+        assert!(s.pos_of(id).is_none());
+    }
+
+    #[test]
+    fn worldspace_origin_offset_affects_only_new_spawns() {
+        let sys = json!({
+            "maxcount": 4, "flags": 1,
+            "emitter": [{"name": "boxrandom", "rate": 1, "distancemax": "0 0 0"}],
+            "initializer": [{"name": "lifetimerandom", "min": 10.0, "max": 10.0}]
+        });
+        let mut s = Sim::new(&sys, &Value::Null, 2);
+        assert!(s.is_worldspace());
+        s.set_origin_offset([10.0, 20.0, 0.0]);
+        s.step(1.0);
+        s.set_origin_offset([100.0, 200.0, 0.0]);
+        s.step(1.0);
+        let ps = s.positions();
+        assert_eq!(ps.len(), 2);
+        assert_eq!(ps[0], [10.0, 20.0, 0.0]);
+        assert_eq!(ps[1], [100.0, 200.0, 0.0]);
+    }
+
+    #[test]
+    fn localspace_draw_instances_shift_and_scale_with_anchor() {
+        let sys = json!({
+            "maxcount": 2, "flags": 0,
+            "emitter": [{"name": "boxrandom", "instantaneous": 1, "rate": 0, "distancemax": "0 0 0"}],
+            "initializer": [
+                {"name": "lifetimerandom", "min": 5.0, "max": 5.0},
+                {"name": "sizerandom", "min": 20.0, "max": 20.0},
+                {"name": "velocityrandom", "min": "0 100 0", "max": "0 100 0"}
+            ],
+            "operator": [{"name": "movement"}]
+        });
+        let mut s = Sim::new(&sys, &Value::Null, 3);
+        assert!(!s.is_worldspace());
+        s.step(0.5);
+        let mut out = vec![];
+        s.append_draw_instances(1.0, 0, [50.0, -50.0, 0.0], [2.0, 2.0, 1.0], 0.0, &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].pos, [50.0, 50.0, 0.0]);
+        assert_eq!(out[0].size, [20.0, 20.0]);
+    }
+
+    #[test]
+    fn stop_emitting_and_is_alive_wait_for_particles_to_die() {
+        let burst = json!({
+            "maxcount": 2,
+            "emitter": [{"name": "boxrandom", "instantaneous": 1, "rate": 0, "distancemax": "0 0 0"}],
+            "initializer": [{"name": "lifetimerandom", "min": 1.0, "max": 1.0}]
+        });
+        let mut b = Sim::new(&burst, &Value::Null, 5);
+        assert!(b.is_alive(), "unfired instantaneous emitter must keep child alive");
+        b.step(0.5);
+        assert!(b.is_alive());
+        b.step(0.6);
+        assert!(!b.is_alive());
+
+        let cont = json!({
+            "maxcount": 4,
+            "emitter": [{"name": "boxrandom", "rate": 2, "distancemax": "0 0 0"}],
+            "initializer": [{"name": "lifetimerandom", "min": 1.0, "max": 1.0}]
+        });
+        let mut c = Sim::new(&cont, &Value::Null, 6);
+        c.step(0.5);
+        assert!(c.is_alive());
+        c.stop_emitting();
+        c.step(0.25);
+        assert_eq!(c.positions().len(), 1, "stopped emitter must not spawn new particles");
+        assert!(c.is_alive());
+        c.step(0.35);
+        assert!(!c.is_alive());
+    }
+
+    #[test]
+    fn mouse_linked_controlpoint_does_not_trap_local_trails_at_origin() {
+        let sys = json!({
+            "maxcount": 4,
+            "controlpoint": [{"id": 0, "flags": 0, "offset": "0 0 0"}, {"id": 1, "flags": 1, "offset": "0 0 0"}],
+            "emitter": [{"name": "sphererandom", "instantaneous": 1, "rate": 0, "distancemax": 0}],
+            "initializer": [
+                {"name": "lifetimerandom", "min": 5.0, "max": 5.0},
+                {"name": "velocityrandom", "min": "0 100 0", "max": "0 100 0"}
+            ],
+            "operator": [
+                {"name": "movement"},
+                {"name": "controlpointattract", "controlpoint": 1, "origin": "0 0 0", "scale": 500, "threshold": 100}
+            ]
+        });
+        let mut s = Sim::new(&sys, &Value::Null, 7);
+        s.step(1.0);
+        let ps = s.positions();
+        assert_eq!(ps.len(), 1);
+        assert!((ps[0][1] - 100.0).abs() < 5.0, "trail particle should move freely without cursor: {:?}", ps[0]);
     }
 }

@@ -4,8 +4,8 @@
 use crate::audio::AudioMonitor;
 use crate::mdl;
 use crate::media::{self, MediaEvent, MediaInfo};
-use crate::particles::{Inst, Sim};
-use crate::scene::{self, Assets, Blend, Bloom, HdrBloom, Layer, Light, LightKind, Material, Scene, Xform};
+use crate::particles::{self, Inst, ParticleEvent, Sim};
+use crate::scene::{self, Assets, Blend, Bloom, HdrBloom, Layer, Light, LightKind, Material, ParticleChild, ParticleChildKind, Scene, Xform};
 use crate::script::{ScriptPatch, ScriptRuntime, SoundCmd};
 use crate::shader::{self, CompiledShader, UboField};
 use crate::tex::{self, Format};
@@ -32,7 +32,135 @@ const BLOOM_FRAG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/bloom.frag.s
 const VIDEO_FRAG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/video.frag.spv"));
 const SHADOW_VERT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shadow.vert.spv"));
 const INST_BYTES: u64 = 64;
+const MAX_PARTICLE_INSTANCES: usize = 20_000;
+const MAX_EVENT_POOL: usize = 16;
 const FX_SLOTS: usize = 10;
+
+struct EventChild {
+    id_prefix: u64,
+    sim: Sim,
+    parent_pid: Option<u64>,
+    anchor: [f32; 3],
+}
+
+struct EventState {
+    parent_draw: usize,
+    kind: ParticleChildKind,
+    system: Value,
+    over: Value,
+    maxcount: u32,
+    probability: f32,
+    child_xform: Xform,
+    is_worldspace: bool,
+    active: Vec<EventChild>,
+    pool: Vec<Sim>,
+    live_overrides: HashMap<String, [f32; 4]>,
+    rng: u64,
+    next_seed: u64,
+    next_inst_id: u64,
+    first_tick: bool,
+}
+
+impl EventState {
+    fn spawn_one(&mut self, parent_pid: Option<u64>, anchor: [f32; 3]) {
+        if self.active.len() >= self.maxcount as usize {
+            return;
+        }
+        if self.probability < 1.0 && particles::rng_f32(&mut self.rng) > self.probability {
+            return;
+        }
+        let id_prefix = self.next_inst_id;
+        self.next_inst_id = (self.next_inst_id + 1) & 0xFFFF_FFFF;
+        if self.next_inst_id == 0 {
+            self.next_inst_id = 1;
+        }
+        let seed = self.next_seed;
+        self.next_seed = self.next_seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut sim = if let Some(mut s) = self.pool.pop() {
+            s.reset_for_reuse(seed);
+            s
+        } else {
+            Sim::new(&self.system, &self.over, seed)
+        };
+        for (k, v) in &self.live_overrides {
+            sim.set_override(k, *v);
+        }
+        sim.set_id_prefix(id_prefix);
+        sim.set_spawn_scale(self.child_xform.scale);
+        if self.is_worldspace {
+            sim.set_origin_offset([
+                anchor[0] + self.child_xform.origin[0],
+                anchor[1] + self.child_xform.origin[1],
+                anchor[2] + self.child_xform.origin[2],
+            ]);
+        }
+        self.active.push(EventChild { id_prefix, sim, parent_pid, anchor });
+    }
+
+    fn to_parent_space(&self, anchor: [f32; 3], pos: [f32; 3]) -> [f32; 3] {
+        event_to_parent(self.is_worldspace, self.child_xform, anchor, pos)
+    }
+}
+
+fn event_to_parent(is_worldspace: bool, xf: Xform, anchor: [f32; 3], pos: [f32; 3]) -> [f32; 3] {
+    if is_worldspace {
+        pos
+    } else {
+        let (s, co) = xf.angle.sin_cos();
+        let (px, py) = (pos[0] * xf.scale[0], pos[1] * xf.scale[1]);
+        [anchor[0] + xf.origin[0] + px * co - py * s, anchor[1] + xf.origin[1] + px * s + py * co, anchor[2] + xf.origin[2] + pos[2] * xf.scale[2]]
+    }
+}
+
+enum ParticleState {
+    Single(Sim),
+    Event(Box<EventState>),
+}
+
+impl ParticleState {
+    fn pos_of(&self, id: u64) -> Option<[f32; 3]> {
+        match self {
+            ParticleState::Single(sim) => sim.pos_of(id),
+            ParticleState::Event(ev) => {
+                let prefix = id >> 32;
+                let ch = ev.active.iter().find(|c| c.id_prefix == prefix)?;
+                let p = ch.sim.pos_of(id)?;
+                Some(ev.to_parent_space(ch.anchor, p))
+            }
+        }
+    }
+
+    fn live_events(&self) -> Vec<ParticleEvent> {
+        match self {
+            ParticleState::Single(sim) => sim.live_events(),
+            ParticleState::Event(ev) => {
+                let mut out = vec![];
+                for ch in &ev.active {
+                    out.extend(ch.sim.live_events().into_iter().map(|mut e| {
+                        e.pos = ev.to_parent_space(ch.anchor, e.pos);
+                        e
+                    }));
+                }
+                out
+            }
+        }
+    }
+
+    fn set_override(&mut self, name: &str, v: [f32; 4]) {
+        match self {
+            ParticleState::Single(sim) => sim.set_override(name, v),
+            ParticleState::Event(ev) => {
+                ev.live_overrides.insert(name.to_string(), v);
+                for ch in &mut ev.active {
+                    ch.sim.set_override(name, v);
+                }
+                for s in &mut ev.pool {
+                    s.set_override(name, v);
+                }
+            }
+        }
+    }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -245,19 +373,23 @@ enum Draw {
         visible: bool,
         world_visible: bool,
         local_xform: Xform,
+        local_offset: Xform,
         tex: usize,
         norm_tex: Option<(usize, vk::DescriptorSet, u64)>,
         refract_amount: f32,
         xform: Xform,
         flags: u32,
         overbright: f32,
-        sim: Sim,
+        brightness: f32,
+        state: ParticleState,
         buf: vk::Buffer,
         mem: vk::DeviceMemory,
         ptr: *mut u8,
+        buf_cap: usize,
         blend: Blend,
         count: u32,
-        follow_parent: Option<usize>,
+        spawned: Vec<ParticleEvent>,
+        dead: Vec<ParticleEvent>,
     },
 }
 
@@ -1255,62 +1387,8 @@ impl Renderer {
                     }
                 }
                 Layer::Particles(p) => {
-                    let root_idx = self.draws.len();
-                    let child_iter = p.children.iter().map(|ch| {
-                        let xf = if ch.kind == "eventfollow" { p.xform } else { scene::fold_xform(p.xform, ch.xform) };
-                        (&ch.system, &ch.material, xf, (ch.kind == "eventfollow").then_some(root_idx), ch.maxcount)
-                    });
-                    let systems = std::iter::once((&p.system, &p.material, p.xform, None, None)).chain(child_iter);
-                    for (i, (sys, mat, xf, follow_parent, cap_over)) in systems.enumerate() {
-                        let Some(mat) = mat else { continue };
-                        let name = mat.textures.first().cloned().unwrap_or_else(|| "util/white".into());
-                        let Some(tex) = self.texture(gpu, assets, &mut cache, &name) else {
-                            self.notes.push(format!("particles '{}': texture {name} not loadable", p.name));
-                            continue;
-                        };
-                        let norm_tex = if mat.refract {
-                            self.needs_full_fb = true;
-                            let nname = mat.textures.get(1).filter(|s| !s.is_empty()).map(String::as_str).unwrap_or("util/flatnormal");
-                            let ni = self.texture(gpu, assets, &mut cache, nname).unwrap_or(tex);
-                            let set = unsafe { d.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(self.pool).set_layouts(&[self.fx_set_layout]))?[0] };
-                            Some((ni, set, u64::MAX))
-                        } else {
-                            None
-                        };
-                        let mut sim = Sim::new(sys, &p.over, (p.id as u64) << 8 | i as u64);
-                        if let Some(m) = cap_over {
-                            sim.set_max_override(m);
-                        }
-                        for u in &sim.unknown {
-                            self.notes.push(format!("particles '{}': block '{u}' not simulated yet", p.name));
-                        }
-                        let flags = sim.flags;
-                        let cap = sim.capacity().max(1) as u64 * INST_BYTES;
-                        let (buf, mem) = gpu.buffer(&vec![0; cap as usize], vk::BufferUsageFlags::VERTEX_BUFFER)?;
-                        let ptr = unsafe { d.map_memory(mem, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())? as *mut u8 };
-                        self.animated = true;
-                        let di = self.draws.len();
-                        self.draws_by_id.entry(p.id).or_default().push(di);
-                        self.draws.push(Draw::Particles {
-                            parent: p.parent,
-                            visible: p.visible,
-                            world_visible: p.visible,
-                            local_xform: p.local_xform,
-                            tex,
-                            norm_tex,
-                            refract_amount: mat.refract_amount,
-                            xform: xf,
-                            flags,
-                            overbright: mat.overbright,
-                            sim,
-                            buf,
-                            mem,
-                            ptr,
-                            blend: mat.blend,
-                            count: 0,
-                            follow_parent,
-                        });
-                    }
+                    let mut seq = 0u64;
+                    self.build_particle_node(gpu, assets, &mut cache, p, &p.system, &p.material, p.xform, Xform { origin: [0.0; 3], scale: [1.0; 3], angle: 0.0, angles: [0.0; 3] }, None, None, &p.children, &mut seq)?;
                 }
             }
         }
@@ -2554,9 +2632,9 @@ impl Renderer {
                             }
                         }
                     }
-                    Draw::Particles { world_visible, xform, .. } => {
+                    Draw::Particles { world_visible, xform, local_offset, .. } => {
                         *world_visible = wvis;
-                        *xform = wxf;
+                        *xform = scene::fold_xform(wxf, *local_offset);
                     }
                 }
             }
@@ -2564,8 +2642,11 @@ impl Renderer {
 
         for fp in patch.fx.iter().filter(|fp| fp.fx_idx == scene::INSTANCE_PASS) {
             for &di in self.draws_by_id.get(&fp.obj_id).into_iter().flatten() {
-                if let Draw::Particles { sim, .. } = &mut self.draws[di] {
-                    sim.set_override(&fp.name, fp.vals);
+                if let Draw::Particles { state, brightness, .. } = &mut self.draws[di] {
+                    if fp.name == "brightness" {
+                        *brightness = fp.vals[0];
+                    }
+                    state.set_override(&fp.name, fp.vals);
                 }
             }
         }
@@ -2766,48 +2847,269 @@ impl Renderer {
         self.edge_strip.as_ref().map(|t| t.image)
     }
 
-    pub fn update(&mut self, dt: f32) {
+    #[allow(clippy::too_many_arguments)]
+    fn build_particle_node(
+        &mut self,
+        gpu: &Gpu,
+        assets: &Assets,
+        cache: &mut HashMap<String, usize>,
+        p: &scene::Particles,
+        sys: &Value,
+        mat: &Option<Material>,
+        xf: Xform,
+        local_offset: Xform,
+        event_parent: Option<usize>,
+        child_meta: Option<&ParticleChild>,
+        children: &[ParticleChild],
+        seq: &mut u64,
+    ) -> R<()> {
+        let d = &gpu.device;
+        let idx = *seq;
+        *seq += 1;
+        let Some(mat) = mat else { return Ok(()) };
+        let name = mat.textures.first().cloned().unwrap_or_else(|| "util/white".into());
+        let Some(tex) = self.texture(gpu, assets, cache, &name) else {
+            self.notes.push(format!("particles '{}': texture {name} not loadable", p.name));
+            return Ok(());
+        };
+        let norm_tex = if mat.refract {
+            self.needs_full_fb = true;
+            let nname = mat.textures.get(1).filter(|s| !s.is_empty()).map(String::as_str).unwrap_or("util/flatnormal");
+            let ni = self.texture(gpu, assets, cache, nname).unwrap_or(tex);
+            let set = unsafe { d.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(self.pool).set_layouts(&[self.fx_set_layout]))?[0] };
+            Some((ni, set, u64::MAX))
+        } else {
+            None
+        };
+        let seed = ((p.id as u64) << 16) | (idx & 0xFFFF);
+        let template = Sim::new(sys, &p.over, seed);
+        for u in &template.unknown {
+            self.notes.push(format!("particles '{}': block '{u}' not simulated yet", p.name));
+        }
+        let flags = template.flags;
+        let brightness = template.brightness;
+        let is_event = event_parent.is_some();
+        let (state, buf_cap) = if let (Some(parent_draw), Some(ch)) = (event_parent, child_meta) {
+            let cap = template.capacity().clamp(1, 16);
+            let is_worldspace = template.is_worldspace();
+            let ev = EventState {
+                parent_draw,
+                kind: ch.kind,
+                system: sys.clone(),
+                over: p.over.clone(),
+                maxcount: ch.maxcount,
+                probability: ch.probability,
+                child_xform: ch.xform,
+                is_worldspace,
+                active: vec![],
+                pool: vec![],
+                live_overrides: HashMap::new(),
+                rng: seed.wrapping_mul(0x517C_C1B7_2722_0A95) | 1,
+                next_seed: seed.wrapping_add(1),
+                next_inst_id: 1,
+                first_tick: true,
+            };
+            (ParticleState::Event(Box::new(ev)), cap)
+        } else {
+            let cap = template.capacity().clamp(1, MAX_PARTICLE_INSTANCES);
+            (ParticleState::Single(template), cap)
+        };
+        let (buf, mem) = gpu.buffer(&vec![0; buf_cap * INST_BYTES as usize], vk::BufferUsageFlags::VERTEX_BUFFER)?;
+        let ptr = unsafe { d.map_memory(mem, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())? as *mut u8 };
+        self.animated = true;
+        let di = self.draws.len();
+        self.draws_by_id.entry(p.id).or_default().push(di);
+        self.draws.push(Draw::Particles {
+            parent: p.parent,
+            visible: p.visible,
+            world_visible: p.visible,
+            local_xform: p.local_xform,
+            local_offset,
+            tex,
+            norm_tex,
+            refract_amount: mat.refract_amount,
+            xform: xf,
+            flags,
+            overbright: mat.overbright,
+            brightness,
+            state,
+            buf,
+            mem,
+            ptr,
+            buf_cap,
+            blend: mat.blend,
+            count: 0,
+            spawned: vec![],
+            dead: vec![],
+        });
+        for ch in children {
+            match ch.kind {
+                ParticleChildKind::Static => {
+                    if is_event {
+                        self.notes.push(format!("particles '{}': static child inside event child skipped", p.name));
+                        continue;
+                    }
+                    let c_offset = scene::fold_xform(local_offset, ch.xform);
+                    let c_xf = scene::fold_xform(xf, ch.xform);
+                    self.build_particle_node(gpu, assets, cache, p, &ch.system, &ch.material, c_xf, c_offset, None, None, &ch.children, seq)?;
+                }
+                ParticleChildKind::EventFollow | ParticleChildKind::EventSpawn | ParticleChildKind::EventDeath => {
+                    // Event children operate in their parent draw's coordinate space.
+                    self.build_particle_node(gpu, assets, cache, p, &ch.system, &ch.material, xf, local_offset, Some(di), Some(ch), &ch.children, seq)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn update(&mut self, gpu: &Gpu, dt: f32) {
         if let Some(p) = self.parallax {
             self.parallax_cam = parallax_step(self.parallax_cam, self.pointer_last, self.scene_size, p, dt);
         }
-        let (scratch, texs) = (&mut self.scratch, &self.texs);
         let len = self.draws.len();
         for idx in 0..len {
-            let follow_pts = match &self.draws[idx] {
-                Draw::Particles { follow_parent: Some(pi), .. } => match &self.draws[*pi] {
-                    Draw::Particles { sim, .. } => Some(sim.positions()),
-                    _ => None,
-                },
-                _ => None,
+            let (before, rest) = self.draws.split_at_mut(idx);
+            let Draw::Particles { tex, state, ptr, buf, mem, buf_cap, count, spawned, dead, .. } = &mut rest[0] else {
+                continue;
             };
-            if let Draw::Particles { tex, sim, ptr, count, .. } = &mut self.draws[idx] {
-                sim.step_with_anchors(dt, follow_pts.as_deref());
-                let t = &texs[*tex];
-                let ratio = if t.size[0] > 0.0 { t.size[1] / t.size[0] } else { 1.0 };
-                let frames = &t.frames;
-                sim.draw_instances(ratio, frames.len(), scratch);
-                let n = scratch.len().min(sim.capacity());
-                let dst = unsafe { std::slice::from_raw_parts_mut(*ptr as *mut f32, n * 16) };
-                for (i, inst) in scratch[..n].iter().enumerate() {
-                    let base = if frames.len() > 1 {
-                        let k = if inst.frame < 0.0 {
-                            ((-inst.frame - 1.0).round() as usize) % frames.len()
-                        } else {
-                            ((inst.frame * frames.len() as f32).floor() as usize).min(frames.len() - 1)
-                        };
-                        frames[k].0
-                    } else {
-                        [0.0, 0.0, 1.0, 1.0]
-                    };
-                    let uv = [base[0], base[1] + inst.v_span[0] * base[3], base[2], base[3] * inst.v_span[1]];
-                    let o = i * 16;
-                    dst[o..o + 4].copy_from_slice(&[inst.pos[0], inst.pos[1], inst.pos[2], inst.rot]);
-                    dst[o + 4..o + 8].copy_from_slice(&[inst.size[0], inst.size[1], 0.0, 0.0]);
-                    dst[o + 8..o + 12].copy_from_slice(&inst.color);
-                    dst[o + 12..o + 16].copy_from_slice(&uv);
+            let t = &self.texs[*tex];
+            let ratio = if t.size[0] > 0.0 { t.size[1] / t.size[0] } else { 1.0 };
+            let frames = &t.frames;
+            let scratch = &mut self.scratch;
+            spawned.clear();
+            dead.clear();
+            match state {
+                ParticleState::Single(sim) => {
+                    sim.step(dt);
+                    spawned.extend_from_slice(sim.spawned_events());
+                    dead.extend_from_slice(sim.dead_events());
+                    sim.draw_instances(ratio, frames.len(), scratch);
                 }
-                *count = n as u32;
+                ParticleState::Event(ev) => {
+                    if let Some(Draw::Particles { state: pstate, spawned: psp, dead: pdead, .. }) = before.get(ev.parent_draw) {
+                        match ev.kind {
+                            ParticleChildKind::EventFollow => {
+                                if ev.first_tick {
+                                    ev.first_tick = false;
+                                    for e in pstate.live_events() {
+                                        ev.spawn_one(Some(e.id), e.pos);
+                                    }
+                                }
+                                for e in pdead {
+                                    for ch in &mut ev.active {
+                                        if ch.parent_pid == Some(e.id) {
+                                            ch.parent_pid = None;
+                                            ch.sim.stop_emitting();
+                                        }
+                                    }
+                                }
+                                for e in psp {
+                                    ev.spawn_one(Some(e.id), e.pos);
+                                }
+                                for ch in &mut ev.active {
+                                    if let Some(pid) = ch.parent_pid {
+                                        if let Some(pos) = pstate.pos_of(pid) {
+                                            ch.anchor = pos;
+                                            if ev.is_worldspace {
+                                                ch.sim.set_origin_offset([
+                                                    pos[0] + ev.child_xform.origin[0],
+                                                    pos[1] + ev.child_xform.origin[1],
+                                                    pos[2] + ev.child_xform.origin[2],
+                                                ]);
+                                            }
+                                        } else {
+                                            ch.parent_pid = None;
+                                            ch.sim.stop_emitting();
+                                        }
+                                    }
+                                }
+                            }
+                            ParticleChildKind::EventSpawn => {
+                                for e in psp {
+                                    ev.spawn_one(None, e.pos);
+                                }
+                            }
+                            ParticleChildKind::EventDeath => {
+                                for e in pdead {
+                                    ev.spawn_one(None, e.pos);
+                                }
+                            }
+                            ParticleChildKind::Static => {}
+                        }
+                    }
+                    scratch.clear();
+                    let (is_ws, child_xf) = (ev.is_worldspace, ev.child_xform);
+                    for ch in &mut ev.active {
+                        ch.sim.step(dt);
+                        spawned.extend(ch.sim.spawned_events().iter().map(|e| ParticleEvent { id: e.id, pos: event_to_parent(is_ws, child_xf, ch.anchor, e.pos) }));
+                        dead.extend(ch.sim.dead_events().iter().map(|e| ParticleEvent { id: e.id, pos: event_to_parent(is_ws, child_xf, ch.anchor, e.pos) }));
+                        ch.sim.append_draw_instances(
+                            ratio,
+                            frames.len(),
+                            [
+                                ch.anchor[0] + child_xf.origin[0],
+                                ch.anchor[1] + child_xf.origin[1],
+                                ch.anchor[2] + child_xf.origin[2],
+                            ],
+                            child_xf.scale,
+                            child_xf.angle,
+                            scratch,
+                        );
+                    }
+                    let mut i = 0;
+                    while i < ev.active.len() {
+                        if !ev.active[i].sim.is_alive() {
+                            let done = ev.active.swap_remove(i);
+                            if ev.pool.len() < MAX_EVENT_POOL {
+                                ev.pool.push(done.sim);
+                            }
+                        } else {
+                            i += 1;
+                        }
+                    }
+                }
             }
+            let n = scratch.len().min(MAX_PARTICLE_INSTANCES);
+            if n > *buf_cap {
+                let new_cap = n.next_power_of_two().min(MAX_PARTICLE_INSTANCES);
+                if let Ok((nbuf, nmem)) = gpu.buffer(&vec![0; new_cap * INST_BYTES as usize], vk::BufferUsageFlags::VERTEX_BUFFER) {
+                    unsafe {
+                        let _ = gpu.device.device_wait_idle();
+                        gpu.device.destroy_buffer(*buf, None);
+                        gpu.device.free_memory(*mem, None);
+                        if let Ok(nptr) = gpu.device.map_memory(nmem, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) {
+                            *buf = nbuf;
+                            *mem = nmem;
+                            *ptr = nptr as *mut u8;
+                            *buf_cap = new_cap;
+                        } else {
+                            gpu.device.destroy_buffer(nbuf, None);
+                            gpu.device.free_memory(nmem, None);
+                        }
+                    }
+                }
+            }
+            let n = n.min(*buf_cap);
+            let dst = unsafe { std::slice::from_raw_parts_mut(*ptr as *mut f32, n * 16) };
+            for (i, inst) in scratch[..n].iter().enumerate() {
+                let base = if frames.len() > 1 {
+                    let k = if inst.frame < 0.0 {
+                        ((-inst.frame - 1.0).round() as usize) % frames.len()
+                    } else {
+                        ((inst.frame * frames.len() as f32).floor() as usize).min(frames.len() - 1)
+                    };
+                    frames[k].0
+                } else {
+                    [0.0, 0.0, 1.0, 1.0]
+                };
+                let uv = [base[0], base[1] + inst.v_span[0] * base[3], base[2], base[3] * inst.v_span[1]];
+                let o = i * 16;
+                dst[o..o + 4].copy_from_slice(&[inst.pos[0], inst.pos[1], inst.pos[2], inst.rot]);
+                dst[o + 4..o + 8].copy_from_slice(&[inst.size[0], inst.size[1], 0.0, 0.0]);
+                dst[o + 8..o + 12].copy_from_slice(&inst.color);
+                dst[o + 12..o + 16].copy_from_slice(&uv);
+            }
+            *count = n as u32;
         }
     }
 
@@ -3239,11 +3541,11 @@ impl Renderer {
                             }
                         }
                     }
-                    Draw::Particles { world_visible, tex, norm_tex, refract_amount, xform, flags, overbright, sim, blend, buf, count, .. } => {
+                    Draw::Particles { world_visible, tex, norm_tex, refract_amount, xform, flags, overbright, brightness, blend, buf, count, .. } => {
                         if !*world_visible || *count == 0 {
                             continue;
                         }
-                        let light = *overbright * if self.hdr.is_some() { sim.brightness } else { 1.0 };
+                        let light = *overbright * if self.hdr.is_some() { *brightness } else { 1.0 };
                         if let Some((ni, rset, tgen)) = norm_tex {
                             if let Some(full) = &self.full_fb {
                                 end_scene(d, &mut in_scene_rp);

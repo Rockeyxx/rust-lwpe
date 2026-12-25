@@ -534,12 +534,24 @@ pub struct TextLayer {
     pub perspective: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParticleChildKind {
+    Static,
+    EventFollow,
+    EventSpawn,
+    EventDeath,
+}
+
 pub struct ParticleChild {
     pub system: Value,
     pub material: Option<Material>,
-    pub kind: String,
+    pub kind: ParticleChildKind,
     pub xform: Xform,
-    pub maxcount: Option<u32>,
+    /// For event children: max concurrent child system instances (WE default: 10).
+    pub maxcount: u32,
+    /// Spawn probability in 0..=1 (WE default: 1.0).
+    pub probability: f32,
+    pub children: Vec<ParticleChild>,
 }
 
 pub struct Particles {
@@ -799,6 +811,51 @@ fn local(o: &Value) -> Xform {
         angle: angles[2],
         angles,
     }
+}
+
+const MAX_PARTICLE_CHILD_DEPTH: usize = 8;
+
+fn norm_asset_path(p: &str) -> String {
+    p.replace('\\', "/").to_ascii_lowercase()
+}
+
+fn load_particle_children(
+    a: &Assets,
+    sys: &Value,
+    user_props: &HashMap<String, Value>,
+    ancestors: &mut Vec<String>,
+) -> Vec<ParticleChild> {
+    if ancestors.len() >= MAX_PARTICLE_CHILD_DEPTH {
+        return vec![];
+    }
+    let Some(list) = sys.get("children").and_then(Value::as_array) else {
+        return vec![];
+    };
+    list.iter()
+        .filter_map(|ch| {
+            let path = ch.get("name").or_else(|| ch.get("particle")).and_then(Value::as_str)?;
+            let norm = norm_asset_path(path);
+            if ancestors.contains(&norm) {
+                return None;
+            }
+            let s = a.json(path)?;
+            let m = s.get("material").and_then(Value::as_str).and_then(|m| material(a, m, user_props));
+            // wallpaper64.exe ChildDesc ctor (0x1401d1530) & parser (0x1401d1354..0x1401d13ad):
+            // static=1 (default), eventfollow=2, eventspawn=3, eventdeath=4; probability=1.0; maxcount=10.
+            let kind = match ch.get("type").and_then(Value::as_str) {
+                Some("eventfollow") => ParticleChildKind::EventFollow,
+                Some("eventspawn") => ParticleChildKind::EventSpawn,
+                Some("eventdeath") => ParticleChildKind::EventDeath,
+                _ => ParticleChildKind::Static,
+            };
+            let maxcount = ch.get("maxcount").and_then(Value::as_u64).map(|v| v as u32).unwrap_or(10).clamp(1, 2000);
+            let probability = f(ch.get("probability"), 1.0).clamp(0.0, 1.0);
+            ancestors.push(norm);
+            let children = load_particle_children(a, &s, user_props, ancestors);
+            ancestors.pop();
+            Some(ParticleChild { system: s, material: m, kind, xform: local(ch), maxcount, probability, children })
+        })
+        .collect()
 }
 
 /// Fold parent transforms (same rule as the reference renderer's resolveTransform).
@@ -1108,22 +1165,8 @@ pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>, level: Po
             collect_script(&mut scripts, ScriptTarget::Angles(id), o.get("angles"), ScriptVal::Vec3(local_xf.angles));
             collect_const_scripts(&mut scripts, &mut timelines, o.get("instanceoverride"), id, INSTANCE_PASS, 0);
             let mat = sys.get("material").and_then(Value::as_str).and_then(|m| material(a, m, &user_props));
-            let children = sys
-                .get("children")
-                .and_then(Value::as_array)
-                .map(|c| {
-                    c.iter()
-                        .filter_map(|ch| {
-                            let path = ch.get("name").or_else(|| ch.get("particle")).and_then(Value::as_str)?;
-                            let s = a.json(path)?;
-                            let m = s.get("material").and_then(Value::as_str).and_then(|m| material(a, m, &user_props));
-                            let kind = ch.get("type").and_then(Value::as_str).unwrap_or("static").to_string();
-                            let maxcount = ch.get("maxcount").and_then(Value::as_u64).map(|v| v as u32);
-                            Some(ParticleChild { system: s, material: m, kind, xform: local(ch), maxcount })
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
+            let mut ancestors = vec![norm_asset_path(p)];
+            let children = load_particle_children(a, &sys, &user_props, &mut ancestors);
             layers.push(Layer::Particles(Particles {
                 id,
                 parent,
@@ -1355,6 +1398,68 @@ mod tests {
         assert_eq!(load(&a).unwrap().skipped, [("particle (file missing)", "snow".to_string())]);
         let off = HashMap::from([("_particles".to_string(), json!(false))]);
         assert!(load_with_props(&a, &off, PostProcessing::Enabled).unwrap().skipped.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn particle_children_load_recursively_with_we_defaults_and_cycle_guard() {
+        let dir = std::env::temp_dir().join("rust_lwpe_particle_children");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("particles")).unwrap();
+        std::fs::write(
+            dir.join("scene.json"),
+            r#"{"objects":[{"id":1,"name":"spawner","particle":"particles/root.json"}]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("particles/root.json"),
+            json!({
+                "maxcount": 10,
+                "children": [
+                    {"name": "particles/branch.json", "origin": "60 0 0"},
+                    {"name": "particles/branch.json", "origin": "120 0 0"},
+                    {"name": "particles/burst.json", "type": "eventspawn", "maxcount": 500, "probability": 0.4, "scale": "1.8 1.8 1.8"},
+                    {"name": "particles/poof.json", "type": "eventdeath"}
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("particles/branch.json"),
+            json!({
+                "maxcount": 1,
+                "children": [
+                    {"name": "particles/trail.json", "type": "eventfollow"},
+                    {"name": "particles/root.json", "type": "static"}
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(dir.join("particles/trail.json"), json!({"maxcount": 4}).to_string()).unwrap();
+        std::fs::write(dir.join("particles/burst.json"), json!({"maxcount": 1}).to_string()).unwrap();
+        std::fs::write(dir.join("particles/poof.json"), json!({"maxcount": 2}).to_string()).unwrap();
+
+        let a = Assets::open(&dir, None).unwrap();
+        let sc = load(&a).unwrap();
+        let Layer::Particles(p) = &sc.layers[0] else { panic!("expected particles layer") };
+        assert_eq!(p.children.len(), 4);
+        assert_eq!(p.children[0].kind, ParticleChildKind::Static);
+        assert_eq!(p.children[0].xform.origin, [60.0, 0.0, 0.0]);
+        assert_eq!(p.children[1].xform.origin, [120.0, 0.0, 0.0], "sibling reuse must not be dropped by cycle guard");
+        // Cycle back to root.json must be skipped while eventfollow child loads.
+        assert_eq!(p.children[0].children.len(), 1);
+        assert_eq!(p.children[0].children[0].kind, ParticleChildKind::EventFollow);
+        assert_eq!(p.children[0].children[0].maxcount, 10);
+        assert_eq!(p.children[0].children[0].probability, 1.0);
+        assert_eq!(p.children[2].kind, ParticleChildKind::EventSpawn);
+        assert_eq!(p.children[2].maxcount, 500);
+        assert!((p.children[2].probability - 0.4).abs() < 1e-5);
+        assert_eq!(p.children[2].xform.scale, [1.8, 1.8, 1.8]);
+        assert_eq!(p.children[3].kind, ParticleChildKind::EventDeath);
+        assert_eq!(p.children[3].maxcount, 10);
+        assert_eq!(p.children[3].probability, 1.0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
