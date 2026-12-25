@@ -111,6 +111,7 @@ pub struct Sim {
     init: Vec<Value>,
     ops: Vec<Value>,
     cps: Vec<ControlPoint>,
+    cursor_active: bool,
     turb_state: Vec<Option<TurbState>>,
     seq_cp_idx: usize,
     next_id: u64,
@@ -272,6 +273,7 @@ impl Sim {
             init,
             ops,
             cps,
+            cursor_active: false,
             turb_state,
             seq_cp_idx: 0,
             next_id: 1,
@@ -528,6 +530,21 @@ impl Sim {
         self.flags & 1 != 0
     }
 
+    pub fn uses_cursor(&self) -> bool {
+        self.cps.iter().any(|c| c.flags & 1 != 0)
+    }
+
+    /// Update mouse-linked control points (`flags & 1`) with the cursor position in this sim's space.
+    pub fn set_cursor(&mut self, pos: Option<[f32; 3]>) {
+        self.cursor_active = pos.is_some();
+        let target = pos.unwrap_or([0.0; 3]);
+        for cp in &mut self.cps {
+            if cp.flags & 1 != 0 {
+                cp.pos = target;
+            }
+        }
+    }
+
     pub fn stop_emitting(&mut self) {
         self.emitters_stopped = true;
     }
@@ -572,6 +589,12 @@ impl Sim {
         self.origin_offset = [0.0; 3];
         self.spawn_scale = [1.0; 3];
         self.emitters_stopped = false;
+        self.cursor_active = false;
+        for cp in &mut self.cps {
+            if cp.flags & 1 != 0 {
+                cp.pos = [0.0; 3];
+            }
+        }
         self.rng = seed | 1;
         self.time = 0.0;
         for em in &mut self.emitters {
@@ -773,7 +796,7 @@ impl Sim {
                     "controlpointattract" => {
                         let cp_i = f(o.get("controlpoint"), 0.0) as usize;
                         if let Some(cp) = self.cps.get(cp_i) {
-                            if cp.flags & 1 != 0 {
+                            if cp.flags & 1 != 0 && !self.cursor_active {
                                 // `flags & 1` marks a mouse-linked control point in WE; without a live cursor
                                 // position here, treating it as [0,0,0] traps local-space trails on the emitter.
                                 continue;
@@ -799,7 +822,11 @@ impl Sim {
                         let ring = vflags & 4 != 0;
                         let axis = norm3(vec(o.get("axis"), [0.0, 0.0, 1.0]), [0.0, 0.0, 1.0]);
                         let off = vec(o.get("offset"), [0.0; 3]);
-                        let cp_p = self.cps.get(cp_i).map_or([0.0; 3], |c| c.pos);
+                        let cp_p = match self.cps.get(cp_i) {
+                            Some(c) if c.flags & 1 != 0 && !self.cursor_active => continue,
+                            Some(c) => c.pos,
+                            None => [0.0; 3],
+                        };
                         let to_p = [p.pos[0] - (cp_p[0] + off[0]), p.pos[1] - (cp_p[1] + off[1]), p.pos[2] - (cp_p[2] + off[2])];
                         let axial = if inf_axis { dot3(to_p, axis) } else { 0.0 };
                         let radial = [to_p[0] - axis[0] * axial, to_p[1] - axis[1] * axial, to_p[2] - axis[2] * axial];
@@ -1549,9 +1576,124 @@ mod tests {
             ]
         });
         let mut s = Sim::new(&sys, &Value::Null, 7);
+        assert!(s.uses_cursor());
         s.step(1.0);
         let ps = s.positions();
         assert_eq!(ps.len(), 1);
         assert!((ps[0][1] - 100.0).abs() < 5.0, "trail particle should move freely without cursor: {:?}", ps[0]);
+    }
+
+    #[test]
+    fn mouse_linked_controlpoint_attracts_on_target_and_ignores_off_target() {
+        let sys = json!({
+            "maxcount": 4,
+            "controlpoint": [{"id": 0, "flags": 0, "offset": "0 0 0"}, {"id": 1, "flags": 1, "offset": "0 0 0"}],
+            "emitter": [{"name": "sphererandom", "instantaneous": 1, "rate": 0, "distancemax": 0}],
+            "initializer": [
+                {"name": "lifetimerandom", "min": 5.0, "max": 5.0},
+                {"name": "velocityrandom", "min": "0 100 0", "max": "0 100 0"}
+            ],
+            "operator": [
+                {"name": "movement"},
+                {"name": "controlpointattract", "controlpoint": 1, "origin": "0 0 0", "scale": 500, "threshold": 100}
+            ]
+        });
+
+        let mut off = Sim::new(&sys, &Value::Null, 7);
+        off.set_cursor(Some([200.0, 0.0, 0.0]));
+        off.step(0.1);
+        off.step(0.1);
+        let po = off.positions()[0];
+        assert!(po[0].abs() < 1e-3, "off-target cursor must not attract: {po:?}");
+        assert!((po[1] - 20.0).abs() < 1.0, "off-target trail moves freely: {po:?}");
+
+        let mut on = Sim::new(&sys, &Value::Null, 7);
+        on.set_cursor(Some([30.0, 0.0, 0.0]));
+        on.step(0.1);
+        on.step(0.1);
+        let pi = on.positions()[0];
+        assert!(pi[0] > 4.0, "on-target cursor must attract toward +x: {pi:?}");
+
+        let mut cleared = Sim::new(&sys, &Value::Null, 7);
+        cleared.set_cursor(Some([30.0, 0.0, 0.0]));
+        cleared.set_cursor(None);
+        cleared.step(0.1);
+        cleared.step(0.1);
+        assert!(cleared.positions()[0][0].abs() < 1e-3, "clearing cursor must disable attraction");
+    }
+
+    #[test]
+    fn mouse_linked_controlpoint_repels_dust_motes_within_threshold() {
+        let sys = json!({
+            "maxcount": 4,
+            "controlpoint": [{"id": 0, "flags": 0, "offset": "0 0 0"}, {"id": 1, "flags": 1, "offset": "0 0 0"}],
+            "emitter": [{"name": "sphererandom", "instantaneous": 1, "rate": 0, "distancemax": 0}],
+            "initializer": [
+                {"name": "lifetimerandom", "min": 5.0, "max": 5.0},
+                {"name": "velocityrandom", "min": "0 0 0", "max": "0 0 0"}
+            ],
+            "operator": [
+                {"name": "movement"},
+                {"name": "controlpointattract", "controlpoint": 1, "origin": "0 0 0", "scale": -1024, "threshold": 32}
+            ]
+        });
+
+        let mut near = Sim::new(&sys, &Value::Null, 11);
+        near.set_cursor(Some([10.0, 0.0, 0.0]));
+        near.step(0.05);
+        near.step(0.05);
+        assert!(near.positions()[0][0] < -2.0, "near cursor must repel toward -x: {:?}", near.positions()[0]);
+
+        let mut far = Sim::new(&sys, &Value::Null, 11);
+        far.set_cursor(Some([100.0, 0.0, 0.0]));
+        far.step(0.05);
+        far.step(0.05);
+        assert!(far.positions()[0][0].abs() < 1e-3, "far cursor must not repel: {:?}", far.positions()[0]);
+    }
+
+    #[test]
+    fn mouse_linked_controlpoint_emitter_and_vortex_follow_cursor() {
+        let sys = json!({
+            "maxcount": 4,
+            "controlpoint": [{"id": 0, "flags": 1, "offset": "0 0 0"}],
+            "emitter": [{"name": "sphererandom", "instantaneous": 1, "rate": 0, "distancemin": 0, "distancemax": 0}],
+            "initializer": [
+                {"name": "lifetimerandom", "min": 5.0, "max": 5.0},
+                {"name": "velocityrandom", "min": "0 0 0", "max": "0 0 0"}
+            ],
+            "operator": [
+                {"name": "movement"},
+                {"name": "vortex", "distanceinner": 0, "distanceouter": 100, "speedinner": 300, "speedouter": 0}
+            ]
+        });
+        let mut s = Sim::new(&sys, &Value::Null, 13);
+        assert!(s.uses_cursor());
+        s.set_cursor(Some([400.0, -150.0, 0.0]));
+        s.step(0.1);
+        let p = s.positions()[0];
+        assert!((p[0] - 400.0).abs() < 1e-3 && (p[1] - -150.0).abs() < 1e-3, "emitter must spawn at cursor: {p:?}");
+    }
+
+    #[test]
+    fn reset_for_reuse_clears_mouse_linked_cursor_state() {
+        let sys = json!({
+            "maxcount": 4,
+            "controlpoint": [{"id": 0, "flags": 0, "offset": "0 0 0"}, {"id": 1, "flags": 1, "offset": "0 0 0"}],
+            "emitter": [{"name": "sphererandom", "instantaneous": 1, "rate": 0, "distancemax": 0}],
+            "initializer": [
+                {"name": "lifetimerandom", "min": 5.0, "max": 5.0},
+                {"name": "velocityrandom", "min": "0 100 0", "max": "0 100 0"}
+            ],
+            "operator": [
+                {"name": "movement"},
+                {"name": "controlpointattract", "controlpoint": 1, "origin": "0 0 0", "scale": 500, "threshold": 100}
+            ]
+        });
+        let mut s = Sim::new(&sys, &Value::Null, 7);
+        s.set_cursor(Some([30.0, 0.0, 0.0]));
+        s.reset_for_reuse(7);
+        s.step(0.1);
+        s.step(0.1);
+        assert!(s.positions()[0][0].abs() < 1e-3, "reset_for_reuse must clear stale cursor: {:?}", s.positions()[0]);
     }
 }
