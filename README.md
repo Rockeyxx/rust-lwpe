@@ -27,7 +27,7 @@ Methods and full numbers: [docs/measurements.md](docs/measurements.md).
 - **Per-wallpaper options:** the wallpaper's own settings, scaling and position, volume or a custom sound, playback rate, flip, color and image filters.
 - **The app:** library with previews and search, playlists, multiple monitors, playback rules for fullscreen apps, audio and battery, now-playing info, start at login, keyboard navigation with keys you can change.
 
-About 52% of Wallpaper Engine's features are done; most of what is missing is app settings such as hotkeys, profiles and a tray menu. See [docs/we-features.md](docs/we-features.md).
+About 53% of Wallpaper Engine's features are done; most of what is missing is app settings such as hotkeys, profiles and a tray menu. See [docs/we-features.md](docs/we-features.md).
 
 ## Requirements
 
