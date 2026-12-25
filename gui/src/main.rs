@@ -836,7 +836,12 @@ impl App {
             ui.label(egui::RichText::new(we).small().weak());
             self.controls_ui(ui);
             ui.label(egui::RichText::new("Saving restarts the wallpaper if it is running, unless only keys changed.").small().weak());
-            save = ui.button("Save").clicked();
+            ui.horizontal(|ui| {
+                save = ui.button("Save").clicked();
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(egui::RichText::new(concat!("v", env!("CARGO_PKG_VERSION"))).small().weak());
+                });
+            });
         });
         if let (Some(w), Some(id), Some((_, button))) = (win, first, self.areas[SETTINGS]) {
             self.areas[SETTINGS] = Some((id, button));
