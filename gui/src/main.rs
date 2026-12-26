@@ -453,6 +453,9 @@ impl App {
 
     fn select(&mut self, ctx: &egui::Context, id: &str) {
         let Some(item) = self.items.iter().find(|i| i.id == id) else { return };
+        if self.selected.as_deref() != Some(id) {
+            self.preset_modal = None;
+        }
         self.props = model::wallpaper_props(&item.path);
         let position = model::shapes_differ(item.aspect, self.status.size_of(self.play_on.as_deref()));
         self.props.splice(0..0, model::layout_props(&item.kind, item.sound, item.mouse, item.particles, item.audio, position, item.align));
@@ -533,7 +536,8 @@ impl App {
                     ui.separator();
                     ui.horizontal(|ui| {
                         let can_save = !name.trim().is_empty();
-                        if (submit && can_save) || ui.add_enabled(can_save, egui::Button::new("Save")).clicked() {
+                        let save_clicked = ui.add_enabled(can_save, egui::Button::new("Save")).clicked();
+                        if save_clicked || (submit && can_save) {
                             let ov = presets::current_overrides_map(&self.props, &self.values);
                             match presets::save_preset(&self.presets_dir, &wp_id, name, &ov) {
                                 Ok(_) => outcome = ModalOutcome::Close,

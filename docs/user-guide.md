@@ -157,8 +157,8 @@ Flip costs nothing. Color and the filter add one drawing pass to scenes, and onl
 In the desktop app, the **Presets** row above a wallpaper's options saves, loads and shares named option sets for that wallpaper:
 
 - **Save** stores the current edited options under `~/.config/rust-lwpe/presets/<id>/<name>.json`. Saving under an existing name overwrites it.
-- **Load** lists saved presets for the selected wallpaper, or every saved preset when **Show all** is checked. Double-click a preset or press **OK** to replace the wallpaper's saved options in `wallpapers/<id>.json` and reload it if it is playing; **Delete** removes the selected preset.
-- **Share JSON** opens a window to copy or paste preset options as pretty-printed JSON or standard padded Base64. Pasting Base64 into the text box decodes it automatically. Wallpaper Engine shortcut values starting with `cmd:`, `file:`, `directory:` or `web:` are stripped during share and import, and malformed JSON, non-object JSON, invalid Base64 and JSON payloads over 256 KB are rejected. On Wayland, the **Paste** buttons read the clipboard with `wl-paste` when installed; `Ctrl+V` inside the text box also works.
+- **Load** lists saved presets for the selected wallpaper, or every saved preset when **Show all** is checked. Double-click a preset or press **OK** to replace the currently selected wallpaper's saved options in `wallpapers/<id>.json` and reload it if it is playing; **Delete** removes the selected preset.
+- **Share JSON** opens a window to copy or paste preset options as pretty-printed JSON or standard padded Base64. Pasting Base64 into the text box decodes it automatically. Wallpaper Engine shortcut values starting with `cmd:`, `file:`, `directory:` or `web:` and rust-lwpe's local `_sound` path are stripped during share and import, and malformed JSON, non-object JSON, invalid Base64 and JSON payloads over 256 KB are rejected. On Wayland, the **Paste** buttons read the clipboard with `wl-paste` when installed; `Ctrl+V` inside the text box also works.
 
 ## Post-processing
 

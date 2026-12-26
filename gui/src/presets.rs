@@ -53,6 +53,23 @@ pub fn current_overrides_map(props: &[model::Prop], values: &HashMap<String, Val
     model::overrides(props, values).as_object().cloned().unwrap_or_default()
 }
 
+static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn write_bytes_atomic_nofollow(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let parent = path.parent().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing parent directory"))?;
+    std::fs::create_dir_all(parent)?;
+    let pid = std::process::id();
+    let seq = TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = parent.join(format!(".preset-{pid}-{seq}.tmp"));
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    let res = file.write_all(bytes).and_then(|()| file.sync_all()).and_then(|()| std::fs::rename(&tmp, path));
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
+}
+
 /// Saves (or overwrites) a named local preset for `wallpaper_id`.
 pub fn save_preset(dir: &Path, wallpaper_id: &str, name: &str, properties: &Map<String, Value>) -> Result<LocalPreset, String> {
     let name = name.trim();
@@ -62,11 +79,11 @@ pub fn save_preset(dir: &Path, wallpaper_id: &str, name: &str, properties: &Map<
         "wallpaper": wallpaper_id,
         "properties": Value::Object(properties.clone()),
     });
-    let encoded = serde_json::to_vec(&doc).map_err(|e| format!("cannot encode preset: {e}"))?;
+    let encoded = serde_json::to_string_pretty(&doc).map_err(|e| format!("cannot encode preset: {e}"))?;
     if encoded.len() > MAX_IMPORT_BYTES {
         return Err(format!("Preset data is too large (max {} KB).", MAX_IMPORT_BYTES / 1024));
     }
-    model::write_json(&path, &doc).map_err(|e| format!("cannot save {}: {e}", path.display()))?;
+    write_bytes_atomic_nofollow(&path, encoded.as_bytes()).map_err(|e| format!("cannot save {}: {e}", path.display()))?;
     Ok(LocalPreset {
         name: name.to_string(),
         wallpaper: wallpaper_id.to_string(),
@@ -173,13 +190,14 @@ pub fn apply_preset_to_file(path: &Path, props: &[model::Prop], preset: &Map<Str
     Ok(values)
 }
 
-/// Removes Wallpaper Engine user-shortcut values (`cmd:`, `file:`, `directory:`, `web:`),
-/// matching `BrowseWallpaperSharePresetModalCtrl`'s `isValueUserShortcut` filter.
+/// Removes Wallpaper Engine user-shortcut values (`cmd:`, `file:`, `directory:`, `web:`)
+/// and rust-lwpe's local `_sound` path when sharing or importing presets.
 pub fn strip_user_shortcuts(map: &mut Map<String, Value>) {
-    map.retain(|_, v| {
-        !v.as_str().is_some_and(|s| {
-            s.starts_with("cmd:") || s.starts_with("file:") || s.starts_with("directory:") || s.starts_with("web:")
-        })
+    map.retain(|k, v| {
+        k != "_sound"
+            && !v.as_str().is_some_and(|s| {
+                s.starts_with("cmd:") || s.starts_with("file:") || s.starts_with("directory:") || s.starts_with("web:")
+            })
     });
 }
 
@@ -481,6 +499,7 @@ mod tests {
             "title": "Café",
             "_color": true,
             "_brightness": 65,
+            "_sound": "/home/user/music.mp3",
             "run": "cmd:calc.exe",
             "pic": "file:C:/a.png",
             "dir": "directory:C:/pics",
@@ -533,5 +552,26 @@ mod tests {
         // "1234" reports the non-object error rather than invalid UTF-8.
         let err_1234 = parse_preset_import("1234").unwrap_err();
         assert!(err_1234.contains("object"), "unexpected error: {err_1234}");
+    }
+
+    #[test]
+    fn save_preset_checks_pretty_size_and_ignores_tmp_symlink() {
+        let tmp = TempDir::new("pretty-size");
+        let many: Map<String, Value> = (0..18_000).map(|i| (format!("k{i:05}"), json!(1))).collect();
+        let compact = serde_json::to_vec(&json!({ "name": "Big", "wallpaper": "1", "properties": many })).unwrap();
+        let pretty = serde_json::to_string_pretty(&json!({ "name": "Big", "wallpaper": "1", "properties": many })).unwrap();
+        assert!(compact.len() < MAX_IMPORT_BYTES && pretty.len() > MAX_IMPORT_BYTES);
+        assert!(save_preset(&tmp.0, "1", "Big", &many).is_err());
+
+        #[cfg(unix)]
+        {
+            let target = tmp.0.join("victim.txt");
+            std::fs::write(&target, "untouched").unwrap();
+            let dir_1 = tmp.0.join("1");
+            std::fs::create_dir_all(&dir_1).unwrap();
+            std::os::unix::fs::symlink(&target, dir_1.join("Safe.json.tmp")).unwrap();
+            save_preset(&tmp.0, "1", "Safe", &map(json!({"_flip": true}))).unwrap();
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "untouched");
+        }
     }
 }
