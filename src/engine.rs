@@ -7,7 +7,7 @@ use crate::playlist::{self, Playlist};
 use crate::script::SoundCmd;
 use crate::screens::{self, Group, Mode, ScreenInfo};
 use crate::tex::TextureResolution;
-use crate::vk::{Gpu, R, Swapchain, Texture};
+use crate::vk::{Gpu, Msaa, R, Swapchain, Texture};
 use crate::wl::{LayerLevel, Surface, Wl};
 use ash::vk;
 use std::collections::HashMap;
@@ -262,6 +262,7 @@ pub struct Engine {
     fps: f32,
     pub post_processing: scene::PostProcessing,
     pub texture_resolution: TextureResolution,
+    pub msaa: Msaa,
     pub audio_output_device: Option<String>,
     pub audio_input: crate::audio::AudioInputSettings,
     muted: bool,
@@ -378,6 +379,7 @@ impl Engine {
             fps: 30.0,
             post_processing: Default::default(),
             texture_resolution: Default::default(),
+            msaa: Default::default(),
             audio_output_device: None,
             audio_input: Default::default(),
             muted: true,
@@ -628,7 +630,7 @@ impl Engine {
     fn load_group(&mut self, gi: usize, dir: &Path, global_assets: Option<&Path>) -> R<()> {
         let t0 = Instant::now();
         let out = self.out_size(gi);
-        let (fps, level, post_processing, texture_resolution) = (self.fps, self.layer_level, self.post_processing, self.texture_resolution);
+        let (fps, level, post_processing, texture_resolution, msaa) = (self.fps, self.layer_level, self.post_processing, self.texture_resolution, self.msaa);
         let audio_output_device = self.audio_output_device.clone();
         let audio_input = self.audio_input.clone();
         let gpu = self.gpu.as_ref().ok_or("no gpu")?;
@@ -693,6 +695,7 @@ impl Engine {
                 let assets = Assets::open(&content, global_assets.map(Path::to_owned))?;
                 let sc = scene::load_with_props(&assets, &overrides, post_processing)?;
                 w.renderer.texture_resolution = texture_resolution;
+                w.renderer.msaa = msaa;
                 w.renderer.audio_input = audio_input;
                 w.renderer.load(gpu, &sc, &assets, out, fps)?;
                 w.renderer.load_grade(gpu)?;

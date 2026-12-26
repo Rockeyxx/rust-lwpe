@@ -2,9 +2,60 @@
 //! and GPU-only texture upload (staging copy freed right after).
 
 use ash::{khr, vk};
+use serde_json::Value;
 use std::error::Error;
 
 pub type R<T> = Result<T, Box<dyn Error>>;
+
+/// Wallpaper Engine's Anti-aliasing setting (`msaa` in `config.json`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Msaa {
+    #[default]
+    None,
+    X2,
+    X4,
+    X8,
+}
+
+impl Msaa {
+    pub fn parse(v: Option<&Value>) -> Self {
+        match v.and_then(Value::as_str) {
+            Some("x2") => Self::X2,
+            Some("x4") => Self::X4,
+            Some("x8") => Self::X8,
+            _ => Self::None,
+        }
+    }
+
+    pub fn count(self) -> u32 {
+        match self {
+            Self::None => 1,
+            Self::X2 => 2,
+            Self::X4 => 4,
+            Self::X8 => 8,
+        }
+    }
+
+    /// Clamps the requested sample count down to the largest supported bit in `supported`
+    /// (`limits.framebuffer_color_sample_counts & limits.framebuffer_depth_sample_counts`).
+    pub fn resolve_samples(self, supported: vk::SampleCountFlags) -> vk::SampleCountFlags {
+        clamp_sample_count(self.count(), supported)
+    }
+}
+
+/// Clamps `requested` down to the largest matching supported sample-count flag, falling back to `TYPE_1`.
+pub fn clamp_sample_count(requested: u32, supported: vk::SampleCountFlags) -> vk::SampleCountFlags {
+    for (n, flag) in [
+        (8, vk::SampleCountFlags::TYPE_8),
+        (4, vk::SampleCountFlags::TYPE_4),
+        (2, vk::SampleCountFlags::TYPE_2),
+    ] {
+        if requested >= n && supported.contains(flag) {
+            return flag;
+        }
+    }
+    vk::SampleCountFlags::TYPE_1
+}
 
 pub struct Gpu {
     _entry: ash::Entry,
@@ -22,6 +73,8 @@ pub struct Gpu {
     pub max_aniso: f32,
     /// Swapchain images can be sampled, so bloom reads the scene from the screen image without a full-size copy.
     pub swap_sampled: bool,
+    /// Sample counts supported by both framebuffer color and depth attachments.
+    pub msaa_sample_counts: vk::SampleCountFlags,
 }
 
 impl Gpu {
@@ -42,7 +95,7 @@ impl Gpu {
         } else {
             vk::PhysicalDeviceType::INTEGRATED_GPU
         };
-        let mut best: Option<(u8, vk::PhysicalDevice, u32, String, u64, f32)> = None;
+        let mut best: Option<(u8, vk::PhysicalDevice, u32, String, u64, f32, vk::SampleCountFlags)> = None;
         for pdev in unsafe { instance.enumerate_physical_devices()? } {
             let props = unsafe { instance.get_physical_device_properties(pdev) };
             if props.api_version < vk::API_VERSION_1_3 {
@@ -60,10 +113,11 @@ impl Gpu {
                 let name = props.device_name_as_c_str().unwrap_or_default().to_string_lossy().into_owned();
                 let ubo_align = props.limits.min_uniform_buffer_offset_alignment.max(16);
                 let aniso = unsafe { instance.get_physical_device_features(pdev) }.sampler_anisotropy == vk::TRUE;
-                best = Some((score, pdev, qfi, name, ubo_align, if aniso { props.limits.max_sampler_anisotropy.min(16.0) } else { 1.0 }));
+                let msaa_sample_counts = props.limits.framebuffer_color_sample_counts & props.limits.framebuffer_depth_sample_counts;
+                best = Some((score, pdev, qfi, name, ubo_align, if aniso { props.limits.max_sampler_anisotropy.min(16.0) } else { 1.0 }, msaa_sample_counts));
             }
         }
-        let (_, pdev, qfi, name, ubo_align, max_aniso) = best.ok_or("no Vulkan 1.3 GPU can present to this Wayland surface")?;
+        let (_, pdev, qfi, name, ubo_align, max_aniso, msaa_sample_counts) = best.ok_or("no Vulkan 1.3 GPU can present to this Wayland surface")?;
         let prio = [1.0];
         let qinfo = [vk::DeviceQueueCreateInfo::default().queue_family_index(qfi).queue_priorities(&prio)];
         let dexts = [khr::swapchain::NAME.as_ptr()];
@@ -85,7 +139,11 @@ impl Gpu {
         };
         let swap_fn = khr::swapchain::Device::new(&instance, &device);
         let swap_sampled = unsafe { surface_fn.get_physical_device_surface_capabilities(pdev, surface) }.is_ok_and(|c| c.supported_usage_flags.contains(vk::ImageUsageFlags::SAMPLED));
-        Ok((Gpu { _entry: entry, _instance: instance, pdev, device, queue, mem, pool, surface_fn, swap_fn, wl_fn, name, ubo_align, max_aniso, swap_sampled }, surface))
+        Ok((Gpu { _entry: entry, _instance: instance, pdev, device, queue, mem, pool, surface_fn, swap_fn, wl_fn, name, ubo_align, max_aniso, swap_sampled, msaa_sample_counts }, surface))
+    }
+
+    pub fn msaa_samples(&self, msaa: Msaa) -> vk::SampleCountFlags {
+        msaa.resolve_samples(self.msaa_sample_counts)
     }
 
     pub fn surface(&self, display: *mut std::ffi::c_void, wl_surface: *mut std::ffi::c_void) -> R<vk::SurfaceKHR> {
@@ -290,8 +348,14 @@ impl Texture {
 
     /// A D32 depth attachment, left UNDEFINED: each frame clears it after `depth_barrier`. `sampled` for shadow maps.
     pub fn depth(gpu: &Gpu, width: u32, height: u32, sampled: bool) -> R<Self> {
+        Self::depth_msaa(gpu, width, height, sampled, vk::SampleCountFlags::TYPE_1)
+    }
+
+    /// A D32 depth attachment with the given sample count. Multisampled depth attachments cannot be sampled.
+    pub fn depth_msaa(gpu: &Gpu, width: u32, height: u32, sampled: bool, samples: vk::SampleCountFlags) -> R<Self> {
         let d = &gpu.device;
         let (width, height, format) = (width.max(1), height.max(1), vk::Format::D32_SFLOAT);
+        let sampled = sampled && samples == vk::SampleCountFlags::TYPE_1;
         unsafe {
             let image = d.create_image(
                 &vk::ImageCreateInfo::default()
@@ -300,7 +364,8 @@ impl Texture {
                     .extent(vk::Extent3D { width, height, depth: 1 })
                     .mip_levels(1)
                     .array_layers(1)
-                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .samples(samples)
+                    .tiling(vk::ImageTiling::OPTIMAL)
                     .usage(vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | if sampled { vk::ImageUsageFlags::SAMPLED } else { vk::ImageUsageFlags::empty() }),
                 None,
             )?;
@@ -308,6 +373,34 @@ impl Texture {
             d.bind_image_memory(image, mem, 0)?;
             let range = vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::DEPTH).level_count(1).layer_count(1);
             let view = d.create_image_view(&vk::ImageViewCreateInfo::default().image(image).view_type(vk::ImageViewType::TYPE_2D).format(format).subresource_range(range), None)?;
+            Ok(Texture { image, view, rt_view: view, levels: 1, mem, width, height })
+        }
+    }
+
+    /// Multisampled color render target in `UNDEFINED` layout (for scene MSAA, resolved with `resolve_image`).
+    pub fn target_msaa(gpu: &Gpu, format: vk::Format, width: u32, height: u32, samples: vk::SampleCountFlags) -> R<Self> {
+        let d = &gpu.device;
+        let (width, height) = (width.max(1), height.max(1));
+        unsafe {
+            let image = d.create_image(
+                &vk::ImageCreateInfo::default()
+                    .image_type(vk::ImageType::TYPE_2D)
+                    .format(format)
+                    .extent(vk::Extent3D { width, height, depth: 1 })
+                    .mip_levels(1)
+                    .array_layers(1)
+                    .samples(samples)
+                    .tiling(vk::ImageTiling::OPTIMAL)
+                    .usage(vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC)
+                    .initial_layout(vk::ImageLayout::UNDEFINED),
+                None,
+            )?;
+            let mem = gpu.alloc(d.get_image_memory_requirements(image), vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
+            d.bind_image_memory(image, mem, 0)?;
+            let view = d.create_image_view(
+                &vk::ImageViewCreateInfo::default().image(image).view_type(vk::ImageViewType::TYPE_2D).format(format).subresource_range(color_range(1)),
+                None,
+            )?;
             Ok(Texture { image, view, rt_view: view, levels: 1, mem, width, height })
         }
     }
@@ -393,6 +486,30 @@ pub fn copy_image(
     barrier(d, cb, src, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, 1);
 }
 
+/// Resolves a multisampled color attachment (`src`, in `COLOR_ATTACHMENT_OPTIMAL`) into a 1x color target (`dst`),
+/// leaving both in `COLOR_ATTACHMENT_OPTIMAL`.
+pub fn resolve_image(
+    d: &ash::Device,
+    cb: vk::CommandBuffer,
+    src: vk::Image,
+    dst: vk::Image,
+    dst_layout: vk::ImageLayout,
+    extent: vk::Extent2D,
+) {
+    barrier(d, cb, src, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, 1);
+    barrier(d, cb, dst, dst_layout, vk::ImageLayout::TRANSFER_DST_OPTIMAL, 1);
+    let sub = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
+    let region = [vk::ImageResolve::default()
+        .src_subresource(sub)
+        .dst_subresource(sub)
+        .extent(vk::Extent3D { width: extent.width, height: extent.height, depth: 1 })];
+    unsafe {
+        d.cmd_resolve_image(cb, src, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &region);
+    }
+    barrier(d, cb, dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, 1);
+    barrier(d, cb, src, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, 1);
+}
+
 pub struct Swapchain {
     pub swapchain: vk::SwapchainKHR,
     pub images: Vec<vk::Image>,
@@ -460,5 +577,67 @@ impl Swapchain {
             }
             gpu.swap_fn.destroy_swapchain(self.swapchain, None);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn msaa_parses_we_values_and_defaults_to_none() {
+        assert_eq!(Msaa::default(), Msaa::None);
+        for (v, want) in [
+            (json!("none"), Msaa::None),
+            (json!("x2"), Msaa::X2),
+            (json!("x4"), Msaa::X4),
+            (json!("x8"), Msaa::X8),
+            (json!("X4"), Msaa::None),
+            (json!("4x"), Msaa::None),
+            (json!("nope"), Msaa::None),
+            (json!(4), Msaa::None),
+        ] {
+            assert_eq!(Msaa::parse(Some(&v)), want, "{v}");
+        }
+        assert_eq!(Msaa::parse(None), Msaa::None);
+        assert_eq!(
+            [Msaa::None.count(), Msaa::X2.count(), Msaa::X4.count(), Msaa::X8.count()],
+            [1, 2, 4, 8]
+        );
+    }
+
+    #[test]
+    fn msaa_clamps_to_supported_sample_count_mask() {
+        let all = vk::SampleCountFlags::TYPE_1
+            | vk::SampleCountFlags::TYPE_2
+            | vk::SampleCountFlags::TYPE_4
+            | vk::SampleCountFlags::TYPE_8;
+        let up_to_4 = vk::SampleCountFlags::TYPE_1
+            | vk::SampleCountFlags::TYPE_2
+            | vk::SampleCountFlags::TYPE_4;
+        let up_to_2 = vk::SampleCountFlags::TYPE_1 | vk::SampleCountFlags::TYPE_2;
+        let only_1 = vk::SampleCountFlags::TYPE_1;
+        let sparse_1_8 = vk::SampleCountFlags::TYPE_1 | vk::SampleCountFlags::TYPE_8;
+
+        assert_eq!(Msaa::None.resolve_samples(all), vk::SampleCountFlags::TYPE_1);
+        assert_eq!(Msaa::X2.resolve_samples(all), vk::SampleCountFlags::TYPE_2);
+        assert_eq!(Msaa::X4.resolve_samples(all), vk::SampleCountFlags::TYPE_4);
+        assert_eq!(Msaa::X8.resolve_samples(all), vk::SampleCountFlags::TYPE_8);
+
+        assert_eq!(Msaa::X8.resolve_samples(up_to_4), vk::SampleCountFlags::TYPE_4);
+        assert_eq!(Msaa::X4.resolve_samples(up_to_2), vk::SampleCountFlags::TYPE_2);
+        assert_eq!(Msaa::X8.resolve_samples(up_to_2), vk::SampleCountFlags::TYPE_2);
+        assert_eq!(Msaa::X2.resolve_samples(only_1), vk::SampleCountFlags::TYPE_1);
+        assert_eq!(Msaa::X8.resolve_samples(vk::SampleCountFlags::empty()), vk::SampleCountFlags::TYPE_1);
+
+        // Sparse mask: never rounds up from X4 to TYPE_8.
+        assert_eq!(Msaa::X4.resolve_samples(sparse_1_8), vk::SampleCountFlags::TYPE_1);
+        assert_eq!(Msaa::X8.resolve_samples(sparse_1_8), vk::SampleCountFlags::TYPE_8);
+
+        // Combined color & depth mask intersection.
+        let color = up_to_4 | vk::SampleCountFlags::TYPE_8;
+        let depth = up_to_4;
+        assert_eq!(Msaa::X8.resolve_samples(color & depth), vk::SampleCountFlags::TYPE_4);
     }
 }
