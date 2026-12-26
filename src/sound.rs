@@ -287,10 +287,21 @@ fn play(s: &Sound, files: &[PathBuf], volume: f32, device: Option<&str>, stop: &
         (seed >> 33) as f32 / (1u64 << 31) as f32
     };
     let mut i = 0;
+    let mut active_device = device;
+    let mut retried_default = false;
     while !stop.load(Ordering::Relaxed) {
         let looped = s.mode == "loop" && files.len() == 1;
         let file = if s.mode == "random" { &files[(rand() * files.len() as f32) as usize % files.len()] } else { &files[i % files.len()] };
-        if !run_once(file, volume, looped, std::mem::take(&mut offset), device, stop, mute, pids) || s.mode == "single" {
+        if !run_once(file, volume, looped, std::mem::take(&mut offset), active_device, stop, mute, pids) {
+            if !stop.load(Ordering::Relaxed) && active_device.is_some() && !retried_default {
+                eprintln!("rust-lwpe: audio output device {} failed; falling back to default sink", active_device.unwrap_or_default());
+                active_device = None;
+                retried_default = true;
+                continue;
+            }
+            return;
+        }
+        if s.mode == "single" {
             return;
         }
         i += 1;

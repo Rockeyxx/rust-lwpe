@@ -92,6 +92,7 @@ fn spawn_resolutions(items: Vec<(String, PathBuf, String)>, ctx: egui::Context) 
 }
 
 const MAX_SINKS_BYTES: usize = 64 * 1024;
+const SINKS_TIMEOUT: Duration = Duration::from_secs(2);
 
 fn spawn_sinks(ctx: egui::Context) -> Receiver<Vec<String>> {
     let (tx, rx) = channel();
@@ -104,20 +105,23 @@ fn spawn_sinks(ctx: egui::Context) -> Receiver<Vec<String>> {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
+            && let Some(stdout) = child.stdout.take()
         {
-            let limit = MAX_SINKS_BYTES + 1;
-            let mut buf = Vec::new();
-            let read_ok = child
-                .stdout
-                .take()
-                .is_some_and(|stdout| stdout.take(limit as u64).read_to_end(&mut buf).is_ok());
-            if buf.len() > MAX_SINKS_BYTES {
-                let _ = child.kill();
-                let _ = child.wait();
-            } else {
-                let ok = child.wait().is_ok_and(|st| st.success());
-                if read_ok && ok {
-                    sinks = model::parse_pactl_sinks(&String::from_utf8_lossy(&buf));
+            let (rtx, rrx) = channel();
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let ok = stdout.take((MAX_SINKS_BYTES + 1) as u64).read_to_end(&mut buf).is_ok();
+                let _ = rtx.send((ok, buf));
+            });
+            match rrx.recv_timeout(SINKS_TIMEOUT) {
+                Ok((read_ok, buf)) if buf.len() <= MAX_SINKS_BYTES => {
+                    if read_ok && child.wait().is_ok_and(|st| st.success()) {
+                        sinks = model::parse_pactl_sinks(&String::from_utf8_lossy(&buf));
+                    }
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
                 }
             }
         }
@@ -1416,6 +1420,8 @@ impl App {
         self.show_settings = show;
         self.capturing = None;
         self.settings = Settings::from_json(&model::read_json(&model::config_dir().join("settings.json")));
+        self.sinks.clear();
+        self.sinks_loaded = false;
         self.sinks_rx = show.then(|| spawn_sinks(ctx.clone()));
     }
 
