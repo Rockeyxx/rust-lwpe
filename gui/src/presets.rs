@@ -440,11 +440,11 @@ mod tests {
         std::fs::write(tmp.0.join("100/wrong.json"), r#"{"properties":[1,2]}"#).unwrap();
         std::fs::write(tmp.0.join("100/tmp.json.tmp"), r#"{"properties":{}}"#).unwrap();
 
-        let only_100: Vec<&str> = list_presets(&tmp.0, "100").iter().map(|p| p.name.as_str()).collect();
+        let only_100: Vec<String> = list_presets(&tmp.0, "100").into_iter().map(|p| p.name).collect();
         assert_eq!(only_100, ["Alpha", "Zebra"]);
 
-        let all: Vec<(&str, &str)> = list_all_presets(&tmp.0).iter().map(|p| (p.wallpaper.as_str(), p.name.as_str())).collect();
-        assert_eq!(all, [("100", "Alpha"), ("100", "Zebra"), ("200", "Warm")]);
+        let all: Vec<(String, String)> = list_all_presets(&tmp.0).into_iter().map(|p| (p.wallpaper, p.name)).collect();
+        assert_eq!(all, [("100".to_string(), "Alpha".to_string()), ("100".to_string(), "Zebra".to_string()), ("200".to_string(), "Warm".to_string())]);
         assert!(list_presets(&tmp.0, "999").is_empty());
         assert!(load_preset(&tmp.0, "100", "bad").is_err());
         assert!(load_preset(&tmp.0, "100", "wrong").is_err());
