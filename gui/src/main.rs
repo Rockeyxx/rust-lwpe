@@ -1479,9 +1479,12 @@ impl App {
         let mut autostart_changed = false;
         let mut first = None;
         let win = egui::Window::new("Settings").open(&mut open).collapsible(false).resizable(false).anchor(egui::Align2::RIGHT_TOP, [-8.0, 32.0]).show(ctx, |ui| {
-            let r = ui.checkbox(&mut autostart, "Start at login");
-            first = Some(r.id);
-            autostart_changed = r.changed();
+            ui.horizontal(|ui| {
+                let r = ui.checkbox(&mut autostart, "Start at login");
+                first = Some(r.id);
+                autostart_changed = r.changed();
+                info_tip(ui, "Writes an autostart desktop entry (~/.config/autostart/rust-lwpe.desktop) so the wallpaper daemon starts when you log in.");
+            });
             ui.horizontal(|ui| {
                 ui.checkbox(&mut self.settings.override_wallpaper, "Override desktop wallpaper");
                 info_tip(ui, "Draws above the desktop's own wallpaper (Omarchy, swaybg, hyprpaper), which can otherwise cover it after login.");
@@ -1490,14 +1493,21 @@ impl App {
                 ui.checkbox(&mut self.settings.fix_for_kde, "Fix for KDE");
                 info_tip(ui, "Draws on the bottom layer so Plasma's desktop does not hide the wallpaper. Covers desktop icons.");
             });
-            let r = ui.add(egui::Slider::new(&mut self.settings.fps, 1.0..=144.0).step_by(1.0).text("FPS"));
-            self.sliders.insert(r.id);
+            ui.horizontal(|ui| {
+                let r = ui.add(egui::Slider::new(&mut self.settings.fps, 1.0..=144.0).step_by(1.0).text("FPS"));
+                self.sliders.insert(r.id);
+                info_tip(ui, "Maximum frames drawn per second. Higher values look smoother and use more GPU and battery.");
+            });
             ui.horizontal(|ui| {
                 let l = ui.label("Only this screen");
                 ui.add(egui::TextEdit::singleline(&mut self.settings.output).hint_text("all screens")).labelled_by(l.id);
+                info_tip(ui, "Limits rust-lwpe to one output name (for example DP-1 or eDP-1). Leave empty to draw on all screens.");
             });
             self.displays_ui(ui);
-            ui.checkbox(&mut self.settings.discrete_gpu, "Use discrete GPU");
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut self.settings.discrete_gpu, "Use discrete GPU");
+                info_tip(ui, "Uses the dedicated GPU instead of the integrated GPU. Uses more power and keeps the discrete GPU awake.");
+            });
             ui.horizontal(|ui| {
                 let l = ui.label("Post-processing");
                 let cur = &mut self.settings.post_processing;
@@ -1538,6 +1548,7 @@ impl App {
                     })
                     .response
                     .labelled_by(l.id);
+                info_tip(ui, "Smooths jagged edges on scene wallpapers using 2x, 4x, or 8x multisampling (clamped to what your GPU supports). Uses extra GPU memory when enabled; None uses zero extra memory.");
             });
             ui.horizontal(|ui| {
                 let l = ui.label("Process priority");
@@ -1598,9 +1609,20 @@ impl App {
                 info_tip(ui, "Routes scene, video and custom sound to this PulseAudio/PipeWire sink. Web wallpapers pass PULSE_SINK (PulseAudio / pipewire-pulse only).");
             });
             self.audio_recording_ui(ui);
-            ui.label("Playback");
+            ui.horizontal(|ui| {
+                ui.label("Playback");
+                info_tip(ui, "Choose what wallpapers do while another app uses the screen, speakers, or battery. When several match, the strongest wins: Keep running < Mute < Pause < Stop.");
+            });
             let names = [("play", "Keep running"), ("mute", "Mute"), ("pause", "Pause"), ("stop", "Stop (free memory)")];
-            egui::Grid::new("playback").num_columns(2).show(ui, |ui| {
+            let rule_tips = [
+                "Action when another app window is focused.",
+                "Action when the focused app window is maximized.",
+                "Action when the focused app window is fullscreen.",
+                "Action when another app is actively playing audible sound (checked every 2 s).",
+                "Action when the laptop charger is unplugged (checked every 5 s).",
+                "Action when a display goes to sleep (DPMS off). Always applies per screen.",
+            ];
+            egui::Grid::new("playback").num_columns(3).show(ui, |ui| {
                 if self.status.screens.len() > 1 {
                     let l = ui.label("Apply to");
                     let cur = &mut self.settings.playback_screens;
@@ -1612,6 +1634,7 @@ impl App {
                         })
                         .response
                         .labelled_by(l.id);
+                    info_tip(ui, "Each screen reacts only to windows on that monitor. All screens reacts to windows on any monitor.");
                     ui.end_row();
                 }
                 for (i, what) in ["Other app focused", "Other app maximized", "Other app fullscreen", "Other app playing audio", "Laptop on battery", "Display asleep"].into_iter().enumerate() {
@@ -1626,6 +1649,7 @@ impl App {
                         })
                         .response
                         .labelled_by(l.id);
+                    info_tip(ui, rule_tips[i]);
                     ui.end_row();
                 }
             });
@@ -1638,6 +1662,7 @@ impl App {
                 if ui.add_enabled(!self.settings.wallpaper_engine.is_empty(), egui::Button::new("Clear")).clicked() {
                     self.settings.wallpaper_engine.clear();
                 }
+                info_tip(ui, "Pick steamapps/common/wallpaper_engine if Steam is on another drive. Clear returns to automatic detection.");
             });
             let we = if self.settings.wallpaper_engine.is_empty() { "Found automatically" } else { self.settings.wallpaper_engine.as_str() };
             ui.label(egui::RichText::new(we).small().weak());
@@ -1740,15 +1765,13 @@ impl App {
             if let Some(i) = remove {
                 self.settings.application_rules.remove(i);
             }
-            let can_add = self.settings.application_rules.len() < model::MAX_APPLICATION_RULES;
-            if ui.add_enabled(can_add, egui::Button::new("Add rule")).clicked() {
-                self.settings.application_rules.push(model::ApplicationRule::default());
-            }
-            ui.label(
-                egui::RichText::new("Matches window app_id (case-insensitive substring). First matching rule overrides the global action for that condition on that window. Max 64 rules.")
-                    .small()
-                    .weak(),
-            );
+            ui.horizontal(|ui| {
+                let can_add = self.settings.application_rules.len() < model::MAX_APPLICATION_RULES;
+                if ui.add_enabled(can_add, egui::Button::new("Add rule")).clicked() {
+                    self.settings.application_rules.push(model::ApplicationRule::default());
+                }
+                info_tip(ui, "Matches window app_id (case-insensitive substring). The first matching rule overrides the global action for that condition on that window (max 64 rules). Maximized and fullscreen match only while focused.");
+            });
         });
     }
 
