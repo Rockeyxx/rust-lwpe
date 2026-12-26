@@ -1,11 +1,135 @@
 //! Now-playing info from MPRIS players (`busctl`) for scene scripts and `$mediaThumbnail` textures.
 
 use serde_json::Value;
+use std::collections::HashSet;
 use std::os::unix::ffi::OsStringExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::RwLock;
 use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
+
+const MPRIS_PREFIX: &str = "org.mpris.MediaPlayer2.";
+pub const MAX_BLOCKLIST_ENTRIES: usize = 128;
+pub const MAX_BLOCKLIST_ENTRY_LEN: usize = 256;
+
+static BLOCKLIST: RwLock<Vec<String>> = RwLock::new(Vec::new());
+
+/// Normalize untrusted media blocklist entries: trim, drop empty or overlong items,
+/// deduplicate case-insensitively (keeping the first spelling), and cap the list length.
+pub fn normalize_blocklist<'a>(entries: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in entries {
+        if out.len() >= MAX_BLOCKLIST_ENTRIES {
+            break;
+        }
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.len() > MAX_BLOCKLIST_ENTRY_LEN {
+            continue;
+        }
+        if seen.insert(trimmed.to_lowercase()) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+pub fn set_blocklist(entries: &[String]) {
+    let norm = normalize_blocklist(entries.iter().map(String::as_str));
+    if let Ok(mut guard) = BLOCKLIST.write() {
+        *guard = norm;
+    }
+}
+
+fn blocklist() -> Vec<String> {
+    BLOCKLIST.read().map(|g| g.clone()).unwrap_or_default()
+}
+
+fn strip_instance(name: &str) -> &str {
+    match name.rfind(".instance") {
+        Some(i) if i > 0 => {
+            let suffix = &name[i + ".instance".len()..];
+            if !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
+                &name[..i]
+            } else {
+                name
+            }
+        }
+        _ => name,
+    }
+}
+
+fn parse_root_props(json: &str) -> (String, String) {
+    let Ok(v) = serde_json::from_str::<Value>(json) else {
+        return (String::new(), String::new());
+    };
+    let Some(p) = v.get("data").and_then(|d| d.get(0)) else {
+        return (String::new(), String::new());
+    };
+    let text = |k: &str| p.get(k).and_then(|x| x.get("data")).and_then(Value::as_str).unwrap_or("").to_string();
+    (text("Identity"), text("DesktopEntry"))
+}
+
+fn is_bus_name_blocked(bus_name: &str, blocklist: &[String]) -> bool {
+    if blocklist.is_empty() {
+        return false;
+    }
+    let Some(rest) = bus_name.strip_prefix(MPRIS_PREFIX) else {
+        return false;
+    };
+    let base = strip_instance(rest);
+    let bus_low = bus_name.to_lowercase();
+    let rest_low = rest.to_lowercase();
+    let base_low = base.to_lowercase();
+    let prefix_low = MPRIS_PREFIX.to_lowercase();
+    blocklist.iter().any(|entry| {
+        let e = entry.trim().to_lowercase();
+        if e.is_empty() {
+            return false;
+        }
+        let e_short = e.strip_prefix(&prefix_low).unwrap_or(&e);
+        e == bus_low || e_short == rest_low || e_short == base_low
+    })
+}
+
+fn is_player_blocked(bus_name: &str, identity: &str, desktop_entry: &str, blocklist: &[String]) -> bool {
+    if blocklist.is_empty() {
+        return false;
+    }
+    if is_bus_name_blocked(bus_name, blocklist) {
+        return true;
+    }
+    let id_low = identity.trim().to_lowercase();
+    let de_low = desktop_entry.trim().to_lowercase();
+    let de_base = de_low.strip_suffix(".desktop").unwrap_or(&de_low);
+    blocklist.iter().any(|entry| {
+        let e = entry.trim().to_lowercase();
+        if e.is_empty() {
+            return false;
+        }
+        let e_de = e.strip_suffix(".desktop").unwrap_or(&e);
+        (!id_low.is_empty() && e == id_low)
+            || (!de_low.is_empty() && (e == de_low || (!de_base.is_empty() && e_de == de_base)))
+    })
+}
+
+struct PlayerCandidate {
+    bus_name: String,
+    identity: String,
+    desktop_entry: String,
+    info: MediaInfo,
+}
+
+fn select_media(candidates: impl IntoIterator<Item = PlayerCandidate>, blocklist: &[String]) -> MediaInfo {
+    let infos: Vec<MediaInfo> = candidates
+        .into_iter()
+        .filter(|c| !is_player_blocked(&c.bus_name, &c.identity, &c.desktop_entry, blocklist))
+        .map(|c| c.info)
+        .collect();
+    let i = infos.iter().position(|m| m.state == 1).unwrap_or(0);
+    infos.into_iter().nth(i).unwrap_or_default()
+}
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct MediaInfo {
@@ -127,15 +251,29 @@ fn busctl(args: &[&str]) -> Option<String> {
 }
 
 fn poll() -> MediaInfo {
+    let blocklist = blocklist();
     let list: Vec<Value> = busctl(&["list", "--acquired"]).and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
-    let infos: Vec<MediaInfo> = list
+    let candidates = list
         .iter()
-        .filter_map(|x| x.get("name")?.as_str().filter(|n| n.starts_with("org.mpris.MediaPlayer2.")))
-        .filter_map(|n| busctl(&["call", n, "/org/mpris/MediaPlayer2", "org.freedesktop.DBus.Properties", "GetAll", "s", "org.mpris.MediaPlayer2.Player"]))
-        .filter_map(|s| parse_props(&s))
-        .collect();
-    let i = infos.iter().position(|m| m.state == 1).unwrap_or(0);
-    infos.into_iter().nth(i).unwrap_or_default()
+        .filter_map(|x| x.get("name")?.as_str().filter(|n| n.starts_with(MPRIS_PREFIX)))
+        .filter(|n| !is_bus_name_blocked(n, &blocklist))
+        .filter_map(|n| {
+            let (identity, desktop_entry) = if blocklist.is_empty() {
+                (String::new(), String::new())
+            } else {
+                let root = busctl(&["call", n, "/org/mpris/MediaPlayer2", "org.freedesktop.DBus.Properties", "GetAll", "s", "org.mpris.MediaPlayer2"])
+                    .map(|s| parse_root_props(&s))
+                    .unwrap_or_default();
+                if is_player_blocked(n, &root.0, &root.1, &blocklist) {
+                    return None;
+                }
+                root
+            };
+            let props = busctl(&["call", n, "/org/mpris/MediaPlayer2", "org.freedesktop.DBus.Properties", "GetAll", "s", "org.mpris.MediaPlayer2.Player"])?;
+            let info = parse_props(&props)?;
+            Some(PlayerCandidate { bus_name: n.to_string(), identity, desktop_entry, info })
+        });
+    select_media(candidates, &blocklist)
 }
 
 pub fn start() -> Receiver<Msg> {
@@ -195,5 +333,97 @@ mod tests {
         assert!(p[0] > 0.9 && p[2] < 0.1 && s[2] > 0.9 && s[0] < 0.1, "{p:?} {s:?}");
         let (p, s) = accent(&px([0, 255, 0], 4).collect::<Vec<u8>>());
         assert_eq!(p, s);
+    }
+
+    #[test]
+    fn normalize_blocklist_trims_drops_empty_overlong_dedupes_and_caps() {
+        let overlong = "x".repeat(MAX_BLOCKLIST_ENTRY_LEN + 1);
+        let at_limit = "y".repeat(MAX_BLOCKLIST_ENTRY_LEN);
+        let mut raw = vec!["  Spotify  ", "", "   ", "spotify", "VLC", overlong.as_str(), at_limit.as_str()];
+        let extras: Vec<String> = (0..MAX_BLOCKLIST_ENTRIES + 5).map(|i| format!("player{i}")).collect();
+        raw.extend(extras.iter().map(String::as_str));
+        let got = normalize_blocklist(raw);
+        assert_eq!(got.len(), MAX_BLOCKLIST_ENTRIES);
+        assert_eq!(got[0], "Spotify");
+        assert_eq!(got[1], "VLC");
+        assert_eq!(got[2], at_limit);
+        assert_eq!(got[3], "player0");
+        assert!(!got.iter().any(|s| s == &overlong));
+    }
+
+    #[test]
+    fn parse_root_props_reads_identity_and_desktop_entry() {
+        let json = r#"{"type":"a{sv}","data":[{"Identity":{"type":"s","data":"VLC media player"},"DesktopEntry":{"type":"s","data":"vlc"}}]}"#;
+        assert_eq!(parse_root_props(json), ("VLC media player".into(), "vlc".into()));
+        assert_eq!(parse_root_props(r#"{"type":"a{sv}","data":[{}]}"#), (String::new(), String::new()));
+        assert_eq!(parse_root_props("not json"), (String::new(), String::new()));
+    }
+
+    #[test]
+    fn blocklist_matches_bus_name_instance_identity_and_desktop_entry() {
+        assert!(!is_player_blocked("org.mpris.MediaPlayer2.spotify", "Spotify", "spotify", &[]));
+        assert!(is_bus_name_blocked("org.mpris.MediaPlayer2.spotify", &["Spotify".into()]));
+        assert!(is_bus_name_blocked("org.mpris.MediaPlayer2.spotify", &["org.mpris.MediaPlayer2.spotify".into()]));
+        assert!(is_bus_name_blocked("org.mpris.MediaPlayer2.chromium.instance1234", &["chromium".into()]));
+        assert!(is_bus_name_blocked("org.mpris.MediaPlayer2.firefox.instance_1_234", &["FIREFOX".into()]));
+        assert!(is_bus_name_blocked("org.mpris.MediaPlayer2.chromium.instance1234", &["chromium.instance1234".into()]));
+        assert!(is_bus_name_blocked("org.mpris.MediaPlayer2.chromium.instance1234", &["org.mpris.MediaPlayer2.chromium".into()]));
+        assert!(!is_bus_name_blocked("org.mpris.MediaPlayer2.chromium.instance5678", &["org.mpris.MediaPlayer2.chromium.instance1234".into()]));
+        assert!(!is_bus_name_blocked("org.mpris.MediaPlayer2.chromium.instance5678", &["chromium.instance1234".into()]));
+        assert!(is_bus_name_blocked("org.mpris.MediaPlayer2.instance123", &["instance123".into()]));
+        assert_eq!(strip_instance("instance123"), "instance123");
+        assert_eq!(strip_instance("myplayer.instance"), "myplayer.instance");
+        assert_eq!(strip_instance("player.instance.extra"), "player.instance.extra");
+        assert_eq!(strip_instance("org.mozilla.firefox.instance_1_2"), "org.mozilla.firefox");
+        assert!(!is_bus_name_blocked("org.mpris.MediaPlayer2.mpv-backup", &["mpv".into()]));
+        assert!(is_player_blocked("org.mpris.MediaPlayer2.custom", "VLC media player", "", &["vlc media player".into()]));
+        assert!(is_player_blocked("org.mpris.MediaPlayer2.custom", "", "spotify", &["spotify.desktop".into()]));
+        assert!(is_player_blocked("org.mpris.MediaPlayer2.custom", "", "spotify.desktop", &["Spotify".into()]));
+        assert!(!is_player_blocked("org.mpris.MediaPlayer2.custom", "Other", "other", &["spotify.desktop".into()]));
+        assert!(!is_player_blocked("org.mpris.MediaPlayer2.custom", "", "", &["spotify.desktop".into()]));
+        assert!(!is_player_blocked("not.mpris.spotify", "", "", &["spotify".into()]));
+    }
+
+    #[test]
+    fn select_media_switches_away_from_blocked_player() {
+        let cand = |bus: &str, id: &str, de: &str, state: u8, title: &str| PlayerCandidate {
+            bus_name: bus.into(),
+            identity: id.into(),
+            desktop_entry: de.into(),
+            info: MediaInfo { state, title: title.into(), artist: "Art".into(), album: "Alb".into(), position: 10.0, duration: 100.0, art_url: String::new() },
+        };
+        let list = [
+            cand("org.mpris.MediaPlayer2.spotify", "Spotify", "spotify", 1, "Blocked"),
+            cand("org.mpris.MediaPlayer2.mpv", "mpv", "mpv", 2, "PausedOK"),
+            cand("org.mpris.MediaPlayer2.chromium.instance42", "Chromium", "chromium", 1, "PlayingOK"),
+        ];
+        assert_eq!(select_media(list, &["spotify".into()]).title, "PlayingOK");
+
+        let list2 = [
+            cand("org.mpris.MediaPlayer2.spotify", "Spotify", "spotify", 1, "Blocked"),
+            cand("org.mpris.MediaPlayer2.mpv", "mpv", "mpv", 2, "PausedOK"),
+        ];
+        assert_eq!(select_media(list2, &["Spotify".into()]).title, "PausedOK");
+    }
+
+    #[test]
+    fn select_media_clears_state_when_all_players_are_blocked() {
+        let prev = MediaInfo { state: 1, title: "Song".into(), artist: "A".into(), album: "Alb".into(), position: 42.0, duration: 180.0, art_url: "file:///tmp/a.png".into() };
+        let cleared = select_media(
+            [
+                PlayerCandidate { bus_name: "org.mpris.MediaPlayer2.spotify".into(), identity: "Spotify".into(), desktop_entry: "spotify".into(), info: prev.clone() },
+                PlayerCandidate { bus_name: "org.mpris.MediaPlayer2.custom".into(), identity: "VLC media player".into(), desktop_entry: "vlc".into(), info: prev.clone() },
+            ],
+            &["spotify".into(), "vlc media player".into()],
+        );
+        assert_eq!(cleared, MediaInfo::default());
+        assert_eq!(
+            events(&prev, &cleared),
+            vec![
+                MediaEvent::Playback(0),
+                MediaEvent::Properties { title: String::new(), artist: String::new(), album: String::new() },
+                MediaEvent::Timeline { position: 0.0, duration: 0.0 },
+            ]
+        );
     }
 }

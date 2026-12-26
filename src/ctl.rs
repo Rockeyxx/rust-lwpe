@@ -222,6 +222,7 @@ pub struct Settings {
     pub post_processing: PostProcessing,
     pub resolution: TextureResolution,
     pub process_priority: ProcessPriority,
+    pub media_blocklist: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -294,8 +295,15 @@ fn parse_action(v: Option<&Value>) -> Option<Action> {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { fix_for_kde: false, override_wallpaper: true, fps: 30.0, output: None, discrete_gpu: false, wallpaper_engine: None, muted: true, rules: Rules::default(), displays: Value::Null, playback_each: true, post_processing: PostProcessing::default(), resolution: TextureResolution::default(), process_priority: ProcessPriority::default() }
+        Self { fix_for_kde: false, override_wallpaper: true, fps: 30.0, output: None, discrete_gpu: false, wallpaper_engine: None, muted: true, rules: Rules::default(), displays: Value::Null, playback_each: true, post_processing: PostProcessing::default(), resolution: TextureResolution::default(), process_priority: ProcessPriority::default(), media_blocklist: Vec::new() }
     }
+}
+
+pub fn parse_media_blocklist(v: Option<&Value>) -> Vec<String> {
+    let Some(arr) = v.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    crate::media::normalize_blocklist(arr.iter().filter_map(Value::as_str))
 }
 
 impl Settings {
@@ -491,6 +499,7 @@ pub fn load_settings_from(path: &Path) -> Settings {
         post_processing: PostProcessing::parse(v.get("post_processing")),
         resolution: TextureResolution::parse(v.get("resolution")),
         process_priority: ProcessPriority::parse(v.get("process_priority")),
+        media_blocklist: parse_media_blocklist(v.get("media_blocklist")),
         rules: {
             let flag = |k: &str| v.get(k).and_then(Value::as_bool).unwrap_or(true);
             let play = if flag("mute_fullscreen") { Action::Mute } else { Action::Run };
@@ -810,6 +819,7 @@ pub fn daemon(output: Option<&str>, fps: f32, layer: LayerLevel, sound: &Setting
     eng.set_sound(sound.muted, sound.rules);
     eng.post_processing = sound.post_processing;
     eng.texture_resolution = sound.resolution;
+    crate::media::set_blocklist(&sound.media_blocklist);
     let infos = eng.infos();
     let first_key = crate::screens::first(&infos).map(|i| crate::screens::keys(&infos)[i].clone());
     eng.saved = load_screens(&screens_file(), &state_file(), first_key.as_deref());
@@ -1081,6 +1091,26 @@ mod tests {
             assert_eq!(load_settings_from(&p).process_priority, want, "{raw}");
         }
         let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn media_blocklist_parses_array_dedupes_and_enforces_limits() {
+        assert!(parse_media_blocklist(None).is_empty());
+        assert!(parse_media_blocklist(Some(&json!(null))).is_empty());
+        assert!(parse_media_blocklist(Some(&json!("spotify"))).is_empty());
+        assert!(parse_media_blocklist(Some(&json!(42))).is_empty());
+        let overlong = "x".repeat(crate::media::MAX_BLOCKLIST_ENTRY_LEN + 1);
+        let parsed = parse_media_blocklist(Some(&json!(["  Spotify ", "spotify", "", "   ", 12, true, overlong, "vlc"])));
+        assert_eq!(parsed, vec!["Spotify".to_string(), "vlc".to_string()]);
+        let many: Vec<String> = (0..crate::media::MAX_BLOCKLIST_ENTRIES + 10).map(|i| format!("app{i}")).collect();
+        assert_eq!(parse_media_blocklist(Some(&json!(many))).len(), crate::media::MAX_BLOCKLIST_ENTRIES);
+
+        let p = std::env::temp_dir().join(format!("rust_lwpe_settings_blocklist_{}.json", std::process::id()));
+        std::fs::write(&p, r#"{"media_blocklist":["  Chromium ","chromium","VLC"]}"#).unwrap();
+        let s = load_settings_from(&p);
+        let _ = std::fs::remove_file(&p);
+        assert_eq!(s.media_blocklist, vec!["Chromium".to_string(), "VLC".to_string()]);
+        assert!(Settings::default().media_blocklist.is_empty());
     }
 
     #[test]

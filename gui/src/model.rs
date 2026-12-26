@@ -240,9 +240,44 @@ pub struct Settings {
     pub post_processing: String,
     pub resolution: String,
     pub process_priority: String,
+    pub media_blocklist: Vec<String>,
     pub displays: Value,
     /// The app's own keys; the daemon ignores them.
     pub keys: crate::keys::Keymap,
+}
+
+pub const MAX_MEDIA_BLOCKLIST_ENTRIES: usize = 128;
+pub const MAX_MEDIA_BLOCKLIST_ENTRY_LEN: usize = 256;
+
+/// Normalize untrusted media blocklist entries: trim, drop empty or overlong items,
+/// deduplicate case-insensitively (keeping the first spelling), and cap the list length.
+pub fn normalize_media_blocklist<'a>(entries: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for raw in entries {
+        if out.len() >= MAX_MEDIA_BLOCKLIST_ENTRIES {
+            break;
+        }
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.len() > MAX_MEDIA_BLOCKLIST_ENTRY_LEN {
+            continue;
+        }
+        if seen.insert(trimmed.to_lowercase()) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+pub fn parse_media_blocklist_json(v: Option<&Value>) -> Vec<String> {
+    let Some(arr) = v.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    normalize_media_blocklist(arr.iter().filter_map(Value::as_str))
+}
+
+pub fn parse_media_blocklist_text(text: &str) -> Vec<String> {
+    normalize_media_blocklist(text.split(','))
 }
 
 pub const PLAYBACK_KEYS: [&str; 6] = ["playback_focused", "playback_maximized", "playback_fullscreen", "playback_audio", "playback_battery", "playback_sleep"];
@@ -258,7 +293,7 @@ pub const PROCESS_PRIORITY: [(&str, &str); 2] = [("normal", "Normal"), ("belowno
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { fix_for_kde: false, override_wallpaper: true, fps: 30.0, output: String::new(), discrete_gpu: false, wallpaper_engine: String::new(), muted: true, playback: ["play", "pause", "stop", "mute", "play", "stop"].map(String::from), playback_screens: "each".into(), post_processing: "enabled".into(), resolution: "full".into(), process_priority: "normal".into(), displays: Value::Null, keys: Default::default() }
+        Self { fix_for_kde: false, override_wallpaper: true, fps: 30.0, output: String::new(), discrete_gpu: false, wallpaper_engine: String::new(), muted: true, playback: ["play", "pause", "stop", "mute", "play", "stop"].map(String::from), playback_screens: "each".into(), post_processing: "enabled".into(), resolution: "full".into(), process_priority: "normal".into(), media_blocklist: Vec::new(), displays: Value::Null, keys: Default::default() }
     }
 }
 
@@ -277,6 +312,7 @@ impl Settings {
             post_processing: v.get("post_processing").and_then(Value::as_str).filter(|p| POST_PROCESSING.iter().any(|l| l.0 == *p)).unwrap_or(&d.post_processing).to_string(),
             resolution: v.get("resolution").and_then(Value::as_str).filter(|r| TEXTURE_RESOLUTION.iter().any(|l| l.0 == *r)).unwrap_or(&d.resolution).to_string(),
             process_priority: v.get("process_priority").and_then(Value::as_str).filter(|p| PROCESS_PRIORITY.iter().any(|l| l.0 == *p)).unwrap_or(&d.process_priority).to_string(),
+            media_blocklist: parse_media_blocklist_json(v.get("media_blocklist")),
             displays: v.get("displays").filter(|d| d.is_object()).cloned().unwrap_or(Value::Null),
             keys: crate::keys::Keymap::from_json(v.get("keys")),
             playback: {
@@ -324,6 +360,7 @@ impl Settings {
             "post_processing": self.post_processing,
             "resolution": self.resolution,
             "process_priority": self.process_priority,
+            "media_blocklist": normalize_media_blocklist(self.media_blocklist.iter().map(String::as_str)),
             "displays": self.displays,
             "keys": self.keys.to_json(),
         })
@@ -948,6 +985,31 @@ mod tests {
         assert_eq!(Settings::from_json(&json!({"process_priority": 3})).process_priority, "normal");
         assert!(needs_restart(&d, &s));
         assert!(needs_restart(&s, &d));
+    }
+
+    #[test]
+    fn media_blocklist_round_trips_dedupes_caps_and_restarts_daemon() {
+        let d = Settings::default();
+        assert!(d.media_blocklist.is_empty());
+        assert_eq!(d.to_json()["media_blocklist"], json!([]));
+        assert!(Settings::from_json(&json!({"media_blocklist": "spotify"})).media_blocklist.is_empty());
+
+        let overlong = "x".repeat(MAX_MEDIA_BLOCKLIST_ENTRY_LEN + 1);
+        let raw_text = format!("  Spotify , spotify, , {overlong}, VLC ");
+        assert_eq!(parse_media_blocklist_text(&raw_text), vec!["Spotify".to_string(), "VLC".to_string()]);
+        let many_text = (0..MAX_MEDIA_BLOCKLIST_ENTRIES + 8).map(|i| format!("p{i}")).collect::<Vec<_>>().join(", ");
+        assert_eq!(parse_media_blocklist_text(&many_text).len(), MAX_MEDIA_BLOCKLIST_ENTRIES);
+
+        let s = Settings { media_blocklist: vec!["  Spotify ".into(), "spotify".into(), "".into(), "VLC".into()], ..d.clone() };
+        let j = s.to_json();
+        assert_eq!(j["media_blocklist"], json!(["Spotify", "VLC"]));
+        let loaded = Settings::from_json(&j);
+        assert_eq!(loaded.media_blocklist, vec!["Spotify".to_string(), "VLC".to_string()]);
+        assert_eq!(Settings::from_json(&loaded.to_json()), loaded);
+        assert!(needs_restart(&d, &loaded));
+
+        let unchanged = Settings { media_blocklist: parse_media_blocklist_text("Spotify, VLC, "), ..d.clone() };
+        assert!(!needs_restart(&loaded, &unchanged));
     }
 
     #[test]

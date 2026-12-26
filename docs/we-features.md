@@ -70,7 +70,7 @@ Each feature counts as 1 when it is done, as 0.5 when only part of it is done, a
 | Start at login | done | |
 | FPS limit | done | |
 | Now playing (media integration) | done | |
-| Media blocklist | missing | |
+| Media blocklist | done | |
 | Texture resolution | partly | perspective scenes in Automatic mode use the orthographic area rule against the default 1920x1080 size instead of WE's screen-area rule |
 | Anti-aliasing (MSAA) | missing | |
 | Audio recording settings | missing | |
