@@ -259,8 +259,8 @@ A laptop counts as on battery when its charger is unplugged; rust-lwpe checks ev
 { "app": "firefox", "condition": "maximized", "action": "play" }
 ```
 
-- `app`: case-insensitive substring matched against a mapped window's Wayland `app_id` (trimmed, up to 256 bytes; empty values and control characters are ignored).
-- `condition`: `"running"`, `"focused"`, `"maximized"`, or `"fullscreen"`. The `"audio"` condition and headless processes without a window are not supported yet.
+- `app`: case-insensitive substring matched against a mapped window's `app_id` (from `wlr-foreign-toplevel-management` or Plasma's `org_kde_plasma_window.app_id_changed`), trimmed, up to 256 bytes; entries with empty values or control characters are skipped.
+- `condition`: `"running"`, `"focused"`, `"maximized"`, or `"fullscreen"` (`maximized` and `fullscreen` match only while the window is focused, matching the global rules). The `"audio"` condition and headless processes without a window are not supported yet.
 - `action`: `"play"`, `"mute"`, `"pause"`, or `"stop"`. Loading a wallpaper, playlist, or profile from a rule is not supported yet.
 - Up to 64 rules are loaded; invalid entries are skipped.
 

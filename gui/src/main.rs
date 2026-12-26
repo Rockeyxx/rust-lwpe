@@ -1513,13 +1513,20 @@ impl App {
                 egui::ScrollArea::vertical().id_salt("app_rules_scroll").max_height(180.0).show(ui, |ui| {
                     egui::Grid::new("application_rules_grid").num_columns(4).show(ui, |ui| {
                         for (i, rule) in self.settings.application_rules.iter_mut().enumerate() {
-                            ui.add(
+                            let r = ui.add(
                                 egui::TextEdit::singleline(&mut rule.app)
                                     .id_salt(("app_rule_app", i))
                                     .hint_text("app id")
                                     .desired_width(110.0)
                                     .char_limit(model::MAX_APPLICATION_RULE_APP_LEN),
                             );
+                            if r.changed() && rule.app.len() > model::MAX_APPLICATION_RULE_APP_LEN {
+                                let mut end = model::MAX_APPLICATION_RULE_APP_LEN;
+                                while !rule.app.is_char_boundary(end) {
+                                    end -= 1;
+                                }
+                                rule.app.truncate(end);
+                            }
                             egui::ComboBox::from_id_salt(("app_rule_cond", i))
                                 .selected_text(conditions.iter().find(|c| c.0 == rule.condition.as_str()).map_or("Is running", |c| c.1))
                                 .width(100.0)
