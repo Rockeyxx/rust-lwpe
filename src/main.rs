@@ -158,6 +158,7 @@ fn run(id: &str, output: Option<&str>, fps: f32, layer: wl::LayerLevel, sound: &
     let mut eng = engine::Engine::new(output, layer, &sound.displays, sound.playback_each)?;
     eng.set_fps(fps);
     eng.set_sound(sound.muted, sound.rules);
+    eng.audio_output_device = sound.audio_output_device.clone();
     eng.post_processing = sound.post_processing;
     eng.texture_resolution = sound.resolution;
     media::set_blocklist(&sound.media_blocklist);

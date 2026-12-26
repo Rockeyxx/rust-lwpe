@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 pub struct Player {
     master: f32,
+    device: Option<String>,
     chans: HashMap<i64, Chan>,
     mute: Arc<AtomicBool>,
     pids: Arc<Mutex<Vec<i32>>>,
@@ -61,8 +62,44 @@ pub fn tracks(sounds: &[Sound], assets: &Assets) -> Vec<Track> {
         .collect()
 }
 
+pub const MAX_OUTPUT_DEVICE_LEN: usize = 256;
+
+const PACAT_BASE_ARGS: [&str; 7] = [
+    "--raw",
+    "--format=s16le",
+    "--rate=48000",
+    "--channels=2",
+    "--latency-msec=100",
+    "--client-name=rust-lwpe",
+    "--stream-name=wallpaper",
+];
+
+/// Normalize a configured PulseAudio/PipeWire output sink name.
+/// Returns `None` for empty strings, `"default"` (case-insensitive), leading `-`,
+/// whitespace/control characters, or names longer than `MAX_OUTPUT_DEVICE_LEN`.
+pub fn parse_output_device(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty()
+        || s.eq_ignore_ascii_case("default")
+        || s.len() > MAX_OUTPUT_DEVICE_LEN
+        || s.starts_with('-')
+        || s.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return None;
+    }
+    Some(s.to_string())
+}
+
+fn pacat_args(device: Option<&str>) -> Vec<String> {
+    let mut args: Vec<String> = PACAT_BASE_ARGS.into_iter().map(String::from).collect();
+    if let Some(sink) = device.and_then(parse_output_device) {
+        args.push(format!("--device={sink}"));
+    }
+    args
+}
+
 impl Player {
-    pub fn start(tracks: &[Track], master: f32, on: &HashMap<i64, Option<f32>>) -> Option<Player> {
+    pub fn start(tracks: &[Track], master: f32, on: &HashMap<i64, Option<f32>>, device: Option<&str>) -> Option<Player> {
         if tracks.is_empty() {
             return None;
         }
@@ -73,7 +110,7 @@ impl Player {
                 (t.0.id, c)
             })
             .collect();
-        let mut p = Player { master, chans, mute: Arc::default(), pids: Arc::default() };
+        let mut p = Player { master, device: device.and_then(parse_output_device), chans, mute: Arc::default(), pids: Arc::default() };
         for (s, _) in tracks {
             match on.get(&s.id) {
                 Some(&v) => p.play(s.id, v),
@@ -86,6 +123,7 @@ impl Player {
 
     pub fn play(&mut self, id: i64, volume: Option<f32>) {
         let master = self.master;
+        let device = self.device.clone();
         let Some(c) = self.chans.get_mut(&id) else { return };
         c.halt();
         (c.stop, c.done, c.started) = (Arc::default(), Arc::default(), Instant::now());
@@ -93,7 +131,7 @@ impl Player {
         let (mute, pids) = (Arc::clone(&self.mute), Arc::clone(&self.pids));
         let vol = volume.unwrap_or(s.volume) * master;
         c.thread = Some(thread::spawn(move || {
-            play(&s, &files, vol, &stop, &mute, offset, &pids);
+            play(&s, &files, vol, device.as_deref(), &stop, &mute, offset, &pids);
             done.store(true, Ordering::Relaxed);
         }));
     }
@@ -242,17 +280,28 @@ fn ffmpeg_args(file: &Path, volume: f32, looped: bool, offset: f32) -> Vec<Strin
     a
 }
 
-fn play(s: &Sound, files: &[PathBuf], volume: f32, stop: &AtomicBool, mute: &AtomicBool, mut offset: f32, pids: &Mutex<Vec<i32>>) {
+fn play(s: &Sound, files: &[PathBuf], volume: f32, device: Option<&str>, stop: &AtomicBool, mute: &AtomicBool, mut offset: f32, pids: &Mutex<Vec<i32>>) {
     let mut seed = Instant::now().elapsed().subsec_nanos() as u64 ^ std::process::id() as u64;
     let mut rand = move || {
         seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
         (seed >> 33) as f32 / (1u64 << 31) as f32
     };
     let mut i = 0;
+    let mut active_device = device;
+    let mut retried_default = false;
     while !stop.load(Ordering::Relaxed) {
         let looped = s.mode == "loop" && files.len() == 1;
         let file = if s.mode == "random" { &files[(rand() * files.len() as f32) as usize % files.len()] } else { &files[i % files.len()] };
-        if !run_once(file, volume, looped, std::mem::take(&mut offset), stop, mute, pids) || s.mode == "single" {
+        if !run_once(file, volume, looped, std::mem::take(&mut offset), active_device, stop, mute, pids) {
+            if !stop.load(Ordering::Relaxed) && active_device.is_some() && !retried_default {
+                eprintln!("rust-lwpe: audio output device {} failed; falling back to default sink", active_device.unwrap_or_default());
+                active_device = None;
+                retried_default = true;
+                continue;
+            }
+            return;
+        }
+        if s.mode == "single" {
             return;
         }
         i += 1;
@@ -318,7 +367,7 @@ impl Drop for Pids<'_> {
     }
 }
 
-fn run_once(file: &Path, volume: f32, looped: bool, offset: f32, stop: &AtomicBool, mute: &AtomicBool, pids: &Mutex<Vec<i32>>) -> bool {
+fn run_once(file: &Path, volume: f32, looped: bool, offset: f32, device: Option<&str>, stop: &AtomicBool, mute: &AtomicBool, pids: &Mutex<Vec<i32>>) -> bool {
     let spawn = |cmd: &mut Command| die_with_parent(cmd.stderr(Stdio::null())).spawn().ok();
     let mut mine = Pids(pids, Vec::new());
     let Some(mut dec) = spawn(Command::new("ffmpeg").args(ffmpeg_args(file, volume, looped, offset)).stdin(Stdio::null()).stdout(Stdio::piped())) else { return false };
@@ -326,7 +375,7 @@ fn run_once(file: &Path, volume: f32, looped: bool, offset: f32, stop: &AtomicBo
     let Some(mut pcm) = dec.stdout.take() else { return end(&mut [dec]) };
     let Some(mut sink) = spawn(
         Command::new("pacat")
-            .args(["--raw", "--format=s16le", "--rate=48000", "--channels=2", "--latency-msec=100", "--client-name=rust-lwpe", "--stream-name=wallpaper"])
+            .args(pacat_args(device))
             .stdin(Stdio::piped())
             .stdout(Stdio::null()),
     ) else { return end(&mut [dec]) };
@@ -431,5 +480,42 @@ mod tests {
         let mut child = thread::spawn(|| die_with_parent(Command::new("sleep").arg("30")).spawn().unwrap()).join().unwrap();
         let st = child.wait().unwrap();
         assert!(!st.success());
+    }
+
+    #[test]
+    fn parse_output_device_normalizes_default_and_rejects_invalid_sinks() {
+        assert_eq!(parse_output_device(""), None);
+        assert_eq!(parse_output_device("   "), None);
+        assert_eq!(parse_output_device("default"), None);
+        assert_eq!(parse_output_device("Default"), None);
+        assert_eq!(parse_output_device("  DEFAULT  "), None);
+        assert_eq!(parse_output_device("-d"), None);
+        assert_eq!(parse_output_device("--device=evil"), None);
+        assert_eq!(parse_output_device("sink\nname"), None);
+        assert_eq!(parse_output_device("sink\0name"), None);
+        assert_eq!(parse_output_device("sink name"), None);
+        assert_eq!(parse_output_device("sink\tname"), None);
+        assert_eq!(parse_output_device(&"a".repeat(MAX_OUTPUT_DEVICE_LEN + 1)), None);
+        let max_valid = "a".repeat(MAX_OUTPUT_DEVICE_LEN);
+        assert_eq!(parse_output_device(&max_valid), Some(max_valid));
+        assert_eq!(
+            parse_output_device("  alsa_output.pci-0000_06_00.6.analog-stereo  "),
+            Some("alsa_output.pci-0000_06_00.6.analog-stereo".into())
+        );
+    }
+
+    #[test]
+    fn pacat_args_leaves_default_unchanged_and_uses_equals_form_for_named_sink() {
+        let base: Vec<String> = PACAT_BASE_ARGS.into_iter().map(String::from).collect();
+        assert_eq!(pacat_args(None), base);
+        assert_eq!(pacat_args(Some("")), base);
+        assert_eq!(pacat_args(Some("default")), base);
+        assert_eq!(pacat_args(Some("--device=other")), base);
+        assert_eq!(pacat_args(Some("-s")), base);
+        assert_eq!(pacat_args(Some("bad\nsink")), base);
+
+        let mut expected = base;
+        expected.push("--device=alsa_output.usb-headset.analog-stereo".into());
+        assert_eq!(pacat_args(Some("alsa_output.usb-headset.analog-stereo")), expected);
     }
 }

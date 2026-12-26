@@ -235,6 +235,7 @@ pub struct Settings {
     pub discrete_gpu: bool,
     pub wallpaper_engine: String,
     pub muted: bool,
+    pub audio_output_device: Option<String>,
     pub playback: [String; 6],
     pub playback_screens: String,
     pub post_processing: String,
@@ -291,9 +292,40 @@ pub const TEXTURE_RESOLUTION: [(&str, &str); 3] = [("full", "High Quality"), ("h
 /// Wallpaper Engine's Process priority levels (`processpriority` in `config.json`): settings value and name.
 pub const PROCESS_PRIORITY: [(&str, &str); 2] = [("normal", "Normal"), ("belownormal", "Below normal")];
 
+pub const MAX_AUDIO_OUTPUT_DEVICE_LEN: usize = 256;
+
+/// Normalize a configured PulseAudio/PipeWire output sink name.
+/// Returns `None` for empty strings, `"default"` (case-insensitive), leading `-`,
+/// whitespace/control characters, or names longer than `MAX_AUDIO_OUTPUT_DEVICE_LEN`.
+pub fn parse_audio_output_device(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty()
+        || s.eq_ignore_ascii_case("default")
+        || s.len() > MAX_AUDIO_OUTPUT_DEVICE_LEN
+        || s.starts_with('-')
+        || s.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return None;
+    }
+    Some(s.to_string())
+}
+
+/// Parse `pactl list short sinks` output into unique, validated sink names in order.
+pub fn parse_pactl_sinks(stdout: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in stdout.lines() {
+        let Some(name) = line.split('\t').nth(1) else { continue };
+        let Some(valid) = parse_audio_output_device(name) else { continue };
+        if !out.contains(&valid) {
+            out.push(valid);
+        }
+    }
+    out
+}
+
 impl Default for Settings {
     fn default() -> Self {
-        Self { fix_for_kde: false, override_wallpaper: true, fps: 30.0, output: String::new(), discrete_gpu: false, wallpaper_engine: String::new(), muted: true, playback: ["play", "pause", "stop", "mute", "play", "stop"].map(String::from), playback_screens: "each".into(), post_processing: "enabled".into(), resolution: "full".into(), process_priority: "normal".into(), media_blocklist: Vec::new(), displays: Value::Null, keys: Default::default() }
+        Self { fix_for_kde: false, override_wallpaper: true, fps: 30.0, output: String::new(), discrete_gpu: false, wallpaper_engine: String::new(), muted: true, audio_output_device: None, playback: ["play", "pause", "stop", "mute", "play", "stop"].map(String::from), playback_screens: "each".into(), post_processing: "enabled".into(), resolution: "full".into(), process_priority: "normal".into(), media_blocklist: Vec::new(), displays: Value::Null, keys: Default::default() }
     }
 }
 
@@ -308,6 +340,7 @@ impl Settings {
             discrete_gpu: v.get("discrete_gpu").and_then(Value::as_bool).unwrap_or(d.discrete_gpu),
             wallpaper_engine: v.get("wallpaper_engine").and_then(Value::as_str).unwrap_or("").to_string(),
             muted: v.get("muted").and_then(Value::as_bool).unwrap_or(d.muted),
+            audio_output_device: v.get("audio_output_device").and_then(Value::as_str).and_then(parse_audio_output_device),
             playback_screens: if v.get("playback_screens").and_then(Value::as_str) == Some("all") { "all".into() } else { d.playback_screens.clone() },
             post_processing: v.get("post_processing").and_then(Value::as_str).filter(|p| POST_PROCESSING.iter().any(|l| l.0 == *p)).unwrap_or(&d.post_processing).to_string(),
             resolution: v.get("resolution").and_then(Value::as_str).filter(|r| TEXTURE_RESOLUTION.iter().any(|l| l.0 == *r)).unwrap_or(&d.resolution).to_string(),
@@ -350,6 +383,7 @@ impl Settings {
             "discrete_gpu": self.discrete_gpu,
             "wallpaper_engine": if we.is_empty() { Value::Null } else { Value::from(we) },
             "muted": self.muted,
+            "audio_output_device": self.audio_output_device.as_deref().and_then(parse_audio_output_device).map_or(Value::Null, Value::from),
             "playback_focused": self.playback[0],
             "playback_maximized": self.playback[1],
             "playback_fullscreen": self.playback[2],
@@ -956,6 +990,48 @@ mod tests {
         assert_eq!(Settings::from_json(&s.to_json()), s);
         assert_eq!(Settings::from_json(&json!({"post_processing": "nope"})).post_processing, "enabled");
         assert!(needs_restart(&d, &s));
+    }
+
+    #[test]
+    fn audio_output_device_round_trips_validates_and_restarts_the_daemon() {
+        let d = Settings::default();
+        assert_eq!(d.audio_output_device, None);
+        assert_eq!(d.to_json()["audio_output_device"], Value::Null);
+        let s = Settings { audio_output_device: Some("alsa_output.pci-0000_06_00.6.analog-stereo".into()), ..d.clone() };
+        let j = s.to_json();
+        assert_eq!(j["audio_output_device"], "alsa_output.pci-0000_06_00.6.analog-stereo");
+        assert_eq!(Settings::from_json(&j), s);
+        assert!(needs_restart(&d, &s));
+        for bad in ["", "default", "Default", "--device=evil", "-d", "bad\nsink", "bad sink"] {
+            assert_eq!(Settings::from_json(&json!({"audio_output_device": bad})).audio_output_device, None, "{bad:?}");
+            let invalid = Settings { audio_output_device: Some(bad.into()), ..d.clone() };
+            assert_eq!(invalid.to_json()["audio_output_device"], Value::Null, "{bad:?}");
+        }
+        assert_eq!(Settings::from_json(&json!({"audio_output_device": "a".repeat(MAX_AUDIO_OUTPUT_DEVICE_LEN + 1)})).audio_output_device, None);
+        assert_eq!(Settings::from_json(&json!({"audio_output_device": 123})).audio_output_device, None);
+    }
+
+    #[test]
+    fn parse_pactl_sinks_extracts_unique_valid_sink_names() {
+        let out = "\
+59\talsa_output.usb-HP__Inc_HyperX_Cloud_II_Wireless_0-00.analog-stereo\tPipeWire\ts16le 2ch 48000Hz\tSUSPENDED
+61\talsa_output.pci-0000_06_00.6.analog-stereo\tPipeWire\ts32le 2ch 48000Hz\tSUSPENDED
+112\tlwpe_hk_null\tPipeWire\tfloat32le 2ch 48000Hz\tSUSPENDED
+113\tlwpe_hk_null\tPipeWire\tfloat32le 2ch 48000Hz\tSUSPENDED
+114\tdefault\tPipeWire\ts16le 2ch 48000Hz\tSUSPENDED
+115\t--bad-flag\tPipeWire\ts16le 2ch 48000Hz\tSUSPENDED
+116\tbad name\tPipeWire\ts16le 2ch 48000Hz\tSUSPENDED
+malformed line without tabs
+";
+        assert_eq!(
+            parse_pactl_sinks(out),
+            vec![
+                "alsa_output.usb-HP__Inc_HyperX_Cloud_II_Wireless_0-00.analog-stereo",
+                "alsa_output.pci-0000_06_00.6.analog-stereo",
+                "lwpe_hk_null",
+            ]
+        );
+        assert!(parse_pactl_sinks("").is_empty());
     }
 
     #[test]

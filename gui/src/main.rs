@@ -91,6 +91,46 @@ fn spawn_resolutions(items: Vec<(String, PathBuf, String)>, ctx: egui::Context) 
     rx
 }
 
+const MAX_SINKS_BYTES: usize = 64 * 1024;
+const SINKS_TIMEOUT: Duration = Duration::from_secs(2);
+
+fn spawn_sinks(ctx: egui::Context) -> Receiver<Vec<String>> {
+    let (tx, rx) = channel();
+    std::thread::spawn(move || {
+        use std::io::Read;
+        let mut sinks = Vec::new();
+        if let Ok(mut child) = Command::new("pactl")
+            .args(["list", "short", "sinks"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            && let Some(stdout) = child.stdout.take()
+        {
+            let (rtx, rrx) = channel();
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let ok = stdout.take((MAX_SINKS_BYTES + 1) as u64).read_to_end(&mut buf).is_ok();
+                let _ = rtx.send((ok, buf));
+            });
+            match rrx.recv_timeout(SINKS_TIMEOUT) {
+                Ok((read_ok, buf)) if buf.len() <= MAX_SINKS_BYTES => {
+                    if read_ok && child.wait().is_ok_and(|st| st.success()) {
+                        sinks = model::parse_pactl_sinks(&String::from_utf8_lossy(&buf));
+                    }
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+        }
+        let _ = tx.send(sinks);
+        ctx.request_repaint();
+    });
+    rx
+}
+
 /// `file_type` None picks a folder.
 fn spawn_pick(ctx: egui::Context, title: String, file_type: Option<String>) -> Receiver<Option<PathBuf>> {
     let (tx, rx) = channel();
@@ -287,6 +327,9 @@ struct App {
     res_rx: Receiver<(String, Option<filter::ResolutionInfo>)>,
     pick: Option<Receiver<Option<PathBuf>>>,
     prop_pick: Option<(String, Receiver<Option<PathBuf>>)>,
+    sinks: Vec<String>,
+    sinks_rx: Option<Receiver<Vec<String>>>,
+    sinks_loaded: bool,
     children: Vec<Child>,
     font_chars: HashSet<char>,
     font_files: Vec<(String, u32)>,
@@ -346,6 +389,9 @@ impl App {
             res_rx: channel().1,
             pick: None,
             prop_pick: None,
+            sinks: vec![],
+            sinks_rx: None,
+            sinks_loaded: false,
             children: vec![],
             font_chars: HashSet::new(),
             font_files: vec![],
@@ -1066,7 +1112,7 @@ impl App {
                     let r = ui.selectable_label(self.show_settings, "Settings");
                     self.areas[SETTINGS] = Some((r.id, r.rect));
                     if r.clicked() {
-                        self.toggle_settings(!self.show_settings);
+                        self.toggle_settings(ctx, !self.show_settings);
                     }
                     let r = ui.button("Refresh");
                     self.areas[REFRESH] = Some((r.id, r.rect));
@@ -1211,6 +1257,18 @@ impl App {
                 self.message = format!("{} is not the Wallpaper Engine folder: it has no assets folder. Pick the folder Steam opens with Browse local files, for example {WE_EXAMPLE}", dir.display());
             }
         }
+        match self.sinks_rx.as_ref().map(Receiver::try_recv) {
+            None | Some(Err(TryRecvError::Empty)) => {}
+            Some(Ok(list)) => {
+                self.sinks = list;
+                self.sinks_loaded = true;
+                self.sinks_rx = None;
+            }
+            Some(Err(TryRecvError::Disconnected)) => {
+                self.sinks_loaded = true;
+                self.sinks_rx = None;
+            }
+        }
         let mut open = true;
         let mut save = false;
         let mut autostart = model::config_dir().with_file_name("autostart").join("rust-lwpe.desktop").exists();
@@ -1290,6 +1348,32 @@ impl App {
                 }
             });
             ui.label(egui::RichText::new("Comma-separated MPRIS players to ignore for now-playing (bus name without org.mpris.MediaPlayer2. or .instance suffix, Identity, or DesktopEntry).").small().weak());
+            ui.horizontal(|ui| {
+                let l = ui.label("Audio output device");
+                let saved = self.settings.audio_output_device.clone();
+                let selected = match saved.as_deref() {
+                    None => "Default".to_string(),
+                    Some(name) if self.sinks_loaded && !self.sinks.iter().any(|s| s == name) => format!("{name} (unavailable)"),
+                    Some(name) => name.to_string(),
+                };
+                egui::ComboBox::from_id_salt("audio_output_device")
+                    .selected_text(selected)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.settings.audio_output_device, None, "Default");
+                        for sink in &self.sinks {
+                            ui.selectable_value(&mut self.settings.audio_output_device, Some(sink.clone()), sink.as_str());
+                        }
+                        if let Some(name) = saved.as_deref()
+                            && !self.sinks.iter().any(|s| s == name)
+                        {
+                            let label = if self.sinks_loaded { format!("{name} (unavailable)") } else { name.to_string() };
+                            ui.selectable_value(&mut self.settings.audio_output_device, Some(name.to_string()), label);
+                        }
+                    })
+                    .response
+                    .labelled_by(l.id);
+            });
+            ui.label(egui::RichText::new("Routes scene, video and custom sound to this PulseAudio/PipeWire sink. Web wallpapers pass PULSE_SINK (PulseAudio / pipewire-pulse only).").small().weak());
             ui.label("Playback");
             let names = [("play", "Keep running"), ("mute", "Mute"), ("pause", "Pause"), ("stop", "Stop (free memory)")];
             egui::Grid::new("playback").num_columns(2).show(ui, |ui| {
@@ -1354,18 +1438,22 @@ impl App {
                 Ok(()) => self.reload(ctx),
                 Err(e) => self.message = e,
             }
+            self.sinks_rx = None;
         } else if !open {
-            self.toggle_settings(false);
+            self.toggle_settings(ctx, false);
         }
         self.show_settings = self.show_settings && open && !save;
     }
 
     /// Opens or closes Settings; either way the window shows the saved settings.
-    fn toggle_settings(&mut self, show: bool) {
+    fn toggle_settings(&mut self, ctx: &egui::Context, show: bool) {
         self.show_settings = show;
         self.capturing = None;
         self.settings = Settings::from_json(&model::read_json(&model::config_dir().join("settings.json")));
         self.media_blocklist_text = self.settings.media_blocklist.join(", ");
+        self.sinks.clear();
+        self.sinks_loaded = false;
+        self.sinks_rx = show.then(|| spawn_sinks(ctx.clone()));
     }
 
     /// Settings > Controls: each action's keys, a button to add one, and a reset.
@@ -1721,8 +1809,8 @@ impl App {
                 }),
                 BackStep::ClosePopup => ctx.memory_mut(|m| m.close_popup()),
                 BackStep::ClosePanel => self.selected = None,
-                BackStep::CloseSettings => self.toggle_settings(false),
-                BackStep::OpenSettings => self.toggle_settings(true),
+                BackStep::CloseSettings => self.toggle_settings(ctx, false),
+                BackStep::OpenSettings => self.toggle_settings(ctx, true),
             },
             Action::StartDaemon => {
                 let r = self.start();
