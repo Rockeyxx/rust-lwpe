@@ -76,5 +76,5 @@ Each feature counts as 1 when it is done, as 0.5 when only part of it is done, a
 | Audio recording settings | done | |
 | Audio output device | partly | routes scene, video and custom sound via `pacat --device=<sink>` and passes `PULSE_SINK` to the web helper (PulseAudio / `pipewire-pulse` only; native `pipewiresink` is unaffected; WE itself only has an on/off toggle and reload-on-change setting) |
 | Process priority | done | |
-| Pause when GPU memory runs out | missing | |
+| Pause when GPU memory runs out | partly | pauses active playback with hysteresis via `VK_EXT_memory_budget` (DRM sysfs fallback) rather than unloading GPU textures; no desktop alert dialog (logs to stderr and reports `vram_paused` in `status`) |
 | Play in a window | partly | no web wallpaper window |

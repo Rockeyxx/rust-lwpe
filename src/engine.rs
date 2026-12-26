@@ -16,6 +16,12 @@ use std::time::{Duration, Instant};
 
 const SIGCONT: i32 = 18;
 const SIGSTOP: i32 = 19;
+const VRAM_POLL_INTERVAL: Duration = Duration::from_secs(2);
+const MIB: u64 = 1024 * 1024;
+const VRAM_PAUSE_USED_PCT: u64 = 95;
+const VRAM_RESUME_USED_PCT: u64 = 85;
+const VRAM_PAUSE_MIN_FREE_BYTES: u64 = 256 * MIB;
+const VRAM_RESUME_MIN_FREE_BYTES: u64 = 512 * MIB;
 
 unsafe extern "C" {
     fn kill(pid: i32, sig: i32) -> i32;
@@ -271,6 +277,9 @@ pub struct Engine {
     listener: Option<crate::sound::Listener>,
     battery: (Option<Instant>, bool),
     sleep: (Option<Instant>, HashMap<String, bool>),
+    pub pause_vram: bool,
+    vram_check: Option<Instant>,
+    vram_paused: bool,
     assets: Option<PathBuf>,
     /// Monitor key -> wallpaper id, as saved in screens.json.
     pub saved: HashMap<String, String>,
@@ -308,8 +317,31 @@ fn to_picture(p: [f32; 2], rect: [f32; 4], surface: [u32; 2]) -> [f32; 2] {
     [rect[0] + p[0] * rect[2] / surface[0].max(1) as f32, rect[1] + p[1] * rect[3] / surface[1].max(1) as f32]
 }
 
-fn effective_action(action: Action, manual_paused: bool) -> Action {
-    if manual_paused { action.max(Action::Pause) } else { action }
+fn effective_action(action: Action, manual_paused: bool, vram_paused: bool) -> Action {
+    if manual_paused || vram_paused { action.max(Action::Pause) } else { action }
+}
+
+/// Hysteresis state machine for pausing playback under GPU memory pressure.
+///
+/// - Ignores `None` or zero-budget readings (keeps current state unchanged).
+/// - Enters paused when `used >= 95%` of budget OR `remaining < 256 MiB`.
+/// - Exits paused only when `used <= 85%` of budget AND `remaining >= 512 MiB`.
+pub(crate) fn next_vram_paused(currently_paused: bool, usage: Option<crate::vk::VramUsage>) -> bool {
+    let Some(u) = usage.filter(|u| u.budget_bytes > 0) else {
+        return currently_paused;
+    };
+    let remaining = u.budget_bytes.saturating_sub(u.used_bytes);
+    let used = u128::from(u.used_bytes) * 100;
+    let budget = u128::from(u.budget_bytes);
+    if currently_paused {
+        let pct_ok = used <= budget * u128::from(VRAM_RESUME_USED_PCT);
+        let free_ok = remaining >= VRAM_RESUME_MIN_FREE_BYTES;
+        !(pct_ok && free_ok)
+    } else {
+        let pct_high = used >= budget * u128::from(VRAM_PAUSE_USED_PCT);
+        let free_low = remaining < VRAM_PAUSE_MIN_FREE_BYTES;
+        pct_high || free_low
+    }
 }
 
 fn next_item<'a>(items: &'a [String], current: Option<&str>) -> Option<&'a str> {
@@ -389,6 +421,9 @@ impl Engine {
             listener: None,
             battery: (None, false),
             sleep: (None, HashMap::new()),
+            pause_vram: false,
+            vram_check: None,
+            vram_paused: false,
             assets: None,
             saved: HashMap::new(),
             playlists: HashMap::new(),
@@ -439,6 +474,9 @@ impl Engine {
             listener: None,
             battery: (None, false),
             sleep: (None, HashMap::new()),
+            pause_vram: false,
+            vram_check: None,
+            vram_paused: false,
             assets: None,
             saved: HashMap::new(),
             playlists: HashMap::new(),
@@ -804,6 +842,10 @@ impl Engine {
         self.muted
     }
 
+    pub fn is_vram_paused(&self) -> bool {
+        self.pause_vram && self.vram_paused
+    }
+
     pub fn set_paused(&mut self, name: Option<&str>, mode: crate::ctl::Switch) -> R<bool> {
         let gi = match name {
             Some(_) => Some(self.target(name)?),
@@ -984,6 +1026,7 @@ impl Engine {
                     "playing": g.and_then(|g| g.w.current.clone()),
                     "playlist": g.and_then(|g| g.playlist.as_ref().map(|p| p.name.clone())),
                     "paused": g.is_some_and(|g| g.w.paused),
+                    "vram_paused": self.is_vram_paused(),
                     "muted": g.is_some_and(|g| self.muted || g.w.muted),
                     "size": s.size,
                     "position": s.pos,
@@ -1076,6 +1119,28 @@ impl Engine {
             }
             self.sleep.0 = Some(Instant::now());
         }
+        if self.pause_vram && self.vram_check.is_none_or(|t| t.elapsed() >= VRAM_POLL_INTERVAL) {
+            let usage = gpu.vram_usage();
+            let next = next_vram_paused(self.vram_paused, usage);
+            if next != self.vram_paused {
+                self.vram_paused = next;
+                match (next, usage) {
+                    (true, Some(u)) => eprintln!(
+                        "rust-lwpe: warning: VRAM exhausted ({} / {} MiB); pausing wallpapers until memory frees up",
+                        u.used_bytes / MIB,
+                        u.budget_bytes / MIB
+                    ),
+                    (false, Some(u)) => eprintln!(
+                        "rust-lwpe: VRAM recovered ({} / {} MiB); resuming wallpapers",
+                        u.used_bytes / MIB,
+                        u.budget_bytes / MIB
+                    ),
+                    (true, None) => eprintln!("rust-lwpe: warning: VRAM exhausted; pausing wallpapers until memory frees up"),
+                    (false, None) => eprintln!("rust-lwpe: VRAM recovered; resuming wallpapers"),
+                }
+            }
+            self.vram_check = Some(Instant::now());
+        }
         let loud = self.listener.as_ref().and_then(|l| l.loud());
         let mut sleep = Duration::from_millis(250);
         for gi in 0..self.groups.len() {
@@ -1102,8 +1167,9 @@ impl Engine {
 
     fn tick_group(&mut self, gi: usize, action: Action, fps: f32) -> R<Duration> {
         let idle = Duration::from_millis(250);
+        let vram_paused = self.pause_vram && self.vram_paused;
         let w = &mut self.groups[gi].w;
-        let effective = effective_action(action, w.paused);
+        let effective = effective_action(action, w.paused, vram_paused);
         let group_muted = self.muted || w.muted || effective >= Action::Mute;
         if let Some(ch) = w.web.first_mut()
             && group_muted != w.web_muted
@@ -1356,15 +1422,59 @@ mod tests {
     }
 
     #[test]
-    fn effective_action_respects_manual_pause() {
-        assert_eq!(effective_action(Action::Run, false), Action::Run);
-        assert_eq!(effective_action(Action::Mute, false), Action::Mute);
-        assert_eq!(effective_action(Action::Pause, false), Action::Pause);
-        assert_eq!(effective_action(Action::Stop, false), Action::Stop);
-        assert_eq!(effective_action(Action::Run, true), Action::Pause);
-        assert_eq!(effective_action(Action::Mute, true), Action::Pause);
-        assert_eq!(effective_action(Action::Pause, true), Action::Pause);
-        assert_eq!(effective_action(Action::Stop, true), Action::Stop);
+    fn effective_action_respects_manual_and_vram_pause() {
+        assert_eq!(effective_action(Action::Run, false, false), Action::Run);
+        assert_eq!(effective_action(Action::Mute, false, false), Action::Mute);
+        assert_eq!(effective_action(Action::Pause, false, false), Action::Pause);
+        assert_eq!(effective_action(Action::Stop, false, false), Action::Stop);
+        assert_eq!(effective_action(Action::Run, true, false), Action::Pause);
+        assert_eq!(effective_action(Action::Mute, true, false), Action::Pause);
+        assert_eq!(effective_action(Action::Pause, true, false), Action::Pause);
+        assert_eq!(effective_action(Action::Stop, true, false), Action::Stop);
+        assert_eq!(effective_action(Action::Run, false, true), Action::Pause);
+        assert_eq!(effective_action(Action::Mute, false, true), Action::Pause);
+        assert_eq!(effective_action(Action::Pause, false, true), Action::Pause);
+        assert_eq!(effective_action(Action::Stop, false, true), Action::Stop);
+    }
+
+    #[test]
+    fn vram_hysteresis_handles_enter_exit_and_edge_cases() {
+        use crate::vk::VramUsage;
+        let u = |used_mib: u64, budget_mib: u64| {
+            Some(VramUsage { used_bytes: used_mib * MIB, budget_bytes: budget_mib * MIB })
+        };
+
+        // Missing or zero budget never pauses falsely and preserves paused state.
+        assert!(!next_vram_paused(false, None));
+        assert!(next_vram_paused(true, None));
+        assert!(!next_vram_paused(false, u(0, 0)));
+        assert!(!next_vram_paused(false, u(500, 0)));
+        assert!(next_vram_paused(true, u(0, 0)));
+
+        // Large GPU (10000 MiB): percentage rule triggers at 95%, resumes at <= 85%.
+        assert!(!next_vram_paused(false, u(9499, 10_000)));
+        assert!(next_vram_paused(false, u(9500, 10_000)));
+        assert!(next_vram_paused(true, u(8501, 10_000)));
+        assert!(!next_vram_paused(true, u(8500, 10_000)));
+
+        // Over-budget readings enter and stay paused safely.
+        assert!(next_vram_paused(false, u(10_500, 10_000)));
+        assert!(next_vram_paused(true, u(10_500, 10_000)));
+
+        // Small GPU (2048 MiB): remaining < 256 MiB triggers even below 95%.
+        assert!(!next_vram_paused(false, u(1792, 2048))); // 256 MiB free (87.5% used)
+        assert!(next_vram_paused(false, u(1793, 2048)));  // 255 MiB free (< 256 MiB)
+
+        // Recovery requires BOTH <= 85% AND >= 512 MiB free.
+        assert!(next_vram_paused(true, u(1600, 2048)));   // 78.1% used, but only 448 MiB free
+        assert!(next_vram_paused(true, u(1537, 2048)));   // 511 MiB free
+        assert!(!next_vram_paused(true, u(1536, 2048)));  // 75.0% used and 512 MiB free
+
+        // Huge u64 values do not overflow percentage arithmetic.
+        let huge = Some(VramUsage { used_bytes: u64::MAX / 2, budget_bytes: u64::MAX });
+        assert!(!next_vram_paused(false, huge));
+        let full = Some(VramUsage { used_bytes: u64::MAX, budget_bytes: u64::MAX });
+        assert!(next_vram_paused(false, full));
     }
 
     #[test]

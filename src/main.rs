@@ -295,6 +295,7 @@ fn run(id: &str, output: Option<&str>, fps: f32, layer: wl::LayerLevel, sound: &
     eng.set_sound(sound.muted, rules);
     if !opts.window {
         eng.application_rules = sound.application_rules.clone();
+        eng.pause_vram = sound.pause_vram;
     }
     eng.audio_output_device = sound.audio_output_device.clone();
     eng.post_processing = sound.post_processing;

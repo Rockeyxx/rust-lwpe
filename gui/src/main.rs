@@ -1549,6 +1549,10 @@ impl App {
                 info_tip(ui, "Uses the dedicated GPU instead of the integrated GPU. Uses more power and keeps the discrete GPU awake.");
             });
             ui.horizontal(|ui| {
+                ui.checkbox(&mut self.settings.pause_vram, "Pause when VRAM is exhausted");
+                info_tip(ui, "Checks GPU video memory every 2 seconds and pauses wallpapers when usage reaches 95% or under 256 MiB remains. Resumes at 85% or less with at least 512 MiB free. Uses VK_EXT_memory_budget, or Linux DRM sysfs when unavailable.");
+            });
+            ui.horizontal(|ui| {
                 let l = ui.label("Post-processing");
                 let cur = &mut self.settings.post_processing;
                 egui::ComboBox::from_id_salt("post_processing")
