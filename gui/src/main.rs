@@ -234,11 +234,14 @@ fn prop_editor(ui: &mut egui::Ui, p: &Prop, v: &mut Value) -> egui::Response {
     }
 }
 
-/// Subtle `(!)` indicator that shows `text` in a readable tooltip on hover.
+/// Compact `(!)` indicator that shows `text` on hover or keyboard focus, and exposes it to screen readers.
 fn info_tip(ui: &mut egui::Ui, text: &str) -> egui::Response {
-    ui.add(egui::Label::new(egui::RichText::new("(!)").weak()).selectable(false).sense(egui::Sense::hover()))
-        .on_hover_cursor(egui::CursorIcon::Help)
-        .on_hover_text(text)
+    let resp = ui.add(egui::Label::new(egui::RichText::new("(!)")).selectable(false).sense(egui::Sense::focusable_noninteractive()));
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, ui.is_enabled(), text));
+    if resp.has_focus() && !resp.hovered() {
+        resp.show_tooltip_text(text);
+    }
+    resp.on_hover_cursor(egui::CursorIcon::Help).on_hover_text(text)
 }
 
 /// Adds a system font for the chars in `text` that egui's bundled fonts cannot draw, so they don't show as boxes.
@@ -2209,7 +2212,7 @@ esac
     }
 
     #[test]
-    fn info_tip_is_hover_only_and_not_focusable() {
+    fn info_tip_is_focusable_and_not_clickable() {
         let ctx = egui::Context::default();
         let mut resp = None;
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
@@ -2218,7 +2221,7 @@ esac
             });
         });
         let resp = resp.expect("info_tip ran");
-        assert!(!resp.sense.is_focusable());
+        assert!(resp.sense.is_focusable());
         assert!(!resp.sense.senses_click());
         assert!(resp.rect.width() > 0.0 && resp.rect.height() > 0.0);
     }
