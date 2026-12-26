@@ -70,7 +70,7 @@ The app works without a mouse while its window is focused:
 
 | Key | Does |
 |---|---|
-| Tab, Shift+Tab | move to the next or previous area: Search, the filters and sort controls, Start/Stop wallpaper, the library, the wallpaper's options, Playlists, Settings, Refresh. When Playlists or Settings is open, Tab from its button goes into it |
+| Tab, Shift+Tab | move to the next or previous area: Search, the type filters, Start/Stop wallpaper, the library, the wallpaper's options, Playlists, Settings, Refresh. From the type filters, Down/Arrow keys step into Age rating, Genre, Resolution, Source and Sort. When Playlists or Settings is open, Tab from its button goes into it |
 | Arrow keys, W A S D | move inside an area: between wallpapers in the library, between controls in the options and windows |
 | Enter | on a wallpaper: play it and open its options; on a button or checkbox: press it; on a slider: go inside, so Left and Right change it, and Enter again to leave |
 | Esc | leave a slider or text field, close an open list, close the wallpaper's options, then open or close Settings |

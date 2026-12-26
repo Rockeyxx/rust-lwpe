@@ -353,9 +353,10 @@ impl App {
             let mut meta = filter::ItemMeta::from_dir(&i.path);
             if let Some(prev) = self.metas.get(&i.id)
                 && prev.modified == meta.modified
-                && prev.resolution.is_some()
+                && prev.resolution_done
             {
                 meta.resolution = prev.resolution;
+                meta.resolution_done = true;
             } else {
                 res_todo.push((i.id.clone(), i.path.clone(), i.kind.clone()));
             }
@@ -792,7 +793,7 @@ impl App {
                     .response
                     .labelled_by(l.id);
 
-                if sources.len() > 1 {
+                if sources.len() > 1 || self.filter.source.is_some() {
                     let l = ui.label("Source");
                     let cur_src = self.filter.source.map_or("All", filter::Source::label);
                     egui::ComboBox::from_id_salt("filter_source")
@@ -1385,6 +1386,7 @@ impl eframe::App for App {
         while let Ok((id, res)) = self.res_rx.try_recv() {
             if let Some(meta) = self.metas.get_mut(&id) {
                 meta.resolution = res;
+                meta.resolution_done = true;
             }
         }
         match self.pending.as_ref().map(Receiver::try_recv) {

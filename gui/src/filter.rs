@@ -44,9 +44,18 @@ pub const RESOLUTION_ORDER: &[&str] = &[
 ];
 
 const MAX_PKG_FILES: u32 = 100_000;
+const MAX_PKG_INDEX_BYTES: usize = 16 * 1024 * 1024;
+const MAX_PROJECT_JSON_BYTES: u64 = 1024 * 1024;
 const MAX_SCENE_JSON_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_MP4_BOXES: usize = 4096;
 const MAX_MP4_DEPTH: usize = 4;
+
+fn read_json_capped(path: &Path, max_bytes: u64) -> Value {
+    match std::fs::metadata(path) {
+        Ok(m) if m.is_file() && m.len() <= max_bytes => read_json(path),
+        _ => Value::Null,
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Rating {
@@ -187,6 +196,8 @@ pub struct ItemMeta {
     pub tags: Vec<String>,
     pub source: Source,
     pub resolution: Option<ResolutionInfo>,
+    /// Whether resolution loading has completed (distinguishes pending scans from `Unknown`).
+    pub resolution_done: bool,
     /// Modification time of `project.json` (or the item folder), in seconds since Unix epoch.
     pub modified: Option<u64>,
 }
@@ -194,8 +205,8 @@ pub struct ItemMeta {
 impl ItemMeta {
     /// Reads cheap `project.json` metadata and file mtime; deeper scene/MP4 resolution is loaded off the UI thread via [`load_resolution`].
     pub fn from_dir(dir: &Path) -> Self {
-        let project = read_json(&dir.join("project.json"));
-        let dep = preset_dir(dir, &project).map(|d| read_json(&d.join("project.json")));
+        let project = read_json_capped(&dir.join("project.json"), MAX_PROJECT_JSON_BYTES);
+        let dep = preset_dir(dir, &project).map(|d| read_json_capped(&d.join("project.json"), MAX_PROJECT_JSON_BYTES));
         let mut meta = parse_meta_from_json(&project, dir, mtime_secs(dir));
         if let Some(dep_proj) = dep.as_ref() {
             if meta.rating.is_none() {
@@ -208,16 +219,19 @@ impl ItemMeta {
                 meta.resolution = dep_proj.get("resolution").and_then(Value::as_str).and_then(parse_resolution_str);
             }
         }
+        meta.resolution_done = meta.resolution.is_some();
         meta
     }
 }
 
 fn parse_meta_from_json(project: &Value, path: &Path, modified: Option<u64>) -> ItemMeta {
+    let resolution = project.get("resolution").and_then(Value::as_str).and_then(parse_resolution_str);
     ItemMeta {
         rating: Rating::parse(project.get("contentrating").and_then(Value::as_str)),
         tags: parse_tags(project),
         source: parse_source(project, path),
-        resolution: project.get("resolution").and_then(Value::as_str).and_then(parse_resolution_str),
+        resolution,
+        resolution_done: resolution.is_some(),
         modified,
     }
 }
@@ -313,6 +327,9 @@ fn safe_rel_path(base: &Path, rel: &str) -> Option<PathBuf> {
 }
 
 fn preset_dir(dir: &Path, project: &Value) -> Option<PathBuf> {
+    if project.get("preset").and_then(Value::as_object).is_none() {
+        return None;
+    }
     let dep = project.get("dependency")?.as_str()?;
     if dep.is_empty() || dep.contains(['/', '\\', '.', '\0']) {
         return None;
@@ -367,8 +384,13 @@ fn pkg_scene_resolution(pkg_path: &Path, scene_name: &str) -> Option<ResolutionI
     }
     let mut exact: Option<(u64, u64)> = None;
     let mut fallback: Option<(u64, u64)> = None;
+    let mut index_bytes = 0usize;
     for _ in 0..count {
         let name = read_sized_string(&mut r, 4096)?;
+        index_bytes = index_bytes.checked_add(name.len().saturating_add(12))?;
+        if index_bytes > MAX_PKG_INDEX_BYTES {
+            return None;
+        }
         let offset = u64::from(read_u32_le(&mut r)?);
         let len = u64::from(read_u32_le(&mut r)?);
         if !scene_name.is_empty() && name == scene_name {
@@ -479,12 +501,12 @@ fn mp4_video_size(path: &Path) -> Option<(u32, u32)> {
 
 /// Reads resolution without spawning external tools: `project.json`, scene `orthogonalprojection` (loose or in `.pkg`), or MP4 `tkhd`.
 pub fn load_resolution(dir: &Path, kind: &str) -> Option<ResolutionInfo> {
-    let project = read_json(&dir.join("project.json"));
+    let project = read_json_capped(&dir.join("project.json"), MAX_PROJECT_JSON_BYTES);
     if let Some(r) = project.get("resolution").and_then(Value::as_str).and_then(parse_resolution_str) {
         return Some(r);
     }
     let content_dir = preset_dir(dir, &project).unwrap_or_else(|| dir.to_path_buf());
-    let content_proj = if content_dir == dir { project } else { read_json(&content_dir.join("project.json")) };
+    let content_proj = if content_dir == dir { project } else { read_json_capped(&content_dir.join("project.json"), MAX_PROJECT_JSON_BYTES) };
     if let Some(r) = content_proj.get("resolution").and_then(Value::as_str).and_then(parse_resolution_str) {
         return Some(r);
     }
@@ -499,7 +521,7 @@ pub fn load_resolution(dir: &Path, kind: &str) -> Option<ResolutionInfo> {
             if let Some(rel_path) = safe_rel_path(&content_dir, file_name) {
                 if rel_path.is_file()
                     && rel_path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("json"))
-                    && let Some(r) = parse_scene_ortho(&read_json(&rel_path))
+                    && let Some(r) = parse_scene_ortho(&read_json_capped(&rel_path, MAX_SCENE_JSON_BYTES))
                 {
                     return Some(r);
                 }
@@ -624,7 +646,7 @@ fn matches_item(item: &Item, meta: &ItemMeta, filter: &Filter, query_lower: &str
     }
     let res_ok = match filter.resolution.as_deref() {
         None => true,
-        Some(UNKNOWN_RESOLUTION) => meta.resolution.is_none(),
+        Some(UNKNOWN_RESOLUTION) => meta.resolution_done && meta.resolution.is_none(),
         Some(cat) => meta.resolution.is_some_and(|r| r.category() == cat),
     };
     if !res_ok {
@@ -712,11 +734,15 @@ pub fn available_resolutions(items: &[Item], metas: &HashMap<String, ItemMeta>) 
     let mut present: HashSet<&'static str> = HashSet::new();
     let mut has_unknown = false;
     for it in items {
-        match metas.get(&it.id).and_then(|m| m.resolution) {
-            Some(r) => {
-                present.insert(r.category());
-            }
-            None => has_unknown = true,
+        match metas.get(&it.id) {
+            Some(m) => match m.resolution {
+                Some(r) => {
+                    present.insert(r.category());
+                }
+                None if m.resolution_done => has_unknown = true,
+                None => {}
+            },
+            None => {}
         }
     }
     let mut out: Vec<&'static str> = RESOLUTION_ORDER.iter().copied().filter(|c| present.contains(c)).collect();
@@ -763,6 +789,7 @@ mod tests {
             tags: tags.iter().map(|s| (*s).to_string()).collect(),
             source,
             resolution,
+            resolution_done: true,
             modified,
         }
     }
@@ -855,18 +882,28 @@ mod tests {
         std::fs::create_dir_all(&pre).unwrap();
         std::fs::create_dir_all(&evil).unwrap();
         std::fs::write(dep.join("project.json"), r#"{"contentrating":"Questionable","tags":["Relaxing"],"resolution":"1920 x 1080"}"#).unwrap();
-        std::fs::write(pre.join("project.json"), r#"{"dependency":"111","tags":["Anime"]}"#).unwrap();
-        std::fs::write(evil.join("project.json"), r#"{"dependency":"../outside","contentrating":"Mature"}"#).unwrap();
+        std::fs::write(pre.join("project.json"), r#"{"dependency":"111","preset":{},"tags":["Anime"]}"#).unwrap();
+        std::fs::write(evil.join("project.json"), r#"{"dependency":"../outside","preset":{},"contentrating":"Mature"}"#).unwrap();
+        let stray = ws.join("444");
+        std::fs::create_dir_all(&stray).unwrap();
+        std::fs::write(stray.join("project.json"), r#"{"dependency":"111","contentrating":"Mature"}"#).unwrap();
 
         let m = ItemMeta::from_dir(&pre);
         assert_eq!(m.rating, Some(Rating::Questionable));
         assert_eq!(m.tags, ["Anime"]);
         assert_eq!(m.resolution, Some(ResolutionInfo::Dimensions(1920, 1080)));
+        assert!(m.resolution_done);
         assert!(m.modified.is_some());
+
+        let m_stray = ItemMeta::from_dir(&stray);
+        assert_eq!(m_stray.rating, Some(Rating::Mature));
+        assert_eq!(m_stray.resolution, None);
+        assert!(!m_stray.resolution_done);
+        assert!(preset_dir(&stray, &json!({"dependency": "111"})).is_none());
 
         let m_evil = ItemMeta::from_dir(&evil);
         assert_eq!(m_evil.rating, Some(Rating::Mature));
-        assert!(preset_dir(&evil, &json!({"dependency": "../outside"})).is_none());
+        assert!(preset_dir(&evil, &json!({"dependency": "../outside", "preset": {}})).is_none());
 
         let _ = std::fs::remove_dir_all(&ws);
     }
@@ -1090,5 +1127,11 @@ mod tests {
         assert!(has_unrated(&items, &metas));
         assert_eq!(available_resolutions(&items, &metas), ["1920 x 1080", "3840 x 2160", "Portrait 1080 x 1920", "Dynamic resolution", "Unknown"]);
         assert_eq!(available_sources(&items, &metas), [Source::Workshop, Source::Local, Source::Official]);
+
+        let mut pending = metas.clone();
+        pending.get_mut("5").unwrap().resolution_done = false;
+        assert!(!available_resolutions(&items, &pending).contains(&UNKNOWN_RESOLUTION));
+        let unk = Filter { resolution: Some(UNKNOWN_RESOLUTION.into()), ..Default::default() };
+        assert!(apply(&items, &pending, &unk).is_empty());
     }
 }
