@@ -6,6 +6,7 @@ mod media;
 mod particles;
 mod pkg;
 mod playlist;
+mod profile;
 mod render;
 mod scene;
 mod screens;
@@ -27,6 +28,7 @@ const USAGE: &str = "usage: rust-lwpe <command>
   list [--json]                 Workshop items (no daemon needed)
   play <id|folder> [--output NAME]   tell the daemon to play a wallpaper (on one screen)
   playlist <name> [--output NAME]   tell the daemon to play a saved playlist (on one screen)
+  profile <name>                load a saved display and wallpaper profile
   stop [--output NAME]          tell the daemon to show nothing (on one screen)
   pause [on|off|toggle] [--output NAME]   pause or resume wallpapers (default: toggle)
   mute [on|off|toggle] [--output NAME]    mute or unmute wallpaper sound (default: toggle)
@@ -69,6 +71,13 @@ fn main() {
         }
         (Some("play"), Some(id)) => ctl::send(format!("play {id} {}", opt(&args, "--output").unwrap_or_default()).trim_end(), json),
         (Some("playlist"), Some(name)) => ctl::send(&format!("playlist {} {name}", opt(&args, "--output").unwrap_or("-".into())), json),
+        (Some("profile"), _) => match profile_cmd(&args) {
+            Ok(cmd) => ctl::send(&cmd, json),
+            Err(e) => {
+                eprintln!("rust-lwpe: {e}");
+                std::process::exit(2);
+            }
+        },
         (Some("stop"), _) => ctl::send(format!("stop {}", opt(&args, "--output").unwrap_or_default()).trim_end(), json),
         (Some(c @ ("pause" | "mute")), _) => match toggle_cmd(c, &args) {
             Ok(cmd) => ctl::send(&cmd, json),
@@ -235,6 +244,31 @@ fn window_title(id: &str, dir: &std::path::Path) -> String {
     } else {
         format!("rust-lwpe - {title}")
     }
+}
+
+fn profile_cmd(args: &[String]) -> Result<String, String> {
+    let (mut name, mut literal, mut i) = (None, false, 1);
+    while i < args.len() {
+        match args[i].as_str() {
+            "--" if !literal => {
+                literal = true;
+                i += 1;
+            }
+            "--json" if !literal => i += 1,
+            a if name.is_none() => {
+                name = Some(a);
+                i += 1;
+            }
+            a => return Err(format!("profile: unexpected argument {a:?}")),
+        }
+    }
+    let Some(name) = name else {
+        return Err("usage: rust-lwpe profile <name>".into());
+    };
+    if !profile::valid_name(name) {
+        return Err(format!("{name:?}: not a profile name"));
+    }
+    Ok(format!("profile {name}"))
 }
 
 fn run(id: &str, output: Option<&str>, fps: f32, layer: wl::LayerLevel, sound: &ctl::Settings, opts: RunOpts) -> R<()> {
@@ -419,5 +453,20 @@ mod tests {
         assert!(reject_daemon_window_flags(&s(&["daemon", "--output", "--window"])).is_ok());
         assert!(reject_daemon_window_flags(&s(&["daemon", "--window"])).is_err());
         assert!(reject_daemon_window_flags(&s(&["daemon", "--size", "1280x720"])).is_err());
+    }
+
+    #[test]
+    fn cli_builds_and_validates_profile_command() {
+        assert_eq!(profile_cmd(&s(&["profile", "Work"])), Ok("profile Work".into()));
+        assert_eq!(profile_cmd(&s(&["profile", "Dual monitors", "--json"])), Ok("profile Dual monitors".into()));
+        assert_eq!(profile_cmd(&s(&["profile", "--json", "Work"])), Ok("profile Work".into()));
+        assert_eq!(profile_cmd(&s(&["profile", "--", "--json"])), Ok("profile --json".into()));
+        assert!(profile_cmd(&s(&["profile"])).is_err());
+        assert!(profile_cmd(&s(&["profile", "Work", "extra"])).is_err());
+        assert!(profile_cmd(&s(&["profile", "../evil"])).is_err());
+        assert!(profile_cmd(&s(&["profile", ".hidden"])).is_err());
+        assert!(profile_cmd(&s(&["profile", "Work\nquit"])).is_err());
+        assert!(profile_cmd(&s(&["profile", " Work "])).is_err());
+        assert!(profile_cmd(&s(&["profile", ""])).is_err());
     }
 }

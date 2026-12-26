@@ -2,6 +2,7 @@ mod filter;
 mod keys;
 mod model;
 mod presets;
+mod profiles;
 
 use eframe::egui;
 use egui::epaint::text::{FontInsert, FontPriority, InsertFontFamily};
@@ -42,6 +43,10 @@ fn playlist_args(name: &str, screen: Option<&str>) -> Vec<String> {
         a.extend(["--output".to_string(), n.to_string()]);
     }
     a
+}
+
+fn profile_args(name: &str) -> Vec<String> {
+    vec!["profile".to_string(), name.to_string()]
 }
 
 fn cli_path() -> PathBuf {
@@ -338,8 +343,14 @@ struct App {
     media_blocklist_text: String,
     show_settings: bool,
     show_playlists: bool,
+    show_profiles: bool,
     playlists_dir: PathBuf,
     playlist_names: Vec<String>,
+    profiles_dir: PathBuf,
+    profile_entries: Vec<profiles::LocalProfile>,
+    profile_selected: Option<String>,
+    profile_name: String,
+    profile_error: String,
     presets_dir: PathBuf,
     preset_modal: Option<PresetModal>,
     /// The playlist open in the Playlists window: its name and Wallpaper Engine JSON.
@@ -404,8 +415,14 @@ impl App {
             settings,
             show_settings: false,
             show_playlists: false,
+            show_profiles: false,
             playlists_dir: model::playlists_dir(),
             playlist_names: vec![],
+            profiles_dir: profiles::profiles_dir(),
+            profile_entries: vec![],
+            profile_selected: None,
+            profile_name: String::new(),
+            profile_error: String::new(),
             presets_dir: presets::presets_dir(),
             preset_modal: None,
             editing: None,
@@ -1100,6 +1117,142 @@ impl App {
         }
     }
 
+    fn toggle_profiles(&mut self, show: bool) {
+        self.show_profiles = show;
+        self.profile_error.clear();
+        if show {
+            self.profile_entries = profiles::list_profiles(&self.profiles_dir);
+        }
+    }
+
+    fn save_current_profile(&mut self, name: &str) -> Result<(), String> {
+        let (displays, screens, playlists) = if self.status.running && !self.status.screens.is_empty() {
+            profiles::capture_from_status(&self.status.screens)
+        } else {
+            let settings_displays = profiles::read_json_bounded(&model::config_dir().join("settings.json"))?
+                .get("displays")
+                .cloned()
+                .unwrap_or(Value::Null);
+            let state_dir = log_path().parent().map(Path::to_path_buf).unwrap_or_default();
+            let screens_json = profiles::read_json_bounded(&state_dir.join("screens.json"))?;
+            let playlists_json = profiles::read_json_bounded(&state_dir.join("playlists.json"))?;
+            profiles::capture_from_saved(&settings_displays, &screens_json, &playlists_json)
+        };
+        let saved = profiles::save_profile(&self.profiles_dir, name, &displays, &screens, &playlists)?;
+        self.profile_entries = profiles::list_profiles(&self.profiles_dir);
+        self.profile_selected = Some(saved.name);
+        Ok(())
+    }
+
+    fn load_profile_cmd(&mut self, ctx: &egui::Context, name: &str) -> Result<(), String> {
+        profiles::load_profile(&self.profiles_dir, name)?;
+        self.start()?;
+        self.cli_bg(ctx, vec![profile_args(name)]);
+        Ok(())
+    }
+
+    fn profiles_window(&mut self, ctx: &egui::Context) {
+        if !self.show_profiles {
+            return;
+        }
+        let mut open = true;
+        let mut load_name = None;
+        let mut action: Option<Result<(), String>> = None;
+        egui::Window::new("Profiles")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .anchor(egui::Align2::RIGHT_TOP, [-8.0, 56.0])
+            .default_width(360.0)
+            .show(ctx, |ui| {
+                let mut submit = false;
+                ui.horizontal(|ui| {
+                    let l = ui.label("Name");
+                    let r = ui.add(egui::TextEdit::singleline(&mut self.profile_name).desired_width(190.0)).labelled_by(l.id);
+                    submit = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    let can_save = !self.profile_name.trim().is_empty();
+                    if ui.add_enabled(can_save, egui::Button::new("Save current")).clicked() || (submit && can_save) {
+                        let name = self.profile_name.clone();
+                        match self.save_current_profile(&name) {
+                            Ok(()) => {
+                                self.profile_name.clear();
+                                self.profile_error.clear();
+                            }
+                            Err(e) => self.profile_error = e,
+                        }
+                    }
+                });
+                ui.label(
+                    egui::RichText::new("Saves the current display layout, wallpapers, and playlists. An existing name is overwritten.")
+                        .small()
+                        .weak(),
+                );
+                ui.separator();
+                if self.profile_selected.as_ref().is_some_and(|sel| !self.profile_entries.iter().any(|p| &p.name == sel)) {
+                    self.profile_selected = None;
+                }
+                egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                    if self.profile_entries.is_empty() {
+                        ui.label(egui::RichText::new("You have not created any profiles yet.").weak());
+                    }
+                    for p in &self.profile_entries {
+                        let is_sel = self.profile_selected.as_deref() == Some(p.name.as_str());
+                        let label = format!("{}  ({})", p.name, profiles::summary(p));
+                        let r = ui.selectable_label(is_sel, label);
+                        if r.clicked() {
+                            self.profile_selected = Some(p.name.clone());
+                            self.profile_error.clear();
+                        }
+                        if r.double_clicked() {
+                            load_name = Some(p.name.clone());
+                        }
+                    }
+                });
+                if !self.profile_error.is_empty() {
+                    ui.colored_label(ui.visuals().error_fg_color, self.profile_error.as_str());
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    let has_sel = self.profile_selected.is_some();
+                    if ui.add_enabled(has_sel, egui::Button::new("Delete")).clicked()
+                        && let Some(name) = self.profile_selected.clone()
+                    {
+                        match profiles::delete_profile(&self.profiles_dir, &name) {
+                            Ok(()) => {
+                                self.profile_entries.retain(|p| p.name != name);
+                                self.profile_selected = None;
+                                self.profile_error.clear();
+                            }
+                            Err(e) => self.profile_error = e,
+                        }
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Close").clicked() {
+                            self.show_profiles = false;
+                        }
+                        if ui.add_enabled(has_sel, egui::Button::new("Load")).clicked() {
+                            load_name = self.profile_selected.clone();
+                        }
+                    });
+                });
+            });
+        if !open {
+            self.show_profiles = false;
+        }
+        if let Some(name) = load_name {
+            match self.load_profile_cmd(ctx, &name) {
+                Ok(()) => self.profile_error.clear(),
+                Err(e) => {
+                    self.profile_error = e.clone();
+                    action = Some(Err(e));
+                }
+            }
+        }
+        if let Some(r) = action {
+            self.report(r);
+        }
+    }
+
     fn save_settings(&mut self) -> Result<(), String> {
         let path = model::config_dir().join("settings.json");
         let before = Settings::from_json(&model::read_json(&path));
@@ -1143,6 +1296,10 @@ impl App {
                     if r.clicked() {
                         self.show_playlists = !self.show_playlists;
                         self.playlist_names = model::playlist_names(&self.playlists_dir);
+                    }
+                    let r = ui.selectable_label(self.show_profiles, "Profiles");
+                    if r.clicked() {
+                        self.toggle_profiles(!self.show_profiles);
                     }
                     let r = ui.selectable_label(self.show_settings, "Settings");
                     self.areas[SETTINGS] = Some((r.id, r.rect));
@@ -2104,6 +2261,7 @@ impl eframe::App for App {
         self.status_bar(ctx);
         self.settings_window(ctx);
         self.playlists_window(ctx);
+        self.profiles_window(ctx);
         self.preset_window(ctx);
         self.details(ctx);
         self.grid(ctx);
@@ -2138,6 +2296,7 @@ daemon) touch "$d/up"; while [ -f "$d/up" ]; do sleep 0.05; done ;;
 quit) rm -f "$d/up" ;;
 play) [ -f "$d/up" ] || exit 1; echo "\"$2\"" > "$d/playing" ;;
 playlist) [ -f "$d/up" ] || exit 1 ;;
+profile) [ -f "$d/up" ] || exit 1 ;;
 esac
 "#;
 
@@ -2305,5 +2464,30 @@ esac
         assert!(resp.sense.is_focusable());
         assert!(!resp.sense.senses_click());
         assert!(resp.rect.width() > 0.0 && resp.rect.height() > 0.0);
+    }
+
+    #[test]
+    fn save_and_load_profile_sends_profile_command_to_daemon() {
+        let (dir, cli) = fake_cli("profile");
+        std::fs::write(dir.join("up"), "").unwrap();
+        std::fs::write(dir.join("screens"), r#"[{"name":"eDP-1","key":"Acme L","mode":"own","anchor":"eDP-1","playing":"42","playlist":"Focus"}]"#).unwrap();
+        let mut app = App::with_cli(cli);
+        app.profiles_dir = dir.join("profiles");
+        app.refresh_status();
+        assert_eq!(app.save_current_profile("Work"), Ok(()));
+        assert_eq!(app.profile_selected.as_deref(), Some("Work"));
+        let saved = model::read_json(&dir.join("profiles/Work.json"));
+        assert_eq!(saved["displays"]["Acme L"]["mode"], "own");
+        assert_eq!(saved["screens"]["Acme L"], "42");
+        assert_eq!(saved["playlists"]["Acme L"], "Focus");
+
+        let ctx = egui::Context::default();
+        assert!(app.load_profile_cmd(&ctx, "../evil").is_err());
+        assert_eq!(app.load_profile_cmd(&ctx, "Work"), Ok(()));
+        assert_eq!(app.pending.take().unwrap().recv().unwrap(), Ok(()));
+        let log = std::fs::read_to_string(dir.join("log")).unwrap();
+        assert!(log.lines().any(|l| l == "profile Work"), "{log}");
+        app.stop().unwrap();
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

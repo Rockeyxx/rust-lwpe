@@ -911,6 +911,55 @@ fn playlist_cmd(line: &str) -> Option<(Option<&str>, &str)> {
     Some(((screen != "-").then_some(screen), name.trim()))
 }
 
+/// `profile <name>`; the name may hold spaces, but untrimmed or invalid names are rejected.
+fn profile_cmd(line: &str) -> Result<&str, String> {
+    let raw = line.strip_suffix('\n').unwrap_or(line);
+    let raw = raw.strip_suffix('\r').unwrap_or(raw);
+    let name = raw
+        .strip_prefix("profile ")
+        .ok_or_else(|| "usage: profile <name>".to_string())?;
+    if !crate::profile::valid_name(name) {
+        return Err(format!("{name:?}: not a profile name"));
+    }
+    Ok(name)
+}
+
+fn read_settings_object(path: &Path) -> Result<Value, String> {
+    match crate::profile::read_bounded(path, crate::profile::MAX_PROFILE_BYTES) {
+        Ok(bytes) => {
+            let body = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
+            let v: Value = serde_json::from_slice(body)
+                .map_err(|e| format!("cannot parse {}: {e}", path.display()))?;
+            if !v.is_object() {
+                return Err(format!("invalid settings file {}: expected JSON object", path.display()));
+            }
+            Ok(v)
+        }
+        Err(_) if matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound) => Ok(json!({})),
+        Err(e) => Err(e),
+    }
+}
+
+fn write_settings_displays(path: &Path, mut doc: Value, displays: &Value) -> Result<(), String> {
+    doc["displays"] = displays.clone();
+    let encoded = serde_json::to_vec_pretty(&doc).map_err(|e| format!("cannot encode settings: {e}"))?;
+    if encoded.len() > crate::profile::MAX_PROFILE_BYTES {
+        return Err(format!("settings file is too large (max {} KB).", crate::profile::MAX_PROFILE_BYTES / 1024));
+    }
+    crate::profile::write_bytes_atomic(path, &encoded, "settings")
+        .map_err(|e| format!("cannot save {}: {e}", path.display()))
+}
+
+fn apply_profile(eng: &mut Engine, name: &str) -> Result<(), (bool, String)> {
+    let profile = crate::profile::load(name).map_err(|e| (false, e))?;
+    let displays_val = crate::profile::displays_to_json(&profile.displays);
+    let settings_path = config_dir().join("settings.json");
+    let doc = read_settings_object(&settings_path).map_err(|e| (false, e))?;
+    eng.apply_profile(profile.displays, profile.screens, profile.playlists)
+        .map_err(|e| (true, e.to_string()))?;
+    write_settings_displays(&settings_path, doc, &displays_val).map_err(|e| (true, e))
+}
+
 fn instance_lock(path: &Path) -> R<std::fs::File> {
     let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(path)?;
     f.try_lock().map_err(|_| format!("another daemon is already running ({} is locked)", path.display()))?;
@@ -984,6 +1033,21 @@ fn handle(eng: &mut Engine, s: UnixStream, assets: Option<&Path>, output: Option
                 json!({"ok": true})
             }
             Err(e) => json!({"error": e.to_string()}),
+        },
+        (Some("profile"), ..) => match profile_cmd(&line) {
+            Ok(name) => match apply_profile(eng, name) {
+                Ok(()) => {
+                    save_state(eng);
+                    json!({"ok": true})
+                }
+                Err((changed, e)) => {
+                    if changed {
+                        save_state(eng);
+                    }
+                    json!({"error": e})
+                }
+            },
+            Err(e) => json!({"error": e}),
         },
         (Some("stop"), name, None) => match eng.unload(name) {
             Ok(_) => {
@@ -1152,6 +1216,51 @@ mod tests {
         assert_eq!(playlist_cmd("playlist DP-1 a"), Some((Some("DP-1"), "a")));
         assert_eq!(playlist_cmd("playlist DP-1"), None);
         assert_eq!(playlist_cmd("play 42"), None);
+    }
+
+    #[test]
+    fn profile_command_parses_and_validates_ipc_lines() {
+        assert_eq!(profile_cmd("profile Work\n"), Ok("Work"));
+        assert_eq!(profile_cmd("profile Dual monitors\r\n"), Ok("Dual monitors"));
+        assert!(profile_cmd("profile\n").is_err());
+        assert!(profile_cmd("profile \n").is_err());
+        assert!(profile_cmd("profile  Work\n").is_err());
+        assert!(profile_cmd("profile Work \n").is_err());
+        assert!(profile_cmd("profile ../evil\n").is_err());
+        assert!(profile_cmd("profile .hidden\n").is_err());
+        assert!(profile_cmd("profile bad\tname\n").is_err());
+    }
+
+    #[test]
+    fn settings_displays_update_preserves_other_keys_and_rejects_bad_files() {
+        let dir = std::env::temp_dir().join(format!("rust_lwpe_settings_displays_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+
+        // Missing file starts from an empty object.
+        let doc = read_settings_object(&path).unwrap();
+        let displays = json!({"Acme L": {"mode": "own"}});
+        write_settings_displays(&path, doc, &displays).unwrap();
+        let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["displays"], displays);
+
+        // Existing unrelated keys stay intact when displays is updated.
+        std::fs::write(&path, r#"{"fps":60,"muted":false,"displays":{"Old":{"mode":"own"}}}"#).unwrap();
+        let doc = read_settings_object(&path).unwrap();
+        let next = json!({"Acme L": {"mode": "own"}, "Acme M": {"mode": "extend", "of": "Acme L"}});
+        write_settings_displays(&path, doc, &next).unwrap();
+        let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["fps"], json!(60));
+        assert_eq!(saved["muted"], json!(false));
+        assert_eq!(saved["displays"], next);
+
+        // Malformed and non-object files are rejected without clobbering.
+        std::fs::write(&path, "{bad json").unwrap();
+        assert!(read_settings_object(&path).is_err());
+        std::fs::write(&path, "[1,2]").unwrap();
+        assert!(read_settings_object(&path).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
