@@ -1,3 +1,4 @@
+mod filter;
 mod keys;
 mod model;
 
@@ -67,6 +68,20 @@ fn spawn_thumbs(items: Vec<(String, PathBuf)>, ctx: egui::Context) -> Receiver<(
             let t = img.thumbnail(360, 360).to_rgba8();
             let ci = egui::ColorImage::from_rgba_unmultiplied([t.width() as usize, t.height() as usize], t.as_raw());
             if tx.send((id, ci)).is_err() {
+                break;
+            }
+            ctx.request_repaint();
+        }
+    });
+    rx
+}
+
+fn spawn_resolutions(items: Vec<(String, PathBuf, String)>, ctx: egui::Context) -> Receiver<(String, Option<filter::ResolutionInfo>)> {
+    let (tx, rx) = channel();
+    std::thread::spawn(move || {
+        for (id, dir, kind) in items {
+            let res = filter::load_resolution(&dir, &kind);
+            if tx.send((id, res)).is_err() {
                 break;
             }
             ctx.request_repaint();
@@ -216,14 +231,15 @@ struct App {
     /// The playlist open in the Playlists window: its name and Wallpaper Engine JSON.
     editing: Option<(String, Value)>,
     new_name: String,
-    search: String,
-    filter: &'static str,
+    metas: HashMap<String, filter::ItemMeta>,
+    filter: filter::Filter,
     selected: Option<String>,
     play_on: Option<String>,
     props: Vec<Prop>,
     values: HashMap<String, Value>,
     thumbs: HashMap<String, egui::TextureHandle>,
     rx: Receiver<(String, egui::ColorImage)>,
+    res_rx: Receiver<(String, Option<filter::ResolutionInfo>)>,
     pick: Option<Receiver<Option<PathBuf>>>,
     prop_pick: Option<(String, Receiver<Option<PathBuf>>)>,
     children: Vec<Child>,
@@ -239,6 +255,8 @@ struct App {
     sliders: HashSet<egui::Id>,
     /// Per area: the widget Tab focuses and the area's screen rect, from the last frame.
     areas: [Option<(egui::Id, egui::Rect)>; 8],
+    /// Rect of the second toolbar row (metadata filters and sort), kept separate so it never overlaps Start.
+    filter_extra_rect: Option<egui::Rect>,
     /// Open windows' layers per area, kept apart from the top-bar button that opens them.
     windows: Vec<(usize, egui::LayerId)>,
     /// The action waiting for a key press in Settings > Controls.
@@ -269,14 +287,15 @@ impl App {
             playlist_names: vec![],
             editing: None,
             new_name: String::new(),
-            search: String::new(),
-            filter: FILTERS[0],
+            metas: HashMap::new(),
+            filter: filter::Filter::default(),
             selected: None,
             play_on: None,
             props: vec![],
             values: HashMap::new(),
             thumbs: HashMap::new(),
             rx: channel().1,
+            res_rx: channel().1,
             pick: None,
             prop_pick: None,
             children: vec![],
@@ -288,6 +307,7 @@ impl App {
             inside: None,
             sliders: HashSet::new(),
             areas: [None; 8],
+            filter_extra_rect: None,
             windows: Vec::new(),
             capturing: None,
             by_keys: false,
@@ -327,6 +347,22 @@ impl App {
         }
         let todo = self.items.iter().filter(|i| !self.thumbs.contains_key(&i.id)).map(|i| (i.id.clone(), i.path.clone())).collect();
         self.rx = spawn_thumbs(todo, ctx.clone());
+        let mut next_metas = HashMap::with_capacity(self.items.len());
+        let mut res_todo = Vec::new();
+        for i in &self.items {
+            let mut meta = filter::ItemMeta::from_dir(&i.path);
+            if let Some(prev) = self.metas.get(&i.id)
+                && prev.modified == meta.modified
+                && prev.resolution.is_some()
+            {
+                meta.resolution = prev.resolution;
+            } else {
+                res_todo.push((i.id.clone(), i.path.clone(), i.kind.clone()));
+            }
+            next_metas.insert(i.id.clone(), meta);
+        }
+        self.metas = next_metas;
+        self.res_rx = spawn_resolutions(res_todo, ctx.clone());
         let titles: String = self.items.iter().map(|i| i.title.as_str()).collect();
         load_fallback_fonts(ctx, &titles, &mut self.font_chars, &mut self.font_files);
         self.refresh_status();
@@ -679,12 +715,12 @@ impl App {
                 }
                 ui.separator();
                 let l = ui.label("Search");
-                let r = ui.add(egui::TextEdit::singleline(&mut self.search).desired_width(220.0)).labelled_by(l.id);
+                let r = ui.add(egui::TextEdit::singleline(&mut self.filter.search).desired_width(220.0)).labelled_by(l.id);
                 self.areas[SEARCH] = Some((r.id, r.rect));
                 let mut filters: Option<(egui::Id, egui::Rect)> = None;
                 for f in FILTERS {
-                    let r = ui.selectable_value(&mut self.filter, f, f);
-                    let entry = match filters { Some((id, _)) if self.filter != f => id, _ => r.id };
+                    let r = ui.selectable_value(&mut self.filter.kind, f, f);
+                    let entry = match filters { Some((id, _)) if self.filter.kind != f => id, _ => r.id };
                     filters = Some((entry, filters.map_or(r.rect, |a| a.1.union(r.rect))));
                 }
                 self.areas[FILTER] = filters;
@@ -707,6 +743,94 @@ impl App {
                     }
                 });
             });
+            let total = self.items.len();
+            let filtered = self.filter.is_filtered();
+            let shown_count = if filtered { filter::apply(&self.items, &self.metas, &self.filter).len() } else { total };
+            let tags = filter::available_tags(&self.items, &self.metas);
+            let unrated = filter::has_unrated(&self.items, &self.metas);
+            let resolutions = filter::available_resolutions(&self.items, &self.metas);
+            let sources = filter::available_sources(&self.items, &self.metas);
+            let row2 = ui.horizontal_wrapped(|ui| {
+                let l = ui.label("Age rating");
+                egui::ComboBox::from_id_salt("filter_rating")
+                    .selected_text(self.filter.rating.label())
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.filter.rating, filter::RatingFilter::All, "All");
+                        for r in filter::Rating::ALL {
+                            ui.selectable_value(&mut self.filter.rating, filter::RatingFilter::Rated(r), r.label());
+                        }
+                        if unrated {
+                            ui.selectable_value(&mut self.filter.rating, filter::RatingFilter::Unrated, "Unrated");
+                        }
+                    })
+                    .response
+                    .labelled_by(l.id);
+
+                let l = ui.label("Genre");
+                let cur_tag = self.filter.tag.as_deref().unwrap_or("All");
+                egui::ComboBox::from_id_salt("filter_tag")
+                    .selected_text(cur_tag)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.filter.tag, None, "All");
+                        for t in &tags {
+                            ui.selectable_value(&mut self.filter.tag, Some(t.clone()), t.as_str());
+                        }
+                    })
+                    .response
+                    .labelled_by(l.id);
+
+                let l = ui.label("Resolution");
+                let cur_res = self.filter.resolution.as_deref().unwrap_or("All");
+                egui::ComboBox::from_id_salt("filter_resolution")
+                    .selected_text(cur_res)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.filter.resolution, None, "All");
+                        for res in &resolutions {
+                            ui.selectable_value(&mut self.filter.resolution, Some((*res).to_string()), *res);
+                        }
+                    })
+                    .response
+                    .labelled_by(l.id);
+
+                if sources.len() > 1 {
+                    let l = ui.label("Source");
+                    let cur_src = self.filter.source.map_or("All", filter::Source::label);
+                    egui::ComboBox::from_id_salt("filter_source")
+                        .selected_text(cur_src)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut self.filter.source, None, "All");
+                            for s in &sources {
+                                ui.selectable_value(&mut self.filter.source, Some(*s), s.label());
+                            }
+                        })
+                        .response
+                        .labelled_by(l.id);
+                }
+
+                let l = ui.label("Sort");
+                egui::ComboBox::from_id_salt("sort_by")
+                    .selected_text(self.filter.sort.label())
+                    .show_ui(ui, |ui| {
+                        for s in filter::SortBy::ALL {
+                            ui.selectable_value(&mut self.filter.sort, s, s.label());
+                        }
+                    })
+                    .response
+                    .labelled_by(l.id);
+
+                let dir_label = if self.filter.descending { "Desc" } else { "Asc" };
+                if ui.button(dir_label).on_hover_text("Toggle ascending / descending order").clicked() {
+                    self.filter.descending = !self.filter.descending;
+                }
+
+                if filtered {
+                    ui.label(egui::RichText::new(format!("({shown_count} of {total})")).small().weak());
+                }
+                if ui.add_enabled(filtered, egui::Button::new("Reset")).clicked() {
+                    self.filter.reset_filters();
+                }
+            });
+            self.filter_extra_rect = Some(row2.response.rect);
         });
     }
 
@@ -986,6 +1110,21 @@ impl App {
                 }
                 ui.heading(&item.title);
                 ui.label(format!("{}  ·  {}", item.kind, item.id));
+                if let Some(meta) = self.metas.get(&item.id) {
+                    let mut parts: Vec<String> = Vec::new();
+                    if let Some(r) = meta.rating {
+                        parts.push(r.label().to_string());
+                    }
+                    if let Some(res) = meta.resolution {
+                        parts.push(res.display_label());
+                    }
+                    if !meta.tags.is_empty() {
+                        parts.push(meta.tags.join(", "));
+                    }
+                    if !parts.is_empty() {
+                        ui.label(egui::RichText::new(parts.join("  ·  ")).small().weak());
+                    }
+                }
                 let own: Vec<String> = self.status.own_screens().into_iter().map(str::to_string).collect();
                 if own.len() > 1 {
                     ui.horizontal(|ui| {
@@ -1063,12 +1202,11 @@ impl App {
                 ui.label(format!("No wallpapers or Wallpaper Engine folder found. If it is installed somewhere else, pick its folder in Settings, for example {WE_EXAMPLE}"));
                 return;
             }
-            let q = self.search.to_lowercase();
-            let shown: Vec<&Item> = self
-                .items
-                .iter()
-                .filter(|i| (self.filter == "All" || i.kind.eq_ignore_ascii_case(self.filter)) && (q.is_empty() || i.title.to_lowercase().contains(&q) || i.id.contains(&q)))
-                .collect();
+            let shown = filter::apply(&self.items, &self.metas, &self.filter);
+            if shown.is_empty() {
+                ui.label("No wallpapers match the current filters.");
+                return;
+            }
             let cols = ((ui.available_width() + 8.0) / 206.0).floor().max(1.0) as usize;
             egui::ScrollArea::vertical().show(ui, |ui| {
                 for row in shown.chunks(cols) {
@@ -1145,6 +1283,9 @@ impl App {
             return Some((i, true));
         }
         let p = r.interact_rect.center();
+        if self.filter_extra_rect.is_some_and(|rect| rect.contains(p)) {
+            return Some((FILTER, false));
+        }
         (0..self.areas.len()).find(|&i| self.areas[i].is_some_and(|a| a.1.contains(p))).map(|i| (i, false))
     }
 
@@ -1234,11 +1375,17 @@ impl eframe::App for App {
             self.act(ctx, a);
         }
         self.areas = [None; 8];
+        self.filter_extra_rect = None;
         self.windows.clear();
         self.sliders.clear();
         while let Ok((id, img)) = self.rx.try_recv() {
             let t = ctx.load_texture(&id, img, egui::TextureOptions::LINEAR);
             self.thumbs.insert(id, t);
+        }
+        while let Ok((id, res)) = self.res_rx.try_recv() {
+            if let Some(meta) = self.metas.get_mut(&id) {
+                meta.resolution = res;
+            }
         }
         match self.pending.as_ref().map(Receiver::try_recv) {
             Some(Ok(r)) => {

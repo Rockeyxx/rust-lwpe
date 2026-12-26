@@ -55,7 +55,7 @@ Each feature counts as 1 when it is done, as 0.5 when only part of it is done, a
 
 | Feature | Status | Not done yet |
 |---|---|---|
-| Library with previews and search | partly | filters by resolution, genre and age rating; sorting |
+| Library with previews and search | done | |
 | Playlists | partly | presets per entry, day of week, day and night, change at login or when a video ends, change while paused, transitions |
 | Playback rules (focused, maximized, fullscreen, audio, battery) | done | |
 | Display asleep rule | missing | |
