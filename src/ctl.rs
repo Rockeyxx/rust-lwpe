@@ -1,6 +1,7 @@
 //! Controller and daemon: library discovery, the control socket, and the commands
 //! the CLI sends. The CLI process exits after each command.
 
+use crate::audio::AudioInputSettings;
 use crate::engine::Engine;
 use crate::render::{Align, Grade, Scaling};
 use crate::scene::PostProcessing;
@@ -19,6 +20,61 @@ static TERM: AtomicBool = AtomicBool::new(false);
 
 unsafe extern "C" {
     fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+    fn setpriority(which: i32, who: u32, prio: i32) -> i32;
+}
+
+const PRIO_PROCESS: i32 = 0;
+const BELOW_NORMAL_NICE: i32 = 10;
+
+/// Wallpaper Engine's Process priority setting (`processpriority` in `config.json`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ProcessPriority {
+    /// Normal (`"normal"`): keep the nice value the process was launched with.
+    #[default]
+    Normal,
+    /// Below normal (`"belownormal"`): lower scheduling priority to nice 10.
+    BelowNormal,
+}
+
+fn parse_nice_from_stat(stat: &str) -> Option<i32> {
+    let rest = stat.rsplit_once(')')?.1;
+    // After ") ", field 3 (state) is index 0, so field 19 (nice) is index 16.
+    rest.split_whitespace().nth(16)?.parse().ok()
+}
+
+fn should_lower_nice(current: Option<i32>, target: i32) -> bool {
+    current.is_none_or(|c| c < target)
+}
+
+impl ProcessPriority {
+    pub fn parse(v: Option<&Value>) -> Self {
+        match v.and_then(Value::as_str) {
+            Some("belownormal") => Self::BelowNormal,
+            _ => Self::Normal,
+        }
+    }
+
+    /// Target nice value for `setpriority(PRIO_PROCESS, 0, prio)`.
+    /// `Normal` returns `None` so we never attempt to raise priority above launch (avoiding `EPERM`).
+    pub fn nice_target(self) -> Option<i32> {
+        match self {
+            Self::Normal => None,
+            Self::BelowNormal => Some(BELOW_NORMAL_NICE),
+        }
+    }
+
+    pub fn apply(self) {
+        let Some(prio) = self.nice_target() else { return };
+        let current = std::fs::read_to_string("/proc/self/stat").ok().and_then(|s| parse_nice_from_stat(&s));
+        if !should_lower_nice(current, prio) {
+            return;
+        }
+        // On Linux `who = 0` targets the calling thread; calling this before spawning threads or helpers
+        // ensures they inherit the nice value.
+        if unsafe { setpriority(PRIO_PROCESS, 0, prio) } != 0 {
+            eprintln!("rust-lwpe: warning: failed to set process priority to nice {prio}: {}", std::io::Error::last_os_error());
+        }
+    }
 }
 
 extern "C" fn on_term(_: i32) {
@@ -161,11 +217,15 @@ pub struct Settings {
     pub discrete_gpu: bool,
     pub wallpaper_engine: Option<PathBuf>,
     pub muted: bool,
+    pub audio_output_device: Option<String>,
     pub rules: Rules,
     pub displays: Value,
     pub playback_each: bool,
     pub post_processing: PostProcessing,
     pub resolution: TextureResolution,
+    pub process_priority: ProcessPriority,
+    pub media_blocklist: Vec<String>,
+    pub audio_input: AudioInputSettings,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -238,8 +298,15 @@ fn parse_action(v: Option<&Value>) -> Option<Action> {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { fix_for_kde: false, override_wallpaper: true, fps: 30.0, output: None, discrete_gpu: false, wallpaper_engine: None, muted: true, rules: Rules::default(), displays: Value::Null, playback_each: true, post_processing: PostProcessing::default(), resolution: TextureResolution::default() }
+        Self { fix_for_kde: false, override_wallpaper: true, fps: 30.0, output: None, discrete_gpu: false, wallpaper_engine: None, muted: true, audio_output_device: None, rules: Rules::default(), displays: Value::Null, playback_each: true, post_processing: PostProcessing::default(), resolution: TextureResolution::default(), process_priority: ProcessPriority::default(), media_blocklist: Vec::new(), audio_input: AudioInputSettings::default() }
     }
+}
+
+pub fn parse_media_blocklist(v: Option<&Value>) -> Vec<String> {
+    let Some(arr) = v.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    crate::media::normalize_blocklist(arr.iter().filter_map(Value::as_str))
 }
 
 impl Settings {
@@ -430,10 +497,14 @@ pub fn load_settings_from(path: &Path) -> Settings {
         discrete_gpu: v.get("discrete_gpu").and_then(Value::as_bool).unwrap_or(false),
         wallpaper_engine: v.get("wallpaper_engine").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(PathBuf::from),
         muted: v.get("muted").and_then(Value::as_bool).unwrap_or(true),
+        audio_output_device: v.get("audio_output_device").and_then(Value::as_str).and_then(crate::sound::parse_output_device),
         displays: v.get("displays").cloned().unwrap_or(Value::Null),
         playback_each: v.get("playback_screens").and_then(Value::as_str) != Some("all"),
         post_processing: PostProcessing::parse(v.get("post_processing")),
         resolution: TextureResolution::parse(v.get("resolution")),
+        process_priority: ProcessPriority::parse(v.get("process_priority")),
+        media_blocklist: parse_media_blocklist(v.get("media_blocklist")),
+        audio_input: AudioInputSettings::parse(v.get("audioinputdevice"), v.get("audioinputvolume"), v.get("audioinputthreshold")),
         rules: {
             let flag = |k: &str| v.get(k).and_then(Value::as_bool).unwrap_or(true);
             let play = if flag("mute_fullscreen") { Action::Mute } else { Action::Run };
@@ -746,12 +817,16 @@ pub fn daemon(output: Option<&str>, fps: f32, layer: LayerLevel, sound: &Setting
     let listener = UnixListener::bind(&path)?;
     refresh_autostart(&autostart_file(), &launcher());
     listener.set_nonblocking(true)?;
+    sound.process_priority.apply();
     let assets = assets();
     let mut eng = Engine::new(output, layer, &sound.displays, sound.playback_each)?;
     eng.set_fps(fps);
     eng.set_sound(sound.muted, sound.rules);
+    eng.audio_output_device = sound.audio_output_device.clone();
     eng.post_processing = sound.post_processing;
     eng.texture_resolution = sound.resolution;
+    crate::media::set_blocklist(&sound.media_blocklist);
+    eng.audio_input = sound.audio_input.clone();
     let infos = eng.infos();
     let first_key = crate::screens::first(&infos).map(|i| crate::screens::keys(&infos)[i].clone());
     eng.saved = load_screens(&screens_file(), &state_file(), first_key.as_deref());
@@ -984,6 +1059,68 @@ mod tests {
     }
 
     #[test]
+    fn process_priority_never_raises_existing_lower_nice() {
+        assert_eq!(parse_nice_from_stat("123 (rust (lwpe)) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 35 15 1"), Some(15));
+        assert_eq!(parse_nice_from_stat("123 (rust-lwpe) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 20 0 1"), Some(0));
+        assert_eq!(parse_nice_from_stat("bad"), None);
+        assert!(should_lower_nice(None, 10));
+        assert!(should_lower_nice(Some(0), 10));
+        assert!(should_lower_nice(Some(9), 10));
+        assert!(!should_lower_nice(Some(10), 10));
+        assert!(!should_lower_nice(Some(15), 10));
+    }
+
+    #[test]
+    fn process_priority_reads_we_levels_maps_nice_target_and_defaults_to_normal() {
+        for (v, want) in [
+            (json!("normal"), ProcessPriority::Normal),
+            (json!("belownormal"), ProcessPriority::BelowNormal),
+            (json!("below_normal"), ProcessPriority::Normal),
+            (json!("high"), ProcessPriority::Normal),
+            (json!(3), ProcessPriority::Normal),
+        ] {
+            assert_eq!(ProcessPriority::parse(Some(&v)), want, "{v}");
+        }
+        assert_eq!(ProcessPriority::parse(None), ProcessPriority::Normal);
+        assert_eq!(ProcessPriority::default(), ProcessPriority::Normal);
+        assert_eq!(ProcessPriority::Normal.nice_target(), None);
+        assert_eq!(ProcessPriority::BelowNormal.nice_target(), Some(10));
+        ProcessPriority::Normal.apply();
+
+        let p = std::env::temp_dir().join(format!("rust_lwpe_settings_prio_test_{}.json", std::process::id()));
+        for (raw, want) in [
+            (r#"{}"#, ProcessPriority::Normal),
+            (r#"{"process_priority":"normal"}"#, ProcessPriority::Normal),
+            (r#"{"process_priority":"belownormal"}"#, ProcessPriority::BelowNormal),
+            (r#"{"process_priority":"bogus"}"#, ProcessPriority::Normal),
+        ] {
+            std::fs::write(&p, raw).unwrap();
+            assert_eq!(load_settings_from(&p).process_priority, want, "{raw}");
+        }
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn media_blocklist_parses_array_dedupes_and_enforces_limits() {
+        assert!(parse_media_blocklist(None).is_empty());
+        assert!(parse_media_blocklist(Some(&json!(null))).is_empty());
+        assert!(parse_media_blocklist(Some(&json!("spotify"))).is_empty());
+        assert!(parse_media_blocklist(Some(&json!(42))).is_empty());
+        let overlong = "x".repeat(crate::media::MAX_BLOCKLIST_ENTRY_LEN + 1);
+        let parsed = parse_media_blocklist(Some(&json!(["  Spotify ", "spotify", "", "   ", 12, true, overlong, "vlc"])));
+        assert_eq!(parsed, vec!["Spotify".to_string(), "vlc".to_string()]);
+        let many: Vec<String> = (0..crate::media::MAX_BLOCKLIST_ENTRIES + 10).map(|i| format!("app{i}")).collect();
+        assert_eq!(parse_media_blocklist(Some(&json!(many))).len(), crate::media::MAX_BLOCKLIST_ENTRIES);
+
+        let p = std::env::temp_dir().join(format!("rust_lwpe_settings_blocklist_{}.json", std::process::id()));
+        std::fs::write(&p, r#"{"media_blocklist":["  Chromium ","chromium","VLC"]}"#).unwrap();
+        let s = load_settings_from(&p);
+        let _ = std::fs::remove_file(&p);
+        assert_eq!(s.media_blocklist, vec!["Chromium".to_string(), "VLC".to_string()]);
+        assert!(Settings::default().media_blocklist.is_empty());
+    }
+
+    #[test]
     fn settings_load_parses_fix_for_kde_and_clamps_fps() {
         let p = std::env::temp_dir().join("rust_lwpe_settings_test.json");
         std::fs::write(&p, r#"{"fix_for_kde":true,"fps":999,"output":"  DP-1  ","discrete_gpu":true,"wallpaper_engine":" /g/wallpaper_engine "}"#).unwrap();
@@ -1001,6 +1138,7 @@ mod tests {
         assert_eq!(s.displays, Value::Null);
         assert_eq!(s.post_processing, PostProcessing::Enabled);
         assert_eq!(s.resolution, TextureResolution::Full);
+        assert_eq!(s.process_priority, ProcessPriority::Normal);
         std::fs::write(&p, r#"{"playback_screens":"all","displays":{"Acme X":{"mode":"own"}},"override_wallpaper":false,"resolution":"half"}"#).unwrap();
         let s = load_settings_from(&p);
         assert!(!s.override_wallpaper);
@@ -1012,6 +1150,53 @@ mod tests {
         let s = load_settings_from(&p);
         let _ = std::fs::remove_file(&p);
         assert_eq!(s.resolution, TextureResolution::Auto);
+    }
+
+    #[test]
+    fn audio_output_device_validates_and_defaults_to_none() {
+        let p = std::env::temp_dir().join(format!("rust_lwpe_settings_audio_out_{}.json", std::process::id()));
+        assert_eq!(Settings::default().audio_output_device, None);
+        for (raw, want) in [
+            (r#"{}"#, None),
+            (r#"{"audio_output_device":null}"#, None),
+            (r#"{"audio_output_device":""}"#, None),
+            (r#"{"audio_output_device":"default"}"#, None),
+            (r#"{"audio_output_device":"Default"}"#, None),
+            (r#"{"audio_output_device":"--device=evil"}"#, None),
+            (r#"{"audio_output_device":"-d"}"#, None),
+            (r#"{"audio_output_device":"bad\nsink"}"#, None),
+            (r#"{"audio_output_device":"bad sink"}"#, None),
+            (r#"{"audio_output_device":42}"#, None),
+            (r#"{"audio_output_device":"  alsa_output.pci-0000_06_00.6.analog-stereo  "}"#, Some("alsa_output.pci-0000_06_00.6.analog-stereo")),
+        ] {
+            std::fs::write(&p, raw).unwrap();
+            assert_eq!(load_settings_from(&p).audio_output_device.as_deref(), want, "{raw}");
+        }
+        let too_long = format!(r#"{{"audio_output_device":"{}"}}"#, "a".repeat(crate::sound::MAX_OUTPUT_DEVICE_LEN + 1));
+        std::fs::write(&p, too_long).unwrap();
+        assert_eq!(load_settings_from(&p).audio_output_device, None);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn settings_load_parses_and_validates_audio_input_settings() {
+        let p = std::env::temp_dir().join(format!("rust_lwpe_audio_input_settings_{}.json", std::process::id()));
+        std::fs::write(&p, r#"{"audioinputdevice":"alsa_output.test.monitor","audioinputvolume":120,"audioinputthreshold":3.5}"#).unwrap();
+        let s = load_settings_from(&p);
+        assert_eq!(s.audio_input, AudioInputSettings { device: Some("alsa_output.test.monitor".into()), volume: 120.0, threshold: 3.5 });
+
+        std::fs::write(&p, r#"{"audioinputdevice":"--bad","audioinputvolume":500,"audioinputthreshold":-2}"#).unwrap();
+        let s = load_settings_from(&p);
+        assert_eq!(s.audio_input, AudioInputSettings { device: None, volume: 200.0, threshold: 0.0 });
+
+        std::fs::write(&p, r#"{"audioinputdevice":"default"}"#).unwrap();
+        let s = load_settings_from(&p);
+        assert_eq!(s.audio_input, AudioInputSettings::default());
+
+        std::fs::write(&p, r#"{}"#).unwrap();
+        let s = load_settings_from(&p);
+        let _ = std::fs::remove_file(&p);
+        assert_eq!(s.audio_input, AudioInputSettings::default());
     }
 
     #[test]

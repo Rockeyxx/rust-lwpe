@@ -91,6 +91,65 @@ fn spawn_resolutions(items: Vec<(String, PathBuf, String)>, ctx: egui::Context) 
     rx
 }
 
+const MAX_PACTL_BYTES: u64 = 64 * 1024;
+const PACTL_TIMEOUT: Duration = Duration::from_secs(2);
+
+fn run_pactl_list(kind: &str) -> Option<String> {
+    use std::io::Read;
+    let mut child = Command::new("pactl")
+        .args(["list", "short", kind])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    };
+    let (tx, rx) = channel();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let ok = stdout.take(MAX_PACTL_BYTES + 1).read_to_end(&mut buf).is_ok();
+        let _ = tx.send((ok, buf));
+    });
+    match rx.recv_timeout(PACTL_TIMEOUT) {
+        Ok((read_ok, buf)) if buf.len() as u64 <= MAX_PACTL_BYTES => {
+            if read_ok && child.wait().is_ok_and(|st| st.success()) {
+                Some(String::from_utf8_lossy(&buf).into_owned())
+            } else {
+                None
+            }
+        }
+        _ => {
+            let _ = child.kill();
+            let _ = child.wait();
+            None
+        }
+    }
+}
+
+fn spawn_sinks(ctx: egui::Context) -> Receiver<Vec<String>> {
+    let (tx, rx) = channel();
+    std::thread::spawn(move || {
+        let sinks = run_pactl_list("sinks").map(|s| model::parse_pactl_sinks(&s)).unwrap_or_default();
+        let _ = tx.send(sinks);
+        ctx.request_repaint();
+    });
+    rx
+}
+
+fn spawn_audio_sources(ctx: egui::Context) -> Receiver<Vec<String>> {
+    let (tx, rx) = channel();
+    std::thread::spawn(move || {
+        let sources = run_pactl_list("sources").map(|s| model::parse_pactl_sources(&s)).unwrap_or_default();
+        let _ = tx.send(sources);
+        ctx.request_repaint();
+    });
+    rx
+}
+
 /// `file_type` None picks a folder.
 fn spawn_pick(ctx: egui::Context, title: String, file_type: Option<String>) -> Receiver<Option<PathBuf>> {
     let (tx, rx) = channel();
@@ -266,6 +325,7 @@ struct App {
     items: Vec<Item>,
     status: Status,
     settings: Settings,
+    media_blocklist_text: String,
     show_settings: bool,
     show_playlists: bool,
     playlists_dir: PathBuf,
@@ -284,8 +344,14 @@ struct App {
     thumbs: HashMap<String, egui::TextureHandle>,
     rx: Receiver<(String, egui::ColorImage)>,
     res_rx: Receiver<(String, Option<filter::ResolutionInfo>)>,
+    audio_sources: Vec<String>,
+    audio_sources_rx: Option<Receiver<Vec<String>>>,
+    audio_sources_loaded: bool,
     pick: Option<Receiver<Option<PathBuf>>>,
     prop_pick: Option<(String, Receiver<Option<PathBuf>>)>,
+    sinks: Vec<String>,
+    sinks_rx: Option<Receiver<Vec<String>>>,
+    sinks_loaded: bool,
     children: Vec<Child>,
     font_chars: HashSet<char>,
     font_files: Vec<(String, u32)>,
@@ -324,6 +390,7 @@ impl App {
             items: vec![],
             status: Status::default(),
             keys: settings.keys.clone(),
+            media_blocklist_text: settings.media_blocklist.join(", "),
             settings,
             show_settings: false,
             show_playlists: false,
@@ -342,8 +409,14 @@ impl App {
             thumbs: HashMap::new(),
             rx: channel().1,
             res_rx: channel().1,
+            audio_sources: vec![],
+            audio_sources_rx: None,
+            audio_sources_loaded: false,
             pick: None,
             prop_pick: None,
+            sinks: vec![],
+            sinks_rx: None,
+            sinks_loaded: false,
             children: vec![],
             font_chars: HashSet::new(),
             font_files: vec![],
@@ -1064,7 +1137,7 @@ impl App {
                     let r = ui.selectable_label(self.show_settings, "Settings");
                     self.areas[SETTINGS] = Some((r.id, r.rect));
                     if r.clicked() {
-                        self.toggle_settings(!self.show_settings);
+                        self.toggle_settings(ctx, !self.show_settings);
                     }
                     let r = ui.button("Refresh");
                     self.areas[REFRESH] = Some((r.id, r.rect));
@@ -1194,6 +1267,18 @@ impl App {
         if !self.show_settings {
             return;
         }
+        match self.audio_sources_rx.as_ref().map(Receiver::try_recv) {
+            None | Some(Err(TryRecvError::Empty)) => {}
+            Some(Ok(sources)) => {
+                self.audio_sources_rx = None;
+                self.audio_sources = sources;
+                self.audio_sources_loaded = true;
+            }
+            Some(Err(TryRecvError::Disconnected)) => {
+                self.audio_sources_rx = None;
+                self.audio_sources_loaded = true;
+            }
+        }
         let picked = match self.pick.as_ref().map(Receiver::try_recv) {
             None | Some(Err(TryRecvError::Empty)) => None,
             Some(r) => {
@@ -1207,6 +1292,18 @@ impl App {
                 self.message.clear();
             } else {
                 self.message = format!("{} is not the Wallpaper Engine folder: it has no assets folder. Pick the folder Steam opens with Browse local files, for example {WE_EXAMPLE}", dir.display());
+            }
+        }
+        match self.sinks_rx.as_ref().map(Receiver::try_recv) {
+            None | Some(Err(TryRecvError::Empty)) => {}
+            Some(Ok(list)) => {
+                self.sinks = list;
+                self.sinks_loaded = true;
+                self.sinks_rx = None;
+            }
+            Some(Err(TryRecvError::Disconnected)) => {
+                self.sinks_loaded = true;
+                self.sinks_rx = None;
             }
         }
         let mut open = true;
@@ -1258,8 +1355,63 @@ impl App {
                     .labelled_by(l.id);
             });
             ui.label(egui::RichText::new("High Performance skips the largest mip level on eligible scene textures to use less memory. Automatic does so when the scene is much larger than the screen.").small().weak());
+            ui.horizontal(|ui| {
+                let l = ui.label("Process priority");
+                let cur = &mut self.settings.process_priority;
+                egui::ComboBox::from_id_salt("process_priority")
+                    .selected_text(model::PROCESS_PRIORITY.iter().find(|p| p.0 == cur.as_str()).map_or("Normal", |p| p.1))
+                    .show_ui(ui, |ui| {
+                        for (v, n) in model::PROCESS_PRIORITY {
+                            ui.selectable_value(cur, v.to_string(), n);
+                        }
+                    })
+                    .response
+                    .labelled_by(l.id);
+            });
+            ui.label(egui::RichText::new("Below normal lowers the daemon and helper priority (nice 10) so wallpapers yield CPU time to other apps.").small().weak());
             ui.checkbox(&mut self.settings.muted, "Mute all wallpapers");
             ui.label(egui::RichText::new("Each wallpaper has its own Volume in its options.").small().weak());
+            ui.horizontal(|ui| {
+                let l = ui.label("Media blocklist");
+                let r = ui
+                    .add(
+                        egui::TextEdit::singleline(&mut self.media_blocklist_text)
+                            .hint_text("e.g. spotify, chromium, vlc")
+                            .desired_width(220.0),
+                    )
+                    .labelled_by(l.id);
+                if r.changed() {
+                    self.settings.media_blocklist = model::parse_media_blocklist_text(&self.media_blocklist_text);
+                }
+            });
+            ui.label(egui::RichText::new("Comma-separated MPRIS players to ignore for now-playing (bus name without org.mpris.MediaPlayer2. or .instance suffix, Identity, or DesktopEntry).").small().weak());
+            ui.horizontal(|ui| {
+                let l = ui.label("Audio output device");
+                let saved = self.settings.audio_output_device.clone();
+                let selected = match saved.as_deref() {
+                    None => "Default".to_string(),
+                    Some(name) if self.sinks_loaded && !self.sinks.iter().any(|s| s == name) => format!("{name} (unavailable)"),
+                    Some(name) => name.to_string(),
+                };
+                egui::ComboBox::from_id_salt("audio_output_device")
+                    .selected_text(selected)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.settings.audio_output_device, None, "Default");
+                        for sink in &self.sinks {
+                            ui.selectable_value(&mut self.settings.audio_output_device, Some(sink.clone()), sink.as_str());
+                        }
+                        if let Some(name) = saved.as_deref()
+                            && !self.sinks.iter().any(|s| s == name)
+                        {
+                            let label = if self.sinks_loaded { format!("{name} (unavailable)") } else { name.to_string() };
+                            ui.selectable_value(&mut self.settings.audio_output_device, Some(name.to_string()), label);
+                        }
+                    })
+                    .response
+                    .labelled_by(l.id);
+            });
+            ui.label(egui::RichText::new("Routes scene, video and custom sound to this PulseAudio/PipeWire sink. Web wallpapers pass PULSE_SINK (PulseAudio / pipewire-pulse only).").small().weak());
+            self.audio_recording_ui(ui);
             ui.label("Playback");
             let names = [("play", "Keep running"), ("mute", "Mute"), ("pause", "Pause"), ("stop", "Stop (free memory)")];
             egui::Grid::new("playback").num_columns(2).show(ui, |ui| {
@@ -1320,21 +1472,90 @@ impl App {
             self.report(r);
         }
         if save {
+            self.audio_sources_rx = None;
             match self.save_settings() {
                 Ok(()) => self.reload(ctx),
                 Err(e) => self.message = e,
             }
+            self.sinks_rx = None;
         } else if !open {
-            self.toggle_settings(false);
+            self.toggle_settings(ctx, false);
         }
         self.show_settings = self.show_settings && open && !save;
     }
 
     /// Opens or closes Settings; either way the window shows the saved settings.
-    fn toggle_settings(&mut self, show: bool) {
+    fn toggle_settings(&mut self, ctx: &egui::Context, show: bool) {
         self.show_settings = show;
         self.capturing = None;
         self.settings = Settings::from_json(&model::read_json(&model::config_dir().join("settings.json")));
+        self.media_blocklist_text = self.settings.media_blocklist.join(", ");
+        self.sinks.clear();
+        self.sinks_loaded = false;
+        self.sinks_rx = show.then(|| spawn_sinks(ctx.clone()));
+        self.audio_sources.clear();
+        self.audio_sources_loaded = false;
+        self.audio_sources_rx = show.then(|| spawn_audio_sources(ctx.clone()));
+    }
+
+    /// Settings > Audio recording: source device, volume (0..=200, 50 = 1.0x), and threshold (0..=10).
+    fn audio_recording_ui(&mut self, ui: &mut egui::Ui) {
+        egui::CollapsingHeader::new("Audio recording").show(ui, |ui| {
+            let selected_text = if self.settings.audio_input_device == model::AUDIO_INPUT_DEFAULT_DEVICE {
+                "Default".to_string()
+            } else {
+                self.settings.audio_input_device.clone()
+            };
+            let cur = &mut self.settings.audio_input_device;
+            egui::Grid::new("audio_recording").num_columns(2).show(ui, |ui| {
+                let l = ui.label("Recording device");
+                egui::ComboBox::from_id_salt("audioinputdevice")
+                    .selected_text(selected_text)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(cur, model::AUDIO_INPUT_DEFAULT_DEVICE.to_string(), "Default");
+                        if cur.as_str() != model::AUDIO_INPUT_DEFAULT_DEVICE
+                            && !self.audio_sources.iter().any(|s| s == cur.as_str())
+                        {
+                            let saved = cur.clone();
+                            ui.selectable_value(cur, saved.clone(), saved.as_str());
+                        }
+                        for src in &self.audio_sources {
+                            ui.selectable_value(cur, src.clone(), src.as_str());
+                        }
+                    })
+                    .response
+                    .labelled_by(l.id);
+                ui.end_row();
+
+                let l = ui.label("Recording volume");
+                let r = ui
+                    .add(egui::Slider::new(&mut self.settings.audio_input_volume, 0.0..=model::AUDIO_INPUT_MAX_VOLUME).step_by(1.0))
+                    .labelled_by(l.id);
+                self.sliders.insert(r.id);
+                ui.end_row();
+
+                let l = ui.label("Recording threshold");
+                let r = ui
+                    .add(
+                        egui::Slider::new(&mut self.settings.audio_input_threshold, 0.0..=model::AUDIO_INPUT_MAX_THRESHOLD)
+                            .step_by(0.1)
+                            .fixed_decimals(2),
+                    )
+                    .labelled_by(l.id);
+                self.sliders.insert(r.id);
+                ui.end_row();
+            });
+            if self.audio_sources_rx.is_some() {
+                ui.label(egui::RichText::new("Loading devices…").small().weak());
+            } else if self.audio_sources_loaded && self.audio_sources.is_empty() {
+                ui.label(egui::RichText::new("No devices found").small().weak());
+            }
+            ui.label(
+                egui::RichText::new("Applies to scenes that react to system audio. Volume 50 is 1.0x gain (0 to 200). Threshold zeroes audio peaks below the cutoff (0 disables it).")
+                    .small()
+                    .weak(),
+            );
+        });
     }
 
     /// Settings > Controls: each action's keys, a button to add one, and a reset.
@@ -1690,8 +1911,8 @@ impl App {
                 }),
                 BackStep::ClosePopup => ctx.memory_mut(|m| m.close_popup()),
                 BackStep::ClosePanel => self.selected = None,
-                BackStep::CloseSettings => self.toggle_settings(false),
-                BackStep::OpenSettings => self.toggle_settings(true),
+                BackStep::CloseSettings => self.toggle_settings(ctx, false),
+                BackStep::OpenSettings => self.toggle_settings(ctx, true),
             },
             Action::StartDaemon => {
                 let r = self.start();

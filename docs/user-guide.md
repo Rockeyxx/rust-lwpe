@@ -108,9 +108,19 @@ Scene scripts can start, pause and stop sounds, so music players built into wall
 
 Wallpapers that show what you are playing get it from any MPRIS player, such as Spotify, a browser or mpv: the title, artist, play state, progress and album art. This needs `busctl` (part of systemd), and album art from the web needs `curl`. Wallpapers that don't use it never start the check.
 
+To ignore specific players for now-playing info, add them under **Settings > Media blocklist** (comma-separated) or in the `media_blocklist` array in `settings.json`. Matching is case-insensitive and checks the MPRIS bus name (with or without `org.mpris.MediaPlayer2.` and any `.instance...` suffix), `Identity`, and `DesktopEntry`. The list is empty by default, duplicate entries are removed case-insensitively, and entries are capped at 128 items of 256 bytes each. If the active player is blocked, rust-lwpe switches to another unblocked player or clears the track info.
+
 Sound fades in and out over 10 milliseconds, so starting, pausing and stopping it does not click. A muted wallpaper keeps playing silently, so a video's sound stays in step with its picture.
 
+**Audio output device** in **Settings** (`audio_output_device` in `settings.json`) sends scene, video and custom wallpaper sound to a chosen PulseAudio or PipeWire sink via `pacat --device=<sink>`. Leave it on **Default** (`null`, empty, or `"default"`) to use the system default output. The list is read from `pactl list short sinks` when Settings opens; if `pactl` is missing or a previously saved sink is unplugged, **Default** stays available and the saved sink remains selectable with an `(unavailable)` label. Web wallpapers receive `PULSE_SINK` for PulseAudio and `pipewire-pulse` sinks; native GStreamer `pipewiresink` is not affected.
+
 Scenes that react to sound record what your system plays with `parec`. Their **Audio reactive** option (on by default) turns this off for that wallpaper: no recording process starts, and the scene reacts as if nothing were playing. It shows only for scenes that use sound this way.
+
+Global capture settings live under **Settings > Audio recording** (`audioinputdevice`, `audioinputvolume`, and `audioinputthreshold` in `settings.json`), matching Wallpaper Engine:
+
+- **Recording device** (`audioinputdevice`, default `"default"`): picks any PulseAudio/PipeWire source listed by `pactl list short sources`, or **Default** (`@DEFAULT_MONITOR@`). Invalid, empty, or flag-like values fall back to **Default**.
+- **Recording volume** (`audioinputvolume`, `0` to `200`, default `50`): scales the captured spectrum linearly by `volume / 50` (so `50` is `1.0x`, `100` is `2.0x`, and `200` is `4.0x`).
+- **Recording threshold** (`audioinputthreshold`, `0` to `10` in steps of `0.1`, default `0`): zeroes the spectrum when the capture buffer peak falls strictly below `threshold * 0.001`. `0` disables gating.
 
 ## Web wallpaper folders and files
 
@@ -194,6 +204,17 @@ HDR bloom gives bright lights a wide glow without washing out the rest of the pi
 
 Single-mip textures, pixel-art textures, sprite sheets, LUTs, masks, morph maps, video textures, and render targets stay at full resolution, and BC/DXT compressed textures skip mip 0 only when mip 1 is 4x4 block-aligned and at least 4x4 pixels. Normalized UVs and logical layer sizes stay unchanged so framing, scaling, and scripts behave the same.
 
+## Process priority
+
+**Settings > Process priority** (`process_priority` in `settings.json`) matches Wallpaper Engine's setting of the same name:
+
+| Level | `settings.json` | Behavior |
+|---|---|---|
+| Normal (default) | `"normal"` | leaves the daemon at the priority it was launched with |
+| Below normal | `"belownormal"` | sets the daemon to nice 10 (or leaves it lower if already at nice 10 or above) with `setpriority` before starting threads or helper processes, so video, sound, audio capture and web helpers inherit the lower priority |
+
+**Normal** never raises priority above the launch value, which would require extra privileges. Changing this setting in the desktop app restarts a running daemon so switching from **Below normal** back to **Normal** takes effect. If `setpriority` fails, the daemon logs a warning to stderr and keeps running.
+
 ## Mouse
 
 Scenes that react to the mouse get the pointer position and the left button while the pointer is over bare desktop, scenes with camera parallax shift their layers by depth as the pointer moves, and scene scripts get hover, press, release, click and drag events on their layers, so buttons and sliders work. Over a window, they keep the last position. The **Mouse** option (on by default) turns this off for that wallpaper; it shows only for scenes that use the mouse. With **Fix for KDE**, the wallpaper never takes mouse input, so desktop icons and clicks keep working.
@@ -241,6 +262,6 @@ Plasma 6 supports `wlr-layer-shell`, but its desktop covers the background layer
 | `RUST_LWPE_ASSETS` | `steamapps/common/wallpaper_engine/assets` in the same library |
 | `RUST_LWPE_GPU=discrete` | use the discrete GPU instead of the integrated one |
 
-Saved settings live in `~/.config/rust-lwpe/settings.json` (`fix_for_kde`, `override_wallpaper`, `fps`, `output`, `discrete_gpu`, `post_processing` (`"disabled"`, `"enabled"` or `"ultra"`), `resolution` (`"full"`, `"half"` or `"auto"`), `wallpaper_engine`, `muted`, the six `playback_` keys, `playback_screens`, `keys` (the app's keys, see [Keyboard](#keyboard)), and `displays`, which maps a monitor's make and model to `{"mode": "own"}`, `{"mode": "duplicate", "of": "<make> <model>"}` or `{"mode": "extend", "of": "<make> <model>"}`); command-line flags override them. The wallpaper each monitor plays is kept in `~/.local/state/rust-lwpe/screens.json`. Saved local presets live under `~/.config/rust-lwpe/presets/<id>/<name>.json`. A wallpaper's changed options live in `~/.config/rust-lwpe/wallpapers/<id>.json` and apply the next time it plays. The same file holds `_scaling` (`"fill"`, `"fit"`, `"stretch"`, `"center"` or `"free"`), `_position`, `_x` and `_y` (0 to 100), `_zoom` (0 to 200), `_bars` (`"black"` or `"edge"`), `_mouse` (`false` turns the mouse off), `_particles` and `_audio` (`false` turns particles or audio reactivity off), `_volume` (0 to 100), `_rate` (a scene's or video's **Playback rate**, 10 to 200, 100 by default), `_flip`, `_color`, `_brightness`, `_contrast`, `_saturation` and `_hue` (0 to 100), `_filter` (a filter's file name, such as `"lutx32_amber"`), `_filter_amount` (0 to 100) and `_sound` (the custom sound's full path).
+Saved settings live in `~/.config/rust-lwpe/settings.json` (`fix_for_kde`, `override_wallpaper`, `fps`, `output`, `discrete_gpu`, `post_processing` (`"disabled"`, `"enabled"` or `"ultra"`), `resolution` (`"full"`, `"half"` or `"auto"`), `process_priority` (`"normal"` or `"belownormal"`), `media_blocklist` (array of MPRIS player names to ignore), `audioinputdevice`, `audioinputvolume` (`0` to `200`, default `50`), `audioinputthreshold` (`0` to `10`, default `0`), `wallpaper_engine`, `muted`, `audio_output_device` (PulseAudio/PipeWire sink name, or `null` for default), the six `playback_` keys, `playback_screens`, `keys` (the app's keys, see [Keyboard](#keyboard)), and `displays`, which maps a monitor's make and model to `{"mode": "own"}`, `{"mode": "duplicate", "of": "<make> <model>"}` or `{"mode": "extend", "of": "<make> <model>"}`); command-line flags override them. The wallpaper each monitor plays is kept in `~/.local/state/rust-lwpe/screens.json`. Saved local presets live under `~/.config/rust-lwpe/presets/<id>/<name>.json`. A wallpaper's changed options live in `~/.config/rust-lwpe/wallpapers/<id>.json` and apply the next time it plays. The same file holds `_scaling` (`"fill"`, `"fit"`, `"stretch"`, `"center"` or `"free"`), `_position`, `_x` and `_y` (0 to 100), `_zoom` (0 to 200), `_bars` (`"black"` or `"edge"`), `_mouse` (`false` turns the mouse off), `_particles` and `_audio` (`false` turns particles or audio reactivity off), `_volume` (0 to 100), `_rate` (a scene's or video's **Playback rate**, 10 to 200, 100 by default), `_flip`, `_color`, `_brightness`, `_contrast`, `_saturation` and `_hue` (0 to 100), `_filter` (a filter's file name, such as `"lutx32_amber"`), `_filter_amount` (0 to 100) and `_sound` (the custom sound's full path).
 
 By default only the boot GPU's Vulkan driver is loaded and implicit Vulkan layers are off. Setting `VK_LOADER_DRIVERS_SELECT` or `VK_LOADER_LAYERS_DISABLE` yourself overrides that.

@@ -1,8 +1,8 @@
 # Wallpaper Engine features in rust-lwpe
 
-This list compares rust-lwpe with Wallpaper Engine 2.8.42 (its settings, its SceneScript API and the scenes in one Workshop library). It was last counted for v1.9.0.
+This list compares rust-lwpe with Wallpaper Engine 2.8.42 (its settings, its SceneScript API and the scenes in one Workshop library). It was last counted after adding process priority, media blocklist, audio output device and audio recording settings (unreleased after v1.9.0).
 
-In v1.9.0: 58 features, 30 done, 8 partly done and 20 missing, so 59% is done and 41% is still to do. Most of the missing features are app settings; the scene features that installed wallpapers use are mostly done.
+Current main (unreleased after v1.9.0): 58 features, 33 done, 9 partly done and 16 missing, so 65% is done and 35% is still to do. Most of the missing features are app settings; the scene features that installed wallpapers use are mostly done.
 
 Each feature counts as 1 when it is done, as 0.5 when only part of it is done, and as 0 when it is missing. Not counted: Windows-only settings, the editor, browsing the Workshop (Steam does that), application wallpapers, Take screenshot and the wallpaper and lock screen image.
 
@@ -70,11 +70,11 @@ Each feature counts as 1 when it is done, as 0.5 when only part of it is done, a
 | Start at login | done | |
 | FPS limit | done | |
 | Now playing (media integration) | done | |
-| Media blocklist | missing | |
+| Media blocklist | done | |
 | Texture resolution | partly | perspective scenes in Automatic mode use the orthographic area rule against the default 1920x1080 size instead of WE's screen-area rule |
 | Anti-aliasing (MSAA) | missing | |
-| Audio recording settings | missing | |
-| Audio output device | missing | |
-| Process priority | missing | |
+| Audio recording settings | done | |
+| Audio output device | partly | routes scene, video and custom sound via `pacat --device=<sink>` and passes `PULSE_SINK` to the web helper (PulseAudio / `pipewire-pulse` only; native `pipewiresink` is unaffected; WE itself only has an on/off toggle and reload-on-change setting) |
+| Process priority | done | |
 | Pause when GPU memory runs out | missing | |
 | Play in a window | missing | |

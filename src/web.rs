@@ -128,9 +128,18 @@ pub fn build_args(html: &Path, output: Option<&str>, layer: LayerLevel, props: O
     args
 }
 
-pub fn spawn(html: &Path, output: Option<&str>, layer: LayerLevel, props: Option<&Path>, volume: f32, grade: &Grade, dirs: &[DirProp]) -> R<Child> {
+pub fn apply_output_device(cmd: &mut Command, device: Option<&str>) {
+    if let Some(sink) = device.and_then(crate::sound::parse_output_device) {
+        cmd.env("PULSE_SINK", sink);
+    }
+}
+
+pub fn spawn(html: &Path, output: Option<&str>, layer: LayerLevel, props: Option<&Path>, volume: f32, grade: &Grade, dirs: &[DirProp], audio_output_device: Option<&str>) -> R<Child> {
     let bin = helper_path().ok_or("rust-lwpe-web helper not built or found in PATH")?;
-    crate::sound::die_with_parent(Command::new(bin).args(build_args(html, output, layer, props, volume, grade, dirs)).stdin(Stdio::piped()))
+    let mut cmd = Command::new(bin);
+    cmd.args(build_args(html, output, layer, props, volume, grade, dirs)).stdin(Stdio::piped());
+    apply_output_device(&mut cmd, audio_output_device);
+    crate::sound::die_with_parent(&mut cmd)
         .spawn()
         .map_err(|e| format!("web helper spawn: {e}").into())
 }
@@ -264,5 +273,23 @@ mod tests {
             check("var a = new AudioContext(), g = a.destination; g === a.destination && g.gain.value === 0.5 && g.to === a.dest && g.maxChannelCount === 6");
             check("var o = new BaseAudioContext(); o.destination === o.dest");
         });
+    }
+
+    #[test]
+    fn output_device_sets_pulse_sink_only_for_valid_non_default_sinks() {
+        let sink_env = |device: Option<&str>| {
+            let mut cmd = Command::new("true");
+            apply_output_device(&mut cmd, device);
+            cmd.get_envs()
+                .find(|(k, _)| *k == "PULSE_SINK")
+                .and_then(|(_, v)| v)
+                .map(|v| v.to_string_lossy().into_owned())
+        };
+        assert_eq!(sink_env(None), None);
+        assert_eq!(sink_env(Some("")), None);
+        assert_eq!(sink_env(Some("default")), None);
+        assert_eq!(sink_env(Some("--device=evil")), None);
+        assert_eq!(sink_env(Some("bad\nsink")), None);
+        assert_eq!(sink_env(Some("alsa_output.test")), Some("alsa_output.test".into()));
     }
 }

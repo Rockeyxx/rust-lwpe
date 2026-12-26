@@ -235,13 +235,53 @@ pub struct Settings {
     pub discrete_gpu: bool,
     pub wallpaper_engine: String,
     pub muted: bool,
+    pub audio_output_device: Option<String>,
     pub playback: [String; 6],
     pub playback_screens: String,
     pub post_processing: String,
     pub resolution: String,
+    pub process_priority: String,
+    pub media_blocklist: Vec<String>,
+    pub audio_input_device: String,
+    pub audio_input_volume: f32,
+    pub audio_input_threshold: f32,
     pub displays: Value,
     /// The app's own keys; the daemon ignores them.
     pub keys: crate::keys::Keymap,
+}
+
+pub const MAX_MEDIA_BLOCKLIST_ENTRIES: usize = 128;
+pub const MAX_MEDIA_BLOCKLIST_ENTRY_LEN: usize = 256;
+
+/// Normalize untrusted media blocklist entries: trim, drop empty or overlong items,
+/// deduplicate case-insensitively (keeping the first spelling), and cap the list length.
+pub fn normalize_media_blocklist<'a>(entries: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for raw in entries {
+        if out.len() >= MAX_MEDIA_BLOCKLIST_ENTRIES {
+            break;
+        }
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.len() > MAX_MEDIA_BLOCKLIST_ENTRY_LEN {
+            continue;
+        }
+        if seen.insert(trimmed.to_lowercase()) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+pub fn parse_media_blocklist_json(v: Option<&Value>) -> Vec<String> {
+    let Some(arr) = v.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    normalize_media_blocklist(arr.iter().filter_map(Value::as_str))
+}
+
+pub fn parse_media_blocklist_text(text: &str) -> Vec<String> {
+    normalize_media_blocklist(text.split(','))
 }
 
 pub const PLAYBACK_KEYS: [&str; 6] = ["playback_focused", "playback_maximized", "playback_fullscreen", "playback_audio", "playback_battery", "playback_sleep"];
@@ -252,9 +292,92 @@ pub const POST_PROCESSING: [(&str, &str); 3] = [("disabled", "Disabled"), ("enab
 /// Wallpaper Engine's Texture resolution levels (`resolution` in `config.json`): settings value and name.
 pub const TEXTURE_RESOLUTION: [(&str, &str); 3] = [("full", "High Quality"), ("half", "High Performance"), ("auto", "Automatic")];
 
+/// Wallpaper Engine's Process priority levels (`processpriority` in `config.json`): settings value and name.
+pub const PROCESS_PRIORITY: [(&str, &str); 2] = [("normal", "Normal"), ("belownormal", "Below normal")];
+
+pub const MAX_AUDIO_OUTPUT_DEVICE_LEN: usize = 256;
+
+/// Normalize a configured PulseAudio/PipeWire output sink name.
+/// Returns `None` for empty strings, `"default"` (case-insensitive), leading `-`,
+/// whitespace/control characters, or names longer than `MAX_AUDIO_OUTPUT_DEVICE_LEN`.
+pub fn parse_audio_output_device(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty()
+        || s.eq_ignore_ascii_case("default")
+        || s.len() > MAX_AUDIO_OUTPUT_DEVICE_LEN
+        || s.starts_with('-')
+        || s.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return None;
+    }
+    Some(s.to_string())
+}
+
+/// Parse `pactl list short sinks` output into unique, validated sink names in order.
+pub fn parse_pactl_sinks(stdout: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in stdout.lines() {
+        let Some(name) = line.split('\t').nth(1) else { continue };
+        let Some(valid) = parse_audio_output_device(name) else { continue };
+        if !out.contains(&valid) {
+            out.push(valid);
+        }
+    }
+    out
+}
+
+/// Wallpaper Engine's Audio recording settings defaults and slider bounds (`config.json` and `scripts.js`).
+pub const AUDIO_INPUT_DEFAULT_DEVICE: &str = "default";
+pub const AUDIO_INPUT_DEFAULT_VOLUME: f32 = 50.0;
+pub const AUDIO_INPUT_MAX_VOLUME: f32 = 200.0;
+pub const AUDIO_INPUT_DEFAULT_THRESHOLD: f32 = 0.0;
+pub const AUDIO_INPUT_MAX_THRESHOLD: f32 = 10.0;
+const AUDIO_INPUT_MAX_DEVICE_LEN: usize = 256;
+
+/// Validate a PulseAudio/PipeWire recording source name. Returns `"default"` for unset,
+/// `"default"`, empty/whitespace, leading `'-'`, control chars, or implausibly long names.
+pub fn sanitize_audio_input_device(raw: Option<&str>) -> String {
+    let Some(s) = raw.map(str::trim) else {
+        return AUDIO_INPUT_DEFAULT_DEVICE.to_string();
+    };
+    if s.is_empty()
+        || s.eq_ignore_ascii_case(AUDIO_INPUT_DEFAULT_DEVICE)
+        || s.starts_with('-')
+        || s.len() > AUDIO_INPUT_MAX_DEVICE_LEN
+        || s.chars().any(char::is_control)
+    {
+        AUDIO_INPUT_DEFAULT_DEVICE.to_string()
+    } else {
+        s.to_string()
+    }
+}
+
+fn clamp_audio_param(v: Option<&Value>, max: f32, default: f32) -> f32 {
+    v.and_then(Value::as_f64)
+        .filter(|x| x.is_finite())
+        .map_or(default, |x| x.clamp(0.0, f64::from(max)) as f32)
+}
+
+/// Parse unique, valid PulseAudio/PipeWire source names from `pactl list short sources`.
+pub fn parse_pactl_sources(output: &str) -> Vec<String> {
+    const MAX_SOURCES: usize = 256;
+    let mut out = Vec::new();
+    for line in output.lines() {
+        if out.len() >= MAX_SOURCES {
+            break;
+        }
+        let Some(raw) = line.split_whitespace().nth(1) else { continue };
+        let name = sanitize_audio_input_device(Some(raw));
+        if name != AUDIO_INPUT_DEFAULT_DEVICE && !out.contains(&name) {
+            out.push(name);
+        }
+    }
+    out
+}
+
 impl Default for Settings {
     fn default() -> Self {
-        Self { fix_for_kde: false, override_wallpaper: true, fps: 30.0, output: String::new(), discrete_gpu: false, wallpaper_engine: String::new(), muted: true, playback: ["play", "pause", "stop", "mute", "play", "stop"].map(String::from), playback_screens: "each".into(), post_processing: "enabled".into(), resolution: "full".into(), displays: Value::Null, keys: Default::default() }
+        Self { fix_for_kde: false, override_wallpaper: true, fps: 30.0, output: String::new(), discrete_gpu: false, wallpaper_engine: String::new(), muted: true, audio_output_device: None, playback: ["play", "pause", "stop", "mute", "play", "stop"].map(String::from), playback_screens: "each".into(), post_processing: "enabled".into(), resolution: "full".into(), process_priority: "normal".into(), media_blocklist: Vec::new(), audio_input_device: AUDIO_INPUT_DEFAULT_DEVICE.into(), audio_input_volume: AUDIO_INPUT_DEFAULT_VOLUME, audio_input_threshold: AUDIO_INPUT_DEFAULT_THRESHOLD, displays: Value::Null, keys: Default::default() }
     }
 }
 
@@ -269,9 +392,15 @@ impl Settings {
             discrete_gpu: v.get("discrete_gpu").and_then(Value::as_bool).unwrap_or(d.discrete_gpu),
             wallpaper_engine: v.get("wallpaper_engine").and_then(Value::as_str).unwrap_or("").to_string(),
             muted: v.get("muted").and_then(Value::as_bool).unwrap_or(d.muted),
+            audio_output_device: v.get("audio_output_device").and_then(Value::as_str).and_then(parse_audio_output_device),
             playback_screens: if v.get("playback_screens").and_then(Value::as_str) == Some("all") { "all".into() } else { d.playback_screens.clone() },
             post_processing: v.get("post_processing").and_then(Value::as_str).filter(|p| POST_PROCESSING.iter().any(|l| l.0 == *p)).unwrap_or(&d.post_processing).to_string(),
             resolution: v.get("resolution").and_then(Value::as_str).filter(|r| TEXTURE_RESOLUTION.iter().any(|l| l.0 == *r)).unwrap_or(&d.resolution).to_string(),
+            process_priority: v.get("process_priority").and_then(Value::as_str).filter(|p| PROCESS_PRIORITY.iter().any(|l| l.0 == *p)).unwrap_or(&d.process_priority).to_string(),
+            media_blocklist: parse_media_blocklist_json(v.get("media_blocklist")),
+            audio_input_device: sanitize_audio_input_device(v.get("audioinputdevice").and_then(Value::as_str)),
+            audio_input_volume: clamp_audio_param(v.get("audioinputvolume"), AUDIO_INPUT_MAX_VOLUME, d.audio_input_volume),
+            audio_input_threshold: clamp_audio_param(v.get("audioinputthreshold"), AUDIO_INPUT_MAX_THRESHOLD, d.audio_input_threshold),
             displays: v.get("displays").filter(|d| d.is_object()).cloned().unwrap_or(Value::Null),
             keys: crate::keys::Keymap::from_json(v.get("keys")),
             playback: {
@@ -309,6 +438,7 @@ impl Settings {
             "discrete_gpu": self.discrete_gpu,
             "wallpaper_engine": if we.is_empty() { Value::Null } else { Value::from(we) },
             "muted": self.muted,
+            "audio_output_device": self.audio_output_device.as_deref().and_then(parse_audio_output_device).map_or(Value::Null, Value::from),
             "playback_focused": self.playback[0],
             "playback_maximized": self.playback[1],
             "playback_fullscreen": self.playback[2],
@@ -318,6 +448,11 @@ impl Settings {
             "playback_screens": self.playback_screens,
             "post_processing": self.post_processing,
             "resolution": self.resolution,
+            "process_priority": self.process_priority,
+            "media_blocklist": normalize_media_blocklist(self.media_blocklist.iter().map(String::as_str)),
+            "audioinputdevice": sanitize_audio_input_device(Some(&self.audio_input_device)),
+            "audioinputvolume": clamp_audio_param(Some(&json!(self.audio_input_volume)), AUDIO_INPUT_MAX_VOLUME, AUDIO_INPUT_DEFAULT_VOLUME),
+            "audioinputthreshold": (f64::from(clamp_audio_param(Some(&json!(self.audio_input_threshold)), AUDIO_INPUT_MAX_THRESHOLD, AUDIO_INPUT_DEFAULT_THRESHOLD)) * 100.0).round() / 100.0,
             "displays": self.displays,
             "keys": self.keys.to_json(),
         })
@@ -916,6 +1051,48 @@ mod tests {
     }
 
     #[test]
+    fn audio_output_device_round_trips_validates_and_restarts_the_daemon() {
+        let d = Settings::default();
+        assert_eq!(d.audio_output_device, None);
+        assert_eq!(d.to_json()["audio_output_device"], Value::Null);
+        let s = Settings { audio_output_device: Some("alsa_output.pci-0000_06_00.6.analog-stereo".into()), ..d.clone() };
+        let j = s.to_json();
+        assert_eq!(j["audio_output_device"], "alsa_output.pci-0000_06_00.6.analog-stereo");
+        assert_eq!(Settings::from_json(&j), s);
+        assert!(needs_restart(&d, &s));
+        for bad in ["", "default", "Default", "--device=evil", "-d", "bad\nsink", "bad sink"] {
+            assert_eq!(Settings::from_json(&json!({"audio_output_device": bad})).audio_output_device, None, "{bad:?}");
+            let invalid = Settings { audio_output_device: Some(bad.into()), ..d.clone() };
+            assert_eq!(invalid.to_json()["audio_output_device"], Value::Null, "{bad:?}");
+        }
+        assert_eq!(Settings::from_json(&json!({"audio_output_device": "a".repeat(MAX_AUDIO_OUTPUT_DEVICE_LEN + 1)})).audio_output_device, None);
+        assert_eq!(Settings::from_json(&json!({"audio_output_device": 123})).audio_output_device, None);
+    }
+
+    #[test]
+    fn parse_pactl_sinks_extracts_unique_valid_sink_names() {
+        let out = "\
+59\talsa_output.usb-HP__Inc_HyperX_Cloud_II_Wireless_0-00.analog-stereo\tPipeWire\ts16le 2ch 48000Hz\tSUSPENDED
+61\talsa_output.pci-0000_06_00.6.analog-stereo\tPipeWire\ts32le 2ch 48000Hz\tSUSPENDED
+112\tlwpe_hk_null\tPipeWire\tfloat32le 2ch 48000Hz\tSUSPENDED
+113\tlwpe_hk_null\tPipeWire\tfloat32le 2ch 48000Hz\tSUSPENDED
+114\tdefault\tPipeWire\ts16le 2ch 48000Hz\tSUSPENDED
+115\t--bad-flag\tPipeWire\ts16le 2ch 48000Hz\tSUSPENDED
+116\tbad name\tPipeWire\ts16le 2ch 48000Hz\tSUSPENDED
+malformed line without tabs
+";
+        assert_eq!(
+            parse_pactl_sinks(out),
+            vec![
+                "alsa_output.usb-HP__Inc_HyperX_Cloud_II_Wireless_0-00.analog-stereo",
+                "alsa_output.pci-0000_06_00.6.analog-stereo",
+                "lwpe_hk_null",
+            ]
+        );
+        assert!(parse_pactl_sinks("").is_empty());
+    }
+
+    #[test]
     fn texture_resolution_round_trips_and_restarts_the_daemon() {
         let d = Settings::default();
         assert_eq!(d.resolution, "full");
@@ -927,6 +1104,111 @@ mod tests {
         assert_eq!(Settings::from_json(&a.to_json()), a);
         assert_eq!(Settings::from_json(&json!({"resolution": "nope"})).resolution, "full");
         assert!(needs_restart(&d, &s));
+    }
+
+    #[test]
+    fn process_priority_round_trips_and_restarts_the_daemon() {
+        let d = Settings::default();
+        assert_eq!(d.process_priority, "normal");
+        assert_eq!(d.to_json()["process_priority"], "normal");
+        let s = Settings { process_priority: "belownormal".into(), ..d.clone() };
+        assert_eq!(s.to_json()["process_priority"], "belownormal");
+        assert_eq!(Settings::from_json(&s.to_json()), s);
+        assert_eq!(Settings::from_json(&json!({"process_priority": "below_normal"})).process_priority, "normal");
+        assert_eq!(Settings::from_json(&json!({"process_priority": "nope"})).process_priority, "normal");
+        assert_eq!(Settings::from_json(&json!({"process_priority": 3})).process_priority, "normal");
+        assert!(needs_restart(&d, &s));
+        assert!(needs_restart(&s, &d));
+    }
+
+    #[test]
+    fn media_blocklist_round_trips_dedupes_caps_and_restarts_daemon() {
+        let d = Settings::default();
+        assert!(d.media_blocklist.is_empty());
+        assert_eq!(d.to_json()["media_blocklist"], json!([]));
+        assert!(Settings::from_json(&json!({"media_blocklist": "spotify"})).media_blocklist.is_empty());
+
+        let overlong = "x".repeat(MAX_MEDIA_BLOCKLIST_ENTRY_LEN + 1);
+        let raw_text = format!("  Spotify , spotify, , {overlong}, VLC ");
+        assert_eq!(parse_media_blocklist_text(&raw_text), vec!["Spotify".to_string(), "VLC".to_string()]);
+        let many_text = (0..MAX_MEDIA_BLOCKLIST_ENTRIES + 8).map(|i| format!("p{i}")).collect::<Vec<_>>().join(", ");
+        assert_eq!(parse_media_blocklist_text(&many_text).len(), MAX_MEDIA_BLOCKLIST_ENTRIES);
+
+        let s = Settings { media_blocklist: vec!["  Spotify ".into(), "spotify".into(), "".into(), "VLC".into()], ..d.clone() };
+        let j = s.to_json();
+        assert_eq!(j["media_blocklist"], json!(["Spotify", "VLC"]));
+        let loaded = Settings::from_json(&j);
+        assert_eq!(loaded.media_blocklist, vec!["Spotify".to_string(), "VLC".to_string()]);
+        assert_eq!(Settings::from_json(&loaded.to_json()), loaded);
+        assert!(needs_restart(&d, &loaded));
+
+        let unchanged = Settings { media_blocklist: parse_media_blocklist_text("Spotify, VLC, "), ..d.clone() };
+        assert!(!needs_restart(&loaded, &unchanged));
+    }
+
+    #[test]
+    fn audio_recording_settings_round_trip_clamp_and_restart_the_daemon() {
+        let d = Settings::default();
+        assert_eq!(d.audio_input_device, "default");
+        assert_eq!(d.audio_input_volume, 50.0);
+        assert_eq!(d.audio_input_threshold, 0.0);
+
+        let s = Settings {
+            audio_input_device: "alsa_output.pci.monitor".into(),
+            audio_input_volume: 125.0,
+            audio_input_threshold: 2.5,
+            ..d.clone()
+        };
+        let j = s.to_json();
+        assert_eq!(j["audioinputdevice"], "alsa_output.pci.monitor");
+        assert_eq!(j["audioinputvolume"], 125.0);
+        assert_eq!(j["audioinputthreshold"], 2.5);
+        assert_eq!(Settings::from_json(&j), s);
+        assert!(needs_restart(&d, &s));
+        assert!(needs_restart(&d, &Settings { audio_input_volume: 75.0, ..d.clone() }));
+        assert!(needs_restart(&d, &Settings { audio_input_threshold: 0.5, ..d.clone() }));
+
+        let bad = Settings::from_json(&json!({
+            "audioinputdevice": "--evil",
+            "audioinputvolume": 999,
+            "audioinputthreshold": -1
+        }));
+        assert_eq!(bad.audio_input_device, "default");
+        assert_eq!(bad.audio_input_volume, 200.0);
+        assert_eq!(bad.audio_input_threshold, 0.0);
+
+        let fallback = Settings::from_json(&json!({
+            "audioinputdevice": "bad\nsource",
+            "audioinputvolume": "nope",
+            "audioinputthreshold": "nope"
+        }));
+        assert_eq!(fallback.audio_input_device, d.audio_input_device);
+        assert_eq!(fallback.audio_input_volume, d.audio_input_volume);
+        assert_eq!(fallback.audio_input_threshold, d.audio_input_threshold);
+
+        let huge = Settings::from_json(&json!({
+            "audioinputvolume": 1e300,
+            "audioinputthreshold": 1e300
+        }));
+        assert_eq!(huge.audio_input_volume, 200.0);
+        assert_eq!(huge.audio_input_threshold, 10.0);
+    }
+
+    #[test]
+    fn parse_pactl_sources_extracts_unique_valid_names() {
+        let sample = "\
+59\talsa_output.usb.analog-stereo.monitor\tPipeWire\ts16le 2ch 48000Hz\tSUSPENDED
+60\talsa_input.usb.mono-fallback\tPipeWire\ts16le 1ch 48000Hz\tSUSPENDED
+61\talsa_output.usb.analog-stereo.monitor\tPipeWire\ts16le 2ch 48000Hz\tRUNNING
+62\tdefault\tPipeWire\tfloat32le 2ch 48000Hz\tSUSPENDED
+63\t--evil\tPipeWire\tfloat32le 2ch 48000Hz\tSUSPENDED
+malformed
+";
+        assert_eq!(
+            parse_pactl_sources(sample),
+            ["alsa_output.usb.analog-stereo.monitor", "alsa_input.usb.mono-fallback"]
+        );
+        assert!(parse_pactl_sources("").is_empty());
     }
 
     #[test]

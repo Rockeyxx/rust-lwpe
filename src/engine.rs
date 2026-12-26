@@ -202,9 +202,9 @@ impl Wallpaper {
         self.tracks.clear();
     }
 
-    fn update_sound(&mut self, mute: bool) -> bool {
+    fn update_sound(&mut self, mute: bool, device: Option<&str>) -> bool {
         if self.sound.is_none() {
-            self.sound = crate::sound::Player::start(&self.tracks, self.volume, &self.sound_on);
+            self.sound = crate::sound::Player::start(&self.tracks, self.volume, &self.sound_on, device);
         }
         self.sound.as_ref().is_some_and(|p| !p.set_muted(mute) && mute)
     }
@@ -251,6 +251,8 @@ pub struct Engine {
     fps: f32,
     pub post_processing: scene::PostProcessing,
     pub texture_resolution: TextureResolution,
+    pub audio_output_device: Option<String>,
+    pub audio_input: crate::audio::AudioInputSettings,
     muted: bool,
     rules: Rules,
     listener: Option<crate::sound::Listener>,
@@ -364,6 +366,8 @@ impl Engine {
             fps: 30.0,
             post_processing: Default::default(),
             texture_resolution: Default::default(),
+            audio_output_device: None,
+            audio_input: Default::default(),
             muted: true,
             rules: Rules { focused: Action::Run, maximized: Action::Run, fullscreen: Action::Run, audio: Action::Run, battery: Action::Run, sleep: Action::Run },
             listener: None,
@@ -548,6 +552,8 @@ impl Engine {
         let t0 = Instant::now();
         let out = self.out_size(gi);
         let (fps, level, post_processing, texture_resolution) = (self.fps, self.layer_level, self.post_processing, self.texture_resolution);
+        let audio_output_device = self.audio_output_device.clone();
+        let audio_input = self.audio_input.clone();
         let gpu = self.gpu.as_ref().ok_or("no gpu")?;
         let run = &mut self.groups[gi];
         let muted = self.muted || run.w.muted;
@@ -598,7 +604,7 @@ impl Engine {
                     self.wl.hide(&sc.surface);
                     let name = self.wl.state.outputs.get(&sc.surface.id).map(|o| o.info.name.clone());
                     let volume = if custom.is_some() || k > 0 { 0.0 } else { w.volume };
-                    w.web.push(crate::web::spawn(&path, name.as_deref(), level, props_file.as_deref(), volume, &w.renderer.grade, &dirs)?);
+                    w.web.push(crate::web::spawn(&path, name.as_deref(), level, props_file.as_deref(), volume, &w.renderer.grade, &dirs, audio_output_device.as_deref())?);
                 }
                 eprintln!("rust-lwpe: loaded web {} ({file}) in {:?}", dir.display(), t0.elapsed());
                 w.dirty = false;
@@ -607,6 +613,7 @@ impl Engine {
                 let assets = Assets::open(&content, global_assets.map(Path::to_owned))?;
                 let sc = scene::load_with_props(&assets, &overrides, post_processing)?;
                 w.renderer.texture_resolution = texture_resolution;
+                w.renderer.audio_input = audio_input;
                 w.renderer.load(gpu, &sc, &assets, out, fps)?;
                 w.renderer.load_grade(gpu)?;
                 if !muted {
@@ -995,7 +1002,7 @@ impl Engine {
             crate::web::set_muted(ch, group_muted);
             w.web_muted = group_muted;
         }
-        let fading = w.update_sound(group_muted);
+        let fading = w.update_sound(group_muted, self.audio_output_device.as_deref());
         if effective >= Action::Pause {
             match (fading, effective) {
                 (true, _) => {}
