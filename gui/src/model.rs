@@ -52,6 +52,9 @@ pub struct ScreenStatus {
     pub playing: Option<String>,
     pub size: Option<[f64; 2]>,
     pub playlist: Option<String>,
+    pub muted: bool,
+    pub screen_muted: bool,
+    pub flip: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -91,6 +94,8 @@ impl Status {
     }
 }
 
+pub const FLIP_LIMITATION_MSG: &str = "At least one display must be the source display and cannot be flipped.";
+
 /// A screen's mode and the monitor it follows: as edited in settings, else as the daemon reports it.
 pub fn display_mode(displays: &Value, s: &ScreenStatus) -> (String, String) {
     let saved = &displays[&s.key];
@@ -99,11 +104,62 @@ pub fn display_mode(displays: &Value, s: &ScreenStatus) -> (String, String) {
     (mode, of)
 }
 
-pub fn set_display(displays: &mut Value, key: &str, mode: &str, of: &str) {
+pub fn display_flip(displays: &Value, s: &ScreenStatus) -> bool {
+    let (mode, _) = display_mode(displays, s);
+    if mode != "duplicate" {
+        return false;
+    }
+    displays.get(&s.key).and_then(|e| e.get("flip")).and_then(Value::as_bool).unwrap_or(s.flip)
+}
+
+pub fn display_muted(displays: &Value, s: &ScreenStatus) -> bool {
+    displays.get(&s.key).and_then(|e| e.get("muted")).and_then(Value::as_bool).unwrap_or(s.screen_muted)
+}
+
+pub fn can_flip_display(mode: &str) -> Result<(), &'static str> {
+    if mode == "own" {
+        Err(FLIP_LIMITATION_MSG)
+    } else if mode != "duplicate" {
+        Err("Only a duplicate (clone) display can be flipped.")
+    } else {
+        Ok(())
+    }
+}
+
+fn write_display_entry(displays: &mut Value, key: &str, mode: &str, of: &str, flip: bool, muted: bool) {
     if !displays.is_object() {
         *displays = json!({});
     }
-    displays[key] = if mode == "own" { json!({"mode": mode}) } else { json!({"mode": mode, "of": of}) };
+    let mut entry = Map::new();
+    entry.insert("mode".into(), json!(mode));
+    if mode != "own" {
+        entry.insert("of".into(), json!(of));
+        if mode == "duplicate" && flip {
+            entry.insert("flip".into(), json!(true));
+        }
+    }
+    if muted {
+        entry.insert("muted".into(), json!(true));
+    }
+    displays[key] = Value::Object(entry);
+}
+
+pub fn set_display(displays: &mut Value, key: &str, mode: &str, of: &str) {
+    let muted = displays.get(key).and_then(|e| e.get("muted")).and_then(Value::as_bool).unwrap_or(false);
+    let flip = mode == "duplicate" && displays.get(key).and_then(|e| e.get("flip")).and_then(Value::as_bool).unwrap_or(false);
+    write_display_entry(displays, key, mode, of, flip, muted);
+}
+
+pub fn set_display_flip(displays: &mut Value, key: &str, mode: &str, of: &str, flip: bool) -> Result<(), &'static str> {
+    can_flip_display(mode)?;
+    let muted = displays.get(key).and_then(|e| e.get("muted")).and_then(Value::as_bool).unwrap_or(false);
+    write_display_entry(displays, key, mode, of, flip, muted);
+    Ok(())
+}
+
+pub fn set_display_muted(displays: &mut Value, key: &str, mode: &str, of: &str, muted: bool) {
+    let flip = mode == "duplicate" && displays.get(key).and_then(|e| e.get("flip")).and_then(Value::as_bool).unwrap_or(false);
+    write_display_entry(displays, key, mode, of, flip, muted);
 }
 
 pub fn parse_status(json: Option<&str>) -> Status {
@@ -123,7 +179,19 @@ pub fn parse_status(json: Option<&str>) -> Status {
             .flatten()
             .map(|s| {
                 let text = |k: &str| s.get(k).and_then(Value::as_str).unwrap_or("").to_string();
-                ScreenStatus { name: text("name"), key: text("key"), mode: text("mode"), of: text("of"), anchor: text("anchor"), playing: s.get("playing").and_then(Value::as_str).map(str::to_string), size: size(s.get("size")), playlist: s.get("playlist").and_then(Value::as_str).map(str::to_string) }
+                ScreenStatus {
+                    name: text("name"),
+                    key: text("key"),
+                    mode: text("mode"),
+                    of: text("of"),
+                    anchor: text("anchor"),
+                    playing: s.get("playing").and_then(Value::as_str).map(str::to_string),
+                    size: size(s.get("size")),
+                    playlist: s.get("playlist").and_then(Value::as_str).map(str::to_string),
+                    muted: s.get("muted").and_then(Value::as_bool).unwrap_or(false),
+                    screen_muted: s.get("screen_muted").and_then(Value::as_bool).unwrap_or(false),
+                    flip: s.get("flip").and_then(Value::as_bool).unwrap_or(false),
+                }
             })
             .collect(),
     }
@@ -302,6 +370,7 @@ pub struct Settings {
     pub fps: f32,
     pub output: String,
     pub discrete_gpu: bool,
+    pub pause_vram: bool,
     pub wallpaper_engine: String,
     pub muted: bool,
     pub audio_output_device: Option<String>,
@@ -451,7 +520,7 @@ pub fn parse_pactl_sources(output: &str) -> Vec<String> {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { fix_for_kde: false, override_wallpaper: true, fps: 30.0, output: String::new(), discrete_gpu: false, wallpaper_engine: String::new(), muted: true, audio_output_device: None, playback: ["play", "pause", "stop", "mute", "play", "stop"].map(String::from), playback_screens: "each".into(), application_rules: Vec::new(), post_processing: "enabled".into(), resolution: "full".into(), msaa: "none".into(), process_priority: "normal".into(), media_blocklist: Vec::new(), audio_input_device: AUDIO_INPUT_DEFAULT_DEVICE.into(), audio_input_volume: AUDIO_INPUT_DEFAULT_VOLUME, audio_input_threshold: AUDIO_INPUT_DEFAULT_THRESHOLD, displays: Value::Null, keys: Default::default() }
+        Self { fix_for_kde: false, override_wallpaper: true, fps: 30.0, output: String::new(), discrete_gpu: false, pause_vram: false, wallpaper_engine: String::new(), muted: true, audio_output_device: None, playback: ["play", "pause", "stop", "mute", "play", "stop"].map(String::from), playback_screens: "each".into(), application_rules: Vec::new(), post_processing: "enabled".into(), resolution: "full".into(), msaa: "none".into(), process_priority: "normal".into(), media_blocklist: Vec::new(), audio_input_device: AUDIO_INPUT_DEFAULT_DEVICE.into(), audio_input_volume: AUDIO_INPUT_DEFAULT_VOLUME, audio_input_threshold: AUDIO_INPUT_DEFAULT_THRESHOLD, displays: Value::Null, keys: Default::default() }
     }
 }
 
@@ -464,6 +533,7 @@ impl Settings {
             fps: v.get("fps").and_then(Value::as_f64).map(|x| x as f32).unwrap_or(d.fps),
             output: v.get("output").and_then(Value::as_str).unwrap_or("").to_string(),
             discrete_gpu: v.get("discrete_gpu").and_then(Value::as_bool).unwrap_or(d.discrete_gpu),
+            pause_vram: v.get("pause_vram").and_then(Value::as_bool).unwrap_or(d.pause_vram),
             wallpaper_engine: v.get("wallpaper_engine").and_then(Value::as_str).unwrap_or("").to_string(),
             muted: v.get("muted").and_then(Value::as_bool).unwrap_or(d.muted),
             audio_output_device: v.get("audio_output_device").and_then(Value::as_str).and_then(parse_audio_output_device),
@@ -512,6 +582,7 @@ impl Settings {
             "fps": self.fps,
             "output": if out.is_empty() { Value::Null } else { Value::from(out) },
             "discrete_gpu": self.discrete_gpu,
+            "pause_vram": self.pause_vram,
             "wallpaper_engine": if we.is_empty() { Value::Null } else { Value::from(we) },
             "muted": self.muted,
             "audio_output_device": self.audio_output_device.as_deref().and_then(parse_audio_output_device).map_or(Value::Null, Value::from),
@@ -1037,7 +1108,7 @@ mod tests {
             {"name":"DP-1","key":"Acme B","mode":"duplicate","of":"Acme A","anchor":"eDP-1","playing":"42","size":[2560,1080]},
             {"name":"DP-2","key":"Acme C","mode":"own","of":null,"anchor":"DP-2","playing":"42","size":[1280,1024]}]}"#));
         assert_eq!(s.screens.len(), 3);
-        assert_eq!(s.screens[1], ScreenStatus { name: "DP-1".into(), key: "Acme B".into(), mode: "duplicate".into(), of: "Acme A".into(), anchor: "eDP-1".into(), playing: Some("42".into()), size: Some([2560.0, 1080.0]), playlist: None });
+        assert_eq!(s.screens[1], ScreenStatus { name: "DP-1".into(), key: "Acme B".into(), mode: "duplicate".into(), of: "Acme A".into(), anchor: "eDP-1".into(), playing: Some("42".into()), size: Some([2560.0, 1080.0]), playlist: None, muted: false, screen_muted: false, flip: false });
         assert_eq!(s.own_screens(), ["eDP-1", "DP-2"]);
         assert_eq!(s.own_playing("42"), ["eDP-1", "DP-2"]);
         assert!(s.own_playing("7").is_empty());
@@ -1056,6 +1127,45 @@ mod tests {
         assert_eq!(display_mode(&d, &scr), ("extend".to_string(), "Acme A".to_string()));
         set_display(&mut d, "Acme B", "own", "Acme A");
         assert_eq!(d, json!({"Acme B": {"mode": "own"}}));
+    }
+
+    #[test]
+    fn display_flip_and_muted_preserve_flags_and_reject_source_flip() {
+        let mut d = Value::Null;
+        assert_eq!(set_display_flip(&mut d, "Acme A", "own", "", true), Err(FLIP_LIMITATION_MSG));
+        assert!(set_display_flip(&mut d, "Acme C", "extend", "Acme A", true).is_err());
+        assert_eq!(can_flip_display("duplicate"), Ok(()));
+        assert_eq!(can_flip_display("own"), Err(FLIP_LIMITATION_MSG));
+        assert!(can_flip_display("extend").is_err());
+
+        set_display_flip(&mut d, "Acme B", "duplicate", "Acme A", true).unwrap();
+        assert_eq!(d["Acme B"], json!({"mode": "duplicate", "of": "Acme A", "flip": true}));
+        set_display_muted(&mut d, "Acme B", "duplicate", "Acme A", true);
+        assert_eq!(d["Acme B"], json!({"mode": "duplicate", "of": "Acme A", "flip": true, "muted": true}));
+
+        let s = ScreenStatus { name: "DP-1".into(), key: "Acme B".into(), mode: "duplicate".into(), of: "Acme A".into(), ..Default::default() };
+        assert!(display_flip(&d, &s));
+        assert!(display_muted(&d, &s));
+
+        // Switching to own clears flip while preserving muted.
+        set_display(&mut d, "Acme B", "own", "Acme A");
+        assert_eq!(d["Acme B"], json!({"mode": "own", "muted": true}));
+        assert!(!display_flip(&d, &s));
+        assert!(display_muted(&d, &s));
+
+        // Clearing muted omits the key.
+        set_display_muted(&mut d, "Acme B", "own", "", false);
+        assert_eq!(d["Acme B"], json!({"mode": "own"}));
+    }
+
+    #[test]
+    fn status_parses_screen_muted_and_flip_flags() {
+        let s = parse_status(Some(r#"{"playing":"42","screens":[
+            {"name":"eDP-1","key":"A","mode":"own","anchor":"eDP-1","muted":true,"screen_muted":true,"flip":false},
+            {"name":"DP-1","key":"B","mode":"duplicate","of":"A","anchor":"eDP-1","muted":true,"screen_muted":false,"flip":true}
+        ]}"#));
+        assert!(s.screens[0].muted && s.screens[0].screen_muted && !s.screens[0].flip);
+        assert!(s.screens[1].muted && !s.screens[1].screen_muted && s.screens[1].flip);
     }
 
     #[test]
@@ -1249,6 +1359,20 @@ malformed line without tabs
             assert_eq!(Settings::from_json(&json!({"msaa": bad})).msaa, "none", "{bad}");
         }
         assert!(!needs_restart(&d, &Settings::from_json(&json!({"msaa": "none"}))));
+    }
+
+    #[test]
+    fn pause_vram_round_trips_and_restarts_the_daemon() {
+        let d = Settings::default();
+        assert!(!d.pause_vram);
+        assert_eq!(d.to_json()["pause_vram"], false);
+        let s = Settings { pause_vram: true, ..d.clone() };
+        assert_eq!(s.to_json()["pause_vram"], true);
+        assert_eq!(Settings::from_json(&s.to_json()), s);
+        assert!(!Settings::from_json(&json!({"pause_vram": "yes"})).pause_vram);
+        assert!(!Settings::from_json(&json!({})).pause_vram);
+        assert!(needs_restart(&d, &s));
+        assert!(needs_restart(&s, &d));
     }
 
     #[test]

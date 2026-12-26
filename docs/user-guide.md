@@ -30,10 +30,13 @@ How to use rust-lwpe once it is installed. Installation is in the [README](../RE
 | `rust-lwpe list [--json]` | list Workshop items; `-` marks items missing a file or helper |
 | `rust-lwpe play <id or folder> [--output NAME]` | play a scene, video, or web wallpaper, on the first screen or on screen NAME |
 | `rust-lwpe playlist <name> [--output NAME]` | play a saved playlist, on the first screen or on screen NAME |
-| `rust-lwpe profile <name>` | load a saved display layout, wallpaper, and playlist profile |
+| `rust-lwpe profile <name>` | load a saved display layout, wallpaper, playlist, and options profile |
 | `rust-lwpe stop [--output NAME]` | show nothing on the first screen or on screen NAME |
 | `rust-lwpe pause [on\|off\|toggle] [--output NAME]` | pause or resume wallpapers (default: toggle), on all screens or on screen NAME |
-| `rust-lwpe mute [on\|off\|toggle] [--output NAME]` | mute or unmute wallpaper sound (default: toggle), on all screens or on screen NAME |
+| `rust-lwpe mute [on\|off\|toggle] [--output NAME]` | mute or unmute wallpaper sound (default: toggle), on all screens or on screen NAME (per-screen mute is saved in `settings.json`) |
+| `rust-lwpe copy <FROM> <TO>` | copy a display's wallpaper and playlist to another display (sets TO to `own`) |
+| `rust-lwpe swap <A> <B>` | swap the wallpapers and playlists of two `own` displays |
+| `rust-lwpe flip [on\|off\|toggle] --output NAME` | flip a `duplicate` (clone) display horizontally (default: toggle) |
 | `rust-lwpe next [--output NAME]` | play the next wallpaper in the active playlist, or the next supported Workshop item |
 | `rust-lwpe status [--json]` | what each screen shows and the daemon's memory |
 | `rust-lwpe quit` | stop the daemon |
@@ -43,9 +46,9 @@ How to use rust-lwpe once it is installed. Installation is in the [README](../RE
 
 Each screen's last played wallpaper comes back when the daemon restarts.
 
-Bind `pause`, `mute`, `next` or `stop` in your Wayland compositor config (for example Hyprland `bind` or Sway `bindsym`) to control wallpapers with global hotkeys without running an extra background process. `pause` and `mute` apply to every screen when `--output` is omitted; `next` acts on the first screen (or the screen given to `--output`), clears a manual pause on that screen, and returns an error on a time-of-day playlist. Manual `pause` and `mute` are runtime state and reset when the daemon restarts. Unmuting from the command line starts audio for currently loaded wallpapers without reloading the scene.
+Bind `pause`, `mute`, `next` or `stop` in your Wayland compositor config (for example Hyprland `bind` or Sway `bindsym`) to control wallpapers with global hotkeys without running an extra background process. `pause` and `mute` apply to every screen when `--output` is omitted; `next` acts on the first screen (or the screen given to `--output`), clears a manual pause on that screen, and returns an error on a time-of-day playlist. Manual `pause` and global `mute` (without `--output`) are runtime state and reset when the daemon restarts; per-display mute (`mute --output NAME`) is saved in `settings.json` under `displays.<key>.muted`. Unmuting from the command line starts audio for currently loaded wallpapers without reloading the scene.
 
-Pass `--window` to `rust-lwpe run` to play a scene or video wallpaper in a regular Wayland (`xdg-shell`) window instead of a layer-shell background surface. `--size WxH` sets the initial window size (default `1280x720`, each side `64` to `8192`); the compositor may resize the window, and closing it exits `rust-lwpe run`. Interactive scenes receive pointer input inside the window. `--window` is not supported with `daemon` or web wallpapers.
+Pass `--window` to `rust-lwpe run` to play a scene or video wallpaper in a regular Wayland (`xdg-shell`) window instead of a layer-shell background surface. `--size WxH` sets the initial window size (default `1280x720`, each side `64` to `8192`); the compositor may resize the window, and closing it exits `rust-lwpe run`. Interactive scenes receive pointer input inside the window. In the desktop app, click **Play in Window** next to **Set as wallpaper** in a wallpaper's panel to open it in a detached window (it runs `rust-lwpe run <id> --window` and closes independently of the app). `--window` is not supported with `daemon` or web wallpapers.
 
 ## Playlists
 
@@ -55,9 +58,9 @@ Playlists are saved in `~/.config/rust-lwpe/playlists/<name>.json` in Wallpaper 
 
 ## Profiles
 
-A profile saves your display layout (`own`, `duplicate` and `extend` modes), each anchor screen's wallpaper, and any active playlist under a name. Open **Profiles** in the desktop app's top bar to save the current setup (overwriting if the name already exists), load a saved profile, or delete one. Profiles are stored in `~/.config/rust-lwpe/profiles/<name>.json`.
+A profile saves your display layout (`own`, `duplicate` and `extend` modes), each anchor screen's wallpaper, any active playlist, and each saved wallpaper's options from `wallpapers/<id>.json` under a name. Open **Profiles** in the desktop app's top bar to save the current setup (overwriting if the name already exists), load a saved profile, or delete one. Profiles are stored in `~/.config/rust-lwpe/profiles/<name>.json`.
 
-Run `rust-lwpe profile <name>` to load a saved profile from the command line or a compositor key binding. Loading a profile updates `displays` in `settings.json`, regroups connected screens, and reloads the saved wallpapers and playlists. Per-wallpaper options in `wallpapers/<id>.json` are shared across profiles rather than snapshotted per profile.
+Run `rust-lwpe profile <name>` to load a saved profile from the command line or a compositor key binding. Loading a profile writes any snapshotted wallpaper options back to `wallpapers/<id>.json` before updating `displays` in `settings.json`, regrouping connected screens, and reloading the saved wallpapers and playlists. Older profiles without an `options` object still load without changing existing `wallpapers/<id>.json` files, and options for wallpapers not listed in the profile are left untouched.
 
 ## Desktop app
 
@@ -160,6 +163,13 @@ A mirrored or extended group draws its wallpaper once and copies it to each scre
 
 `play` and `stop` without `--output` act on the first screen. `--output` with a screen that duplicates or extends another fails and names the screen it follows; set it to **Own wallpaper** first. **Only this screen** in the settings (`output` in `settings.json`, or `daemon --output NAME`) limits rust-lwpe to one screen.
 
+Each display in **Settings > Displays** also has these actions:
+
+- **Mute / Unmute** (`rust-lwpe mute on|off|toggle --output NAME`): silences that display and saves `"muted": true` under `displays.<key>` in `settings.json`. In a duplicated or extended group, audio is muted when global mute is on, the group's anchor (source) display is muted, or every member display is muted; muting a follower alone in the CLI or GUI is rejected with a message pointing at its source display.
+- **Copy to** (`rust-lwpe copy <FROM> <TO>`): copies the source display's wallpaper (and playlist, if any) to the target display, switching the target to **Own wallpaper** and clearing any clone flip flag on it.
+- **Swap with** (`rust-lwpe swap <A> <B>`): swaps the assigned wallpapers and playlists between two **Own wallpaper** displays.
+- **Flip clone display** (`rust-lwpe flip [on|off|toggle] --output NAME`): mirrors a **Duplicate** display left to right and saves `"flip": true` under `displays.<key>`. Scene and video wallpapers flip during the swapchain blit without an extra GPU image, and web wallpapers mirror via CSS `transform: scaleX(-1)`. Mouse coordinates on a flipped clone mirror to match. At least one display must remain the source display and cannot be flipped; `own` and `extend` displays are rejected in both the CLI and the GUI (shown disabled with a `(!)` tooltip).
+
 ## Screen shape
 
 When a wallpaper and the screen have different shapes, the **Scaling** option at the top of each scene or video wallpaper's options decides what you see:
@@ -238,6 +248,15 @@ If your GPU does not support the requested sample count for both color and depth
 
 **Normal** never raises priority above the launch value, which would require extra privileges. Changing this setting in the desktop app restarts a running daemon so switching from **Below normal** back to **Normal** takes effect. If `setpriority` fails, the daemon logs a warning to stderr and keeps running.
 
+## Pause when VRAM is exhausted
+
+**Settings > Pause when VRAM is exhausted** (`pause_vram` in `settings.json`, off by default) checks device-local GPU video memory roughly every 2 seconds and pauses active wallpapers when VRAM is nearly full, without stopping the daemon or breaking CLI/IPC commands:
+
+- **Pause**: when usage reaches **95%** of the reported budget/total, or less than **256 MiB** remains.
+- **Resume**: once usage drops to **85%** or less **and** at least **512 MiB** remains.
+
+It queries `VK_EXT_memory_budget` on the open Vulkan device when advertised, and falls back to Linux DRM sysfs (`mem_info_vram_used` / `mem_info_vram_total` under `/sys/class/drm/card*/device/`) for the matching vendor and device IDs. No extra thread or subprocess is spawned, and nothing is polled when the setting is off. If neither source is available (or total budget is zero), the wallpaper is never paused falsely. Warnings are logged to stderr on enter and recovery, and `rust-lwpe status` reports `vram_paused` (plus `(VRAM exhausted)` in text output). It is inactive in `rust-lwpe run --window` mode.
+
 ## Mouse
 
 Scenes that react to the mouse get the pointer position and the left button while the pointer is over bare desktop, scenes with camera parallax shift their layers by depth as the pointer moves, and scene scripts get hover, press, release, click and drag events on their layers, so buttons and sliders work. Over a window, they keep the last position. The **Mouse** option (on by default) turns this off for that wallpaper; it shows only for scenes that use the mouse. With **Fix for KDE**, the wallpaper never takes mouse input, so desktop icons and clicks keep working.
@@ -300,6 +319,6 @@ Plasma 6 supports `wlr-layer-shell`, but its desktop covers the background layer
 | `RUST_LWPE_ASSETS` | `steamapps/common/wallpaper_engine/assets` in the same library |
 | `RUST_LWPE_GPU=discrete` | use the discrete GPU instead of the integrated one |
 
-Saved settings live in `~/.config/rust-lwpe/settings.json` (`fix_for_kde`, `override_wallpaper`, `fps`, `output`, `discrete_gpu`, `post_processing` (`"disabled"`, `"enabled"` or `"ultra"`), `resolution` (`"full"`, `"half"` or `"auto"`), `msaa` (`"none"`, `"x2"`, `"x4"` or `"x8"`), `process_priority` (`"normal"` or `"belownormal"`), `media_blocklist` (array of MPRIS player names to ignore), `audioinputdevice`, `audioinputvolume` (`0` to `200`, default `50`), `audioinputthreshold` (`0` to `10`, default `0`), `wallpaper_engine`, `muted`, `audio_output_device` (PulseAudio/PipeWire sink name, or `null` for default), the six `playback_` keys, `playback_screens`, `application_rules`, `keys` (the app's keys, see [Keyboard](#keyboard)), and `displays`, which maps a monitor's make and model to `{"mode": "own"}`, `{"mode": "duplicate", "of": "<make> <model>"}` or `{"mode": "extend", "of": "<make> <model>"}`); command-line flags override them. The wallpaper each monitor plays is kept in `~/.local/state/rust-lwpe/screens.json`. Saved profiles live under `~/.config/rust-lwpe/profiles/<name>.json`. Saved local presets live under `~/.config/rust-lwpe/presets/<id>/<name>.json`. A wallpaper's changed options live in `~/.config/rust-lwpe/wallpapers/<id>.json` and apply the next time it plays. The same file holds `_scaling` (`"fill"`, `"fit"`, `"stretch"`, `"center"` or `"free"`), `_position`, `_x` and `_y` (0 to 100), `_zoom` (0 to 200), `_bars` (`"black"` or `"edge"`), `_mouse` (`false` turns the mouse off), `_particles` and `_audio` (`false` turns particles or audio reactivity off), `_volume` (0 to 100), `_rate` (a scene's or video's **Playback rate**, 10 to 200, 100 by default), `_flip`, `_color`, `_brightness`, `_contrast`, `_saturation` and `_hue` (0 to 100), `_filter` (a filter's file name, such as `"lutx32_amber"`), `_filter_amount` (0 to 100) and `_sound` (the custom sound's full path).
+Saved settings live in `~/.config/rust-lwpe/settings.json` (`fix_for_kde`, `override_wallpaper`, `fps`, `output`, `discrete_gpu`, `pause_vram`, `post_processing` (`"disabled"`, `"enabled"` or `"ultra"`), `resolution` (`"full"`, `"half"` or `"auto"`), `msaa` (`"none"`, `"x2"`, `"x4"` or `"x8"`), `process_priority` (`"normal"` or `"belownormal"`), `media_blocklist` (array of MPRIS player names to ignore), `audioinputdevice`, `audioinputvolume` (`0` to `200`, default `50`), `audioinputthreshold` (`0` to `10`, default `0`), `wallpaper_engine`, `muted`, `audio_output_device` (PulseAudio/PipeWire sink name, or `null` for default), the six `playback_` keys, `playback_screens`, `application_rules`, `keys` (the app's keys, see [Keyboard](#keyboard)), and `displays`, which maps a monitor's make and model to `{"mode": "own"}`, `{"mode": "duplicate", "of": "<make> <model>"}` or `{"mode": "extend", "of": "<make> <model>"}`, with optional `"muted": true` and, on `duplicate` entries, `"flip": true`); command-line flags override them. The wallpaper each monitor plays is kept in `~/.local/state/rust-lwpe/screens.json`. Saved profiles live under `~/.config/rust-lwpe/profiles/<name>.json`. Saved local presets live under `~/.config/rust-lwpe/presets/<id>/<name>.json`. A wallpaper's changed options live in `~/.config/rust-lwpe/wallpapers/<id>.json` and apply the next time it plays. The same file holds `_scaling` (`"fill"`, `"fit"`, `"stretch"`, `"center"` or `"free"`), `_position`, `_x` and `_y` (0 to 100), `_zoom` (0 to 200), `_bars` (`"black"` or `"edge"`), `_mouse` (`false` turns the mouse off), `_particles` and `_audio` (`false` turns particles or audio reactivity off), `_volume` (0 to 100), `_rate` (a scene's or video's **Playback rate**, 10 to 200, 100 by default), `_flip`, `_color`, `_brightness`, `_contrast`, `_saturation` and `_hue` (0 to 100), `_filter` (a filter's file name, such as `"lutx32_amber"`), `_filter_amount` (0 to 100) and `_sound` (the custom sound's full path).
 
 By default only the boot GPU's Vulkan driver is loaded and implicit Vulkan layers are off. Setting `VK_LOADER_DRIVERS_SELECT` or `VK_LOADER_LAYERS_DISABLE` yourself overrides that.

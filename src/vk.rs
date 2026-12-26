@@ -57,6 +57,106 @@ pub fn clamp_sample_count(requested: u32, supported: vk::SampleCountFlags) -> vk
     vk::SampleCountFlags::TYPE_1
 }
 
+/// Current device-local VRAM usage and budget reported by Vulkan or DRM sysfs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VramUsage {
+    pub used_bytes: u64,
+    pub budget_bytes: u64,
+}
+
+const MAX_SYSFS_BYTES: usize = 64;
+
+/// Sums usage and budget across `DEVICE_LOCAL` Vulkan memory heaps with non-zero budgets.
+/// Returns `None` if no usable device-local heap budget is reported.
+pub fn summarize_vk_memory_budget(
+    mem: &vk::PhysicalDeviceMemoryProperties,
+    budget: &vk::PhysicalDeviceMemoryBudgetPropertiesEXT<'_>,
+) -> Option<VramUsage> {
+    let count = (mem.memory_heap_count as usize).min(vk::MAX_MEMORY_HEAPS);
+    let mut used_bytes = 0u64;
+    let mut budget_bytes = 0u64;
+    for i in 0..count {
+        if !mem.memory_heaps[i].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL) {
+            continue;
+        }
+        let b = budget.heap_budget[i];
+        if b == 0 {
+            continue;
+        }
+        used_bytes = used_bytes.saturating_add(budget.heap_usage[i]);
+        budget_bytes = budget_bytes.saturating_add(b);
+    }
+    (budget_bytes > 0).then_some(VramUsage { used_bytes, budget_bytes })
+}
+
+fn read_sysfs_bounded(path: &std::path::Path) -> Option<String> {
+    use std::io::Read;
+    let f = std::fs::File::open(path).ok()?;
+    let mut buf = Vec::with_capacity(MAX_SYSFS_BYTES);
+    let n = f.take((MAX_SYSFS_BYTES + 1) as u64).read_to_end(&mut buf).ok()?;
+    if n > MAX_SYSFS_BYTES {
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
+
+fn read_sysfs_u64(path: &std::path::Path) -> Option<u64> {
+    read_sysfs_bounded(path)?.trim().parse::<u64>().ok()
+}
+
+fn read_sysfs_hex(path: &std::path::Path) -> Option<u32> {
+    let s = read_sysfs_bounded(path)?;
+    let s = s.trim();
+    let hex = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
+    u32::from_str_radix(hex, 16).ok()
+}
+
+fn is_drm_card_name(name: &str) -> bool {
+    name.strip_prefix("card").is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Reads VRAM usage from Linux DRM sysfs (`<drm>/card*/device/mem_info_vram_{used,total}`).
+/// When `match_ids` is `Some((vendor_id, device_id))`, only a unique card whose sysfs `vendor`
+/// and `device` hex IDs match is accepted, avoiding false readings from another or duplicate GPU.
+pub fn read_sysfs_vram(drm: &std::path::Path, match_ids: Option<(u32, u32)>) -> Option<VramUsage> {
+    let mut cards: Vec<(String, std::path::PathBuf)> = std::fs::read_dir(drm)
+        .ok()?
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            is_drm_card_name(&name).then(|| (name, e.path().join("device")))
+        })
+        .collect();
+    cards.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut found: Option<VramUsage> = None;
+    for (_, dev) in cards {
+        if let Some((want_vid, want_did)) = match_ids {
+            let (Some(vid), Some(did)) = (read_sysfs_hex(&dev.join("vendor")), read_sysfs_hex(&dev.join("device"))) else {
+                continue;
+            };
+            if vid != want_vid || did != want_did {
+                continue;
+            }
+        }
+        let (Some(used_bytes), Some(budget_bytes)) = (
+            read_sysfs_u64(&dev.join("mem_info_vram_used")),
+            read_sysfs_u64(&dev.join("mem_info_vram_total")),
+        ) else {
+            continue;
+        };
+        if budget_bytes > 0 {
+            if match_ids.is_none() {
+                return Some(VramUsage { used_bytes, budget_bytes });
+            }
+            if found.is_some() {
+                return None;
+            }
+            found = Some(VramUsage { used_bytes, budget_bytes });
+        }
+    }
+    found
+}
+
 pub struct Gpu {
     _entry: ash::Entry,
     _instance: ash::Instance,
@@ -75,6 +175,10 @@ pub struct Gpu {
     pub swap_sampled: bool,
     /// Sample counts supported by both framebuffer color and depth attachments.
     pub msaa_sample_counts: vk::SampleCountFlags,
+    /// Whether `VK_EXT_memory_budget` was advertised and enabled on this device.
+    pub memory_budget: bool,
+    vendor_id: u32,
+    device_id: u32,
 }
 
 impl Gpu {
@@ -95,7 +199,7 @@ impl Gpu {
         } else {
             vk::PhysicalDeviceType::INTEGRATED_GPU
         };
-        let mut best: Option<(u8, vk::PhysicalDevice, u32, String, u64, f32, vk::SampleCountFlags)> = None;
+        let mut best: Option<(u8, vk::PhysicalDevice, u32, String, u64, f32, vk::SampleCountFlags, u32, u32)> = None;
         for pdev in unsafe { instance.enumerate_physical_devices()? } {
             let props = unsafe { instance.get_physical_device_properties(pdev) };
             if props.api_version < vk::API_VERSION_1_3 {
@@ -114,13 +218,18 @@ impl Gpu {
                 let ubo_align = props.limits.min_uniform_buffer_offset_alignment.max(16);
                 let aniso = unsafe { instance.get_physical_device_features(pdev) }.sampler_anisotropy == vk::TRUE;
                 let msaa_sample_counts = props.limits.framebuffer_color_sample_counts & props.limits.framebuffer_depth_sample_counts;
-                best = Some((score, pdev, qfi, name, ubo_align, if aniso { props.limits.max_sampler_anisotropy.min(16.0) } else { 1.0 }, msaa_sample_counts));
+                best = Some((score, pdev, qfi, name, ubo_align, if aniso { props.limits.max_sampler_anisotropy.min(16.0) } else { 1.0 }, msaa_sample_counts, props.vendor_id, props.device_id));
             }
         }
-        let (_, pdev, qfi, name, ubo_align, max_aniso, msaa_sample_counts) = best.ok_or("no Vulkan 1.3 GPU can present to this Wayland surface")?;
+        let (_, pdev, qfi, name, ubo_align, max_aniso, msaa_sample_counts, vendor_id, device_id) = best.ok_or("no Vulkan 1.3 GPU can present to this Wayland surface")?;
         let prio = [1.0];
         let qinfo = [vk::DeviceQueueCreateInfo::default().queue_family_index(qfi).queue_priorities(&prio)];
-        let dexts = [khr::swapchain::NAME.as_ptr()];
+        let memory_budget = unsafe { instance.enumerate_device_extension_properties(pdev) }
+            .is_ok_and(|exts| exts.iter().any(|e| e.extension_name_as_c_str().ok() == Some(vk::EXT_MEMORY_BUDGET_NAME)));
+        let mut dexts = vec![khr::swapchain::NAME.as_ptr()];
+        if memory_budget {
+            dexts.push(vk::EXT_MEMORY_BUDGET_NAME.as_ptr());
+        }
         let mut f13 = vk::PhysicalDeviceVulkan13Features::default().dynamic_rendering(true).synchronization2(true);
         let device = unsafe {
             instance.create_device(
@@ -139,7 +248,28 @@ impl Gpu {
         };
         let swap_fn = khr::swapchain::Device::new(&instance, &device);
         let swap_sampled = unsafe { surface_fn.get_physical_device_surface_capabilities(pdev, surface) }.is_ok_and(|c| c.supported_usage_flags.contains(vk::ImageUsageFlags::SAMPLED));
-        Ok((Gpu { _entry: entry, _instance: instance, pdev, device, queue, mem, pool, surface_fn, swap_fn, wl_fn, name, ubo_align, max_aniso, swap_sampled, msaa_sample_counts }, surface))
+        Ok((Gpu { _entry: entry, _instance: instance, pdev, device, queue, mem, pool, surface_fn, swap_fn, wl_fn, name, ubo_align, max_aniso, swap_sampled, msaa_sample_counts, memory_budget, vendor_id, device_id }, surface))
+    }
+
+    /// Queries device-local VRAM usage and budget lazily without extra threads or subprocesses.
+    /// Uses `VK_EXT_memory_budget` when enabled on this device, falling back to Linux DRM sysfs.
+    pub fn vram_usage(&self) -> Option<VramUsage> {
+        if self.memory_budget {
+            let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+            let mem = {
+                let mut props = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
+                // SAFETY: Vulkan 1.3 provides `get_physical_device_memory_properties2`, and
+                // `VK_EXT_memory_budget` is enabled on this device when `self.memory_budget` is true.
+                unsafe {
+                    self._instance.get_physical_device_memory_properties2(self.pdev, &mut props);
+                }
+                props.memory_properties
+            };
+            if let Some(usage) = summarize_vk_memory_budget(&mem, &budget) {
+                return Some(usage);
+            }
+        }
+        read_sysfs_vram(std::path::Path::new("/sys/class/drm"), Some((self.vendor_id, self.device_id)))
     }
 
     pub fn msaa_samples(&self, msaa: Msaa) -> vk::SampleCountFlags {
@@ -452,13 +582,20 @@ pub fn blit(d: &ash::Device, cb: vk::CommandBuffer, src: &Texture, dst: &Texture
     barrier(d, cb, dst.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, ro, 1);
 }
 
-pub fn blit_to_swapchain(d: &ash::Device, cb: vk::CommandBuffer, src: vk::Image, rect: [f32; 4], dst: vk::Image, size: vk::Extent2D) {
+pub fn blit_dst_offsets(size: vk::Extent2D, flip: bool) -> [vk::Offset3D; 2] {
+    if flip {
+        [vk::Offset3D { x: size.width as i32, y: 0, z: 0 }, vk::Offset3D { x: 0, y: size.height as i32, z: 1 }]
+    } else {
+        [vk::Offset3D::default(), vk::Offset3D { x: size.width as i32, y: size.height as i32, z: 1 }]
+    }
+}
+
+pub fn blit_to_swapchain(d: &ash::Device, cb: vk::CommandBuffer, src: vk::Image, rect: [f32; 4], dst: vk::Image, size: vk::Extent2D, flip: bool) {
     let sub = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
     let at = |x: f32, y: f32| vk::Offset3D { x: x.round() as i32, y: y.round() as i32, z: 0 };
-    let mut to = vk::Offset3D { x: size.width as i32, y: size.height as i32, z: 1 };
     let mut src_end = at(rect[0] + rect[2], rect[1] + rect[3]);
-    (src_end.z, to.z) = (1, 1);
-    let r = [vk::ImageBlit::default().src_subresource(sub).src_offsets([at(rect[0], rect[1]), src_end]).dst_subresource(sub).dst_offsets([vk::Offset3D::default(), to])];
+    src_end.z = 1;
+    let r = [vk::ImageBlit::default().src_subresource(sub).src_offsets([at(rect[0], rect[1]), src_end]).dst_subresource(sub).dst_offsets(blit_dst_offsets(size, flip))];
     barrier(d, cb, dst, vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL, 1);
     unsafe { d.cmd_blit_image(cb, src, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &r, vk::Filter::LINEAR) };
     barrier(d, cb, dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::PRESENT_SRC_KHR, 1);
@@ -639,5 +776,121 @@ mod tests {
         let color = up_to_4 | vk::SampleCountFlags::TYPE_8;
         let depth = up_to_4;
         assert_eq!(Msaa::X8.resolve_samples(color & depth), vk::SampleCountFlags::TYPE_4);
+    }
+
+    #[test]
+    fn summarize_vk_memory_budget_filters_device_local_and_zero_budgets() {
+        let mib = 1024 * 1024;
+        let mut mem = vk::PhysicalDeviceMemoryProperties::default();
+        let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+
+        // Empty heap list.
+        assert_eq!(summarize_vk_memory_budget(&mem, &budget), None);
+
+        // Only host-visible (non-DEVICE_LOCAL) heap.
+        mem.memory_heap_count = 1;
+        mem.memory_heaps[0].flags = vk::MemoryHeapFlags::empty();
+        budget.heap_usage[0] = 1000 * mib;
+        budget.heap_budget[0] = 4000 * mib;
+        assert_eq!(summarize_vk_memory_budget(&mem, &budget), None);
+
+        // Partial heaps: skip non-DEVICE_LOCAL and zero-budget DEVICE_LOCAL heaps, sum the rest.
+        mem.memory_heap_count = 4;
+        mem.memory_heaps[0].flags = vk::MemoryHeapFlags::DEVICE_LOCAL;
+        budget.heap_usage[0] = 3000 * mib;
+        budget.heap_budget[0] = 4000 * mib;
+
+        mem.memory_heaps[1].flags = vk::MemoryHeapFlags::empty();
+        budget.heap_usage[1] = 8000 * mib;
+        budget.heap_budget[1] = 16000 * mib;
+
+        mem.memory_heaps[2].flags = vk::MemoryHeapFlags::DEVICE_LOCAL;
+        budget.heap_usage[2] = 500 * mib;
+        budget.heap_budget[2] = 0;
+
+        mem.memory_heaps[3].flags = vk::MemoryHeapFlags::DEVICE_LOCAL;
+        budget.heap_usage[3] = 200 * mib;
+        budget.heap_budget[3] = 256 * mib;
+
+        assert_eq!(
+            summarize_vk_memory_budget(&mem, &budget),
+            Some(VramUsage { used_bytes: 3200 * mib, budget_bytes: 4256 * mib })
+        );
+
+        // Over-budget heap preserves exact usage above budget.
+        mem.memory_heap_count = 1;
+        budget.heap_usage[0] = 5000 * mib;
+        budget.heap_budget[0] = 4000 * mib;
+        assert_eq!(
+            summarize_vk_memory_budget(&mem, &budget),
+            Some(VramUsage { used_bytes: 5000 * mib, budget_bytes: 4000 * mib })
+        );
+
+        // Out-of-bounds memory_heap_count clamps safely to MAX_MEMORY_HEAPS.
+        let mut clamped_mem = vk::PhysicalDeviceMemoryProperties::default();
+        let mut clamped_budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        clamped_mem.memory_heap_count = u32::MAX;
+        clamped_mem.memory_heaps[0].flags = vk::MemoryHeapFlags::DEVICE_LOCAL;
+        clamped_budget.heap_usage[0] = 5000 * mib;
+        clamped_budget.heap_budget[0] = 4000 * mib;
+        assert_eq!(
+            summarize_vk_memory_budget(&clamped_mem, &clamped_budget),
+            Some(VramUsage { used_bytes: 5000 * mib, budget_bytes: 4000 * mib })
+        );
+    }
+
+    #[test]
+    fn read_sysfs_vram_parses_matching_cards_and_rejects_bad_files() {
+        let root = std::env::temp_dir().join(format!("rust_lwpe_vram_sysfs_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let write_card = |name: &str, vid: Option<&str>, did: Option<&str>, used: Option<&str>, total: Option<&str>| {
+            let dev = root.join(name).join("device");
+            std::fs::create_dir_all(&dev).unwrap();
+            if let Some(v) = vid { std::fs::write(dev.join("vendor"), v).unwrap(); }
+            if let Some(d) = did { std::fs::write(dev.join("device"), d).unwrap(); }
+            if let Some(u) = used { std::fs::write(dev.join("mem_info_vram_used"), u).unwrap(); }
+            if let Some(t) = total { std::fs::write(dev.join("mem_info_vram_total"), t).unwrap(); }
+        };
+
+        // Connector directory and missing dir are ignored safely.
+        assert_eq!(read_sysfs_vram(&root.join("missing"), None), None);
+        write_card("card0-DP-1", Some("0x1002\n"), Some("0x1234\n"), Some("100\n"), Some("200\n"));
+        assert_eq!(read_sysfs_vram(&root, None), None);
+
+        // Zero total, non-numeric, and oversized values are skipped.
+        write_card("card0", Some("0x1002\n"), Some("0x1111\n"), Some("100\n"), Some("0\n"));
+        write_card("card1", Some("0x1002\n"), Some("0x2222\n"), Some("notnum\n"), Some("1000\n"));
+        write_card("card2", Some("0x1002\n"), Some("0x3333\n"), Some(&"9".repeat(MAX_SYSFS_BYTES + 1)), Some("1000\n"));
+        assert_eq!(read_sysfs_vram(&root, None), None);
+
+        // Valid cards: matching by vendor/device picks the right GPU and ignores others.
+        write_card("card3", Some("0x1002\n"), Some("0xaaaa\n"), Some("1073741824\n"), Some("4294967296\n"));
+        write_card("card4", Some("0x10de\n"), Some("0xbbbb\n"), Some("8000000000\n"), Some("8589934592\n"));
+        assert_eq!(
+            read_sysfs_vram(&root, None),
+            Some(VramUsage { used_bytes: 1_073_741_824, budget_bytes: 4_294_967_296 })
+        );
+        assert_eq!(
+            read_sysfs_vram(&root, Some((0x10de, 0xbbbb))),
+            Some(VramUsage { used_bytes: 8_000_000_000, budget_bytes: 8_589_934_592 })
+        );
+        assert_eq!(read_sysfs_vram(&root, Some((0x8086, 0x9999))), None);
+
+        // Two identical GPUs sharing vendor/device IDs are ambiguous and return None.
+        write_card("card5", Some("0x10de\n"), Some("0xbbbb\n"), Some("2000000000\n"), Some("8589934592\n"));
+        assert_eq!(read_sysfs_vram(&root, Some((0x10de, 0xbbbb))), None);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn blit_dst_offsets_flips_x_horizontally() {
+        let size = vk::Extent2D { width: 1920, height: 1080 };
+        let normal = blit_dst_offsets(size, false);
+        assert_eq!((normal[0].x, normal[0].y, normal[0].z), (0, 0, 0));
+        assert_eq!((normal[1].x, normal[1].y, normal[1].z), (1920, 1080, 1));
+        let flipped = blit_dst_offsets(size, true);
+        assert_eq!((flipped[0].x, flipped[0].y, flipped[0].z), (1920, 0, 0));
+        assert_eq!((flipped[1].x, flipped[1].y, flipped[1].z), (0, 1080, 1));
     }
 }

@@ -179,6 +179,17 @@ fn playlists_file() -> PathBuf {
     state_file().with_file_name("playlists.json")
 }
 
+fn try_save_screens(file: &Path, m: &HashMap<String, String>) -> Result<(), String> {
+    let encoded = serde_json::to_vec(m).map_err(|e| format!("cannot encode {}: {e}", file.display()))?;
+    crate::profile::write_bytes_atomic(file, &encoded, "screens")
+        .map_err(|e| format!("cannot save {}: {e}", file.display()))
+}
+
+fn try_save_state(eng: &Engine) -> Result<(), String> {
+    try_save_screens(&screens_file(), &eng.saved)?;
+    try_save_screens(&playlists_file(), &eng.playlists)
+}
+
 fn save_state(eng: &Engine) {
     save_screens(&screens_file(), &eng.saved);
     save_screens(&playlists_file(), &eng.playlists);
@@ -289,6 +300,7 @@ pub struct Settings {
     pub process_priority: ProcessPriority,
     pub media_blocklist: Vec<String>,
     pub audio_input: AudioInputSettings,
+    pub pause_vram: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -361,7 +373,7 @@ fn parse_action(v: Option<&Value>) -> Option<Action> {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { fix_for_kde: false, override_wallpaper: true, fps: 30.0, output: None, discrete_gpu: false, wallpaper_engine: None, muted: true, audio_output_device: None, rules: Rules::default(), application_rules: Vec::new(), displays: Value::Null, playback_each: true, post_processing: PostProcessing::default(), resolution: TextureResolution::default(), msaa: Msaa::default(), process_priority: ProcessPriority::default(), media_blocklist: Vec::new(), audio_input: AudioInputSettings::default() }
+        Self { fix_for_kde: false, override_wallpaper: true, fps: 30.0, output: None, discrete_gpu: false, wallpaper_engine: None, muted: true, audio_output_device: None, rules: Rules::default(), application_rules: Vec::new(), displays: Value::Null, playback_each: true, post_processing: PostProcessing::default(), resolution: TextureResolution::default(), msaa: Msaa::default(), process_priority: ProcessPriority::default(), media_blocklist: Vec::new(), audio_input: AudioInputSettings::default(), pause_vram: false }
     }
 }
 
@@ -614,6 +626,7 @@ pub fn load_settings_from(path: &Path) -> Settings {
         process_priority: ProcessPriority::parse(v.get("process_priority")),
         media_blocklist: parse_media_blocklist(v.get("media_blocklist")),
         audio_input: AudioInputSettings::parse(v.get("audioinputdevice"), v.get("audioinputvolume"), v.get("audioinputthreshold")),
+        pause_vram: v.get("pause_vram").and_then(Value::as_bool).unwrap_or(false),
         application_rules: parse_application_rules(v.get("application_rules")),
         rules: {
             let flag = |k: &str| v.get(k).and_then(Value::as_bool).unwrap_or(true);
@@ -866,9 +879,10 @@ pub fn send(cmd: &str, as_json: bool) -> R<()> {
 
 fn status_lines(v: &Value) -> Vec<String> {
     let layer = v["layer"].as_str().unwrap_or("?");
+    let vram_note = if v["vram_paused"] == true { " (paused: VRAM exhausted)" } else { "" };
     let mut out = vec![match v.get("playing").and_then(Value::as_str) {
-        Some(id) => format!("playing {id} on {} ({layer})  rss {} kB  private_dirty {} kB", v["output"].as_str().unwrap_or("default screen"), v["rss_kb"], v["private_dirty_kb"]),
-        None => format!("idle ({layer})  rss {} kB  private_dirty {} kB", v["rss_kb"], v["private_dirty_kb"]),
+        Some(id) => format!("playing {id} on {} ({layer})  rss {} kB  private_dirty {} kB{vram_note}", v["output"].as_str().unwrap_or("default screen"), v["rss_kb"], v["private_dirty_kb"]),
+        None => format!("idle ({layer})  rss {} kB  private_dirty {} kB{vram_note}", v["rss_kb"], v["private_dirty_kb"]),
     }];
     for s in v.get("screens").and_then(Value::as_array).into_iter().flatten() {
         let (name, key) = (s["name"].as_str().unwrap_or("?"), s["key"].as_str().unwrap_or(""));
@@ -884,8 +898,14 @@ fn status_lines(v: &Value) -> Vec<String> {
         if s["paused"] == true {
             flags.push("paused");
         }
+        if s["vram_paused"] == true {
+            flags.push("VRAM exhausted");
+        }
         if s["muted"] == true {
             flags.push("muted");
+        }
+        if s["flip"] == true {
+            flags.push("flipped");
         }
         let suffix = if flags.is_empty() { String::new() } else { format!(" ({})", flags.join(", ")) };
         out.push(format!("  {name} ({key}): {what}{suffix}"));
@@ -950,11 +970,38 @@ fn write_settings_displays(path: &Path, mut doc: Value, displays: &Value) -> Res
         .map_err(|e| format!("cannot save {}: {e}", path.display()))
 }
 
+fn save_display_keys(eng: &Engine, keys: &[String]) -> Result<(), String> {
+    if keys.is_empty() {
+        return Ok(());
+    }
+    let settings_path = config_dir().join("settings.json");
+    let doc = read_settings_object(&settings_path)?;
+    let mut displays = doc.get("displays").filter(|v| v.is_object()).cloned().unwrap_or_else(|| json!({}));
+    for key in keys {
+        let (mode, flip, muted) = eng.display_entry(key);
+        crate::screens::write_display_entry(&mut displays, key, &mode, flip, muted);
+    }
+    write_settings_displays(&settings_path, doc, &displays)
+}
+
+fn parse_pair_cmd<'a>(line: &'a str, cmd: &str) -> Result<(&'a str, &'a str), String> {
+    let mut it = line.split_whitespace();
+    let _ = it.next();
+    let a = it.next().ok_or_else(|| format!("usage: {cmd} <from> <to>"))?;
+    let b = it.next().ok_or_else(|| format!("usage: {cmd} <from> <to>"))?;
+    if let Some(extra) = it.next() {
+        return Err(format!("{cmd}: unexpected argument {extra:?}"));
+    }
+    Ok((a, b))
+}
+
 fn apply_profile(eng: &mut Engine, name: &str) -> Result<(), (bool, String)> {
     let profile = crate::profile::load(name).map_err(|e| (false, e))?;
     let displays_val = crate::profile::displays_to_json(&profile.displays);
     let settings_path = config_dir().join("settings.json");
     let doc = read_settings_object(&settings_path).map_err(|e| (false, e))?;
+    let wallpapers_dir = config_dir().join("wallpapers");
+    crate::profile::restore_options(&wallpapers_dir, &profile.options).map_err(|e| (false, e))?;
     eng.apply_profile(profile.displays, profile.screens, profile.playlists)
         .map_err(|e| (true, e.to_string()))?;
     write_settings_displays(&settings_path, doc, &displays_val).map_err(|e| (true, e))
@@ -988,6 +1035,7 @@ pub fn daemon(output: Option<&str>, fps: f32, layer: LayerLevel, sound: &Setting
     eng.msaa = sound.msaa;
     crate::media::set_blocklist(&sound.media_blocklist);
     eng.audio_input = sound.audio_input.clone();
+    eng.pause_vram = sound.pause_vram;
     let infos = eng.infos();
     let first_key = crate::screens::first(&infos).map(|i| crate::screens::keys(&infos)[i].clone());
     eng.saved = load_screens(&screens_file(), &state_file(), first_key.as_deref());
@@ -1061,7 +1109,34 @@ fn handle(eng: &mut Engine, s: UnixStream, assets: Option<&Path>, output: Option
             Err(e) => json!({"error": e}),
         },
         (Some("mute"), ..) => match parse_toggle_cmd(&line).and_then(|(mode, name)| eng.set_muted(name, mode).map_err(|e| e.to_string())) {
-            Ok(muted) => json!({"ok": true, "muted": muted}),
+            Ok((muted, changed_keys)) => match save_display_keys(eng, &changed_keys) {
+                Ok(()) => json!({"ok": true, "muted": muted}),
+                Err(e) => json!({"error": e}),
+            },
+            Err(e) => json!({"error": e}),
+        },
+        (Some("flip"), ..) => match parse_toggle_cmd(&line).and_then(|(mode, name)| {
+            let screen = name.ok_or_else(|| "usage: flip <on|off|toggle> <output>".to_string())?;
+            eng.set_flip(screen, mode).map_err(|e| e.to_string())
+        }) {
+            Ok((flipped, key)) => match save_display_keys(eng, &[key]) {
+                Ok(()) => json!({"ok": true, "flip": flipped}),
+                Err(e) => json!({"error": e}),
+            },
+            Err(e) => json!({"error": e}),
+        },
+        (Some("copy"), ..) => match parse_pair_cmd(&line, "copy").and_then(|(from, to)| eng.copy(from, to).map_err(|e| e.to_string())) {
+            Ok(changed_keys) => match try_save_state(eng).and_then(|()| save_display_keys(eng, &changed_keys)) {
+                Ok(()) => json!({"ok": true}),
+                Err(e) => json!({"error": e}),
+            },
+            Err(e) => json!({"error": e}),
+        },
+        (Some("swap"), ..) => match parse_pair_cmd(&line, "swap").and_then(|(a, b)| eng.swap(a, b).map_err(|e| e.to_string())) {
+            Ok(()) => match try_save_state(eng) {
+                Ok(()) => json!({"ok": true}),
+                Err(e) => json!({"error": e}),
+            },
             Err(e) => json!({"error": e}),
         },
         (Some("next"), name, None) => match eng.next(name) {
@@ -1077,6 +1152,7 @@ fn handle(eng: &mut Engine, s: UnixStream, assets: Option<&Path>, output: Option
             "screen": eng.first().1,
             "screens": eng.status(),
             "paused": eng.all_paused(),
+            "vram_paused": eng.is_vram_paused(),
             "muted": eng.is_muted(),
             "fps": fps,
             "layer": layer.as_str(),
@@ -1972,6 +2048,7 @@ mod tests {
             {"name": "DP-1", "key": "Acme B", "anchor": "DP-1", "playing": "7", "paused": true, "muted": false},
             {"name": "DP-2", "key": "Acme C", "anchor": "DP-2", "playing": "8", "paused": false, "muted": true},
             {"name": "DP-3", "key": "Acme D", "anchor": "DP-3", "playing": "9", "paused": true, "muted": true},
+            {"name": "DP-4", "key": "Acme E", "anchor": "eDP-1", "playing": "42", "paused": false, "muted": false, "flip": true},
         ]});
         assert_eq!(status_lines(&v), [
             "playing 42 on default screen (background)  rss 1 kB  private_dirty 2 kB",
@@ -1979,6 +2056,61 @@ mod tests {
             "  DP-1 (Acme B): playing 7 (paused)",
             "  DP-2 (Acme C): playing 8 (muted)",
             "  DP-3 (Acme D): playing 9 (paused, muted)",
+            "  DP-4 (Acme E): shows eDP-1 (flipped)",
         ]);
+    }
+
+    #[test]
+    fn pause_vram_defaults_false_and_parses_booleans() {
+        assert!(!Settings::default().pause_vram);
+        let p = std::env::temp_dir().join(format!("rust_lwpe_settings_pause_vram_{}.json", std::process::id()));
+        for (raw, want) in [
+            (r#"{}"#, false),
+            (r#"{"pause_vram":false}"#, false),
+            (r#"{"pause_vram":true}"#, true),
+            (r#"{"pause_vram":"true"}"#, false),
+            (r#"{"pause_vram":1}"#, false),
+        ] {
+            std::fs::write(&p, raw).unwrap();
+            assert_eq!(load_settings_from(&p).pause_vram, want, "{raw}");
+        }
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn status_marks_vram_exhausted_only_when_set() {
+        let v = json!({"playing": "42", "output": null, "layer": "background", "vram_paused": true, "rss_kb": 1, "private_dirty_kb": 2, "screens": [
+            {"name": "eDP-1", "key": "Acme A", "anchor": "eDP-1", "playing": "42", "paused": false, "vram_paused": true, "muted": false},
+            {"name": "DP-1", "key": "Acme B", "anchor": "DP-1", "playing": "7", "paused": true, "vram_paused": true, "muted": true},
+        ]});
+        assert_eq!(status_lines(&v), [
+            "playing 42 on default screen (background)  rss 1 kB  private_dirty 2 kB (paused: VRAM exhausted)",
+            "  eDP-1 (Acme A): playing 42 (VRAM exhausted)",
+            "  DP-1 (Acme B): playing 7 (paused, VRAM exhausted, muted)",
+        ]);
+    }
+
+    #[test]
+    fn pair_command_parses_two_outputs_and_rejects_bad_arity() {
+        assert_eq!(parse_pair_cmd("copy eDP-1 DP-1\n", "copy"), Ok(("eDP-1", "DP-1")));
+        assert_eq!(parse_pair_cmd("swap DP-1 HDMI-A-1", "swap"), Ok(("DP-1", "HDMI-A-1")));
+        assert!(parse_pair_cmd("copy", "copy").is_err());
+        assert!(parse_pair_cmd("copy eDP-1", "copy").is_err());
+        assert!(parse_pair_cmd("swap a b c", "swap").is_err());
+    }
+
+    #[test]
+    fn try_save_screens_writes_atomically_and_reports_errors() {
+        let dir = std::env::temp_dir().join(format!("rust_lwpe_try_save_screens_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("screens.json");
+        let mut m = HashMap::new();
+        m.insert("Acme A".into(), "42".into());
+        assert!(try_save_screens(&file, &m).is_ok());
+        assert_eq!(load_screens(&file, &dir.join("current"), None).get("Acme A").map(String::as_str), Some("42"));
+        // Destination is a directory, so atomic replace fails cleanly.
+        assert!(try_save_screens(&dir, &m).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

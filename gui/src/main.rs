@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 const FILTERS: [&str; 4] = ["All", "Scene", "Video", "Web"];
 const WE_EXAMPLE: &str = "~/.local/share/Steam/steamapps/common/wallpaper_engine";
+const WEB_WINDOW_TOOLTIP: &str = "Web wallpapers cannot play in a window yet.";
 
 /// Tab order of the app's areas.
 const SEARCH: usize = 0;
@@ -49,12 +50,48 @@ fn profile_args(name: &str) -> Vec<String> {
     vec!["profile".to_string(), name.to_string()]
 }
 
-fn cli_path() -> PathBuf {
-    std::env::current_exe()
-        .ok()
-        .and_then(|e| e.parent().map(|d| d.join("rust-lwpe")))
+fn can_play_in_window(kind: &str) -> bool {
+    matches!(kind, "scene" | "video")
+}
+
+fn play_in_window_args(id: &str) -> Vec<String> {
+    vec!["run".to_string(), id.to_string(), "--window".to_string()]
+}
+
+fn play_in_window_command(cli: &Path, id: &str) -> Command {
+    let mut cmd = Command::new(cli);
+    cmd.args(play_in_window_args(id))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0);
+    cmd
+}
+
+fn mute_args(screen: &str, muted: bool) -> Vec<String> {
+    vec!["mute".into(), if muted { "on" } else { "off" }.into(), "--output".into(), screen.into()]
+}
+
+fn copy_args(from: &str, to: &str) -> Vec<String> {
+    vec!["copy".into(), from.into(), to.into()]
+}
+
+fn swap_args(a: &str, b: &str) -> Vec<String> {
+    vec!["swap".into(), a.into(), b.into()]
+}
+
+fn flip_args(screen: &str, flip: bool) -> Vec<String> {
+    vec!["flip".into(), if flip { "on" } else { "off" }.into(), "--output".into(), screen.into()]
+}
+
+fn resolve_cli_path(exe: Option<&Path>) -> PathBuf {
+    exe.and_then(|e| e.parent().map(|d| d.join("rust-lwpe")))
         .filter(|p| p.is_file())
         .unwrap_or_else(|| PathBuf::from("rust-lwpe"))
+}
+
+fn cli_path() -> PathBuf {
+    resolve_cli_path(std::env::current_exe().ok().as_deref())
 }
 
 fn log_path() -> PathBuf {
@@ -347,6 +384,7 @@ struct App {
     playlists_dir: PathBuf,
     playlist_names: Vec<String>,
     profiles_dir: PathBuf,
+    wallpapers_dir: PathBuf,
     profile_entries: Vec<profiles::LocalProfile>,
     profile_selected: Option<String>,
     profile_name: String,
@@ -419,6 +457,7 @@ impl App {
             playlists_dir: model::playlists_dir(),
             playlist_names: vec![],
             profiles_dir: profiles::profiles_dir(),
+            wallpapers_dir: profiles::wallpapers_dir(),
             profile_entries: vec![],
             profile_selected: None,
             profile_name: String::new(),
@@ -566,6 +605,25 @@ impl App {
         self.start()?;
         let screen = self.play_on.clone().filter(|n| self.status.own_screens().contains(&n.as_str()));
         self.cli_bg(ctx, vec![play_args(id, screen.as_deref())]);
+        Ok(())
+    }
+
+    fn play_in_window(&mut self, id: &str, kind: &str) -> Result<(), String> {
+        if !can_play_in_window(kind) {
+            return Err(if kind == "web" {
+                WEB_WINDOW_TOOLTIP.to_string()
+            } else {
+                format!("{kind} wallpapers cannot play in a window.")
+            });
+        }
+        let bin = match std::env::var_os("APPIMAGE") {
+            Some(a) => PathBuf::from(a),
+            None => self.cli.clone(),
+        };
+        let child = play_in_window_command(&bin, id)
+            .spawn()
+            .map_err(|e| format!("cannot play in window: {e}"))?;
+        self.children.push(child);
         Ok(())
     }
 
@@ -1138,14 +1196,20 @@ impl App {
             let playlists_json = profiles::read_json_bounded(&state_dir.join("playlists.json"))?;
             profiles::capture_from_saved(&settings_displays, &screens_json, &playlists_json)
         };
-        let saved = profiles::save_profile(&self.profiles_dir, name, &displays, &screens, &playlists)?;
+        let saved = profiles::save_profile(&self.profiles_dir, &self.wallpapers_dir, name, &displays, &screens, &playlists)?;
         self.profile_entries = profiles::list_profiles(&self.profiles_dir);
         self.profile_selected = Some(saved.name);
         Ok(())
     }
 
     fn load_profile_cmd(&mut self, ctx: &egui::Context, name: &str) -> Result<(), String> {
-        profiles::load_profile(&self.profiles_dir, name)?;
+        let profile = profiles::load_profile(&self.profiles_dir, name)?;
+        profiles::restore_options(&self.wallpapers_dir, &profile.options)?;
+        if let Some(id) = self.selected.clone()
+            && profile.options.contains_key(&id)
+        {
+            self.select(ctx, &id);
+        }
         self.start()?;
         self.cli_bg(ctx, vec![profile_args(name)]);
         Ok(())
@@ -1183,7 +1247,7 @@ impl App {
                     }
                 });
                 ui.label(
-                    egui::RichText::new("Saves the current display layout, wallpapers, and playlists. An existing name is overwritten.")
+                    egui::RichText::new("Saves the current display layout, wallpapers, playlists, and wallpaper options. An existing name is overwritten.")
                         .small()
                         .weak(),
                 );
@@ -1503,10 +1567,14 @@ impl App {
                 ui.add(egui::TextEdit::singleline(&mut self.settings.output).hint_text("all screens")).labelled_by(l.id);
                 info_tip(ui, "Limits rust-lwpe to one output name (for example DP-1 or eDP-1). Leave empty to draw on all screens.");
             });
-            self.displays_ui(ui);
+            self.displays_ui(ui, ctx);
             ui.horizontal(|ui| {
                 ui.checkbox(&mut self.settings.discrete_gpu, "Use discrete GPU");
                 info_tip(ui, "Uses the dedicated GPU instead of the integrated GPU. Uses more power and keeps the discrete GPU awake.");
+            });
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut self.settings.pause_vram, "Pause when VRAM is exhausted");
+                info_tip(ui, "Checks GPU video memory every 2 seconds and pauses wallpapers when usage reaches 95% or under 256 MiB remains. Resumes at 85% or less with at least 512 MiB free. Uses VK_EXT_memory_budget, or Linux DRM sysfs when unavailable.");
             });
             ui.horizontal(|ui| {
                 let l = ui.label("Post-processing");
@@ -1864,9 +1932,9 @@ impl App {
         });
     }
 
-    /// One row per connected screen: show its own wallpaper, duplicate another screen, or extend one.
-    fn displays_ui(&mut self, ui: &mut egui::Ui) {
-        if self.status.screens.len() < 2 {
+    /// One row per connected screen: mode selector plus per-display actions (mute, copy, swap, flip clone).
+    fn displays_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        if self.status.screens.is_empty() {
             return;
         }
         ui.horizontal(|ui| {
@@ -1875,44 +1943,114 @@ impl App {
         });
         let modes = [("own", "Own wallpaper"), ("duplicate", "Duplicate"), ("extend", "Extend")];
         let screens = self.status.screens.clone();
+        let mut cmds: Vec<Vec<String>> = Vec::new();
+        let multi = screens.len() >= 2;
+        let can_cmd = self.status.running && self.pending.is_none();
+        let own_count = screens.iter().filter(|s| s.anchor == s.name).count();
         egui::Grid::new("displays").num_columns(3).show(ui, |ui| {
             for s in &screens {
                 let (mut mode, mut of) = model::display_mode(&self.settings.displays, s);
                 let l = ui.label(&s.name).on_hover_text(&s.key);
                 let before = (mode.clone(), of.clone());
-                egui::ComboBox::from_id_salt(("mode", &s.key))
-                    .selected_text(modes.iter().find(|m| m.0 == mode).map_or("Own wallpaper", |m| m.1))
-                    .show_ui(ui, |ui| {
-                        for (v, n) in modes {
-                            ui.selectable_value(&mut mode, v.to_string(), n);
-                        }
-                    })
-                    .response
-                    .labelled_by(l.id);
-                if mode == "own" {
-                    ui.label("");
-                } else {
-                    let others: Vec<&model::ScreenStatus> = screens.iter().filter(|o| o.key != s.key).collect();
-                    if !others.iter().any(|o| o.key == of) {
-                        of = others.first().map(|o| o.key.clone()).unwrap_or_default();
-                    }
-                    let name = others.iter().find(|o| o.key == of).map_or(String::new(), |o| format!("of {}", o.name));
-                    egui::ComboBox::from_id_salt(("of", &s.key))
-                        .selected_text(name)
+                if multi {
+                    egui::ComboBox::from_id_salt(("mode", &s.key))
+                        .selected_text(modes.iter().find(|m| m.0 == mode).map_or("Own wallpaper", |m| m.1))
                         .show_ui(ui, |ui| {
-                            for o in &others {
-                                ui.selectable_value(&mut of, o.key.clone(), format!("of {}", o.name));
+                            for (v, n) in modes {
+                                ui.selectable_value(&mut mode, v.to_string(), n);
                             }
                         })
                         .response
                         .labelled_by(l.id);
+                    if mode == "own" {
+                        ui.label("");
+                    } else {
+                        let others: Vec<&model::ScreenStatus> = screens.iter().filter(|o| o.key != s.key).collect();
+                        if !others.iter().any(|o| o.key == of) {
+                            of = others.first().map(|o| o.key.clone()).unwrap_or_default();
+                        }
+                        let name = others.iter().find(|o| o.key == of).map_or(String::new(), |o| format!("of {}", o.name));
+                        egui::ComboBox::from_id_salt(("of", &s.key))
+                            .selected_text(name)
+                            .show_ui(ui, |ui| {
+                                for o in &others {
+                                    ui.selectable_value(&mut of, o.key.clone(), format!("of {}", o.name));
+                                }
+                            })
+                            .response
+                            .labelled_by(l.id);
+                    }
+                    if (mode.clone(), of.clone()) != before {
+                        model::set_display(&mut self.settings.displays, &s.key, &mode, &of);
+                    }
+                } else {
+                    ui.label("Own wallpaper");
+                    ui.label("");
                 }
-                if (mode.clone(), of.clone()) != before {
-                    model::set_display(&mut self.settings.displays, &s.key, &mode, &of);
-                }
+                ui.end_row();
+
+                ui.label("");
+                ui.horizontal_wrapped(|ui| {
+                    let is_anchor = s.anchor == s.name;
+                    let muted = model::display_muted(&self.settings.displays, s);
+                    let mute_label = if muted { "Unmute" } else { "Mute" };
+                    let mute_btn = ui.add_enabled(can_cmd && is_anchor, egui::Button::new(mute_label));
+                    if mute_btn.clicked() {
+                        model::set_display_muted(&mut self.settings.displays, &s.key, &mode, &of, !muted);
+                        cmds.push(mute_args(&s.name, !muted));
+                    }
+                    if !is_anchor {
+                        info_tip(ui, &format!("Shares audio with {}. Mute {} or set this display to Own wallpaper.", s.anchor, s.anchor));
+                    }
+
+                    if multi {
+                        let copy_targets: Vec<&model::ScreenStatus> = screens.iter().filter(|o| o.key != s.key && o.name != s.anchor).collect();
+                        ui.add_enabled_ui(can_cmd && !copy_targets.is_empty(), |ui| {
+                            ui.menu_button("Copy to", |ui| {
+                                for dst in copy_targets {
+                                    if ui.button(&dst.name).clicked() {
+                                        model::set_display(&mut self.settings.displays, &dst.key, "own", "");
+                                        cmds.push(copy_args(&s.name, &dst.name));
+                                        ui.close_menu();
+                                    }
+                                }
+                            });
+                        });
+                        ui.add_enabled_ui(can_cmd && is_anchor && own_count >= 2, |ui| {
+                            ui.menu_button("Swap with", |ui| {
+                                for other in screens.iter().filter(|o| o.key != s.key && o.anchor == o.name) {
+                                    if ui.button(&other.name).clicked() {
+                                        cmds.push(swap_args(&s.name, &other.name));
+                                        ui.close_menu();
+                                    }
+                                }
+                            });
+                        });
+                    }
+
+                    let mut flipped = model::display_flip(&self.settings.displays, s);
+                    let flip_check = model::can_flip_display(&mode);
+                    let flip_ready = !self.status.running || self.pending.is_none();
+                    let r = ui.add_enabled(flip_check.is_ok() && flip_ready, egui::Checkbox::new(&mut flipped, "Flip clone display"));
+                    if r.changed()
+                        && let Ok(()) = model::set_display_flip(&mut self.settings.displays, &s.key, &mode, &of, flipped)
+                        && can_cmd
+                        && s.mode == "duplicate"
+                        && s.anchor != s.name
+                    {
+                        cmds.push(flip_args(&s.name, flipped));
+                    }
+                    if let Err(msg) = flip_check {
+                        info_tip(ui, &format!("Flip Clone Display: {msg}"));
+                    }
+                });
+                ui.label("");
                 ui.end_row();
             }
         });
+        if !cmds.is_empty() {
+            self.cli_bg(ctx, cmds);
+        }
     }
 
     fn details(&mut self, ctx: &egui::Context) {
@@ -1988,13 +2126,27 @@ impl App {
                 }
                 let playing = self.playing_here(&item.id);
                 let label = if playing { "Current wallpaper" } else { "Set as wallpaper" };
-                let r = ui.add_enabled(item.supported && !playing, egui::Button::new(label));
-                if item.supported && !playing {
-                    first = first.or(Some(r.id));
-                }
-                if r.clicked() {
-                    action = Some(self.play(ctx, &item.id));
-                }
+                let can_window = item.supported && can_play_in_window(&item.kind);
+                ui.horizontal_wrapped(|ui| {
+                    let r = ui.add_enabled(item.supported && !playing, egui::Button::new(label));
+                    if item.supported && !playing {
+                        first = first.or(Some(r.id));
+                    }
+                    if r.clicked() {
+                        action = Some(self.play(ctx, &item.id));
+                    }
+                    let mut w = ui.add_enabled(can_window, egui::Button::new("Play in Window"));
+                    if item.supported && item.kind == "web" {
+                        w = w.on_disabled_hover_text(WEB_WINDOW_TOOLTIP);
+                        info_tip(ui, WEB_WINDOW_TOOLTIP);
+                    }
+                    if can_window {
+                        first = first.or(Some(w.id));
+                    }
+                    if w.clicked() {
+                        action = Some(self.play_in_window(&item.id, &item.kind));
+                    }
+                });
                 if !item.supported {
                     ui.label("Not supported: missing file or helper.");
                 }
@@ -2320,6 +2472,7 @@ quit) rm -f "$d/up" ;;
 play) [ -f "$d/up" ] || exit 1; echo "\"$2\"" > "$d/playing" ;;
 playlist) [ -f "$d/up" ] || exit 1 ;;
 profile) [ -f "$d/up" ] || exit 1 ;;
+mute|flip|copy|swap) [ -f "$d/up" ] || exit 1 ;;
 esac
 "#;
 
@@ -2494,8 +2647,13 @@ esac
         let (dir, cli) = fake_cli("profile");
         std::fs::write(dir.join("up"), "").unwrap();
         std::fs::write(dir.join("screens"), r#"[{"name":"eDP-1","key":"Acme L","mode":"own","anchor":"eDP-1","playing":"42","playlist":"Focus"}]"#).unwrap();
+        let wallpapers_dir = dir.join("wallpapers");
+        std::fs::create_dir_all(&wallpapers_dir).unwrap();
+        std::fs::write(wallpapers_dir.join("42.json"), r#"{"_volume":80,"accent":"blue"}"#).unwrap();
+        std::fs::write(wallpapers_dir.join("999.json"), r#"{"_volume":10}"#).unwrap();
         let mut app = App::with_cli(cli);
         app.profiles_dir = dir.join("profiles");
+        app.wallpapers_dir = wallpapers_dir.clone();
         app.refresh_status();
         assert_eq!(app.save_current_profile("Work"), Ok(()));
         assert_eq!(app.profile_selected.as_deref(), Some("Work"));
@@ -2503,14 +2661,84 @@ esac
         assert_eq!(saved["displays"]["Acme L"]["mode"], "own");
         assert_eq!(saved["screens"]["Acme L"], "42");
         assert_eq!(saved["playlists"]["Acme L"], "Focus");
+        assert_eq!(saved["options"]["42"], serde_json::json!({"_volume": 80, "accent": "blue"}));
 
+        std::fs::write(wallpapers_dir.join("42.json"), r#"{"_volume":5}"#).unwrap();
         let ctx = egui::Context::default();
         assert!(app.load_profile_cmd(&ctx, "../evil").is_err());
         assert_eq!(app.load_profile_cmd(&ctx, "Work"), Ok(()));
         assert_eq!(app.pending.take().unwrap().recv().unwrap(), Ok(()));
+        assert_eq!(model::read_json(&wallpapers_dir.join("42.json")), serde_json::json!({"_volume": 80, "accent": "blue"}));
+        assert_eq!(model::read_json(&wallpapers_dir.join("999.json")), serde_json::json!({"_volume": 10}));
         let log = std::fs::read_to_string(dir.join("log")).unwrap();
         assert!(log.lines().any(|l| l == "profile Work"), "{log}");
         app.stop().unwrap();
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn play_in_window_allows_only_scene_and_video() {
+        assert!(can_play_in_window("scene"));
+        assert!(can_play_in_window("video"));
+        assert!(!can_play_in_window("web"));
+        assert!(!can_play_in_window("application"));
+        assert!(!can_play_in_window(""));
+    }
+
+    #[test]
+    fn play_in_window_command_uses_run_window_args() {
+        assert_eq!(play_in_window_args("12345"), ["run", "12345", "--window"]);
+        let cli = Path::new("/opt/rust-lwpe/rust-lwpe");
+        let cmd = play_in_window_command(cli, "12345");
+        assert_eq!(cmd.get_program(), cli.as_os_str());
+        let args: Vec<&str> = cmd.get_args().map(|a| a.to_str().unwrap()).collect();
+        assert_eq!(args, ["run", "12345", "--window"]);
+    }
+
+    #[test]
+    fn resolve_cli_path_prefers_sibling_binary_and_falls_back_to_path() {
+        let dir = std::env::temp_dir().join(format!("rust_lwpe_gui_cli_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("rust-lwpe-gui");
+        assert_eq!(resolve_cli_path(Some(&exe)), PathBuf::from("rust-lwpe"));
+        assert_eq!(resolve_cli_path(None), PathBuf::from("rust-lwpe"));
+        let sibling = dir.join("rust-lwpe");
+        std::fs::write(&sibling, "").unwrap();
+        assert_eq!(resolve_cli_path(Some(&exe)), sibling);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn play_in_window_rejects_web_and_reports_spawn_errors() {
+        let mut app = App::with_cli(PathBuf::from("/nonexistent/rust-lwpe"));
+        assert_eq!(app.play_in_window("42", "web"), Err(WEB_WINDOW_TOOLTIP.to_string()));
+        assert!(app.children.is_empty());
+        let err = app.play_in_window("42", "scene").unwrap_err();
+        assert!(err.starts_with("cannot play in window:"), "{err}");
+        assert!(app.children.is_empty());
+    }
+
+    #[test]
+    fn play_in_window_spawns_cli_with_run_window_and_tracks_child() {
+        let (dir, cli) = fake_cli("window");
+        let mut app = App::with_cli(cli);
+        assert_eq!(app.play_in_window("99", "scene"), Ok(()));
+        assert_eq!(app.children.len(), 1);
+        let status = app.children.pop().unwrap().wait().unwrap();
+        assert!(status.success());
+        let log = std::fs::read_to_string(dir.join("log")).unwrap();
+        assert_eq!(log.lines().collect::<Vec<_>>(), ["run 99 --window"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn display_action_args_match_cli_syntax() {
+        assert_eq!(mute_args("DP-1", true), ["mute", "on", "--output", "DP-1"]);
+        assert_eq!(mute_args("eDP-1", false), ["mute", "off", "--output", "eDP-1"]);
+        assert_eq!(copy_args("eDP-1", "DP-1"), ["copy", "eDP-1", "DP-1"]);
+        assert_eq!(swap_args("eDP-1", "DP-1"), ["swap", "eDP-1", "DP-1"]);
+        assert_eq!(flip_args("DP-1", true), ["flip", "on", "--output", "DP-1"]);
+        assert_eq!(flip_args("DP-1", false), ["flip", "off", "--output", "DP-1"]);
     }
 }

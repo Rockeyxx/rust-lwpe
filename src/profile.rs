@@ -2,7 +2,7 @@
 
 use crate::screens::Mode;
 use serde_json::{Map, Value, json};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -21,6 +21,7 @@ pub struct Profile {
     pub displays: HashMap<String, Mode>,
     pub screens: HashMap<String, String>,
     pub playlists: HashMap<String, String>,
+    pub options: BTreeMap<String, Value>,
 }
 
 pub fn profiles_dir() -> PathBuf {
@@ -37,8 +38,20 @@ pub fn valid_name(name: &str) -> bool {
         && !name.chars().any(char::is_control)
 }
 
+/// Validates a wallpaper ID used as a single file stem under `wallpapers/`.
+pub fn valid_wallpaper_id(id: &str) -> bool {
+    valid_name(id) && !id.contains("..")
+}
+
 fn valid_text(s: &str) -> bool {
     !s.is_empty() && !s.chars().any(char::is_control)
+}
+
+fn options_path(wallpapers_dir: &Path, id: &str) -> Result<PathBuf, String> {
+    if !valid_wallpaper_id(id) {
+        return Err(format!("Invalid wallpaper id {id:?}."));
+    }
+    Ok(wallpapers_dir.join(format!("{id}.json")))
 }
 
 fn profile_path(dir: &Path, name: &str) -> Result<PathBuf, String> {
@@ -137,6 +150,55 @@ fn parse_displays_obj(v: &Value) -> Result<HashMap<String, Mode>, String> {
     Ok(out)
 }
 
+fn validate_options(v: Option<&Value>, screens: &HashMap<String, String>) -> Result<BTreeMap<String, Value>, String> {
+    match v {
+        None | Some(Value::Null) => Ok(BTreeMap::new()),
+        Some(Value::Object(obj)) => {
+            let mut out = BTreeMap::new();
+            for (id, val) in obj {
+                if !valid_wallpaper_id(id) {
+                    return Err(format!("Invalid profile file: bad wallpaper options id {id:?}."));
+                }
+                if !screens.values().any(|s| s == id) {
+                    return Err(format!("Invalid profile file: options for {id:?} do not match any screen."));
+                }
+                if !val.is_object() {
+                    return Err(format!("Invalid profile file: options for {id:?} must be a JSON object."));
+                }
+                out.insert(id.clone(), val.clone());
+            }
+            Ok(out)
+        }
+        Some(_) => Err("Invalid profile file: options must be an object.".into()),
+    }
+}
+
+/// Atomically writes each snapshotted wallpaper options object to `wallpapers_dir/<id>.json`.
+/// Validates every entry before writing any file and leaves unrelated files untouched.
+pub fn restore_options(wallpapers_dir: &Path, options: &BTreeMap<String, Value>) -> Result<(), String> {
+    if options.is_empty() {
+        return Ok(());
+    }
+    let mut staged = Vec::with_capacity(options.len());
+    for (id, val) in options {
+        let dest = options_path(wallpapers_dir, id)?;
+        if !val.is_object() {
+            return Err(format!("Invalid wallpaper options for {id:?}: must be a JSON object."));
+        }
+        let encoded = serde_json::to_vec_pretty(val)
+            .map_err(|e| format!("cannot encode options for {id:?}: {e}"))?;
+        if encoded.len() > MAX_PROFILE_BYTES {
+            return Err(format!("Wallpaper options for {id:?} are too large (max {} KB).", MAX_PROFILE_BYTES / 1024));
+        }
+        staged.push((dest, encoded));
+    }
+    for (dest, encoded) in staged {
+        write_bytes_atomic(&dest, &encoded, "wallpaper-opt")
+            .map_err(|e| format!("cannot save {}: {e}", dest.display()))?;
+    }
+    Ok(())
+}
+
 /// Parses and validates a profile JSON payload.
 pub fn parse_profile(bytes: &[u8], name: &str) -> Result<Profile, String> {
     if bytes.len() > MAX_PROFILE_BYTES {
@@ -160,8 +222,8 @@ pub fn parse_profile(bytes: &[u8], name: &str) -> Result<Profile, String> {
         if !valid_text(key) {
             return Err(format!("Invalid profile file: bad screen key {key:?}."));
         }
-        let Some(id) = val.as_str().filter(|s| valid_text(s)) else {
-            return Err(format!("Invalid profile file: screen {key:?} must map to a non-empty string."));
+        let Some(id) = val.as_str().filter(|s| valid_wallpaper_id(s)) else {
+            return Err(format!("Invalid profile file: screen {key:?} has an invalid wallpaper id."));
         };
         screens.insert(key.clone(), id.to_string());
     }
@@ -187,11 +249,14 @@ pub fn parse_profile(bytes: &[u8], name: &str) -> Result<Profile, String> {
         Some(_) => return Err("Invalid profile file: playlists must be an object.".into()),
     };
 
+    let options = validate_options(obj.get("options"), &screens)?;
+
     Ok(Profile {
         name: name.to_string(),
         displays,
         screens,
         playlists,
+        options,
     })
 }
 
@@ -268,6 +333,111 @@ mod tests {
         assert!(p2.displays.is_empty());
         assert!(p2.screens.is_empty());
         assert!(p2.playlists.is_empty());
+        assert!(p2.options.is_empty());
+
+        let with_opts = br#"{"displays":{},"screens":{"Acme L":"111"},"options":{"111":{"_volume":80,"color":"blue"}}}"#;
+        let p3 = parse_profile(with_opts, "WithOpts").unwrap();
+        assert_eq!(p3.options.get("111"), Some(&json!({"_volume": 80, "color": "blue"})));
+
+        let null_opts = br#"{"displays":{},"screens":{},"options":null}"#;
+        assert!(parse_profile(null_opts, "NullOpts").unwrap().options.is_empty());
+    }
+
+    #[test]
+    fn validates_wallpaper_ids_and_rejects_bad_options_entries() {
+        let too_long = "1".repeat(MAX_NAME_BYTES + 1);
+        for bad in [
+            "",
+            "   ",
+            " 42",
+            "42 ",
+            ".",
+            "..",
+            ".hidden",
+            "../evil",
+            "a..b",
+            "a/b",
+            "a\\b",
+            "bad\0id",
+            "bad\nid",
+            "bad\rid",
+            "bad\tid",
+            too_long.as_str(),
+        ] {
+            assert!(!valid_wallpaper_id(bad), "expected invalid id: {bad:?}");
+        }
+        assert!(valid_wallpaper_id("123456"));
+        assert!(valid_wallpaper_id("my-wall_1"));
+
+        for bad in [
+            br#"{"displays":{},"screens":{"A":"../evil"}}"#.as_slice(),
+            br#"{"displays":{},"screens":{"A":"a..b"}}"#.as_slice(),
+            br#"{"displays":{},"screens":{"A":".hidden"}}"#.as_slice(),
+            br#"{"displays":{},"screens":{},"options":[]}"#.as_slice(),
+            br#"{"displays":{},"screens":{},"options":"bad"}"#.as_slice(),
+            br#"{"displays":{},"screens":{},"options":{"111":[]}}"#.as_slice(),
+            br#"{"displays":{},"screens":{},"options":{"111":"not obj"}}"#.as_slice(),
+            br#"{"displays":{},"screens":{},"options":{"111":42}}"#.as_slice(),
+            br#"{"displays":{},"screens":{},"options":{"111":null}}"#.as_slice(),
+            br#"{"displays":{},"screens":{},"options":{"../evil":{}}}"#.as_slice(),
+            br#"{"displays":{},"screens":{},"options":{"a/b":{}}}"#.as_slice(),
+            br#"{"displays":{},"screens":{},"options":{"a\\b":{}}}"#.as_slice(),
+            br#"{"displays":{},"screens":{},"options":{"a..b":{}}}"#.as_slice(),
+            br#"{"displays":{},"screens":{},"options":{".hidden":{}}}"#.as_slice(),
+            br#"{"displays":{},"screens":{},"options":{"bad\nid":{}}}"#.as_slice(),
+        ] {
+            assert!(parse_profile(bad, "x").is_err(), "expected error for {:?}", String::from_utf8_lossy(bad));
+        }
+    }
+
+    #[test]
+    fn restore_options_writes_atomically_preserves_unrelated_and_validates_all_first() {
+        let tmp = TempDir::new("restore_opts");
+        let wallpapers = tmp.0.join("wallpapers");
+        std::fs::create_dir_all(&wallpapers).unwrap();
+        std::fs::write(wallpapers.join("111.json"), r#"{"_volume":10}"#).unwrap();
+        std::fs::write(wallpapers.join("999.json"), r#"{"_volume":90}"#).unwrap();
+
+        // Empty options map leaves existing files untouched.
+        restore_options(&wallpapers, &BTreeMap::new()).unwrap();
+        assert_eq!(std::fs::read_to_string(wallpapers.join("111.json")).unwrap(), r#"{"_volume":10}"#);
+        assert_eq!(std::fs::read_to_string(wallpapers.join("999.json")).unwrap(), r#"{"_volume":90}"#);
+
+        // Invalid later entry aborts before writing earlier entries.
+        let mut mixed = BTreeMap::new();
+        mixed.insert("111".into(), json!({"_volume": 50}));
+        mixed.insert("zzz".into(), json!(["not", "object"]));
+        assert!(restore_options(&wallpapers, &mixed).is_err());
+        assert_eq!(std::fs::read_to_string(wallpapers.join("111.json")).unwrap(), r#"{"_volume":10}"#);
+
+        let mut bad_id = BTreeMap::new();
+        bad_id.insert("111".into(), json!({"_volume": 50}));
+        bad_id.insert("../evil".into(), json!({"_volume": 50}));
+        assert!(restore_options(&wallpapers, &bad_id).is_err());
+        assert_eq!(std::fs::read_to_string(wallpapers.join("111.json")).unwrap(), r#"{"_volume":10}"#);
+
+        let mut oversized = BTreeMap::new();
+        oversized.insert("111".into(), json!({"k": "x".repeat(MAX_PROFILE_BYTES)}));
+        assert!(restore_options(&wallpapers, &oversized).is_err());
+        assert_eq!(std::fs::read_to_string(wallpapers.join("111.json")).unwrap(), r#"{"_volume":10}"#);
+
+        // Symlink at target path is replaced atomically without modifying its target.
+        let victim = tmp.0.join("victim.json");
+        std::fs::write(&victim, "untouched").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&victim, wallpapers.join("222.json")).unwrap();
+
+        let mut ok_opts = BTreeMap::new();
+        ok_opts.insert("111".into(), json!({"_volume": 75, "accent": "red"}));
+        ok_opts.insert("222".into(), json!({"_flip": true}));
+        restore_options(&wallpapers, &ok_opts).unwrap();
+
+        let r111: Value = serde_json::from_slice(&std::fs::read(wallpapers.join("111.json")).unwrap()).unwrap();
+        let r222: Value = serde_json::from_slice(&std::fs::read(wallpapers.join("222.json")).unwrap()).unwrap();
+        assert_eq!(r111, json!({"_volume": 75, "accent": "red"}));
+        assert_eq!(r222, json!({"_flip": true}));
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "untouched");
+        assert_eq!(std::fs::read_to_string(wallpapers.join("999.json")).unwrap(), r#"{"_volume":90}"#);
     }
 
     #[test]
@@ -289,6 +459,7 @@ mod tests {
             br#"{"displays":{},"screens":{},"playlists":[]}"#.as_slice(),
             br#"{"displays":{},"screens":{},"playlists":{"A":"../evil"}}"#.as_slice(),
             br#"{"displays":{},"screens":{},"playlists":{"A":".hidden"}}"#.as_slice(),
+            br#"{"displays":{},"screens":{"A":"111"},"options":{"222":{"_volume":50}}}"#.as_slice(),
         ] {
             assert!(parse_profile(bad, "x").is_err(), "expected error for {:?}", String::from_utf8_lossy(bad));
         }

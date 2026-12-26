@@ -32,6 +32,9 @@ const USAGE: &str = "usage: rust-lwpe <command>
   stop [--output NAME]          tell the daemon to show nothing (on one screen)
   pause [on|off|toggle] [--output NAME]   pause or resume wallpapers (default: toggle)
   mute [on|off|toggle] [--output NAME]    mute or unmute wallpaper sound (default: toggle)
+  copy <FROM> <TO>              copy a display's wallpaper and playlist to another display
+  swap <A> <B>                  swap two displays' wallpapers and playlists
+  flip [on|off|toggle] --output NAME   flip a duplicate (clone) display horizontally (default: toggle)
   next [--output NAME]          play the next wallpaper (in the playlist or library)
   status [--json]               what the daemon is playing, its memory
   quit                          stop the daemon
@@ -80,6 +83,20 @@ fn main() {
         },
         (Some("stop"), _) => ctl::send(format!("stop {}", opt(&args, "--output").unwrap_or_default()).trim_end(), json),
         (Some(c @ ("pause" | "mute")), _) => match toggle_cmd(c, &args) {
+            Ok(cmd) => ctl::send(&cmd, json),
+            Err(e) => {
+                eprintln!("rust-lwpe: {e}");
+                std::process::exit(2);
+            }
+        },
+        (Some("flip"), _) => match flip_cmd(&args) {
+            Ok(cmd) => ctl::send(&cmd, json),
+            Err(e) => {
+                eprintln!("rust-lwpe: {e}");
+                std::process::exit(2);
+            }
+        },
+        (Some(c @ ("copy" | "swap")), _) => match pair_cmd(c, &args) {
             Ok(cmd) => ctl::send(&cmd, json),
             Err(e) => {
                 eprintln!("rust-lwpe: {e}");
@@ -150,6 +167,38 @@ fn toggle_cmd(cmd: &str, args: &[String]) -> Result<String, String> {
         Some(out) => format!("{cmd} {} {out}", t.as_str()),
         None => format!("{cmd} {}", t.as_str()),
     })
+}
+
+fn flip_cmd(args: &[String]) -> Result<String, String> {
+    let cmd = toggle_cmd("flip", args)?;
+    if cmd.split_whitespace().count() < 3 {
+        return Err("flip: --output requires a screen name".into());
+    }
+    Ok(cmd)
+}
+
+fn pair_cmd(cmd: &str, args: &[String]) -> Result<String, String> {
+    let mut screens = Vec::new();
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => i += 1,
+            a if a.is_empty() || a.chars().any(char::is_whitespace) => {
+                return Err(format!("{cmd}: invalid screen name {a:?}"));
+            }
+            a => {
+                screens.push(a);
+                i += 1;
+            }
+        }
+    }
+    if screens.len() != 2 {
+        return Err(format!("usage: rust-lwpe {cmd} <from> <to>"));
+    }
+    if screens[0] == screens[1] {
+        return Err(format!("cannot {cmd} a display {} itself", if cmd == "copy" { "to" } else { "with" }));
+    }
+    Ok(format!("{cmd} {} {}", screens[0], screens[1]))
 }
 
 fn next_cmd(args: &[String]) -> Result<String, String> {
@@ -295,6 +344,7 @@ fn run(id: &str, output: Option<&str>, fps: f32, layer: wl::LayerLevel, sound: &
     eng.set_sound(sound.muted, rules);
     if !opts.window {
         eng.application_rules = sound.application_rules.clone();
+        eng.pause_vram = sound.pause_vram;
     }
     eng.audio_output_device = sound.audio_output_device.clone();
     eng.post_processing = sound.post_processing;
@@ -468,5 +518,22 @@ mod tests {
         assert!(profile_cmd(&s(&["profile", "Work\nquit"])).is_err());
         assert!(profile_cmd(&s(&["profile", " Work "])).is_err());
         assert!(profile_cmd(&s(&["profile", ""])).is_err());
+    }
+
+    #[test]
+    fn cli_builds_flip_copy_and_swap_commands() {
+        assert_eq!(flip_cmd(&s(&["flip", "--output", "DP-1"])), Ok("flip toggle DP-1".into()));
+        assert_eq!(flip_cmd(&s(&["flip", "on", "--output", "DP-1", "--json"])), Ok("flip on DP-1".into()));
+        assert_eq!(flip_cmd(&s(&["flip", "off", "--output", "DP-2"])), Ok("flip off DP-2".into()));
+        assert!(flip_cmd(&s(&["flip"])).is_err());
+        assert!(flip_cmd(&s(&["flip", "on"])).is_err());
+        assert!(flip_cmd(&s(&["flip", "--output"])).is_err());
+
+        assert_eq!(pair_cmd("copy", &s(&["copy", "eDP-1", "DP-1"])), Ok("copy eDP-1 DP-1".into()));
+        assert_eq!(pair_cmd("swap", &s(&["swap", "DP-1", "HDMI-A-1", "--json"])), Ok("swap DP-1 HDMI-A-1".into()));
+        assert!(pair_cmd("copy", &s(&["copy", "eDP-1"])).is_err());
+        assert!(pair_cmd("copy", &s(&["copy", "eDP-1", "eDP-1"])).is_err());
+        assert!(pair_cmd("swap", &s(&["swap", "a", "b", "c"])).is_err());
+        assert!(pair_cmd("copy", &s(&["copy", "a b", "c"])).is_err());
     }
 }
