@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 const FILTERS: [&str; 4] = ["All", "Scene", "Video", "Web"];
 const WE_EXAMPLE: &str = "~/.local/share/Steam/steamapps/common/wallpaper_engine";
+const WEB_WINDOW_TOOLTIP: &str = "Web wallpapers cannot play in a window yet.";
 
 /// Tab order of the app's areas.
 const SEARCH: usize = 0;
@@ -49,12 +50,32 @@ fn profile_args(name: &str) -> Vec<String> {
     vec!["profile".to_string(), name.to_string()]
 }
 
-fn cli_path() -> PathBuf {
-    std::env::current_exe()
-        .ok()
-        .and_then(|e| e.parent().map(|d| d.join("rust-lwpe")))
+fn can_play_in_window(kind: &str) -> bool {
+    matches!(kind, "scene" | "video")
+}
+
+fn play_in_window_args(id: &str) -> Vec<String> {
+    vec!["run".to_string(), id.to_string(), "--window".to_string()]
+}
+
+fn play_in_window_command(cli: &Path, id: &str) -> Command {
+    let mut cmd = Command::new(cli);
+    cmd.args(play_in_window_args(id))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0);
+    cmd
+}
+
+fn resolve_cli_path(exe: Option<&Path>) -> PathBuf {
+    exe.and_then(|e| e.parent().map(|d| d.join("rust-lwpe")))
         .filter(|p| p.is_file())
         .unwrap_or_else(|| PathBuf::from("rust-lwpe"))
+}
+
+fn cli_path() -> PathBuf {
+    resolve_cli_path(std::env::current_exe().ok().as_deref())
 }
 
 fn log_path() -> PathBuf {
@@ -566,6 +587,25 @@ impl App {
         self.start()?;
         let screen = self.play_on.clone().filter(|n| self.status.own_screens().contains(&n.as_str()));
         self.cli_bg(ctx, vec![play_args(id, screen.as_deref())]);
+        Ok(())
+    }
+
+    fn play_in_window(&mut self, id: &str, kind: &str) -> Result<(), String> {
+        if !can_play_in_window(kind) {
+            return Err(if kind == "web" {
+                WEB_WINDOW_TOOLTIP.to_string()
+            } else {
+                format!("{kind} wallpapers cannot play in a window.")
+            });
+        }
+        let bin = match std::env::var_os("APPIMAGE") {
+            Some(a) => PathBuf::from(a),
+            None => self.cli.clone(),
+        };
+        let child = play_in_window_command(&bin, id)
+            .spawn()
+            .map_err(|e| format!("cannot play in window: {e}"))?;
+        self.children.push(child);
         Ok(())
     }
 
@@ -1988,13 +2028,27 @@ impl App {
                 }
                 let playing = self.playing_here(&item.id);
                 let label = if playing { "Current wallpaper" } else { "Set as wallpaper" };
-                let r = ui.add_enabled(item.supported && !playing, egui::Button::new(label));
-                if item.supported && !playing {
-                    first = first.or(Some(r.id));
-                }
-                if r.clicked() {
-                    action = Some(self.play(ctx, &item.id));
-                }
+                let can_window = item.supported && can_play_in_window(&item.kind);
+                ui.horizontal_wrapped(|ui| {
+                    let r = ui.add_enabled(item.supported && !playing, egui::Button::new(label));
+                    if item.supported && !playing {
+                        first = first.or(Some(r.id));
+                    }
+                    if r.clicked() {
+                        action = Some(self.play(ctx, &item.id));
+                    }
+                    let mut w = ui.add_enabled(can_window, egui::Button::new("Play in Window"));
+                    if item.supported && item.kind == "web" {
+                        w = w.on_disabled_hover_text(WEB_WINDOW_TOOLTIP);
+                        info_tip(ui, WEB_WINDOW_TOOLTIP);
+                    }
+                    if can_window {
+                        first = first.or(Some(w.id));
+                    }
+                    if w.clicked() {
+                        action = Some(self.play_in_window(&item.id, &item.kind));
+                    }
+                });
                 if !item.supported {
                     ui.label("Not supported: missing file or helper.");
                 }
@@ -2511,6 +2565,62 @@ esac
         let log = std::fs::read_to_string(dir.join("log")).unwrap();
         assert!(log.lines().any(|l| l == "profile Work"), "{log}");
         app.stop().unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn play_in_window_allows_only_scene_and_video() {
+        assert!(can_play_in_window("scene"));
+        assert!(can_play_in_window("video"));
+        assert!(!can_play_in_window("web"));
+        assert!(!can_play_in_window("application"));
+        assert!(!can_play_in_window(""));
+    }
+
+    #[test]
+    fn play_in_window_command_uses_run_window_args() {
+        assert_eq!(play_in_window_args("12345"), ["run", "12345", "--window"]);
+        let cli = Path::new("/opt/rust-lwpe/rust-lwpe");
+        let cmd = play_in_window_command(cli, "12345");
+        assert_eq!(cmd.get_program(), cli.as_os_str());
+        let args: Vec<&str> = cmd.get_args().map(|a| a.to_str().unwrap()).collect();
+        assert_eq!(args, ["run", "12345", "--window"]);
+    }
+
+    #[test]
+    fn resolve_cli_path_prefers_sibling_binary_and_falls_back_to_path() {
+        let dir = std::env::temp_dir().join(format!("rust_lwpe_gui_cli_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("rust-lwpe-gui");
+        assert_eq!(resolve_cli_path(Some(&exe)), PathBuf::from("rust-lwpe"));
+        assert_eq!(resolve_cli_path(None), PathBuf::from("rust-lwpe"));
+        let sibling = dir.join("rust-lwpe");
+        std::fs::write(&sibling, "").unwrap();
+        assert_eq!(resolve_cli_path(Some(&exe)), sibling);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn play_in_window_rejects_web_and_reports_spawn_errors() {
+        let mut app = App::with_cli(PathBuf::from("/nonexistent/rust-lwpe"));
+        assert_eq!(app.play_in_window("42", "web"), Err(WEB_WINDOW_TOOLTIP.to_string()));
+        assert!(app.children.is_empty());
+        let err = app.play_in_window("42", "scene").unwrap_err();
+        assert!(err.starts_with("cannot play in window:"), "{err}");
+        assert!(app.children.is_empty());
+    }
+
+    #[test]
+    fn play_in_window_spawns_cli_with_run_window_and_tracks_child() {
+        let (dir, cli) = fake_cli("window");
+        let mut app = App::with_cli(cli);
+        assert_eq!(app.play_in_window("99", "scene"), Ok(()));
+        assert_eq!(app.children.len(), 1);
+        let status = app.children.pop().unwrap().wait().unwrap();
+        assert!(status.success());
+        let log = std::fs::read_to_string(dir.join("log")).unwrap();
+        assert_eq!(log.lines().collect::<Vec<_>>(), ["run 99 --window"]);
         let _ = std::fs::remove_dir_all(dir);
     }
 }
