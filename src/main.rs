@@ -159,6 +159,7 @@ fn run(id: &str, output: Option<&str>, fps: f32, layer: wl::LayerLevel, sound: &
     eng.set_sound(sound.muted, sound.rules);
     eng.post_processing = sound.post_processing;
     eng.texture_resolution = sound.resolution;
+    eng.audio_input = sound.audio_input.clone();
     eng.load(None, &dir, ctl::assets().as_deref())?;
     loop {
         std::thread::sleep(eng.tick(fps)?);

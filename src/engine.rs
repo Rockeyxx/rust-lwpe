@@ -251,6 +251,7 @@ pub struct Engine {
     fps: f32,
     pub post_processing: scene::PostProcessing,
     pub texture_resolution: TextureResolution,
+    pub audio_input: crate::audio::AudioInputSettings,
     muted: bool,
     rules: Rules,
     listener: Option<crate::sound::Listener>,
@@ -364,6 +365,7 @@ impl Engine {
             fps: 30.0,
             post_processing: Default::default(),
             texture_resolution: Default::default(),
+            audio_input: Default::default(),
             muted: true,
             rules: Rules { focused: Action::Run, maximized: Action::Run, fullscreen: Action::Run, audio: Action::Run, battery: Action::Run, sleep: Action::Run },
             listener: None,
@@ -548,6 +550,7 @@ impl Engine {
         let t0 = Instant::now();
         let out = self.out_size(gi);
         let (fps, level, post_processing, texture_resolution) = (self.fps, self.layer_level, self.post_processing, self.texture_resolution);
+        let audio_input = self.audio_input.clone();
         let gpu = self.gpu.as_ref().ok_or("no gpu")?;
         let run = &mut self.groups[gi];
         let muted = self.muted || run.w.muted;
@@ -607,6 +610,7 @@ impl Engine {
                 let assets = Assets::open(&content, global_assets.map(Path::to_owned))?;
                 let sc = scene::load_with_props(&assets, &overrides, post_processing)?;
                 w.renderer.texture_resolution = texture_resolution;
+                w.renderer.audio_input = audio_input;
                 w.renderer.load(gpu, &sc, &assets, out, fps)?;
                 w.renderer.load_grade(gpu)?;
                 if !muted {

@@ -73,7 +73,7 @@ Each feature counts as 1 when it is done, as 0.5 when only part of it is done, a
 | Media blocklist | missing | |
 | Texture resolution | partly | perspective scenes in Automatic mode use the orthographic area rule against the default 1920x1080 size instead of WE's screen-area rule |
 | Anti-aliasing (MSAA) | missing | |
-| Audio recording settings | missing | |
+| Audio recording settings | done | |
 | Audio output device | missing | |
 | Process priority | missing | |
 | Pause when GPU memory runs out | missing | |

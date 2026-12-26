@@ -92,6 +92,57 @@ fn spawn_resolutions(items: Vec<(String, PathBuf, String)>, ctx: egui::Context) 
 }
 
 /// `file_type` None picks a folder.
+const MAX_PACTL_BYTES: u64 = 64 * 1024;
+const PACTL_TIMEOUT: Duration = Duration::from_secs(2);
+
+fn spawn_audio_sources(ctx: egui::Context) -> Receiver<Vec<String>> {
+    let (tx, rx) = channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(list_audio_sources());
+        ctx.request_repaint();
+    });
+    rx
+}
+
+fn list_audio_sources() -> Vec<String> {
+    use std::io::Read;
+    let Ok(mut child) = Command::new("pactl")
+        .args(["list", "short", "sources"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return vec![];
+    };
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return vec![];
+    };
+    let (tx, rx) = channel();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.take(MAX_PACTL_BYTES + 1).read_to_end(&mut buf);
+        let _ = tx.send(buf);
+    });
+    let Ok(buf) = rx.recv_timeout(PACTL_TIMEOUT) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return vec![];
+    };
+    if buf.len() as u64 > MAX_PACTL_BYTES {
+        let _ = child.kill();
+        let _ = child.wait();
+        return vec![];
+    }
+    let Ok(status) = child.wait() else { return vec![] };
+    if !status.success() {
+        return vec![];
+    }
+    model::parse_pactl_sources(&String::from_utf8_lossy(&buf))
+}
+
 fn spawn_pick(ctx: egui::Context, title: String, file_type: Option<String>) -> Receiver<Option<PathBuf>> {
     let (tx, rx) = channel();
     std::thread::spawn(move || {
@@ -284,6 +335,9 @@ struct App {
     thumbs: HashMap<String, egui::TextureHandle>,
     rx: Receiver<(String, egui::ColorImage)>,
     res_rx: Receiver<(String, Option<filter::ResolutionInfo>)>,
+    audio_sources: Vec<String>,
+    audio_sources_rx: Option<Receiver<Vec<String>>>,
+    audio_sources_loaded: bool,
     pick: Option<Receiver<Option<PathBuf>>>,
     prop_pick: Option<(String, Receiver<Option<PathBuf>>)>,
     children: Vec<Child>,
@@ -342,6 +396,9 @@ impl App {
             thumbs: HashMap::new(),
             rx: channel().1,
             res_rx: channel().1,
+            audio_sources: vec![],
+            audio_sources_rx: None,
+            audio_sources_loaded: false,
             pick: None,
             prop_pick: None,
             children: vec![],
@@ -1064,7 +1121,7 @@ impl App {
                     let r = ui.selectable_label(self.show_settings, "Settings");
                     self.areas[SETTINGS] = Some((r.id, r.rect));
                     if r.clicked() {
-                        self.toggle_settings(!self.show_settings);
+                        self.toggle_settings(ctx, !self.show_settings);
                     }
                     let r = ui.button("Refresh");
                     self.areas[REFRESH] = Some((r.id, r.rect));
@@ -1194,6 +1251,18 @@ impl App {
         if !self.show_settings {
             return;
         }
+        match self.audio_sources_rx.as_ref().map(Receiver::try_recv) {
+            None | Some(Err(TryRecvError::Empty)) => {}
+            Some(Ok(sources)) => {
+                self.audio_sources_rx = None;
+                self.audio_sources = sources;
+                self.audio_sources_loaded = true;
+            }
+            Some(Err(TryRecvError::Disconnected)) => {
+                self.audio_sources_rx = None;
+                self.audio_sources_loaded = true;
+            }
+        }
         let picked = match self.pick.as_ref().map(Receiver::try_recv) {
             None | Some(Err(TryRecvError::Empty)) => None,
             Some(r) => {
@@ -1260,6 +1329,7 @@ impl App {
             ui.label(egui::RichText::new("High Performance skips the largest mip level on eligible scene textures to use less memory. Automatic does so when the scene is much larger than the screen.").small().weak());
             ui.checkbox(&mut self.settings.muted, "Mute all wallpapers");
             ui.label(egui::RichText::new("Each wallpaper has its own Volume in its options.").small().weak());
+            self.audio_recording_ui(ui);
             ui.label("Playback");
             let names = [("play", "Keep running"), ("mute", "Mute"), ("pause", "Pause"), ("stop", "Stop (free memory)")];
             egui::Grid::new("playback").num_columns(2).show(ui, |ui| {
@@ -1320,21 +1390,87 @@ impl App {
             self.report(r);
         }
         if save {
+            self.audio_sources_rx = None;
             match self.save_settings() {
                 Ok(()) => self.reload(ctx),
                 Err(e) => self.message = e,
             }
         } else if !open {
-            self.toggle_settings(false);
+            self.toggle_settings(ctx, false);
         }
         self.show_settings = self.show_settings && open && !save;
     }
 
     /// Opens or closes Settings; either way the window shows the saved settings.
-    fn toggle_settings(&mut self, show: bool) {
+    fn toggle_settings(&mut self, ctx: &egui::Context, show: bool) {
         self.show_settings = show;
         self.capturing = None;
         self.settings = Settings::from_json(&model::read_json(&model::config_dir().join("settings.json")));
+        if show {
+            self.audio_sources_rx = Some(spawn_audio_sources(ctx.clone()));
+        } else {
+            self.audio_sources_rx = None;
+        }
+    }
+
+    /// Settings > Audio recording: source device, volume (0..=200, 50 = 1.0x), and threshold (0..=10).
+    fn audio_recording_ui(&mut self, ui: &mut egui::Ui) {
+        egui::CollapsingHeader::new("Audio recording").show(ui, |ui| {
+            let selected_text = if self.settings.audio_input_device == model::AUDIO_INPUT_DEFAULT_DEVICE {
+                "Default".to_string()
+            } else {
+                self.settings.audio_input_device.clone()
+            };
+            let cur = &mut self.settings.audio_input_device;
+            egui::Grid::new("audio_recording").num_columns(2).show(ui, |ui| {
+                let l = ui.label("Recording device");
+                egui::ComboBox::from_id_salt("audioinputdevice")
+                    .selected_text(selected_text)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(cur, model::AUDIO_INPUT_DEFAULT_DEVICE.to_string(), "Default");
+                        if cur.as_str() != model::AUDIO_INPUT_DEFAULT_DEVICE
+                            && !self.audio_sources.iter().any(|s| s == cur.as_str())
+                        {
+                            let saved = cur.clone();
+                            ui.selectable_value(cur, saved.clone(), saved.as_str());
+                        }
+                        for src in &self.audio_sources {
+                            ui.selectable_value(cur, src.clone(), src.as_str());
+                        }
+                    })
+                    .response
+                    .labelled_by(l.id);
+                ui.end_row();
+
+                let l = ui.label("Recording volume");
+                let r = ui
+                    .add(egui::Slider::new(&mut self.settings.audio_input_volume, 0.0..=model::AUDIO_INPUT_MAX_VOLUME).step_by(1.0))
+                    .labelled_by(l.id);
+                self.sliders.insert(r.id);
+                ui.end_row();
+
+                let l = ui.label("Recording threshold");
+                let r = ui
+                    .add(
+                        egui::Slider::new(&mut self.settings.audio_input_threshold, 0.0..=model::AUDIO_INPUT_MAX_THRESHOLD)
+                            .step_by(0.1)
+                            .fixed_decimals(2),
+                    )
+                    .labelled_by(l.id);
+                self.sliders.insert(r.id);
+                ui.end_row();
+            });
+            if self.audio_sources_rx.is_some() {
+                ui.label(egui::RichText::new("Loading devices…").small().weak());
+            } else if self.audio_sources_loaded && self.audio_sources.is_empty() {
+                ui.label(egui::RichText::new("No devices found").small().weak());
+            }
+            ui.label(
+                egui::RichText::new("Applies to scenes that react to system audio. Volume 50 is 1.0x gain (0 to 200). Threshold zeroes audio peaks below the cutoff (0 disables it).")
+                    .small()
+                    .weak(),
+            );
+        });
     }
 
     /// Settings > Controls: each action's keys, a button to add one, and a reset.
@@ -1690,8 +1826,8 @@ impl App {
                 }),
                 BackStep::ClosePopup => ctx.memory_mut(|m| m.close_popup()),
                 BackStep::ClosePanel => self.selected = None,
-                BackStep::CloseSettings => self.toggle_settings(false),
-                BackStep::OpenSettings => self.toggle_settings(true),
+                BackStep::CloseSettings => self.toggle_settings(ctx, false),
+                BackStep::OpenSettings => self.toggle_settings(ctx, true),
             },
             Action::StartDaemon => {
                 let r = self.start();
