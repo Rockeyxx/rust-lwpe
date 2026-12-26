@@ -1,8 +1,8 @@
 # Wallpaper Engine features in rust-lwpe
 
-This list compares rust-lwpe with Wallpaper Engine 2.8.42 (its settings, its SceneScript API and the scenes in one Workshop library). It was last counted after adding Display asleep, local presets, library filters/sort and texture resolution.
+This list compares rust-lwpe with Wallpaper Engine 2.8.42 (its settings, its SceneScript API and the scenes in one Workshop library). It was last counted for v1.9.0.
 
-After adding Display asleep, local presets, library filters/sort and texture resolution (unreleased after v1.8.1): 58 features, 30 done, 8 partly done and 20 missing, so 59% is done and 41% is still to do. Most of the missing features are app settings; the scene features that installed wallpapers use are mostly done.
+In v1.9.0: 58 features, 30 done, 8 partly done and 20 missing, so 59% is done and 41% is still to do. Most of the missing features are app settings; the scene features that installed wallpapers use are mostly done.
 
 Each feature counts as 1 when it is done, as 0.5 when only part of it is done, and as 0 when it is missing. Not counted: Windows-only settings, the editor, browsing the Workshop (Steam does that), application wallpapers, Take screenshot and the wallpaper and lock screen image.
 
