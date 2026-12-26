@@ -1258,6 +1258,20 @@ impl App {
                     .labelled_by(l.id);
             });
             ui.label(egui::RichText::new("High Performance skips the largest mip level on eligible scene textures to use less memory. Automatic does so when the scene is much larger than the screen.").small().weak());
+            ui.horizontal(|ui| {
+                let l = ui.label("Process priority");
+                let cur = &mut self.settings.process_priority;
+                egui::ComboBox::from_id_salt("process_priority")
+                    .selected_text(model::PROCESS_PRIORITY.iter().find(|p| p.0 == cur.as_str()).map_or("Normal", |p| p.1))
+                    .show_ui(ui, |ui| {
+                        for (v, n) in model::PROCESS_PRIORITY {
+                            ui.selectable_value(cur, v.to_string(), n);
+                        }
+                    })
+                    .response
+                    .labelled_by(l.id);
+            });
+            ui.label(egui::RichText::new("Below normal lowers the daemon and helper priority (nice 10) so wallpapers yield CPU time to other apps.").small().weak());
             ui.checkbox(&mut self.settings.muted, "Mute all wallpapers");
             ui.label(egui::RichText::new("Each wallpaper has its own Volume in its options.").small().weak());
             ui.label("Playback");

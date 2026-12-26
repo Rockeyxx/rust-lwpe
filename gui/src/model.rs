@@ -239,6 +239,7 @@ pub struct Settings {
     pub playback_screens: String,
     pub post_processing: String,
     pub resolution: String,
+    pub process_priority: String,
     pub displays: Value,
     /// The app's own keys; the daemon ignores them.
     pub keys: crate::keys::Keymap,
@@ -252,9 +253,12 @@ pub const POST_PROCESSING: [(&str, &str); 3] = [("disabled", "Disabled"), ("enab
 /// Wallpaper Engine's Texture resolution levels (`resolution` in `config.json`): settings value and name.
 pub const TEXTURE_RESOLUTION: [(&str, &str); 3] = [("full", "High Quality"), ("half", "High Performance"), ("auto", "Automatic")];
 
+/// Wallpaper Engine's Process priority levels (`processpriority` in `config.json`): settings value and name.
+pub const PROCESS_PRIORITY: [(&str, &str); 2] = [("normal", "Normal"), ("belownormal", "Below normal")];
+
 impl Default for Settings {
     fn default() -> Self {
-        Self { fix_for_kde: false, override_wallpaper: true, fps: 30.0, output: String::new(), discrete_gpu: false, wallpaper_engine: String::new(), muted: true, playback: ["play", "pause", "stop", "mute", "play", "stop"].map(String::from), playback_screens: "each".into(), post_processing: "enabled".into(), resolution: "full".into(), displays: Value::Null, keys: Default::default() }
+        Self { fix_for_kde: false, override_wallpaper: true, fps: 30.0, output: String::new(), discrete_gpu: false, wallpaper_engine: String::new(), muted: true, playback: ["play", "pause", "stop", "mute", "play", "stop"].map(String::from), playback_screens: "each".into(), post_processing: "enabled".into(), resolution: "full".into(), process_priority: "normal".into(), displays: Value::Null, keys: Default::default() }
     }
 }
 
@@ -272,6 +276,7 @@ impl Settings {
             playback_screens: if v.get("playback_screens").and_then(Value::as_str) == Some("all") { "all".into() } else { d.playback_screens.clone() },
             post_processing: v.get("post_processing").and_then(Value::as_str).filter(|p| POST_PROCESSING.iter().any(|l| l.0 == *p)).unwrap_or(&d.post_processing).to_string(),
             resolution: v.get("resolution").and_then(Value::as_str).filter(|r| TEXTURE_RESOLUTION.iter().any(|l| l.0 == *r)).unwrap_or(&d.resolution).to_string(),
+            process_priority: v.get("process_priority").and_then(Value::as_str).filter(|p| PROCESS_PRIORITY.iter().any(|l| l.0 == *p)).unwrap_or(&d.process_priority).to_string(),
             displays: v.get("displays").filter(|d| d.is_object()).cloned().unwrap_or(Value::Null),
             keys: crate::keys::Keymap::from_json(v.get("keys")),
             playback: {
@@ -318,6 +323,7 @@ impl Settings {
             "playback_screens": self.playback_screens,
             "post_processing": self.post_processing,
             "resolution": self.resolution,
+            "process_priority": self.process_priority,
             "displays": self.displays,
             "keys": self.keys.to_json(),
         })
@@ -927,6 +933,21 @@ mod tests {
         assert_eq!(Settings::from_json(&a.to_json()), a);
         assert_eq!(Settings::from_json(&json!({"resolution": "nope"})).resolution, "full");
         assert!(needs_restart(&d, &s));
+    }
+
+    #[test]
+    fn process_priority_round_trips_and_restarts_the_daemon() {
+        let d = Settings::default();
+        assert_eq!(d.process_priority, "normal");
+        assert_eq!(d.to_json()["process_priority"], "normal");
+        let s = Settings { process_priority: "belownormal".into(), ..d.clone() };
+        assert_eq!(s.to_json()["process_priority"], "belownormal");
+        assert_eq!(Settings::from_json(&s.to_json()), s);
+        assert_eq!(Settings::from_json(&json!({"process_priority": "below_normal"})).process_priority, "normal");
+        assert_eq!(Settings::from_json(&json!({"process_priority": "nope"})).process_priority, "normal");
+        assert_eq!(Settings::from_json(&json!({"process_priority": 3})).process_priority, "normal");
+        assert!(needs_restart(&d, &s));
+        assert!(needs_restart(&s, &d));
     }
 
     #[test]

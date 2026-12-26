@@ -154,6 +154,7 @@ fn next_cmd(args: &[String]) -> Result<String, String> {
 
 fn run(id: &str, output: Option<&str>, fps: f32, layer: wl::LayerLevel, sound: &ctl::Settings) -> R<()> {
     let dir = ctl::resolve(id)?;
+    sound.process_priority.apply();
     let mut eng = engine::Engine::new(output, layer, &sound.displays, sound.playback_each)?;
     eng.set_fps(fps);
     eng.set_sound(sound.muted, sound.rules);

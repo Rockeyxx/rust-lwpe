@@ -75,6 +75,6 @@ Each feature counts as 1 when it is done, as 0.5 when only part of it is done, a
 | Anti-aliasing (MSAA) | missing | |
 | Audio recording settings | missing | |
 | Audio output device | missing | |
-| Process priority | missing | |
+| Process priority | done | |
 | Pause when GPU memory runs out | missing | |
 | Play in a window | missing | |

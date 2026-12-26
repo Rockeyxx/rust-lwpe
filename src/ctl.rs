@@ -19,6 +19,47 @@ static TERM: AtomicBool = AtomicBool::new(false);
 
 unsafe extern "C" {
     fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+    fn setpriority(which: i32, who: u32, prio: i32) -> i32;
+}
+
+const PRIO_PROCESS: i32 = 0;
+const BELOW_NORMAL_NICE: i32 = 10;
+
+/// Wallpaper Engine's Process priority setting (`processpriority` in `config.json`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ProcessPriority {
+    /// Normal (`"normal"`): keep the nice value the process was launched with.
+    #[default]
+    Normal,
+    /// Below normal (`"belownormal"`): lower scheduling priority to nice 10.
+    BelowNormal,
+}
+
+impl ProcessPriority {
+    pub fn parse(v: Option<&Value>) -> Self {
+        match v.and_then(Value::as_str) {
+            Some("belownormal") => Self::BelowNormal,
+            _ => Self::Normal,
+        }
+    }
+
+    /// Target nice value for `setpriority(PRIO_PROCESS, 0, prio)`.
+    /// `Normal` returns `None` so we never attempt to raise priority above launch (avoiding `EPERM`).
+    pub fn nice_target(self) -> Option<i32> {
+        match self {
+            Self::Normal => None,
+            Self::BelowNormal => Some(BELOW_NORMAL_NICE),
+        }
+    }
+
+    pub fn apply(self) {
+        let Some(prio) = self.nice_target() else { return };
+        // On Linux `who = 0` targets the calling thread; calling this before spawning threads or helpers
+        // ensures they inherit the nice value.
+        if unsafe { setpriority(PRIO_PROCESS, 0, prio) } != 0 {
+            eprintln!("rust-lwpe: warning: failed to set process priority to nice {prio}: {}", std::io::Error::last_os_error());
+        }
+    }
 }
 
 extern "C" fn on_term(_: i32) {
@@ -166,6 +207,7 @@ pub struct Settings {
     pub playback_each: bool,
     pub post_processing: PostProcessing,
     pub resolution: TextureResolution,
+    pub process_priority: ProcessPriority,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -238,7 +280,7 @@ fn parse_action(v: Option<&Value>) -> Option<Action> {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { fix_for_kde: false, override_wallpaper: true, fps: 30.0, output: None, discrete_gpu: false, wallpaper_engine: None, muted: true, rules: Rules::default(), displays: Value::Null, playback_each: true, post_processing: PostProcessing::default(), resolution: TextureResolution::default() }
+        Self { fix_for_kde: false, override_wallpaper: true, fps: 30.0, output: None, discrete_gpu: false, wallpaper_engine: None, muted: true, rules: Rules::default(), displays: Value::Null, playback_each: true, post_processing: PostProcessing::default(), resolution: TextureResolution::default(), process_priority: ProcessPriority::default() }
     }
 }
 
@@ -434,6 +476,7 @@ pub fn load_settings_from(path: &Path) -> Settings {
         playback_each: v.get("playback_screens").and_then(Value::as_str) != Some("all"),
         post_processing: PostProcessing::parse(v.get("post_processing")),
         resolution: TextureResolution::parse(v.get("resolution")),
+        process_priority: ProcessPriority::parse(v.get("process_priority")),
         rules: {
             let flag = |k: &str| v.get(k).and_then(Value::as_bool).unwrap_or(true);
             let play = if flag("mute_fullscreen") { Action::Mute } else { Action::Run };
@@ -746,6 +789,7 @@ pub fn daemon(output: Option<&str>, fps: f32, layer: LayerLevel, sound: &Setting
     let listener = UnixListener::bind(&path)?;
     refresh_autostart(&autostart_file(), &launcher());
     listener.set_nonblocking(true)?;
+    sound.process_priority.apply();
     let assets = assets();
     let mut eng = Engine::new(output, layer, &sound.displays, sound.playback_each)?;
     eng.set_fps(fps);
@@ -984,6 +1028,36 @@ mod tests {
     }
 
     #[test]
+    fn process_priority_reads_we_levels_maps_nice_target_and_defaults_to_normal() {
+        for (v, want) in [
+            (json!("normal"), ProcessPriority::Normal),
+            (json!("belownormal"), ProcessPriority::BelowNormal),
+            (json!("below_normal"), ProcessPriority::Normal),
+            (json!("high"), ProcessPriority::Normal),
+            (json!(3), ProcessPriority::Normal),
+        ] {
+            assert_eq!(ProcessPriority::parse(Some(&v)), want, "{v}");
+        }
+        assert_eq!(ProcessPriority::parse(None), ProcessPriority::Normal);
+        assert_eq!(ProcessPriority::default(), ProcessPriority::Normal);
+        assert_eq!(ProcessPriority::Normal.nice_target(), None);
+        assert_eq!(ProcessPriority::BelowNormal.nice_target(), Some(10));
+        ProcessPriority::Normal.apply();
+
+        let p = std::env::temp_dir().join(format!("rust_lwpe_settings_prio_test_{}.json", std::process::id()));
+        for (raw, want) in [
+            (r#"{}"#, ProcessPriority::Normal),
+            (r#"{"process_priority":"normal"}"#, ProcessPriority::Normal),
+            (r#"{"process_priority":"belownormal"}"#, ProcessPriority::BelowNormal),
+            (r#"{"process_priority":"bogus"}"#, ProcessPriority::Normal),
+        ] {
+            std::fs::write(&p, raw).unwrap();
+            assert_eq!(load_settings_from(&p).process_priority, want, "{raw}");
+        }
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
     fn settings_load_parses_fix_for_kde_and_clamps_fps() {
         let p = std::env::temp_dir().join("rust_lwpe_settings_test.json");
         std::fs::write(&p, r#"{"fix_for_kde":true,"fps":999,"output":"  DP-1  ","discrete_gpu":true,"wallpaper_engine":" /g/wallpaper_engine "}"#).unwrap();
@@ -1001,6 +1075,7 @@ mod tests {
         assert_eq!(s.displays, Value::Null);
         assert_eq!(s.post_processing, PostProcessing::Enabled);
         assert_eq!(s.resolution, TextureResolution::Full);
+        assert_eq!(s.process_priority, ProcessPriority::Normal);
         std::fs::write(&p, r#"{"playback_screens":"all","displays":{"Acme X":{"mode":"own"}},"override_wallpaper":false,"resolution":"half"}"#).unwrap();
         let s = load_settings_from(&p);
         assert!(!s.override_wallpaper);
