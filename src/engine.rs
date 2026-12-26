@@ -6,6 +6,7 @@ use crate::ctl::{Action, Rules};
 use crate::playlist::{self, Playlist};
 use crate::script::SoundCmd;
 use crate::screens::{self, Group, Mode, ScreenInfo};
+use crate::tex::TextureResolution;
 use crate::vk::{Gpu, R, Swapchain, Texture};
 use crate::wl::{LayerLevel, Surface, Wl};
 use ash::vk;
@@ -249,6 +250,7 @@ pub struct Engine {
     layer_level: LayerLevel,
     fps: f32,
     pub post_processing: scene::PostProcessing,
+    pub texture_resolution: TextureResolution,
     muted: bool,
     rules: Rules,
     listener: Option<crate::sound::Listener>,
@@ -361,6 +363,7 @@ impl Engine {
             layer_level,
             fps: 30.0,
             post_processing: Default::default(),
+            texture_resolution: Default::default(),
             muted: true,
             rules: Rules { focused: Action::Run, maximized: Action::Run, fullscreen: Action::Run, audio: Action::Run, battery: Action::Run, sleep: Action::Run },
             listener: None,
@@ -544,7 +547,7 @@ impl Engine {
     fn load_group(&mut self, gi: usize, dir: &Path, global_assets: Option<&Path>) -> R<()> {
         let t0 = Instant::now();
         let out = self.out_size(gi);
-        let (fps, level, post_processing) = (self.fps, self.layer_level, self.post_processing);
+        let (fps, level, post_processing, texture_resolution) = (self.fps, self.layer_level, self.post_processing, self.texture_resolution);
         let gpu = self.gpu.as_ref().ok_or("no gpu")?;
         let run = &mut self.groups[gi];
         let muted = self.muted || run.w.muted;
@@ -603,6 +606,7 @@ impl Engine {
             _ => {
                 let assets = Assets::open(&content, global_assets.map(Path::to_owned))?;
                 let sc = scene::load_with_props(&assets, &overrides, post_processing)?;
+                w.renderer.texture_resolution = texture_resolution;
                 w.renderer.load(gpu, &sc, &assets, out, fps)?;
                 w.renderer.load_grade(gpu)?;
                 if !muted {
