@@ -234,6 +234,13 @@ fn prop_editor(ui: &mut egui::Ui, p: &Prop, v: &mut Value) -> egui::Response {
     }
 }
 
+/// Subtle `(!)` indicator that shows `text` in a readable tooltip on hover.
+fn info_tip(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    ui.add(egui::Label::new(egui::RichText::new("(!)").weak()).selectable(false).sense(egui::Sense::hover()))
+        .on_hover_cursor(egui::CursorIcon::Help)
+        .on_hover_text(text)
+}
+
 /// Adds a system font for the chars in `text` that egui's bundled fonts cannot draw, so they don't show as boxes.
 fn load_fallback_fonts(ctx: &egui::Context, text: &str, checked: &mut HashSet<char>, files: &mut Vec<(String, u32)>) {
     for chars in model::font_groups(&undrawable(text, checked)) {
@@ -1315,10 +1322,14 @@ impl App {
             let r = ui.checkbox(&mut autostart, "Start at login");
             first = Some(r.id);
             autostart_changed = r.changed();
-            ui.checkbox(&mut self.settings.override_wallpaper, "Override desktop wallpaper");
-            ui.label(egui::RichText::new("Draws above the desktop's own wallpaper (Omarchy, swaybg, hyprpaper), which can otherwise cover it after login.").small().weak());
-            ui.checkbox(&mut self.settings.fix_for_kde, "Fix for KDE");
-            ui.label(egui::RichText::new("Draws on the bottom layer so Plasma's desktop does not hide the wallpaper. Covers desktop icons.").small().weak());
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut self.settings.override_wallpaper, "Override desktop wallpaper");
+                info_tip(ui, "Draws above the desktop's own wallpaper (Omarchy, swaybg, hyprpaper), which can otherwise cover it after login.");
+            });
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut self.settings.fix_for_kde, "Fix for KDE");
+                info_tip(ui, "Draws on the bottom layer so Plasma's desktop does not hide the wallpaper. Covers desktop icons.");
+            });
             let r = ui.add(egui::Slider::new(&mut self.settings.fps, 1.0..=144.0).step_by(1.0).text("FPS"));
             self.sliders.insert(r.id);
             ui.horizontal(|ui| {
@@ -1339,8 +1350,8 @@ impl App {
                     })
                     .response
                     .labelled_by(l.id);
+                info_tip(ui, "Ultra adds a glow around bright lights (HDR bloom) in wallpapers made for it, and uses more memory and GPU. Disabled turns all bloom off.");
             });
-            ui.label(egui::RichText::new("Ultra adds a glow around bright lights (HDR bloom) in wallpapers made for it, and uses more memory and GPU. Disabled turns all bloom off.").small().weak());
             ui.horizontal(|ui| {
                 let l = ui.label("Texture resolution");
                 let cur = &mut self.settings.resolution;
@@ -1353,8 +1364,8 @@ impl App {
                     })
                     .response
                     .labelled_by(l.id);
+                info_tip(ui, "High Performance skips the largest mip level on eligible scene textures to use less memory. Automatic does so when the scene is much larger than the screen.");
             });
-            ui.label(egui::RichText::new("High Performance skips the largest mip level on eligible scene textures to use less memory. Automatic does so when the scene is much larger than the screen.").small().weak());
             ui.horizontal(|ui| {
                 let l = ui.label("Process priority");
                 let cur = &mut self.settings.process_priority;
@@ -1367,10 +1378,12 @@ impl App {
                     })
                     .response
                     .labelled_by(l.id);
+                info_tip(ui, "Below normal lowers the daemon and helper priority (nice 10) so wallpapers yield CPU time to other apps.");
             });
-            ui.label(egui::RichText::new("Below normal lowers the daemon and helper priority (nice 10) so wallpapers yield CPU time to other apps.").small().weak());
-            ui.checkbox(&mut self.settings.muted, "Mute all wallpapers");
-            ui.label(egui::RichText::new("Each wallpaper has its own Volume in its options.").small().weak());
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut self.settings.muted, "Mute all wallpapers");
+                info_tip(ui, "Each wallpaper has its own Volume in its options.");
+            });
             ui.horizontal(|ui| {
                 let l = ui.label("Media blocklist");
                 let r = ui
@@ -1383,8 +1396,8 @@ impl App {
                 if r.changed() {
                     self.settings.media_blocklist = model::parse_media_blocklist_text(&self.media_blocklist_text);
                 }
+                info_tip(ui, "Comma-separated MPRIS players to ignore for now-playing (bus name without org.mpris.MediaPlayer2. or .instance suffix, Identity, or DesktopEntry).");
             });
-            ui.label(egui::RichText::new("Comma-separated MPRIS players to ignore for now-playing (bus name without org.mpris.MediaPlayer2. or .instance suffix, Identity, or DesktopEntry).").small().weak());
             ui.horizontal(|ui| {
                 let l = ui.label("Audio output device");
                 let saved = self.settings.audio_output_device.clone();
@@ -1409,8 +1422,8 @@ impl App {
                     })
                     .response
                     .labelled_by(l.id);
+                info_tip(ui, "Routes scene, video and custom sound to this PulseAudio/PipeWire sink. Web wallpapers pass PULSE_SINK (PulseAudio / pipewire-pulse only).");
             });
-            ui.label(egui::RichText::new("Routes scene, video and custom sound to this PulseAudio/PipeWire sink. Web wallpapers pass PULSE_SINK (PulseAudio / pipewire-pulse only).").small().weak());
             self.audio_recording_ui(ui);
             ui.label("Playback");
             let names = [("play", "Keep running"), ("mute", "Mute"), ("pause", "Pause"), ("stop", "Stop (free memory)")];
@@ -1455,9 +1468,9 @@ impl App {
             let we = if self.settings.wallpaper_engine.is_empty() { "Found automatically" } else { self.settings.wallpaper_engine.as_str() };
             ui.label(egui::RichText::new(we).small().weak());
             self.controls_ui(ui);
-            ui.label(egui::RichText::new("Saving restarts the wallpaper if it is running, unless only keys changed.").small().weak());
             ui.horizontal(|ui| {
                 save = ui.button("Save").clicked();
+                info_tip(ui, "Saving restarts the wallpaper if it is running, unless only keys changed.");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(egui::RichText::new(concat!("v", env!("CARGO_PKG_VERSION"))).small().weak());
                 });
@@ -1507,7 +1520,7 @@ impl App {
                 self.settings.audio_input_device.clone()
             };
             let cur = &mut self.settings.audio_input_device;
-            egui::Grid::new("audio_recording").num_columns(2).show(ui, |ui| {
+            egui::Grid::new("audio_recording").num_columns(3).show(ui, |ui| {
                 let l = ui.label("Recording device");
                 egui::ComboBox::from_id_salt("audioinputdevice")
                     .selected_text(selected_text)
@@ -1525,6 +1538,7 @@ impl App {
                     })
                     .response
                     .labelled_by(l.id);
+                info_tip(ui, "Applies to scenes that react to system audio.");
                 ui.end_row();
 
                 let l = ui.label("Recording volume");
@@ -1532,6 +1546,7 @@ impl App {
                     .add(egui::Slider::new(&mut self.settings.audio_input_volume, 0.0..=model::AUDIO_INPUT_MAX_VOLUME).step_by(1.0))
                     .labelled_by(l.id);
                 self.sliders.insert(r.id);
+                info_tip(ui, "Volume 50 is 1.0x gain (0 to 200).");
                 ui.end_row();
 
                 let l = ui.label("Recording threshold");
@@ -1543,6 +1558,7 @@ impl App {
                     )
                     .labelled_by(l.id);
                 self.sliders.insert(r.id);
+                info_tip(ui, "Zeroes audio peaks below the cutoff (0 disables it).");
                 ui.end_row();
             });
             if self.audio_sources_rx.is_some() {
@@ -1550,11 +1566,6 @@ impl App {
             } else if self.audio_sources_loaded && self.audio_sources.is_empty() {
                 ui.label(egui::RichText::new("No devices found").small().weak());
             }
-            ui.label(
-                egui::RichText::new("Applies to scenes that react to system audio. Volume 50 is 1.0x gain (0 to 200). Threshold zeroes audio peaks below the cutoff (0 disables it).")
-                    .small()
-                    .weak(),
-            );
         });
     }
 
@@ -1580,10 +1591,12 @@ impl App {
                     }
                 });
             });
-            if ui.button("Reset keys to defaults").clicked() {
-                self.settings.keys = keys::Keymap::default();
-            }
-            ui.label(egui::RichText::new("Keys work while this window is focused. A key given to a new action leaves its old one.").small().weak());
+            ui.horizontal(|ui| {
+                if ui.button("Reset keys to defaults").clicked() {
+                    self.settings.keys = keys::Keymap::default();
+                }
+                info_tip(ui, "Keys work while this window is focused. A key given to a new action leaves its old one.");
+            });
         });
     }
 
@@ -1592,7 +1605,10 @@ impl App {
         if self.status.screens.len() < 2 {
             return;
         }
-        ui.label("Displays");
+        ui.horizontal(|ui| {
+            ui.label("Displays");
+            info_tip(ui, "Saved per monitor. A new monitor duplicates the first screen.");
+        });
         let modes = [("own", "Own wallpaper"), ("duplicate", "Duplicate"), ("extend", "Extend")];
         let screens = self.status.screens.clone();
         egui::Grid::new("displays").num_columns(3).show(ui, |ui| {
@@ -1633,7 +1649,6 @@ impl App {
                 ui.end_row();
             }
         });
-        ui.label(egui::RichText::new("Saved per monitor. A new monitor duplicates the first screen.").small().weak());
     }
 
     fn details(&mut self, ctx: &egui::Context) {
@@ -2191,5 +2206,20 @@ esac
         app.stop().unwrap();
         assert!(App::with_cli(dir.join("missing")).cli(&["status"]).is_err());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn info_tip_is_hover_only_and_not_focusable() {
+        let ctx = egui::Context::default();
+        let mut resp = None;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                resp = Some(info_tip(ui, "Explanation text."));
+            });
+        });
+        let resp = resp.expect("info_tip ran");
+        assert!(!resp.sense.is_focusable());
+        assert!(!resp.sense.senses_click());
+        assert!(resp.rect.width() > 0.0 && resp.rect.height() > 0.0);
     }
 }
