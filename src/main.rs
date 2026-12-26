@@ -35,7 +35,7 @@ const USAGE: &str = "usage: rust-lwpe <command>
   quit                          stop the daemon
   autostart [on|off]            start the daemon at login (no argument: show on/off)
   daemon [--output NAME] [--fps N] [--layer background|bottom|above]   run the background service
-  run <id|folder> [--output NAME] [--fps N] [--layer background|bottom|above]   play in the foreground (testing)
+  run <id|folder> [--output NAME] [--fps N] [--layer background|bottom|above] [--window] [--size WxH]   play in the foreground (testing)
   inspect <scene.pkg>           print a package index and texture headers
   spike [--output NAME] [--layer background|bottom|above]         step-2 floor: clear the layer once";
 
@@ -85,8 +85,20 @@ fn main() {
             }
         },
         (Some(c @ ("status" | "quit")), _) => ctl::send(c, json),
-        (Some("daemon"), _) => ctl::daemon(output.as_deref(), fps, layer, &settings),
-        (Some("run"), Some(id)) => run(id, output.as_deref(), fps, layer, &settings),
+        (Some("daemon"), _) => match reject_daemon_window_flags(&args) {
+            Ok(()) => ctl::daemon(output.as_deref(), fps, layer, &settings),
+            Err(e) => {
+                eprintln!("rust-lwpe: {e}");
+                std::process::exit(2);
+            }
+        },
+        (Some("run"), Some(id)) => match parse_run_opts(&args) {
+            Ok(opts) => run(id, output.as_deref(), fps, layer, &settings, opts),
+            Err(e) => {
+                eprintln!("rust-lwpe: {e}");
+                std::process::exit(2);
+            }
+        },
         (Some("autostart"), a) => ctl::autostart(a),
         (Some("inspect"), Some(p)) => inspect(std::path::Path::new(p)),
         (Some("spike"), _) => spike(output.as_deref(), layer),
@@ -152,21 +164,115 @@ fn next_cmd(args: &[String]) -> Result<String, String> {
     })
 }
 
-fn run(id: &str, output: Option<&str>, fps: f32, layer: wl::LayerLevel, sound: &ctl::Settings) -> R<()> {
+#[derive(Debug, PartialEq, Eq)]
+struct RunOpts {
+    window: bool,
+    size: (u32, u32),
+}
+
+fn parse_window_size(s: &str) -> Result<(u32, u32), String> {
+    let Some((w, h)) = s.split_once(['x', 'X']) else {
+        return Err(format!("invalid --size {s:?} (expected WxH, e.g. 1280x720)"));
+    };
+    let parse_side = |v: &str| -> Result<u32, String> {
+        let n: u32 = v.parse().map_err(|_| format!("invalid --size {s:?} (expected WxH, e.g. 1280x720)"))?;
+        if !(wl::MIN_WINDOW_SIZE..=wl::MAX_WINDOW_SIZE).contains(&n) {
+            return Err(format!(
+                "invalid --size {s:?} (each side must be {}..={})",
+                wl::MIN_WINDOW_SIZE,
+                wl::MAX_WINDOW_SIZE
+            ));
+        }
+        Ok(n)
+    };
+    Ok((parse_side(w)?, parse_side(h)?))
+}
+
+fn parse_run_opts(args: &[String]) -> Result<RunOpts, String> {
+    let mut window = false;
+    let mut size = None;
+    let mut i = 2;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--window" => {
+                window = true;
+                i += 1;
+            }
+            "--size" => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err("run: --size requires WxH (e.g. 1280x720)".into());
+                };
+                size = Some(parse_window_size(val)?);
+                i += 2;
+            }
+            "--output" | "--fps" | "--layer" => i += 2,
+            _ => i += 1,
+        }
+    }
+    if size.is_some() && !window {
+        return Err("run: --size requires --window".into());
+    }
+    Ok(RunOpts { window, size: size.unwrap_or(wl::DEFAULT_WINDOW_SIZE) })
+}
+
+fn reject_daemon_window_flags(args: &[String]) -> Result<(), String> {
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--window" | "--size" => return Err("daemon: --window and --size are only supported with `run`".into()),
+            "--output" | "--fps" | "--layer" => i += 2,
+            _ => i += 1,
+        }
+    }
+    Ok(())
+}
+
+fn window_title(id: &str, dir: &std::path::Path) -> String {
+    let (_, _, title) = ctl::project_meta(dir);
+    let title = title.trim();
+    if title.is_empty() {
+        format!("rust-lwpe - {id}")
+    } else {
+        format!("rust-lwpe - {title}")
+    }
+}
+
+fn run(id: &str, output: Option<&str>, fps: f32, layer: wl::LayerLevel, sound: &ctl::Settings, opts: RunOpts) -> R<()> {
     let dir = ctl::resolve(id)?;
     sound.process_priority.apply();
-    let mut eng = engine::Engine::new(output, layer, &sound.displays, sound.playback_each)?;
+    let (mut eng, rules) = if opts.window {
+        if ctl::project_meta(&dir).0 == "web" {
+            return Err("--window is not supported for web wallpapers".into());
+        }
+        let title = window_title(id, &dir);
+        let rules = ctl::Rules {
+            focused: ctl::Action::Run,
+            maximized: ctl::Action::Run,
+            fullscreen: ctl::Action::Run,
+            audio: ctl::Action::Run,
+            battery: ctl::Action::Run,
+            sleep: ctl::Action::Run,
+        };
+        (engine::Engine::new_window(&title, opts.size)?, rules)
+    } else {
+        (engine::Engine::new(output, layer, &sound.displays, sound.playback_each)?, sound.rules)
+    };
     eng.set_fps(fps);
-    eng.set_sound(sound.muted, sound.rules);
+    eng.set_sound(sound.muted, rules);
     eng.audio_output_device = sound.audio_output_device.clone();
     eng.post_processing = sound.post_processing;
     eng.texture_resolution = sound.resolution;
     media::set_blocklist(&sound.media_blocklist);
     eng.audio_input = sound.audio_input.clone();
     eng.load(None, &dir, ctl::assets().as_deref())?;
-    loop {
-        std::thread::sleep(eng.tick(fps)?);
+    while !eng.window_closed() {
+        let sleep = eng.tick(fps)?;
+        if eng.window_closed() {
+            break;
+        }
+        std::thread::sleep(sleep);
     }
+    Ok(())
 }
 
 /// Step 2 floor: clear the background layer once, then sleep on the Wayland socket.
@@ -254,5 +360,60 @@ mod tests {
         assert!(toggle_cmd("pause", &s(&["pause", "--output"])).is_err());
         assert!(toggle_cmd("mute", &s(&["mute", "loud"])).is_err());
         assert!(toggle_cmd("pause", &s(&["pause", "on", "extra"])).is_err());
+    }
+
+    #[test]
+    fn parse_window_size_validates_format_and_bounds() {
+        assert_eq!(parse_window_size("1280x720"), Ok((1280, 720)));
+        assert_eq!(parse_window_size("800X600"), Ok((800, 600)));
+        assert_eq!(parse_window_size("64x64"), Ok((64, 64)));
+        assert_eq!(parse_window_size("8192x8192"), Ok((8192, 8192)));
+        assert!(parse_window_size("63x720").is_err());
+        assert!(parse_window_size("1280x63").is_err());
+        assert!(parse_window_size("8193x720").is_err());
+        assert!(parse_window_size("1280x8193").is_err());
+        assert!(parse_window_size("0x720").is_err());
+        assert!(parse_window_size("-100x720").is_err());
+        assert!(parse_window_size("1280").is_err());
+        assert!(parse_window_size("1280x720x1").is_err());
+        assert!(parse_window_size("1280x").is_err());
+        assert!(parse_window_size("abcxdef").is_err());
+    }
+
+    #[test]
+    fn parse_run_opts_handles_window_and_size_flags() {
+        assert_eq!(
+            parse_run_opts(&s(&["run", "123"])),
+            Ok(RunOpts { window: false, size: wl::DEFAULT_WINDOW_SIZE })
+        );
+        assert_eq!(
+            parse_run_opts(&s(&["run", "123", "--window"])),
+            Ok(RunOpts { window: true, size: wl::DEFAULT_WINDOW_SIZE })
+        );
+        assert_eq!(
+            parse_run_opts(&s(&["run", "123", "--window", "--size", "1920x1080"])),
+            Ok(RunOpts { window: true, size: (1920, 1080) })
+        );
+        assert_eq!(
+            parse_run_opts(&s(&["run", "123", "--size", "800x600", "--window", "--fps", "60"])),
+            Ok(RunOpts { window: true, size: (800, 600) })
+        );
+        assert_eq!(
+            parse_run_opts(&s(&["run", "123", "--output", "--window"])),
+            Ok(RunOpts { window: false, size: wl::DEFAULT_WINDOW_SIZE })
+        );
+        assert!(parse_run_opts(&s(&["run", "123", "--size", "800x600"])).is_err());
+        assert!(parse_run_opts(&s(&["run", "123", "--window", "--size"])).is_err());
+        assert!(parse_run_opts(&s(&["run", "123", "--window", "--size", "32x32"])).is_err());
+        assert!(parse_run_opts(&s(&["run", "123", "--window", "--size", "--fps"])).is_err());
+    }
+
+    #[test]
+    fn daemon_rejects_window_and_size_flags() {
+        assert!(reject_daemon_window_flags(&s(&["daemon"])).is_ok());
+        assert!(reject_daemon_window_flags(&s(&["daemon", "--output", "DP-1", "--layer", "above"])).is_ok());
+        assert!(reject_daemon_window_flags(&s(&["daemon", "--output", "--window"])).is_ok());
+        assert!(reject_daemon_window_flags(&s(&["daemon", "--window"])).is_err());
+        assert!(reject_daemon_window_flags(&s(&["daemon", "--size", "1280x720"])).is_err());
     }
 }
