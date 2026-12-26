@@ -790,6 +790,20 @@ impl App {
                     .labelled_by(l.id);
             });
             ui.label(egui::RichText::new("Ultra adds a glow around bright lights (HDR bloom) in wallpapers made for it, and uses more memory and GPU. Disabled turns all bloom off.").small().weak());
+            ui.horizontal(|ui| {
+                let l = ui.label("Texture resolution");
+                let cur = &mut self.settings.resolution;
+                egui::ComboBox::from_id_salt("resolution")
+                    .selected_text(model::TEXTURE_RESOLUTION.iter().find(|r| r.0 == cur.as_str()).map_or("High Quality", |r| r.1))
+                    .show_ui(ui, |ui| {
+                        for (v, n) in model::TEXTURE_RESOLUTION {
+                            ui.selectable_value(cur, v.to_string(), n);
+                        }
+                    })
+                    .response
+                    .labelled_by(l.id);
+            });
+            ui.label(egui::RichText::new("High Performance skips the largest mip level on eligible scene textures to use less memory. Automatic does so when the scene is much larger than the screen.").small().weak());
             ui.checkbox(&mut self.settings.muted, "Mute all wallpapers");
             ui.label(egui::RichText::new("Each wallpaper has its own Volume in its options.").small().weak());
             ui.label("Playback");

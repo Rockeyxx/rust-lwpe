@@ -71,7 +71,7 @@ Each feature counts as 1 when it is done, as 0.5 when only part of it is done, a
 | FPS limit | done | |
 | Now playing (media integration) | done | |
 | Media blocklist | missing | |
-| Texture resolution | missing | |
+| Texture resolution | partly | perspective scenes in Automatic mode (`has_ortho` on `Scene`); `rust-lwpe run` ignores `resolution` (daemon honors it) |
 | Anti-aliasing (MSAA) | missing | |
 | Audio recording settings | missing | |
 | Audio output device | missing | |

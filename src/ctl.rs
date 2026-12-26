@@ -4,6 +4,7 @@
 use crate::engine::Engine;
 use crate::render::{Align, Grade, Scaling};
 use crate::scene::PostProcessing;
+use crate::tex::TextureResolution;
 use crate::vk::R;
 use crate::wl::LayerLevel;
 use serde_json::{Value, json};
@@ -164,6 +165,7 @@ pub struct Settings {
     pub displays: Value,
     pub playback_each: bool,
     pub post_processing: PostProcessing,
+    pub resolution: TextureResolution,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -235,7 +237,7 @@ fn parse_action(v: Option<&Value>) -> Option<Action> {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { fix_for_kde: false, override_wallpaper: true, fps: 30.0, output: None, discrete_gpu: false, wallpaper_engine: None, muted: true, rules: Rules::default(), displays: Value::Null, playback_each: true, post_processing: PostProcessing::default() }
+        Self { fix_for_kde: false, override_wallpaper: true, fps: 30.0, output: None, discrete_gpu: false, wallpaper_engine: None, muted: true, rules: Rules::default(), displays: Value::Null, playback_each: true, post_processing: PostProcessing::default(), resolution: TextureResolution::default() }
     }
 }
 
@@ -282,6 +284,7 @@ pub fn load_settings_from(path: &Path) -> Settings {
         displays: v.get("displays").cloned().unwrap_or(Value::Null),
         playback_each: v.get("playback_screens").and_then(Value::as_str) != Some("all"),
         post_processing: PostProcessing::parse(v.get("post_processing")),
+        resolution: TextureResolution::parse(v.get("resolution")),
         rules: {
             let flag = |k: &str| v.get(k).and_then(Value::as_bool).unwrap_or(true);
             let play = if flag("mute_fullscreen") { Action::Mute } else { Action::Run };
@@ -598,6 +601,7 @@ pub fn daemon(output: Option<&str>, fps: f32, layer: LayerLevel, sound: &Setting
     eng.set_fps(fps);
     eng.set_sound(sound.muted, sound.rules);
     eng.post_processing = sound.post_processing;
+    eng.texture_resolution = sound.resolution;
     let infos = eng.infos();
     let first_key = crate::screens::first(&infos).map(|i| crate::screens::keys(&infos)[i].clone());
     eng.saved = load_screens(&screens_file(), &state_file(), first_key.as_deref());
@@ -822,6 +826,14 @@ mod tests {
     }
 
     #[test]
+    fn texture_resolution_reads_we_levels_and_defaults_to_full() {
+        for (v, want) in [(json!("full"), TextureResolution::Full), (json!("half"), TextureResolution::Half), (json!("auto"), TextureResolution::Auto), (json!("nope"), TextureResolution::Full), (json!(3), TextureResolution::Full)] {
+            assert_eq!(TextureResolution::parse(Some(&v)), want, "{v}");
+        }
+        assert_eq!(TextureResolution::parse(None), TextureResolution::Full);
+    }
+
+    #[test]
     fn settings_load_parses_fix_for_kde_and_clamps_fps() {
         let p = std::env::temp_dir().join("rust_lwpe_settings_test.json");
         std::fs::write(&p, r#"{"fix_for_kde":true,"fps":999,"output":"  DP-1  ","discrete_gpu":true,"wallpaper_engine":" /g/wallpaper_engine "}"#).unwrap();
@@ -838,12 +850,18 @@ mod tests {
         assert!(s.playback_each);
         assert_eq!(s.displays, Value::Null);
         assert_eq!(s.post_processing, PostProcessing::Enabled);
-        std::fs::write(&p, r#"{"playback_screens":"all","displays":{"Acme X":{"mode":"own"}},"override_wallpaper":false}"#).unwrap();
+        assert_eq!(s.resolution, TextureResolution::Full);
+        std::fs::write(&p, r#"{"playback_screens":"all","displays":{"Acme X":{"mode":"own"}},"override_wallpaper":false,"resolution":"half"}"#).unwrap();
         let s = load_settings_from(&p);
         assert!(!s.override_wallpaper);
         let _ = std::fs::remove_file(&p);
         assert!(!s.playback_each);
         assert_eq!(s.displays["Acme X"]["mode"], "own");
+        assert_eq!(s.resolution, TextureResolution::Half);
+        std::fs::write(&p, r#"{"resolution":"auto"}"#).unwrap();
+        let s = load_settings_from(&p);
+        let _ = std::fs::remove_file(&p);
+        assert_eq!(s.resolution, TextureResolution::Auto);
     }
 
     #[test]

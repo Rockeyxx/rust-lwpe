@@ -163,6 +163,18 @@ Flip costs nothing. Color and the filter add one drawing pass to scenes, and onl
 
 HDR bloom gives bright lights a wide glow without washing out the rest of the picture. Such a scene is drawn in 16-bit color, so it needs more video memory and GPU time. On an integrated GPU at 1080p, a scene made for 1080p went from 127 to 191 MB of video memory and one made for 8K from about 710 to 1160 MB. Scenes without HDR bloom look the same and use the same memory at Enabled and Ultra. With **Color** or an image filter on, Ultra applies them to linear light, as Wallpaper Engine does, so the same slider values look different than at Enabled.
 
+## Texture resolution
+
+**Settings > Texture resolution** (`resolution` in `settings.json`) matches Wallpaper Engine's setting of the same name:
+
+| Level | `settings.json` | What it loads |
+|---|---|---|
+| High Quality (default) | `"full"` | full textures (mip 0 unchanged) |
+| High Performance | `"half"` | skips the largest mip level on eligible multi-mip scene textures |
+| Automatic | `"auto"` | skips the largest mip level when the scene area exceeds 3.9 times the screen area (such as 4K or 8K scenes on a 1080p screen) |
+
+Single-mip textures, pixel-art textures, sprite sheets, LUTs, masks, morph maps, video textures, and render targets stay at full resolution, and BC/DXT compressed textures skip mip 0 only when mip 1 is 4x4 block-aligned and at least 4x4 pixels. Normalized UVs and logical layer sizes stay unchanged so framing, scaling, and scripts behave the same.
+
 ## Mouse
 
 Scenes that react to the mouse get the pointer position and the left button while the pointer is over bare desktop, scenes with camera parallax shift their layers by depth as the pointer moves, and scene scripts get hover, press, release, click and drag events on their layers, so buttons and sliders work. Over a window, they keep the last position. The **Mouse** option (on by default) turns this off for that wallpaper; it shows only for scenes that use the mouse. With **Fix for KDE**, the wallpaper never takes mouse input, so desktop icons and clicks keep working.
@@ -209,6 +221,6 @@ Plasma 6 supports `wlr-layer-shell`, but its desktop covers the background layer
 | `RUST_LWPE_ASSETS` | `steamapps/common/wallpaper_engine/assets` in the same library |
 | `RUST_LWPE_GPU=discrete` | use the discrete GPU instead of the integrated one |
 
-Saved settings live in `~/.config/rust-lwpe/settings.json` (`fix_for_kde`, `override_wallpaper`, `fps`, `output`, `discrete_gpu`, `post_processing` (`"disabled"`, `"enabled"` or `"ultra"`), `wallpaper_engine`, `muted`, the five `playback_` keys, `playback_screens`, `keys` (the app's keys, see [Keyboard](#keyboard)), and `displays`, which maps a monitor's make and model to `{"mode": "own"}`, `{"mode": "duplicate", "of": "<make> <model>"}` or `{"mode": "extend", "of": "<make> <model>"}`); command-line flags override them. The wallpaper each monitor plays is kept in `~/.local/state/rust-lwpe/screens.json`. A wallpaper's changed options live in `~/.config/rust-lwpe/wallpapers/<id>.json` and apply the next time it plays. The same file holds `_scaling` (`"fill"`, `"fit"`, `"stretch"`, `"center"` or `"free"`), `_position`, `_x` and `_y` (0 to 100), `_zoom` (0 to 200), `_bars` (`"black"` or `"edge"`), `_mouse` (`false` turns the mouse off), `_particles` and `_audio` (`false` turns particles or audio reactivity off), `_volume` (0 to 100), `_rate` (a scene's or video's **Playback rate**, 10 to 200, 100 by default), `_flip`, `_color`, `_brightness`, `_contrast`, `_saturation` and `_hue` (0 to 100), `_filter` (a filter's file name, such as `"lutx32_amber"`), `_filter_amount` (0 to 100) and `_sound` (the custom sound's full path).
+Saved settings live in `~/.config/rust-lwpe/settings.json` (`fix_for_kde`, `override_wallpaper`, `fps`, `output`, `discrete_gpu`, `post_processing` (`"disabled"`, `"enabled"` or `"ultra"`), `resolution` (`"full"`, `"half"` or `"auto"`), `wallpaper_engine`, `muted`, the five `playback_` keys, `playback_screens`, `keys` (the app's keys, see [Keyboard](#keyboard)), and `displays`, which maps a monitor's make and model to `{"mode": "own"}`, `{"mode": "duplicate", "of": "<make> <model>"}` or `{"mode": "extend", "of": "<make> <model>"}`); command-line flags override them. The wallpaper each monitor plays is kept in `~/.local/state/rust-lwpe/screens.json`. A wallpaper's changed options live in `~/.config/rust-lwpe/wallpapers/<id>.json` and apply the next time it plays. The same file holds `_scaling` (`"fill"`, `"fit"`, `"stretch"`, `"center"` or `"free"`), `_position`, `_x` and `_y` (0 to 100), `_zoom` (0 to 200), `_bars` (`"black"` or `"edge"`), `_mouse` (`false` turns the mouse off), `_particles` and `_audio` (`false` turns particles or audio reactivity off), `_volume` (0 to 100), `_rate` (a scene's or video's **Playback rate**, 10 to 200, 100 by default), `_flip`, `_color`, `_brightness`, `_contrast`, `_saturation` and `_hue` (0 to 100), `_filter` (a filter's file name, such as `"lutx32_amber"`), `_filter_amount` (0 to 100) and `_sound` (the custom sound's full path).
 
 By default only the boot GPU's Vulkan driver is loaded and implicit Vulkan layers are off. Setting `VK_LOADER_DRIVERS_SELECT` or `VK_LOADER_LAYERS_DISABLE` yourself overrides that.

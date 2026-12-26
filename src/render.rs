@@ -8,7 +8,7 @@ use crate::particles::{self, Inst, ParticleEvent, Sim};
 use crate::scene::{self, Assets, Blend, Bloom, HdrBloom, Layer, Light, LightKind, Material, ParticleChild, ParticleChildKind, Scene, Xform};
 use crate::script::{ScriptPatch, ScriptRuntime, SoundCmd};
 use crate::shader::{self, CompiledShader, UboField};
-use crate::tex::{self, Format};
+use crate::tex::{self, Format, TextureResolution};
 use crate::text;
 use crate::timeline::Player;
 use crate::video::{self, VideoPlayer};
@@ -857,6 +857,8 @@ pub struct Renderer {
     pub scaling: Scaling,
     pub align: Align,
     pub grade: Grade,
+    pub texture_resolution: TextureResolution,
+    halve_textures: bool,
     insets: [f32; 4],
     lut: Option<usize>,
     post_set: vk::DescriptorSet,
@@ -1081,6 +1083,8 @@ impl Renderer {
                 scaling: Scaling::Fill,
                 align: Align::default(),
                 grade: Grade::default(),
+                texture_resolution: TextureResolution::default(),
+                halve_textures: false,
                 insets: [0.0; 4],
                 lut: None,
                 post_set: vk::DescriptorSet::null(),
@@ -1308,6 +1312,7 @@ impl Renderer {
         self.unload(gpu);
         self.video_out = out;
         self.video_fps = fps.clamp(1.0, 60.0);
+        self.halve_textures = self.texture_resolution.should_halve([sc.width, sc.height], out);
         let d = &gpu.device;
         let pass_est: usize = sc.layers.iter().map(|l| match l {
             Layer::Image(im) => 2 + im.effects.iter().map(|e| e.passes.len()).sum::<usize>(),
@@ -1578,7 +1583,7 @@ impl Renderer {
 
     pub fn load_grade(&mut self, gpu: &Gpu) -> R<()> {
         if let Some((path, _)) = self.grade.lut.clone() {
-            match load_tex(gpu, std::fs::read(&path)?) {
+            match load_tex(gpu, std::fs::read(&path)?, false) {
                 Ok(t) => {
                     self.texs.push(t);
                     self.lut = Some(self.texs.len() - 1);
@@ -1950,16 +1955,16 @@ impl Renderer {
             for i in slot_ids {
                 // a PBR mask's painted components ride on its .tex flags
                 let r = slot_names.get(&i).filter(|_| i < FX_SLOTS).and_then(|n| {
-                    self.resolve_tex_ref(gpu, assets, cache, n, &self_comp_a, &self_comp_b, &fbos, dim, &effect_input, &as_input)
+                    self.resolve_tex_ref(gpu, assets, cache, n, &self_comp_a, &self_comp_b, &fbos, dim, &effect_input, &as_input, is_morph_slot(&sp.mat.shader, i))
                 });
                 bound_slots.push((i, if let Some(TexRef::Asset(t)) = r { self.texs[t].components } else { 0 }));
             }
 
             let slot0_ref = slot_names.get(&0).and_then(|n| {
-                self.resolve_tex_ref(gpu, assets, cache, n, &self_comp_a, &self_comp_b, &fbos, dim, &effect_input, &as_input)
+                self.resolve_tex_ref(gpu, assets, cache, n, &self_comp_a, &self_comp_b, &fbos, dim, &effect_input, &as_input, false)
             }).or_else(|| as_input.clone());
             let slot1_ref = slot_names.get(&1).and_then(|n| {
-                self.resolve_tex_ref(gpu, assets, cache, n, &self_comp_a, &self_comp_b, &fbos, dim, &effect_input, &as_input)
+                self.resolve_tex_ref(gpu, assets, cache, n, &self_comp_a, &self_comp_b, &fbos, dim, &effect_input, &as_input, false)
             });
             let fmt0 = match slot0_ref { Some(TexRef::Asset(i)) => self.texs[i].fmt_code, _ => 0 };
             let fmt1 = match slot1_ref { Some(TexRef::Asset(i)) => self.texs[i].fmt_code, _ => 0 };
@@ -2046,7 +2051,7 @@ impl Renderer {
                     if *idx == 0 && slots[0].is_some() && !sp.binds.iter().any(|(bi, _)| *bi == 0) && sp.textures.iter().all(|(ti, _)| *ti != 0) && sp.mat.textures.first().is_none_or(String::is_empty) {
                         continue;
                     }
-                    if let Some(tr) = self.resolve_tex_ref(gpu, assets, cache, name, &self_comp_a, &self_comp_b, &fbos, dim, &effect_input, &as_input) {
+                    if let Some(tr) = self.resolve_tex_ref(gpu, assets, cache, name, &self_comp_a, &self_comp_b, &fbos, dim, &effect_input, &as_input, is_morph_slot(&sp.mat.shader, *idx)) {
                         slots[*idx] = Some(tr);
                     }
                 }
@@ -2339,6 +2344,7 @@ impl Renderer {
         dim: [u32; 2],
         effect_input: &Option<TexRef>,
         as_input: &Option<TexRef>,
+        force_full: bool,
     ) -> Option<TexRef> {
         if name == "previous" || name == self_a || name == self_b {
             return effect_input.clone().or_else(|| as_input.clone());
@@ -2356,7 +2362,7 @@ impl Renderer {
             let (s, format) = fbos.get(name).copied().unwrap_or((1, self.scene_format));
             return Some(TexRef::Named(name.to_string(), dim[0] / s, dim[1] / s, format));
         }
-        self.texture(gpu, assets, cache, name).map(TexRef::Asset)
+        self.texture_ex(gpu, assets, cache, name, force_full).map(TexRef::Asset)
     }
 
     fn upload_rgba_tex(&mut self, gpu: &Gpu, w: u32, h: u32, rgba: &[u8]) -> R<usize> {
@@ -2387,6 +2393,10 @@ impl Renderer {
     }
 
     fn texture(&mut self, gpu: &Gpu, assets: &Assets, cache: &mut HashMap<String, usize>, name: &str) -> Option<usize> {
+        self.texture_ex(gpu, assets, cache, name, false)
+    }
+
+    fn texture_ex(&mut self, gpu: &Gpu, assets: &Assets, cache: &mut HashMap<String, usize>, name: &str, force_full: bool) -> Option<usize> {
         if let Some(&i) = cache.get(name) {
             return Some(i);
         }
@@ -2397,6 +2407,7 @@ impl Renderer {
             return Some(i);
         }
         let path = scene::tex_path(name);
+        let skip_top_mip = self.halve_textures && !force_full && !keep_full_texture_path(name);
         let loaded = match assets.read(&path) {
             None => Err("file not found".into()),
             Some(raw) => match tex::video_range(&raw) {
@@ -2404,7 +2415,7 @@ impl Renderer {
                     drop(raw);
                     self.video_texture(gpu, assets, &path, &t).map(|(g, v)| (g, Some(v)))
                 }
-                _ => load_tex(gpu, raw).map(|g| (g, None)),
+                _ => load_tex(gpu, raw, skip_top_mip).map(|g| (g, None)),
             },
         };
         let (t, vt) = match loaded {
@@ -2493,6 +2504,7 @@ impl Renderer {
                 h.quads.into_iter().chain([h.refract, h.bloom, h.bloom_add]).for_each(|p| d.destroy_pipeline(p, None));
             }
             self.scene_format = self.format;
+            self.halve_textures = false;
             if let Some(s) = self.shadow.take() {
                 d.destroy_pipeline(s.pipe, None);
                 d.destroy_pipeline_layout(s.layout, None);
@@ -4070,12 +4082,45 @@ unsafe fn upload_frame(d: &ash::Device, cb: vk::CommandBuffer, v: &mut VideoStat
     }
 }
 
-fn load_tex(gpu: &Gpu, raw: Vec<u8>) -> R<GpuTex> {
+/// Keeps LUTs, masks, and morph maps at full resolution even when halving textures.
+fn keep_full_texture_path(name: &str) -> bool {
+    let lower = name.replace('\\', "/").to_ascii_lowercase();
+    let parts: Vec<&str> = lower.split('/').collect();
+    if parts.iter().any(|&p| p == "lut" || p == "masks") {
+        return true;
+    }
+    let file = parts.last().copied().unwrap_or("");
+    let stem = file.strip_suffix(".tex").unwrap_or(file);
+    stem == "mask"
+        || stem.starts_with("mask_")
+        || stem.ends_with("_mask")
+        || stem.contains("_mask_")
+        || stem.starts_with("lut_")
+        || stem.starts_with("lutx")
+        || stem.contains("morph")
+}
+
+/// Morph maps (`g_Texture5`) index texels directly by `g_Texture5Resolution.x/.y`.
+fn is_morph_slot(shader: &str, slot: usize) -> bool {
+    slot == 5 && matches!(shader, "genericimage3" | "genericimage4" | "clippingmaskimage4")
+}
+
+/// Computes normalized UVs and `g_TextureKResolution` (`[alloc_w, alloc_h, real_w, real_h]`),
+/// preserving mip-0 UV space when the top mip was skipped.
+fn texture_uv_and_res(skipped_mips: u32, mw: u32, mh: u32, base_w: u32, base_h: u32, w: f32, h: f32) -> ([f32; 4], [f32; 4]) {
+    if skipped_mips == 0 || base_w == 0 || base_h == 0 {
+        return ([0.0, 0.0, w / mw.max(1) as f32, h / mh.max(1) as f32], [mw as f32, mh as f32, w, h]);
+    }
+    let (u, v) = (w / base_w as f32, h / base_h as f32);
+    ([0.0, 0.0, u, v], [mw as f32, mh as f32, mw as f32 * u, mh as f32 * v])
+}
+
+fn load_tex(gpu: &Gpu, raw: Vec<u8>, skip_top_mip: bool) -> R<GpuTex> {
     let mut images: Vec<Texture> = vec![];
     let mut quad_views: Vec<vk::ImageView> = vec![];
     let mut fmt_out = vk::Format::R8G8B8A8_UNORM;
     let mut swz_out = None;
-    let res = tex::parse_each(&raw, |t, mips| {
+    let res = tex::parse_each_with_skip(&raw, skip_top_mip, |t, mips| {
         let (tx, fmt, swz, qv) = upload_image(gpu, t, &mips).map_err(|e| std::io::Error::other(e.to_string()))?;
         fmt_out = fmt;
         swz_out = swz;
@@ -4101,7 +4146,7 @@ fn load_tex(gpu: &Gpu, raw: Vec<u8>) -> R<GpuTex> {
     };
     let (mw, mh) = (images[0].width, images[0].height);
     let (w, h) = (t.width.max(1) as f32, t.height.max(1) as f32);
-    let uv = [0.0, 0.0, w / mw as f32, h / mh as f32];
+    let (uv, tex_res) = texture_uv_and_res(t.skipped_mips, mw, mh, t.base_width, t.base_height, w, h);
     let atlases: Vec<_> = images.iter().map(|i| (i.width, i.height)).collect();
     let frames = t.frames.iter().map(|f| (frame_uv(f, &atlases), f.time, f.image)).collect();
     let size = if t.frames.is_empty() { [w, h] } else { [t.frames[0].w, t.frames[0].h] };
@@ -4113,7 +4158,7 @@ fn load_tex(gpu: &Gpu, raw: Vec<u8>) -> R<GpuTex> {
         sets: vec![],
         uv: if t.frames.is_empty() { uv } else { [0.0, 0.0, 1.0, 1.0] },
         size,
-        res: [mw as f32, mh as f32, w, h],
+        res: tex_res,
         fmt_code,
         components: t.flags >> 20,
         frames,
@@ -4336,7 +4381,7 @@ fn check_mip_sizes(fmt: vk::Format, mips: &[tex::Mip]) -> R<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{event_to_parent, image_model, layer_brightness, layer_color, layer_local_persp, layer_writes, normal_matrix, particle_cursor_local, particle_mvp, pass0_blend, passthrough_blend, persp_front_face, resolve_shape_quad_points, shadow_atlas_size, shadow_caster_vp, shape_quad_verts, Align, bloom_sizes, hdr_bloom_sizes, hdr_passes, hdr_threshold, front_face, model_view_proj, scene_camera, shake_offset, anchor_offset, scene_insets, EffectFailed, PosTex, Scaling, image_rect, cover, edge_blits, strip_layout, frame_uv, is_render_target, mip_count, scene_scratch, PassDst, TexRef, rgba_mips, screen_footprint, Cursor, cursor_events, cursor_world, layer_local, parallax_offset, parallax_step, persp_mvp, place, pointer_uv, refit, retry_without_failing_effects, write_field_slice};
+    use super::{event_to_parent, image_model, is_morph_slot, keep_full_texture_path, layer_brightness, layer_color, layer_local_persp, layer_writes, normal_matrix, particle_cursor_local, particle_mvp, pass0_blend, passthrough_blend, persp_front_face, resolve_shape_quad_points, shadow_atlas_size, shadow_caster_vp, shape_quad_verts, texture_uv_and_res, Align, bloom_sizes, hdr_bloom_sizes, hdr_passes, hdr_threshold, front_face, model_view_proj, scene_camera, shake_offset, anchor_offset, scene_insets, EffectFailed, PosTex, Scaling, image_rect, cover, edge_blits, strip_layout, frame_uv, is_render_target, mip_count, scene_scratch, PassDst, TexRef, rgba_mips, screen_footprint, Cursor, cursor_events, cursor_world, layer_local, parallax_offset, parallax_step, persp_mvp, place, pointer_uv, refit, retry_without_failing_effects, write_field_slice};
     use crate::scene::{Blend, HdrBloom};
     use ash::vk;
     use crate::scene::Xform;
@@ -4509,6 +4554,43 @@ mod tests {
         let (mut w, mut h) = (436, 91);
         refit(&mut w, &mut h, [872, 182], [872, 302]);
         assert_eq!((w, h), (436, 151));
+    }
+
+    #[test]
+    fn texture_resolution_preserves_luts_masks_morph_slots_and_uv_space() {
+        for kept in [
+            "materials/lut/neutral.tex",
+            "materials/lut/lutx32_amber.tex",
+            "materials/masks/Universe_mask_806e3b20.tex",
+            "materials/workshop/2125458920/shake_mask_glitch3.tex",
+            "materials\\masks\\tint.tex",
+            "materials/mask.tex",
+            "materials/mask_edge.tex",
+            "materials/layer_morph_map.tex",
+        ] {
+            assert!(keep_full_texture_path(kept), "{kept}");
+        }
+        for eligible in [
+            "materials/flute_girl.tex",
+            "materials/absolute_sky.tex",
+            "materials/SOLOLEVELING.tex",
+            "materials/v2-ebb156a92e48bee237c074286358a999_r.tex",
+            "materials/workshop/2562725207/particle/Flare_01.tex",
+        ] {
+            assert!(!keep_full_texture_path(eligible), "{eligible}");
+        }
+        assert!(is_morph_slot("genericimage3", 5));
+        assert!(is_morph_slot("genericimage4", 5));
+        assert!(is_morph_slot("clippingmaskimage4", 5));
+        assert!(!is_morph_slot("genericimage4", 0));
+        assert!(!is_morph_slot("effects/blur", 5));
+
+        assert_eq!(texture_uv_and_res(0, 4096, 4096, 4096, 4096, 3840.0, 2160.0), ([0.0, 0.0, 0.9375, 0.52734375], [4096.0, 4096.0, 3840.0, 2160.0]));
+        assert_eq!(texture_uv_and_res(1, 2048, 2048, 4096, 4096, 3840.0, 2160.0), ([0.0, 0.0, 0.9375, 0.52734375], [2048.0, 2048.0, 1920.0, 1080.0]));
+        assert_eq!(texture_uv_and_res(1, 1920, 1080, 3840, 2160, 3840.0, 2160.0), ([0.0, 0.0, 1.0, 1.0], [1920.0, 1080.0, 1920.0, 1080.0]));
+        let (uv, res) = texture_uv_and_res(1, 500, 350, 1001, 701, 1000.0, 700.0);
+        assert!((uv[2] - 1000.0 / 1001.0).abs() < 1e-6 && (uv[3] - 700.0 / 701.0).abs() < 1e-6);
+        assert!((res[2] / res[0] - uv[2]).abs() < 1e-6 && (res[3] / res[1] - uv[3]).abs() < 1e-6);
     }
 
     #[test]
