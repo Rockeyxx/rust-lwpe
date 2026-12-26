@@ -955,6 +955,8 @@ fn apply_profile(eng: &mut Engine, name: &str) -> Result<(), (bool, String)> {
     let displays_val = crate::profile::displays_to_json(&profile.displays);
     let settings_path = config_dir().join("settings.json");
     let doc = read_settings_object(&settings_path).map_err(|e| (false, e))?;
+    let wallpapers_dir = config_dir().join("wallpapers");
+    crate::profile::restore_options(&wallpapers_dir, &profile.options).map_err(|e| (false, e))?;
     eng.apply_profile(profile.displays, profile.screens, profile.playlists)
         .map_err(|e| (true, e.to_string()))?;
     write_settings_displays(&settings_path, doc, &displays_val).map_err(|e| (true, e))

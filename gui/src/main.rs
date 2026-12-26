@@ -347,6 +347,7 @@ struct App {
     playlists_dir: PathBuf,
     playlist_names: Vec<String>,
     profiles_dir: PathBuf,
+    wallpapers_dir: PathBuf,
     profile_entries: Vec<profiles::LocalProfile>,
     profile_selected: Option<String>,
     profile_name: String,
@@ -419,6 +420,7 @@ impl App {
             playlists_dir: model::playlists_dir(),
             playlist_names: vec![],
             profiles_dir: profiles::profiles_dir(),
+            wallpapers_dir: profiles::wallpapers_dir(),
             profile_entries: vec![],
             profile_selected: None,
             profile_name: String::new(),
@@ -1138,14 +1140,20 @@ impl App {
             let playlists_json = profiles::read_json_bounded(&state_dir.join("playlists.json"))?;
             profiles::capture_from_saved(&settings_displays, &screens_json, &playlists_json)
         };
-        let saved = profiles::save_profile(&self.profiles_dir, name, &displays, &screens, &playlists)?;
+        let saved = profiles::save_profile(&self.profiles_dir, &self.wallpapers_dir, name, &displays, &screens, &playlists)?;
         self.profile_entries = profiles::list_profiles(&self.profiles_dir);
         self.profile_selected = Some(saved.name);
         Ok(())
     }
 
     fn load_profile_cmd(&mut self, ctx: &egui::Context, name: &str) -> Result<(), String> {
-        profiles::load_profile(&self.profiles_dir, name)?;
+        let profile = profiles::load_profile(&self.profiles_dir, name)?;
+        profiles::restore_options(&self.wallpapers_dir, &profile.options)?;
+        if let Some(id) = self.selected.clone()
+            && profile.options.contains_key(&id)
+        {
+            self.select(ctx, &id);
+        }
         self.start()?;
         self.cli_bg(ctx, vec![profile_args(name)]);
         Ok(())
@@ -1183,7 +1191,7 @@ impl App {
                     }
                 });
                 ui.label(
-                    egui::RichText::new("Saves the current display layout, wallpapers, and playlists. An existing name is overwritten.")
+                    egui::RichText::new("Saves the current display layout, wallpapers, playlists, and wallpaper options. An existing name is overwritten.")
                         .small()
                         .weak(),
                 );
@@ -2494,8 +2502,13 @@ esac
         let (dir, cli) = fake_cli("profile");
         std::fs::write(dir.join("up"), "").unwrap();
         std::fs::write(dir.join("screens"), r#"[{"name":"eDP-1","key":"Acme L","mode":"own","anchor":"eDP-1","playing":"42","playlist":"Focus"}]"#).unwrap();
+        let wallpapers_dir = dir.join("wallpapers");
+        std::fs::create_dir_all(&wallpapers_dir).unwrap();
+        std::fs::write(wallpapers_dir.join("42.json"), r#"{"_volume":80,"accent":"blue"}"#).unwrap();
+        std::fs::write(wallpapers_dir.join("999.json"), r#"{"_volume":10}"#).unwrap();
         let mut app = App::with_cli(cli);
         app.profiles_dir = dir.join("profiles");
+        app.wallpapers_dir = wallpapers_dir.clone();
         app.refresh_status();
         assert_eq!(app.save_current_profile("Work"), Ok(()));
         assert_eq!(app.profile_selected.as_deref(), Some("Work"));
@@ -2503,11 +2516,15 @@ esac
         assert_eq!(saved["displays"]["Acme L"]["mode"], "own");
         assert_eq!(saved["screens"]["Acme L"], "42");
         assert_eq!(saved["playlists"]["Acme L"], "Focus");
+        assert_eq!(saved["options"]["42"], serde_json::json!({"_volume": 80, "accent": "blue"}));
 
+        std::fs::write(wallpapers_dir.join("42.json"), r#"{"_volume":5}"#).unwrap();
         let ctx = egui::Context::default();
         assert!(app.load_profile_cmd(&ctx, "../evil").is_err());
         assert_eq!(app.load_profile_cmd(&ctx, "Work"), Ok(()));
         assert_eq!(app.pending.take().unwrap().recv().unwrap(), Ok(()));
+        assert_eq!(model::read_json(&wallpapers_dir.join("42.json")), serde_json::json!({"_volume": 80, "accent": "blue"}));
+        assert_eq!(model::read_json(&wallpapers_dir.join("999.json")), serde_json::json!({"_volume": 10}));
         let log = std::fs::read_to_string(dir.join("log")).unwrap();
         assert!(log.lines().any(|l| l == "profile Work"), "{log}");
         app.stop().unwrap();
