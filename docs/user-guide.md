@@ -4,6 +4,7 @@ How to use rust-lwpe once it is installed. Installation is in the [README](../RE
 
 - [Commands](#commands)
 - [Playlists](#playlists)
+- [Profiles](#profiles)
 - [Desktop app](#desktop-app)
   - [Keyboard](#keyboard)
 - [Start at login](#start-at-login)
@@ -29,6 +30,7 @@ How to use rust-lwpe once it is installed. Installation is in the [README](../RE
 | `rust-lwpe list [--json]` | list Workshop items; `-` marks items missing a file or helper |
 | `rust-lwpe play <id or folder> [--output NAME]` | play a scene, video, or web wallpaper, on the first screen or on screen NAME |
 | `rust-lwpe playlist <name> [--output NAME]` | play a saved playlist, on the first screen or on screen NAME |
+| `rust-lwpe profile <name>` | load a saved display layout, wallpaper, and playlist profile |
 | `rust-lwpe stop [--output NAME]` | show nothing on the first screen or on screen NAME |
 | `rust-lwpe pause [on\|off\|toggle] [--output NAME]` | pause or resume wallpapers (default: toggle), on all screens or on screen NAME |
 | `rust-lwpe mute [on\|off\|toggle] [--output NAME]` | mute or unmute wallpaper sound (default: toggle), on all screens or on screen NAME |
@@ -48,6 +50,12 @@ Bind `pause`, `mute`, `next` or `stop` in your Wayland compositor config (for ex
 A playlist changes a screen's wallpaper on its own, either every so many hours and minutes (in random order or in list order) or by time of day, where each wallpaper starts at a time you set. Make one with **Playlists** in the app: create it, select wallpapers in the grid and add them, set the times, then **Play playlist**. Each screen follows its own playlist, and it comes back when the daemon restarts. Playing a single wallpaper or `stop` on that screen ends its playlist. A paused or stopped screen changes only once it plays again.
 
 Playlists are saved in `~/.config/rust-lwpe/playlists/<name>.json` in Wallpaper Engine's playlist format. A playlist copied from Wallpaper Engine's `config.json` plays here too, with its Windows paths matched to your Workshop folder; of its modes, only the timer and time of day are supported so far.
+
+## Profiles
+
+A profile saves your display layout (`own`, `duplicate` and `extend` modes), each anchor screen's wallpaper, and any active playlist under a name. Open **Profiles** in the desktop app's top bar to save the current setup (overwriting if the name already exists), load a saved profile, or delete one. Profiles are stored in `~/.config/rust-lwpe/profiles/<name>.json`.
+
+Run `rust-lwpe profile <name>` to load a saved profile from the command line or a compositor key binding. Loading a profile updates `displays` in `settings.json`, regroups connected screens, and reloads the saved wallpapers and playlists. Per-wallpaper options in `wallpapers/<id>.json` are shared across profiles rather than snapshotted per profile.
 
 ## Desktop app
 
@@ -262,6 +270,6 @@ Plasma 6 supports `wlr-layer-shell`, but its desktop covers the background layer
 | `RUST_LWPE_ASSETS` | `steamapps/common/wallpaper_engine/assets` in the same library |
 | `RUST_LWPE_GPU=discrete` | use the discrete GPU instead of the integrated one |
 
-Saved settings live in `~/.config/rust-lwpe/settings.json` (`fix_for_kde`, `override_wallpaper`, `fps`, `output`, `discrete_gpu`, `post_processing` (`"disabled"`, `"enabled"` or `"ultra"`), `resolution` (`"full"`, `"half"` or `"auto"`), `process_priority` (`"normal"` or `"belownormal"`), `media_blocklist` (array of MPRIS player names to ignore), `audioinputdevice`, `audioinputvolume` (`0` to `200`, default `50`), `audioinputthreshold` (`0` to `10`, default `0`), `wallpaper_engine`, `muted`, `audio_output_device` (PulseAudio/PipeWire sink name, or `null` for default), the six `playback_` keys, `playback_screens`, `keys` (the app's keys, see [Keyboard](#keyboard)), and `displays`, which maps a monitor's make and model to `{"mode": "own"}`, `{"mode": "duplicate", "of": "<make> <model>"}` or `{"mode": "extend", "of": "<make> <model>"}`); command-line flags override them. The wallpaper each monitor plays is kept in `~/.local/state/rust-lwpe/screens.json`. Saved local presets live under `~/.config/rust-lwpe/presets/<id>/<name>.json`. A wallpaper's changed options live in `~/.config/rust-lwpe/wallpapers/<id>.json` and apply the next time it plays. The same file holds `_scaling` (`"fill"`, `"fit"`, `"stretch"`, `"center"` or `"free"`), `_position`, `_x` and `_y` (0 to 100), `_zoom` (0 to 200), `_bars` (`"black"` or `"edge"`), `_mouse` (`false` turns the mouse off), `_particles` and `_audio` (`false` turns particles or audio reactivity off), `_volume` (0 to 100), `_rate` (a scene's or video's **Playback rate**, 10 to 200, 100 by default), `_flip`, `_color`, `_brightness`, `_contrast`, `_saturation` and `_hue` (0 to 100), `_filter` (a filter's file name, such as `"lutx32_amber"`), `_filter_amount` (0 to 100) and `_sound` (the custom sound's full path).
+Saved settings live in `~/.config/rust-lwpe/settings.json` (`fix_for_kde`, `override_wallpaper`, `fps`, `output`, `discrete_gpu`, `post_processing` (`"disabled"`, `"enabled"` or `"ultra"`), `resolution` (`"full"`, `"half"` or `"auto"`), `process_priority` (`"normal"` or `"belownormal"`), `media_blocklist` (array of MPRIS player names to ignore), `audioinputdevice`, `audioinputvolume` (`0` to `200`, default `50`), `audioinputthreshold` (`0` to `10`, default `0`), `wallpaper_engine`, `muted`, `audio_output_device` (PulseAudio/PipeWire sink name, or `null` for default), the six `playback_` keys, `playback_screens`, `keys` (the app's keys, see [Keyboard](#keyboard)), and `displays`, which maps a monitor's make and model to `{"mode": "own"}`, `{"mode": "duplicate", "of": "<make> <model>"}` or `{"mode": "extend", "of": "<make> <model>"}`); command-line flags override them. The wallpaper each monitor plays is kept in `~/.local/state/rust-lwpe/screens.json`. Saved profiles live under `~/.config/rust-lwpe/profiles/<name>.json`. Saved local presets live under `~/.config/rust-lwpe/presets/<id>/<name>.json`. A wallpaper's changed options live in `~/.config/rust-lwpe/wallpapers/<id>.json` and apply the next time it plays. The same file holds `_scaling` (`"fill"`, `"fit"`, `"stretch"`, `"center"` or `"free"`), `_position`, `_x` and `_y` (0 to 100), `_zoom` (0 to 200), `_bars` (`"black"` or `"edge"`), `_mouse` (`false` turns the mouse off), `_particles` and `_audio` (`false` turns particles or audio reactivity off), `_volume` (0 to 100), `_rate` (a scene's or video's **Playback rate**, 10 to 200, 100 by default), `_flip`, `_color`, `_brightness`, `_contrast`, `_saturation` and `_hue` (0 to 100), `_filter` (a filter's file name, such as `"lutx32_amber"`), `_filter_amount` (0 to 100) and `_sound` (the custom sound's full path).
 
 By default only the boot GPU's Vulkan driver is loaded and implicit Vulkan layers are off. Setting `VK_LOADER_DRIVERS_SELECT` or `VK_LOADER_LAYERS_DISABLE` yourself overrides that.

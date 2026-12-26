@@ -813,6 +813,22 @@ impl Engine {
         Ok(next_id)
     }
 
+    /// Apply a saved profile: replace display layout, saved wallpapers, and playlists, then regroup and reload screens.
+    pub fn apply_profile(
+        &mut self,
+        displays: HashMap<String, Mode>,
+        saved: HashMap<String, String>,
+        playlists: HashMap<String, String>,
+    ) -> R<()> {
+        self.displays = displays;
+        self.saved = saved;
+        self.playlists = playlists;
+        for run in std::mem::take(&mut self.groups) {
+            self.drop_group(run);
+        }
+        self.regroup()
+    }
+
     /// Play a wallpaper folder on screen `name` (None: the first screen). Returns the monitor key it is saved under.
     pub fn load(&mut self, name: Option<&str>, dir: &Path, global_assets: Option<&Path>) -> R<String> {
         let gi = self.target(name)?;
