@@ -7,6 +7,7 @@ use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{wl_callback, wl_compositor, wl_output, wl_pointer, wl_region, wl_registry, wl_seat, wl_surface};
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
 use wayland_protocols::xdg::xdg_output::zv1::client::{zxdg_output_manager_v1 as xmgr, zxdg_output_v1 as xout};
+use wayland_protocols_plasma::dpms::client::{org_kde_kwin_dpms as kdpms, org_kde_kwin_dpms_manager as kdpms_mgr};
 use wayland_protocols_plasma::plasma_window_management::client::{org_kde_plasma_window as pwin, org_kde_plasma_window_management as pwins};
 use wayland_protocols_wlr::foreign_toplevel::v1::client::{zwlr_foreign_toplevel_handle_v1 as top, zwlr_foreign_toplevel_manager_v1 as tops};
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1 as shell, zwlr_layer_surface_v1 as lsurf};
@@ -51,6 +52,12 @@ impl LayerLevel {
     }
 }
 
+struct DpmsState {
+    proxy: kdpms::OrgKdeKwinDpms,
+    supported: bool,
+    pending_asleep: bool,
+}
+
 pub struct Output {
     pub wl: wl_output::WlOutput,
     pub info: ScreenInfo,
@@ -62,11 +69,14 @@ pub struct Output {
     pub closed: bool,
     /// Unmapped by `hide`: wlroots drops configures sent before the unmap, so acking one is a protocol error.
     hidden: bool,
+    pub asleep: bool,
+    dpms: Option<DpmsState>,
 }
 
 pub struct State {
     pub outputs: HashMap<u32, Output>,
     xdg: Option<xmgr::ZxdgOutputManagerV1>,
+    dpms: Option<kdpms_mgr::OrgKdeKwinDpmsManager>,
     pub changed: bool,
     toplevels: Vec<(top::ZwlrForeignToplevelHandleV1, [bool; 3], Vec<wl_output::WlOutput>)>,
     plasma: Vec<(pwin::OrgKdePlasmaWindow, [bool; 3], [i32; 4])>,
@@ -95,6 +105,14 @@ impl State {
         fold(wlr.chain(self.plasma.iter().filter(|t| overlaps(t.2, &o.info)).map(|t| t.1)))
     }
 
+    pub fn dpms_supported(&self, id: u32) -> bool {
+        self.outputs.get(&id).is_some_and(|o| !o.closed && o.dpms.as_ref().is_some_and(|d| d.supported))
+    }
+
+    pub fn asleep(&self, id: u32) -> bool {
+        self.outputs.get(&id).is_some_and(|o| !o.closed && o.asleep)
+    }
+
     pub fn ready(&self) -> Vec<ScreenInfo> {
         let mut v: Vec<ScreenInfo> = self.outputs.values().filter(|o| o.ready && !o.closed).map(|o| o.info.clone()).collect();
         v.sort_by_key(|i| i.id);
@@ -120,6 +138,14 @@ fn window_state(states: &[u8]) -> [bool; 3] {
     let has = |v: top::State| states.as_chunks::<4>().0.iter().any(|b| u32::from_ne_bytes(*b) == v as u32);
     let focused = has(top::State::Activated);
     [focused, focused && has(top::State::Maximized), focused && has(top::State::Fullscreen)]
+}
+
+fn dpms_mode_asleep(mode: u32) -> bool {
+    mode != 0
+}
+
+fn apply_dpms_done(supported: bool, pending_asleep: bool) -> bool {
+    supported && pending_asleep
 }
 
 fn plasma_state(flags: u32) -> [bool; 3] {
@@ -156,10 +182,11 @@ impl Wl {
         let compositor: wl_compositor::WlCompositor = globals.bind(&qh, 4..=6, ())?;
         let shell: shell::ZwlrLayerShellV1 = globals.bind(&qh, 1..=4, ())?;
         let xdg: Option<xmgr::ZxdgOutputManagerV1> = globals.bind(&qh, 1..=3, ()).ok();
+        let dpms: Option<kdpms_mgr::OrgKdeKwinDpmsManager> = globals.bind(&qh, 1..=1, ()).ok();
         let tops: Option<tops::ZwlrForeignToplevelManagerV1> = globals.bind(&qh, 1..=3, ()).ok();
         let _pwins: Option<pwins::OrgKdePlasmaWindowManagement> = if tops.is_none() { globals.bind(&qh, 1..=16, ()).ok() } else { None };
         let _seat: Option<wl_seat::WlSeat> = globals.bind(&qh, 1..=5, ()).ok();
-        let mut state = State { outputs: HashMap::new(), xdg, changed: true, toplevels: vec![], plasma: vec![], wl_pointer: None, pointer: None, pointer_on: None, pointer_down: false, pointer_moved: false };
+        let mut state = State { outputs: HashMap::new(), xdg, dpms, changed: true, toplevels: vec![], plasma: vec![], wl_pointer: None, pointer: None, pointer_on: None, pointer_down: false, pointer_moved: false };
         for g in globals.contents().clone_list() {
             if g.interface == "wl_output" && g.version >= 4 {
                 add_output(&mut state, globals.registry(), g.name, &qh);
@@ -274,8 +301,18 @@ fn add_output(s: &mut State, reg: &wl_registry::WlRegistry, name: u32, qh: &Queu
     if let Some(m) = &s.xdg {
         m.get_xdg_output(&wl, qh, name);
     }
+    let dpms = s.dpms.as_ref().map(|m| DpmsState { proxy: m.get(&wl, qh, name), supported: false, pending_asleep: false });
     let info = ScreenInfo { id: name, name: String::new(), make: String::new(), model: String::new(), pos: [0, 0], size: [0, 0] };
-    s.outputs.insert(name, Output { wl, info, got: [false; 3], mode: [0, 0], ready: false, configured: None, frame_done: true, closed: false, hidden: false });
+    s.outputs.insert(name, Output { wl, info, got: [false; 3], mode: [0, 0], ready: false, configured: None, frame_done: true, closed: false, hidden: false, asleep: false, dpms });
+}
+
+fn close_output(o: &mut Output, changed: &mut bool) {
+    if let Some(d) = o.dpms.take() {
+        d.proxy.release();
+    }
+    o.asleep = false;
+    o.closed = true;
+    *changed = true;
 }
 
 impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
@@ -284,8 +321,7 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
             wl_registry::Event::Global { name, interface, version } if interface == "wl_output" && version >= 4 => add_output(s, reg, name, qh),
             wl_registry::Event::GlobalRemove { name } => {
                 if let Some(o) = s.outputs.get_mut(&name) {
-                    o.closed = true;
-                    s.changed = true;
+                    close_output(o, &mut s.changed);
                 }
             }
             _ => {}
@@ -341,10 +377,7 @@ impl Dispatch<lsurf::ZwlrLayerSurfaceV1, u32> for State {
                 l.ack_configure(serial);
                 o.configured = Some((width, height));
             }
-            lsurf::Event::Closed => {
-                o.closed = true;
-                s.changed = true;
-            }
+            lsurf::Event::Closed => close_output(o, &mut s.changed),
             _ => {}
         }
     }
@@ -360,6 +393,20 @@ impl Dispatch<wl_callback::WlCallback, u32> for State {
 
 wayland_client::delegate_noop!(State: ignore wl_compositor::WlCompositor);
 wayland_client::delegate_noop!(State: ignore xmgr::ZxdgOutputManagerV1);
+wayland_client::delegate_noop!(State: ignore kdpms_mgr::OrgKdeKwinDpmsManager);
+
+impl Dispatch<kdpms::OrgKdeKwinDpms, u32> for State {
+    fn event(s: &mut Self, _: &kdpms::OrgKdeKwinDpms, e: kdpms::Event, id: &u32, _: &Connection, _: &QueueHandle<Self>) {
+        let Some(o) = s.outputs.get_mut(id) else { return };
+        let Some(d) = o.dpms.as_mut() else { return };
+        match e {
+            kdpms::Event::Supported { supported } => d.supported = supported != 0,
+            kdpms::Event::Mode { mode } => d.pending_asleep = dpms_mode_asleep(mode),
+            kdpms::Event::Done => o.asleep = apply_dpms_done(d.supported, d.pending_asleep),
+            _ => {}
+        }
+    }
+}
 
 impl Dispatch<wl_surface::WlSurface, u32> for State {
     fn event(_: &mut Self, _: &wl_surface::WlSurface, _: wl_surface::Event, _: &u32, _: &Connection, _: &QueueHandle<Self>) {}
@@ -498,5 +545,21 @@ mod tests {
         assert_eq!(plasma_state(0x8 | 0x4), [false; 3]);
         assert_eq!(plasma_state(0x1 | 0x4 | 0x100), [true, true, false]);
         assert_eq!(plasma_state(0), [false; 3]);
+    }
+
+    #[test]
+    fn dpms_mode_treats_only_on_as_awake() {
+        assert!(!dpms_mode_asleep(0));
+        assert!(dpms_mode_asleep(1));
+        assert!(dpms_mode_asleep(2));
+        assert!(dpms_mode_asleep(3));
+    }
+
+    #[test]
+    fn dpms_done_requires_support_and_asleep_mode() {
+        assert!(!apply_dpms_done(false, false));
+        assert!(!apply_dpms_done(false, true));
+        assert!(!apply_dpms_done(true, false));
+        assert!(apply_dpms_done(true, true));
     }
 }

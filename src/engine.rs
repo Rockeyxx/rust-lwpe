@@ -253,6 +253,7 @@ pub struct Engine {
     rules: Rules,
     listener: Option<crate::sound::Listener>,
     battery: (Option<Instant>, bool),
+    sleep: (Option<Instant>, HashMap<String, bool>),
     assets: Option<PathBuf>,
     /// Monitor key -> wallpaper id, as saved in screens.json.
     pub saved: HashMap<String, String>,
@@ -361,9 +362,10 @@ impl Engine {
             fps: 30.0,
             post_processing: Default::default(),
             muted: true,
-            rules: Rules { focused: Action::Run, maximized: Action::Run, fullscreen: Action::Run, audio: Action::Run, battery: Action::Run },
+            rules: Rules { focused: Action::Run, maximized: Action::Run, fullscreen: Action::Run, audio: Action::Run, battery: Action::Run, sleep: Action::Run },
             listener: None,
             battery: (None, false),
+            sleep: (None, HashMap::new()),
             assets: None,
             saved: HashMap::new(),
             playlists: HashMap::new(),
@@ -939,6 +941,22 @@ impl Engine {
             self.battery = (Some(Instant::now()), crate::ctl::on_battery(Path::new("/sys/class/power_supply")));
         }
         let battery = self.rules.battery != Action::Run && self.battery.1;
+        if self.rules.sleep != Action::Run && self.sleep.0.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
+            let names: Vec<&str> = self
+                .wl
+                .state
+                .outputs
+                .iter()
+                .filter(|(id, o)| !o.closed && !o.info.name.is_empty() && !self.wl.state.dpms_supported(**id))
+                .map(|(_, o)| o.info.name.as_str())
+                .collect();
+            if !names.is_empty()
+                && let Some(map) = crate::ctl::poll_asleep_outputs(&names)
+            {
+                self.sleep.1 = map;
+            }
+            self.sleep.0 = Some(Instant::now());
+        }
         let loud = self.listener.as_ref().and_then(|l| l.loud());
         let mut sleep = Duration::from_millis(250);
         for gi in 0..self.groups.len() {
@@ -946,7 +964,15 @@ impl Engine {
                 .group
                 .members
                 .iter()
-                .map(|m| crate::ctl::action(self.rules, self.wl.state.window(self.playback_each.then_some(m.0)), loud, battery))
+                .map(|m| {
+                    let asleep = self.rules.sleep != Action::Run
+                        && if self.wl.state.dpms_supported(m.0) {
+                            self.wl.state.asleep(m.0)
+                        } else {
+                            self.wl.state.outputs.get(&m.0).is_some_and(|o| self.sleep.1.get(&o.info.name).copied().unwrap_or(false))
+                        };
+                    crate::ctl::action(self.rules, self.wl.state.window(self.playback_each.then_some(m.0)), loud, battery, asleep)
+                })
                 .min()
                 .unwrap_or(Action::Run);
             sleep = sleep.min(self.tick_group(gi, action, fps)?);

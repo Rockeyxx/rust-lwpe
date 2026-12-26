@@ -8,7 +8,7 @@ use crate::vk::R;
 use crate::wl::LayerLevel;
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -215,11 +215,12 @@ pub struct Rules {
     pub fullscreen: Action,
     pub audio: Action,
     pub battery: Action,
+    pub sleep: Action,
 }
 
 impl Default for Rules {
     fn default() -> Self {
-        Self { focused: Action::Run, maximized: Action::Pause, fullscreen: Action::Stop, audio: Action::Mute, battery: Action::Run }
+        Self { focused: Action::Run, maximized: Action::Pause, fullscreen: Action::Stop, audio: Action::Mute, battery: Action::Run, sleep: Action::Stop }
     }
 }
 
@@ -249,19 +250,167 @@ impl Settings {
     }
 }
 
-pub fn action(rules: Rules, window: [bool; 3], loud: Option<bool>, battery: bool) -> Action {
+pub fn action(rules: Rules, window: [bool; 3], loud: Option<bool>, battery: bool, asleep: bool) -> Action {
     let audio = match loud {
         Some(true) => rules.audio,
         None if rules.audio == Action::Mute => Action::Mute,
         _ => Action::Run,
     };
-    [(window[0], rules.focused), (window[1], rules.maximized), (window[2], rules.fullscreen), (battery, rules.battery)].into_iter().filter(|w| w.0).map(|w| w.1).fold(audio, Action::max)
+    [(window[0], rules.focused), (window[1], rules.maximized), (window[2], rules.fullscreen), (battery, rules.battery), (asleep, rules.sleep)].into_iter().filter(|w| w.0).map(|w| w.1).fold(audio, Action::max)
 }
 
 pub fn on_battery(power_supply: &Path) -> bool {
     let read = |p: PathBuf| std::fs::read_to_string(p).unwrap_or_default();
     let mains: Vec<String> = std::fs::read_dir(power_supply).into_iter().flatten().flatten().filter(|e| read(e.path().join("type")).trim() == "Mains").map(|e| read(e.path().join("online"))).collect();
     !mains.is_empty() && mains.iter().all(|o| o.trim() == "0")
+}
+
+const DPMS_TIMEOUT: Duration = Duration::from_millis(200);
+const DPMS_MAX_BYTES: usize = 256 * 1024;
+
+pub fn parse_hypr_dpms(json: &str) -> Option<HashMap<String, bool>> {
+    let arr = serde_json::from_str::<Value>(json).ok()?.as_array()?.clone();
+    let mut out = HashMap::new();
+    for e in &arr {
+        if let (Some(name), Some(on)) = (e.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()), e.get("dpmsStatus").and_then(Value::as_bool)) {
+            out.insert(name.to_string(), !on);
+        }
+    }
+    if !arr.is_empty() && out.is_empty() {
+        return None;
+    }
+    Some(out)
+}
+
+pub fn parse_sway_dpms(json: &[u8]) -> Option<HashMap<String, bool>> {
+    let arr = serde_json::from_slice::<Value>(json).ok()?.as_array()?.clone();
+    let mut out = HashMap::new();
+    for e in &arr {
+        let on = e.get("dpms").and_then(Value::as_bool).or_else(|| e.get("power").and_then(Value::as_bool));
+        if let (Some(name), Some(on)) = (e.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()), on) {
+            out.insert(name.to_string(), !on);
+        }
+    }
+    if !arr.is_empty() && out.is_empty() {
+        return None;
+    }
+    Some(out)
+}
+
+fn read_bounded(s: &mut UnixStream, deadline: std::time::Instant, limit: usize, exact: bool) -> Option<Vec<u8>> {
+    let cap = if exact { limit } else { limit.checked_add(1)? };
+    let mut buf = Vec::with_capacity(cap.min(8192));
+    let mut chunk = [0u8; 8192];
+    while buf.len() < cap {
+        let left = deadline.checked_duration_since(std::time::Instant::now())?;
+        s.set_read_timeout(Some(left)).ok()?;
+        let want = (cap - buf.len()).min(chunk.len());
+        match s.read(&mut chunk[..want]) {
+            Ok(0) => {
+                return (!exact).then_some(buf);
+            }
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    if exact || buf.len() <= limit { Some(buf) } else { None }
+}
+
+pub fn query_hypr_dpms(sock: &Path) -> Option<HashMap<String, bool>> {
+    let deadline = std::time::Instant::now() + DPMS_TIMEOUT;
+    let mut s = UnixStream::connect(sock).ok()?;
+    s.set_write_timeout(Some(deadline.checked_duration_since(std::time::Instant::now())?)).ok()?;
+    s.write_all(b"j/monitors").ok()?;
+    s.flush().ok()?;
+    let buf = read_bounded(&mut s, deadline, DPMS_MAX_BYTES, false)?;
+    parse_hypr_dpms(std::str::from_utf8(&buf).ok()?)
+}
+
+pub fn query_sway_dpms(sock: &Path) -> Option<HashMap<String, bool>> {
+    let deadline = std::time::Instant::now() + DPMS_TIMEOUT;
+    let mut s = UnixStream::connect(sock).ok()?;
+    s.set_write_timeout(Some(deadline.checked_duration_since(std::time::Instant::now())?)).ok()?;
+    let mut req = [0u8; 14];
+    req[..6].copy_from_slice(b"i3-ipc");
+    req[6..10].copy_from_slice(&0u32.to_ne_bytes());
+    req[10..14].copy_from_slice(&3u32.to_ne_bytes());
+    s.write_all(&req).ok()?;
+    s.flush().ok()?;
+    let hdr = read_bounded(&mut s, deadline, 14, true)?;
+    if &hdr[..6] != b"i3-ipc" || u32::from_ne_bytes(hdr[10..14].try_into().ok()?) != 3 {
+        return None;
+    }
+    let len = u32::from_ne_bytes(hdr[6..10].try_into().ok()?) as usize;
+    if len > DPMS_MAX_BYTES {
+        return None;
+    }
+    let body = read_bounded(&mut s, deadline, len, true)?;
+    parse_sway_dpms(&body)
+}
+
+pub fn drm_asleep_state(drm: &Path, name: &str) -> Option<bool> {
+    let mut states = Vec::new();
+    for e in std::fs::read_dir(drm).into_iter().flatten().flatten() {
+        let fname = e.file_name();
+        let Some(s) = fname.to_str() else { continue };
+        let Some(rest) = s.strip_prefix("card") else { continue };
+        let Some((card, conn)) = rest.split_once('-') else { continue };
+        if card.is_empty() || !card.bytes().all(|b| b.is_ascii_digit()) || conn != name {
+            continue;
+        }
+        let p = e.path();
+        if let Ok(st) = std::fs::read_to_string(p.join("status"))
+            && st.trim() != "connected"
+        {
+            continue;
+        }
+        states.push(std::fs::read_to_string(p.join("dpms")).unwrap_or_default().trim().to_string());
+    }
+    (!states.is_empty()).then(|| states.iter().all(|s| matches!(s.as_str(), "Standby" | "Suspend" | "Off")))
+}
+
+pub fn drm_asleep(drm: &Path, name: &str) -> bool {
+    drm_asleep_state(drm, name).unwrap_or(false)
+}
+
+fn hypr_socket_path(xdg: &Path, sig: &str) -> Option<PathBuf> {
+    if sig.is_empty() || sig == "." || sig == ".." || sig.contains(['/', '\\', '\0']) {
+        return None;
+    }
+    Some(xdg.join("hypr").join(sig).join(".socket.sock"))
+}
+
+pub fn poll_asleep_outputs(names: &[&str]) -> Option<HashMap<String, bool>> {
+    let mut tried_ipc = false;
+    if let (Some(xdg), Some(sig)) = (std::env::var_os("XDG_RUNTIME_DIR"), std::env::var("HYPRLAND_INSTANCE_SIGNATURE").ok())
+        && let Some(sock) = hypr_socket_path(Path::new(&xdg), &sig)
+        && sock.exists()
+    {
+        tried_ipc = true;
+        if let Some(map) = query_hypr_dpms(&sock) {
+            return Some(map);
+        }
+    } else if let Some(sock) = std::env::var_os("SWAYSOCK")
+        && Path::new(&sock).exists()
+    {
+        tried_ipc = true;
+        if let Some(map) = query_sway_dpms(Path::new(&sock)) {
+            return Some(map);
+        }
+    }
+    let drm = Path::new("/sys/class/drm");
+    let mut out = HashMap::new();
+    let mut matched = false;
+    for &n in names {
+        if let Some(asleep) = drm_asleep_state(drm, n) {
+            matched = true;
+            if asleep {
+                out.insert(n.to_string(), true);
+            }
+        }
+    }
+    if tried_ipc && !matched { None } else { Some(out) }
 }
 
 pub fn load_settings_from(path: &Path) -> Settings {
@@ -299,6 +448,7 @@ pub fn load_settings_from(path: &Path) -> Settings {
                 fullscreen: parse_action(v.get("playback_fullscreen")).or(old_fullscreen).unwrap_or(d.fullscreen),
                 audio: parse_action(v.get("playback_audio")).unwrap_or(if flag("auto_mute") { d.audio } else { Action::Run }),
                 battery: parse_action(v.get("playback_battery")).unwrap_or(d.battery),
+                sleep: parse_action(v.get("playback_sleep")).unwrap_or(d.sleep),
             }
         },
     }
@@ -849,17 +999,21 @@ mod tests {
     #[test]
     fn sound_is_muted_by_default_and_playback_rules_read_old_keys() {
         assert!(Settings::default().muted);
-        assert_eq!(Settings::default().rules, Rules { focused: Action::Run, maximized: Action::Pause, fullscreen: Action::Stop, audio: Action::Mute, battery: Action::Run });
+        assert_eq!(Settings::default().rules, Rules { focused: Action::Run, maximized: Action::Pause, fullscreen: Action::Stop, audio: Action::Mute, battery: Action::Run, sleep: Action::Stop });
         let p = std::env::temp_dir().join("rust_lwpe_settings_rules_test.json");
         for (json, want) in [
-            (r#"{"playback_focused":"pause","playback_maximized":"play","playback_fullscreen":"mute","playback_audio":"stop","fullscreen":"stop"}"#, Rules { focused: Action::Pause, maximized: Action::Run, fullscreen: Action::Mute, audio: Action::Stop, battery: Action::Run }),
+            (r#"{"playback_focused":"pause","playback_maximized":"play","playback_fullscreen":"mute","playback_audio":"stop","fullscreen":"stop"}"#, Rules { focused: Action::Pause, maximized: Action::Run, fullscreen: Action::Mute, audio: Action::Stop, battery: Action::Run, sleep: Action::Stop }),
             (r#"{"fullscreen":"play","mute_fullscreen":true,"auto_mute":false}"#, Rules { fullscreen: Action::Mute, audio: Action::Run, ..Rules::default() }),
             (r#"{"fullscreen":"play","mute_fullscreen":false}"#, Rules { fullscreen: Action::Run, ..Rules::default() }),
             (r#"{"pause_fullscreen":false}"#, Rules { fullscreen: Action::Mute, ..Rules::default() }),
             (r#"{"fullscreen":"pause","pause_fullscreen":false}"#, Rules { fullscreen: Action::Pause, ..Rules::default() }),
             (r#"{"playback_fullscreen":"play"}"#, Rules { fullscreen: Action::Run, ..Rules::default() }),
-            (r#"{"playback_fullscreen":"bogus","playback_audio":"bogus"}"#, Rules::default()),
+            (r#"{"playback_fullscreen":"bogus","playback_audio":"bogus","playback_sleep":"bogus"}"#, Rules::default()),
             (r#"{"playback_battery":"pause"}"#, Rules { battery: Action::Pause, ..Rules::default() }),
+            (r#"{"playback_sleep":"play"}"#, Rules { sleep: Action::Run, ..Rules::default() }),
+            (r#"{"playback_sleep":"mute"}"#, Rules { sleep: Action::Mute, ..Rules::default() }),
+            (r#"{"playback_sleep":"pause"}"#, Rules { sleep: Action::Pause, ..Rules::default() }),
+            (r#"{"playback_sleep":"stop"}"#, Rules { sleep: Action::Stop, ..Rules::default() }),
         ] {
             std::fs::write(&p, json).unwrap();
             assert_eq!(load_settings_from(&p).rules, want, "{json}");
@@ -870,18 +1024,203 @@ mod tests {
     #[test]
     fn the_strongest_matching_rule_wins() {
         let r = Rules::default();
-        assert_eq!(action(r, [false; 3], Some(false), false), Action::Run);
-        assert_eq!(action(r, [true, false, false], Some(false), false), Action::Run);
-        assert_eq!(action(r, [true, true, false], Some(false), false), Action::Pause);
-        assert_eq!(action(r, [true, true, true], Some(true), false), Action::Stop);
-        assert_eq!(action(r, [true, false, false], Some(true), false), Action::Mute);
-        assert_eq!(action(r, [false; 3], None, false), Action::Mute);
-        assert_eq!(action(Rules { audio: Action::Pause, ..r }, [false; 3], None, false), Action::Run);
-        assert_eq!(action(Rules { audio: Action::Pause, ..r }, [false; 3], Some(true), false), Action::Pause);
-        assert_eq!(action(r, [false; 3], Some(false), true), Action::Run);
-        assert_eq!(action(Rules { battery: Action::Pause, ..r }, [false; 3], Some(false), true), Action::Pause);
-        assert_eq!(action(Rules { battery: Action::Pause, ..r }, [true, true, true], Some(false), true), Action::Stop);
-        assert_eq!(action(Rules { battery: Action::Stop, ..r }, [false; 3], Some(false), false), Action::Run);
+        assert_eq!(action(r, [false; 3], Some(false), false, false), Action::Run);
+        assert_eq!(action(r, [true, false, false], Some(false), false, false), Action::Run);
+        assert_eq!(action(r, [true, true, false], Some(false), false, false), Action::Pause);
+        assert_eq!(action(r, [true, true, true], Some(true), false, false), Action::Stop);
+        assert_eq!(action(r, [true, false, false], Some(true), false, false), Action::Mute);
+        assert_eq!(action(r, [false; 3], None, false, false), Action::Mute);
+        assert_eq!(action(Rules { audio: Action::Pause, ..r }, [false; 3], None, false, false), Action::Run);
+        assert_eq!(action(Rules { audio: Action::Pause, ..r }, [false; 3], Some(true), false, false), Action::Pause);
+        assert_eq!(action(r, [false; 3], Some(false), true, false), Action::Run);
+        assert_eq!(action(Rules { battery: Action::Pause, ..r }, [false; 3], Some(false), true, false), Action::Pause);
+        assert_eq!(action(Rules { battery: Action::Pause, ..r }, [true, true, true], Some(false), true, false), Action::Stop);
+        assert_eq!(action(Rules { battery: Action::Stop, ..r }, [false; 3], Some(false), false, false), Action::Run);
+        assert_eq!(action(r, [false; 3], Some(false), false, true), Action::Stop);
+        assert_eq!(action(Rules { sleep: Action::Run, ..r }, [false; 3], Some(false), false, true), Action::Run);
+        assert_eq!(action(Rules { sleep: Action::Mute, ..r }, [false; 3], Some(false), false, true), Action::Mute);
+        assert_eq!(action(Rules { sleep: Action::Pause, ..r }, [false; 3], Some(false), false, true), Action::Pause);
+        assert_eq!(action(Rules { sleep: Action::Pause, fullscreen: Action::Stop, ..r }, [true, true, true], Some(false), false, true), Action::Stop);
+        assert_eq!(action(Rules { sleep: Action::Mute, battery: Action::Pause, ..r }, [false; 3], Some(false), true, true), Action::Pause);
+        assert_eq!(action(Rules { sleep: Action::Stop, ..r }, [false; 3], Some(false), false, false), Action::Run);
+    }
+
+    #[test]
+    fn parse_hypr_and_sway_dpms_handle_valid_fallback_and_bad_entries() {
+        let hypr = r#"[
+            {"name":"eDP-1","dpmsStatus":true},
+            {"name":"DP-1","dpmsStatus":false},
+            {"name":"","dpmsStatus":false},
+            {"name":"DP-2"},
+            {"name":"DP-3","dpmsStatus":"no"},
+            {"dpmsStatus":false},
+            42
+        ]"#;
+        assert_eq!(parse_hypr_dpms(hypr), Some(HashMap::from([("eDP-1".to_string(), false), ("DP-1".to_string(), true)])));
+        assert_eq!(parse_hypr_dpms("not json"), None);
+        assert_eq!(parse_hypr_dpms("{}"), None);
+
+        let sway = br#"[
+            {"name":"eDP-1","dpms":true},
+            {"name":"DP-1","dpms":false,"power":true},
+            {"name":"DP-2","power":false},
+            {"name":"DP-3","power":true},
+            {"name":"DP-4"},
+            {"name":"","dpms":false},
+            {"dpms":false}
+        ]"#;
+        assert_eq!(
+            parse_sway_dpms(sway),
+            Some(HashMap::from([
+                ("eDP-1".to_string(), false),
+                ("DP-1".to_string(), true),
+                ("DP-2".to_string(), true),
+                ("DP-3".to_string(), false),
+            ]))
+        );
+        assert_eq!(parse_sway_dpms(b"nope"), None);
+        assert_eq!(parse_sway_dpms(b"{}"), None);
+        assert_eq!(parse_hypr_dpms(r#"[{"name":"DP-1"}]"#), None);
+        assert_eq!(parse_sway_dpms(br#"[{"name":"DP-1"}]"#), None);
+    }
+
+    #[test]
+    fn query_hypr_and_sway_dpms_validate_ipc_over_unix_sockets() {
+        use std::io::Read;
+        let dir = std::env::temp_dir().join(format!("lwpe-dpms-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let serve = |name: &str, handler: fn(UnixStream)| {
+            let path = dir.join(name);
+            let listener = UnixListener::bind(&path).unwrap();
+            let handle = std::thread::spawn(move || {
+                if let Ok((stream, _)) = listener.accept() {
+                    handler(stream);
+                }
+            });
+            (path, handle)
+        };
+
+        let (hypr_ok, h1) = serve("h.sock", |mut s| {
+            let mut req = [0u8; 10];
+            s.read_exact(&mut req).unwrap();
+            assert_eq!(&req, b"j/monitors");
+            s.write_all(br#"[{"name":"DP-1","dpmsStatus":false},{"name":"eDP-1","dpmsStatus":true}]"#).unwrap();
+        });
+        assert_eq!(query_hypr_dpms(&hypr_ok), Some(HashMap::from([("DP-1".to_string(), true), ("eDP-1".to_string(), false)])));
+        h1.join().unwrap();
+
+        let (hypr_big, h2) = serve("hb.sock", |mut s| {
+            let mut req = [0u8; 10];
+            let _ = s.read_exact(&mut req);
+            let payload = vec![b' '; DPMS_MAX_BYTES + 16];
+            let _ = s.write_all(&payload);
+        });
+        assert_eq!(query_hypr_dpms(&hypr_big), None);
+        h2.join().unwrap();
+
+        let (sway_ok, s1) = serve("s.sock", |mut s| {
+            let mut req = [0u8; 14];
+            s.read_exact(&mut req).unwrap();
+            assert_eq!(&req[..6], b"i3-ipc");
+            assert_eq!(u32::from_ne_bytes(req[6..10].try_into().unwrap()), 0);
+            assert_eq!(u32::from_ne_bytes(req[10..14].try_into().unwrap()), 3);
+            let body = br#"[{"name":"HDMI-A-1","power":false}]"#;
+            s.write_all(b"i3-ipc").unwrap();
+            s.write_all(&(body.len() as u32).to_ne_bytes()).unwrap();
+            s.write_all(&3u32.to_ne_bytes()).unwrap();
+            s.write_all(body).unwrap();
+        });
+        assert_eq!(query_sway_dpms(&sway_ok), Some(HashMap::from([("HDMI-A-1".to_string(), true)])));
+        s1.join().unwrap();
+
+        let (sway_magic, s2) = serve("sm.sock", |mut s| {
+            let mut req = [0u8; 14];
+            let _ = s.read_exact(&mut req);
+            let _ = s.write_all(b"badmag\x00\x00\x00\x00\x03\x00\x00\x00");
+        });
+        assert_eq!(query_sway_dpms(&sway_magic), None);
+        s2.join().unwrap();
+
+        let (sway_type, s3) = serve("st.sock", |mut s| {
+            let mut req = [0u8; 14];
+            let _ = s.read_exact(&mut req);
+            let mut hdr = Vec::from(&b"i3-ipc"[..]);
+            hdr.extend_from_slice(&2u32.to_ne_bytes());
+            hdr.extend_from_slice(&2u32.to_ne_bytes());
+            hdr.extend_from_slice(b"[]");
+            let _ = s.write_all(&hdr);
+        });
+        assert_eq!(query_sway_dpms(&sway_type), None);
+        s3.join().unwrap();
+
+        let (sway_big, s4) = serve("sb.sock", |mut s| {
+            let mut req = [0u8; 14];
+            let _ = s.read_exact(&mut req);
+            let mut hdr = Vec::from(&b"i3-ipc"[..]);
+            hdr.extend_from_slice(&((DPMS_MAX_BYTES as u32) + 1).to_ne_bytes());
+            hdr.extend_from_slice(&3u32.to_ne_bytes());
+            let _ = s.write_all(&hdr);
+        });
+        assert_eq!(query_sway_dpms(&sway_big), None);
+        s4.join().unwrap();
+
+        assert_eq!(query_hypr_dpms(&dir.join("missing.sock")), None);
+        assert_eq!(query_sway_dpms(&dir.join("missing.sock")), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn drm_asleep_checks_matching_connected_connectors() {
+        let root = std::env::temp_dir().join(format!("lwpe-drm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let conn = |dir_name: &str, status: Option<&str>, dpms: &str| {
+            let d = root.join(dir_name);
+            std::fs::create_dir_all(&d).unwrap();
+            if let Some(st) = status {
+                std::fs::write(d.join("status"), format!("{st}\n")).unwrap();
+            }
+            std::fs::write(d.join("dpms"), format!("{dpms}\n")).unwrap();
+        };
+        conn("card0-eDP-1", Some("connected"), "On");
+        conn("card0-DP-1", Some("connected"), "Off");
+        conn("card0-DP-10", Some("connected"), "Off");
+        conn("card0-DP-2", Some("connected"), "Standby");
+        conn("card0-DP-3", Some("connected"), "Suspend");
+        conn("card0-DP-4", Some("disconnected"), "Off");
+        conn("card0-DP-5", Some("connected"), "On");
+        conn("card1-DP-5", Some("connected"), "Off");
+        conn("card0-DP-6", Some("disconnected"), "On");
+        conn("card1-DP-6", Some("connected"), "Off");
+        conn("card0-HDMI-A-1", None, "Off");
+
+        assert!(!drm_asleep(&root, "eDP-1"));
+        assert!(drm_asleep(&root, "DP-1"));
+        assert!(drm_asleep(&root, "DP-2"));
+        assert!(drm_asleep(&root, "DP-3"));
+        assert!(!drm_asleep(&root, "DP-4"));
+        assert!(!drm_asleep(&root, "DP-5"));
+        assert!(drm_asleep(&root, "DP-6"));
+        assert!(drm_asleep(&root, "HDMI-A-1"));
+        assert!(!drm_asleep(&root, "DP-9"));
+        assert_eq!(drm_asleep_state(&root, "eDP-1"), Some(false));
+        assert_eq!(drm_asleep_state(&root, "DP-1"), Some(true));
+        assert_eq!(drm_asleep_state(&root, "DP-4"), None);
+        assert_eq!(drm_asleep_state(&root, "DP-9"), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hypr_socket_rejects_empty_and_traversal_signatures() {
+        let xdg = Path::new("/run/user/1000");
+        assert_eq!(hypr_socket_path(xdg, ""), None);
+        assert_eq!(hypr_socket_path(xdg, "."), None);
+        assert_eq!(hypr_socket_path(xdg, ".."), None);
+        assert_eq!(hypr_socket_path(xdg, "a/b"), None);
+        assert_eq!(hypr_socket_path(xdg, "a\\b"), None);
+        assert_eq!(hypr_socket_path(xdg, "../x"), None);
+        assert_eq!(hypr_socket_path(xdg, "abc_123"), Some(PathBuf::from("/run/user/1000/hypr/abc_123/.socket.sock")));
     }
 
     #[test]

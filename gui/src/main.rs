@@ -808,7 +808,7 @@ impl App {
                         .labelled_by(l.id);
                     ui.end_row();
                 }
-                for (i, what) in ["Other app focused", "Other app maximized", "Other app fullscreen", "Other app playing audio", "Laptop on battery"].into_iter().enumerate() {
+                for (i, what) in ["Other app focused", "Other app maximized", "Other app fullscreen", "Other app playing audio", "Laptop on battery", "Display asleep"].into_iter().enumerate() {
                     let l = ui.label(what);
                     let cur = &mut self.settings.playback[i];
                     egui::ComboBox::from_id_salt(model::PLAYBACK_KEYS[i])

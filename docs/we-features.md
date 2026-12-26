@@ -1,8 +1,8 @@
 # Wallpaper Engine features in rust-lwpe
 
-This list compares rust-lwpe with Wallpaper Engine 2.8.42 (its settings, its SceneScript API and the scenes in one Workshop library). It was last counted after adding CLI hotkey commands (`pause`, `mute`, `next`).
+This list compares rust-lwpe with Wallpaper Engine 2.8.42 (its settings, its SceneScript API and the scenes in one Workshop library). It was last counted after adding the Display asleep playback rule.
 
-After CLI hotkey commands (unreleased after v1.8.1): 58 features, 27 done, 8 partly done and 23 missing, so 53% is done and 47% is still to do. Most of the missing features are app settings; the scene features that installed wallpapers use are mostly done.
+After adding the Display asleep playback rule (unreleased after v1.8.1): 58 features, 28 done, 8 partly done and 22 missing, so 55% is done and 45% is still to do. Most of the missing features are app settings; the scene features that installed wallpapers use are mostly done.
 
 Each feature counts as 1 when it is done, as 0.5 when only part of it is done, and as 0 when it is missing. Not counted: Windows-only settings, the editor, browsing the Workshop (Steam does that), application wallpapers, Take screenshot and the wallpaper and lock screen image.
 
@@ -58,7 +58,7 @@ Each feature counts as 1 when it is done, as 0.5 when only part of it is done, a
 | Library with previews and search | partly | filters by resolution, genre and age rating; sorting |
 | Playlists | partly | presets per entry, day of week, day and night, change at login or when a video ends, change while paused, transitions |
 | Playback rules (focused, maximized, fullscreen, audio, battery) | done | |
-| Display asleep rule | missing | |
+| Display asleep rule | done | |
 | Application rules | missing | |
 | Multiple monitors (own wallpaper, duplicate, extend) | done | |
 | Monitor splits | missing | |
