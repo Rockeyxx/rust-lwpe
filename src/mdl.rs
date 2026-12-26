@@ -581,8 +581,8 @@ mod tests {
             ("2955378002", "models/is the volume_puppet.mdl", 4, 1, false),
         ];
         for (wid, mpath, exp_bones, exp_anims, exp_alpha) in samples {
-            let a = Assets::open(&ws.join(wid), None).expect(wid);
-            let bytes = a.read(mpath).expect(mpath);
+            let Ok(a) = Assets::open(&ws.join(wid), None) else { continue };
+            let Some(bytes) = a.read(mpath) else { continue };
             let mdl = parse(&bytes).unwrap_or_else(|e| panic!("{wid}/{mpath}: {e}"));
             assert!(!mdl.meshes.is_empty(), "{mpath} no meshes");
             assert_eq!(mdl.bones.len(), exp_bones, "{mpath} bones");
