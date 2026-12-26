@@ -2,6 +2,7 @@ mod filter;
 mod keys;
 mod model;
 mod presets;
+mod profiles;
 
 use eframe::egui;
 use egui::epaint::text::{FontInsert, FontPriority, InsertFontFamily};
@@ -42,6 +43,10 @@ fn playlist_args(name: &str, screen: Option<&str>) -> Vec<String> {
         a.extend(["--output".to_string(), n.to_string()]);
     }
     a
+}
+
+fn profile_args(name: &str) -> Vec<String> {
+    vec!["profile".to_string(), name.to_string()]
 }
 
 fn cli_path() -> PathBuf {
@@ -234,6 +239,16 @@ fn prop_editor(ui: &mut egui::Ui, p: &Prop, v: &mut Value) -> egui::Response {
     }
 }
 
+/// Compact `(!)` indicator that shows `text` on hover or keyboard focus, and exposes it to screen readers.
+fn info_tip(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    let resp = ui.add(egui::Label::new(egui::RichText::new("(!)")).selectable(false).sense(egui::Sense::focusable_noninteractive()));
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, ui.is_enabled(), text));
+    if resp.has_focus() && !resp.hovered() {
+        resp.show_tooltip_text(text);
+    }
+    resp.on_hover_cursor(egui::CursorIcon::Help).on_hover_text(text)
+}
+
 /// Adds a system font for the chars in `text` that egui's bundled fonts cannot draw, so they don't show as boxes.
 fn load_fallback_fonts(ctx: &egui::Context, text: &str, checked: &mut HashSet<char>, files: &mut Vec<(String, u32)>) {
     for chars in model::font_groups(&undrawable(text, checked)) {
@@ -328,8 +343,14 @@ struct App {
     media_blocklist_text: String,
     show_settings: bool,
     show_playlists: bool,
+    show_profiles: bool,
     playlists_dir: PathBuf,
     playlist_names: Vec<String>,
+    profiles_dir: PathBuf,
+    profile_entries: Vec<profiles::LocalProfile>,
+    profile_selected: Option<String>,
+    profile_name: String,
+    profile_error: String,
     presets_dir: PathBuf,
     preset_modal: Option<PresetModal>,
     /// The playlist open in the Playlists window: its name and Wallpaper Engine JSON.
@@ -394,8 +415,14 @@ impl App {
             settings,
             show_settings: false,
             show_playlists: false,
+            show_profiles: false,
             playlists_dir: model::playlists_dir(),
             playlist_names: vec![],
+            profiles_dir: profiles::profiles_dir(),
+            profile_entries: vec![],
+            profile_selected: None,
+            profile_name: String::new(),
+            profile_error: String::new(),
             presets_dir: presets::presets_dir(),
             preset_modal: None,
             editing: None,
@@ -1090,6 +1117,142 @@ impl App {
         }
     }
 
+    fn toggle_profiles(&mut self, show: bool) {
+        self.show_profiles = show;
+        self.profile_error.clear();
+        if show {
+            self.profile_entries = profiles::list_profiles(&self.profiles_dir);
+        }
+    }
+
+    fn save_current_profile(&mut self, name: &str) -> Result<(), String> {
+        let (displays, screens, playlists) = if self.status.running && !self.status.screens.is_empty() {
+            profiles::capture_from_status(&self.status.screens)
+        } else {
+            let settings_displays = profiles::read_json_bounded(&model::config_dir().join("settings.json"))?
+                .get("displays")
+                .cloned()
+                .unwrap_or(Value::Null);
+            let state_dir = log_path().parent().map(Path::to_path_buf).unwrap_or_default();
+            let screens_json = profiles::read_json_bounded(&state_dir.join("screens.json"))?;
+            let playlists_json = profiles::read_json_bounded(&state_dir.join("playlists.json"))?;
+            profiles::capture_from_saved(&settings_displays, &screens_json, &playlists_json)
+        };
+        let saved = profiles::save_profile(&self.profiles_dir, name, &displays, &screens, &playlists)?;
+        self.profile_entries = profiles::list_profiles(&self.profiles_dir);
+        self.profile_selected = Some(saved.name);
+        Ok(())
+    }
+
+    fn load_profile_cmd(&mut self, ctx: &egui::Context, name: &str) -> Result<(), String> {
+        profiles::load_profile(&self.profiles_dir, name)?;
+        self.start()?;
+        self.cli_bg(ctx, vec![profile_args(name)]);
+        Ok(())
+    }
+
+    fn profiles_window(&mut self, ctx: &egui::Context) {
+        if !self.show_profiles {
+            return;
+        }
+        let mut open = true;
+        let mut load_name = None;
+        let mut action: Option<Result<(), String>> = None;
+        egui::Window::new("Profiles")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .anchor(egui::Align2::RIGHT_TOP, [-8.0, 56.0])
+            .default_width(360.0)
+            .show(ctx, |ui| {
+                let mut submit = false;
+                ui.horizontal(|ui| {
+                    let l = ui.label("Name");
+                    let r = ui.add(egui::TextEdit::singleline(&mut self.profile_name).desired_width(190.0)).labelled_by(l.id);
+                    submit = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    let can_save = !self.profile_name.trim().is_empty();
+                    if ui.add_enabled(can_save, egui::Button::new("Save current")).clicked() || (submit && can_save) {
+                        let name = self.profile_name.clone();
+                        match self.save_current_profile(&name) {
+                            Ok(()) => {
+                                self.profile_name.clear();
+                                self.profile_error.clear();
+                            }
+                            Err(e) => self.profile_error = e,
+                        }
+                    }
+                });
+                ui.label(
+                    egui::RichText::new("Saves the current display layout, wallpapers, and playlists. An existing name is overwritten.")
+                        .small()
+                        .weak(),
+                );
+                ui.separator();
+                if self.profile_selected.as_ref().is_some_and(|sel| !self.profile_entries.iter().any(|p| &p.name == sel)) {
+                    self.profile_selected = None;
+                }
+                egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                    if self.profile_entries.is_empty() {
+                        ui.label(egui::RichText::new("You have not created any profiles yet.").weak());
+                    }
+                    for p in &self.profile_entries {
+                        let is_sel = self.profile_selected.as_deref() == Some(p.name.as_str());
+                        let label = format!("{}  ({})", p.name, profiles::summary(p));
+                        let r = ui.selectable_label(is_sel, label);
+                        if r.clicked() {
+                            self.profile_selected = Some(p.name.clone());
+                            self.profile_error.clear();
+                        }
+                        if r.double_clicked() {
+                            load_name = Some(p.name.clone());
+                        }
+                    }
+                });
+                if !self.profile_error.is_empty() {
+                    ui.colored_label(ui.visuals().error_fg_color, self.profile_error.as_str());
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    let has_sel = self.profile_selected.is_some();
+                    if ui.add_enabled(has_sel, egui::Button::new("Delete")).clicked()
+                        && let Some(name) = self.profile_selected.clone()
+                    {
+                        match profiles::delete_profile(&self.profiles_dir, &name) {
+                            Ok(()) => {
+                                self.profile_entries.retain(|p| p.name != name);
+                                self.profile_selected = None;
+                                self.profile_error.clear();
+                            }
+                            Err(e) => self.profile_error = e,
+                        }
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Close").clicked() {
+                            self.show_profiles = false;
+                        }
+                        if ui.add_enabled(has_sel, egui::Button::new("Load")).clicked() {
+                            load_name = self.profile_selected.clone();
+                        }
+                    });
+                });
+            });
+        if !open {
+            self.show_profiles = false;
+        }
+        if let Some(name) = load_name {
+            match self.load_profile_cmd(ctx, &name) {
+                Ok(()) => self.profile_error.clear(),
+                Err(e) => {
+                    self.profile_error = e.clone();
+                    action = Some(Err(e));
+                }
+            }
+        }
+        if let Some(r) = action {
+            self.report(r);
+        }
+    }
+
     fn save_settings(&mut self) -> Result<(), String> {
         let path = model::config_dir().join("settings.json");
         let before = Settings::from_json(&model::read_json(&path));
@@ -1133,6 +1296,10 @@ impl App {
                     if r.clicked() {
                         self.show_playlists = !self.show_playlists;
                         self.playlist_names = model::playlist_names(&self.playlists_dir);
+                    }
+                    let r = ui.selectable_label(self.show_profiles, "Profiles");
+                    if r.clicked() {
+                        self.toggle_profiles(!self.show_profiles);
                     }
                     let r = ui.selectable_label(self.show_settings, "Settings");
                     self.areas[SETTINGS] = Some((r.id, r.rect));
@@ -1315,10 +1482,14 @@ impl App {
             let r = ui.checkbox(&mut autostart, "Start at login");
             first = Some(r.id);
             autostart_changed = r.changed();
-            ui.checkbox(&mut self.settings.override_wallpaper, "Override desktop wallpaper");
-            ui.label(egui::RichText::new("Draws above the desktop's own wallpaper (Omarchy, swaybg, hyprpaper), which can otherwise cover it after login.").small().weak());
-            ui.checkbox(&mut self.settings.fix_for_kde, "Fix for KDE");
-            ui.label(egui::RichText::new("Draws on the bottom layer so Plasma's desktop does not hide the wallpaper. Covers desktop icons.").small().weak());
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut self.settings.override_wallpaper, "Override desktop wallpaper");
+                info_tip(ui, "Draws above the desktop's own wallpaper (Omarchy, swaybg, hyprpaper), which can otherwise cover it after login.");
+            });
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut self.settings.fix_for_kde, "Fix for KDE");
+                info_tip(ui, "Draws on the bottom layer so Plasma's desktop does not hide the wallpaper. Covers desktop icons.");
+            });
             let r = ui.add(egui::Slider::new(&mut self.settings.fps, 1.0..=144.0).step_by(1.0).text("FPS"));
             self.sliders.insert(r.id);
             ui.horizontal(|ui| {
@@ -1339,8 +1510,8 @@ impl App {
                     })
                     .response
                     .labelled_by(l.id);
+                info_tip(ui, "Ultra adds a glow around bright lights (HDR bloom) in wallpapers made for it, and uses more memory and GPU. Disabled turns all bloom off.");
             });
-            ui.label(egui::RichText::new("Ultra adds a glow around bright lights (HDR bloom) in wallpapers made for it, and uses more memory and GPU. Disabled turns all bloom off.").small().weak());
             ui.horizontal(|ui| {
                 let l = ui.label("Texture resolution");
                 let cur = &mut self.settings.resolution;
@@ -1353,8 +1524,21 @@ impl App {
                     })
                     .response
                     .labelled_by(l.id);
+                info_tip(ui, "High Performance skips the largest mip level on eligible scene textures to use less memory. Automatic does so when the scene is much larger than the screen.");
             });
-            ui.label(egui::RichText::new("High Performance skips the largest mip level on eligible scene textures to use less memory. Automatic does so when the scene is much larger than the screen.").small().weak());
+            ui.horizontal(|ui| {
+                let l = ui.label("Anti-aliasing");
+                let cur = &mut self.settings.msaa;
+                egui::ComboBox::from_id_salt("msaa")
+                    .selected_text(model::MSAA.iter().find(|m| m.0 == cur.as_str()).map_or("None", |m| m.1))
+                    .show_ui(ui, |ui| {
+                        for (v, n) in model::MSAA {
+                            ui.selectable_value(cur, v.to_string(), n);
+                        }
+                    })
+                    .response
+                    .labelled_by(l.id);
+            });
             ui.horizontal(|ui| {
                 let l = ui.label("Process priority");
                 let cur = &mut self.settings.process_priority;
@@ -1367,10 +1551,12 @@ impl App {
                     })
                     .response
                     .labelled_by(l.id);
+                info_tip(ui, "Below normal lowers the daemon and helper priority (nice 10) so wallpapers yield CPU time to other apps.");
             });
-            ui.label(egui::RichText::new("Below normal lowers the daemon and helper priority (nice 10) so wallpapers yield CPU time to other apps.").small().weak());
-            ui.checkbox(&mut self.settings.muted, "Mute all wallpapers");
-            ui.label(egui::RichText::new("Each wallpaper has its own Volume in its options.").small().weak());
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut self.settings.muted, "Mute all wallpapers");
+                info_tip(ui, "Each wallpaper has its own Volume in its options.");
+            });
             ui.horizontal(|ui| {
                 let l = ui.label("Media blocklist");
                 let r = ui
@@ -1383,8 +1569,8 @@ impl App {
                 if r.changed() {
                     self.settings.media_blocklist = model::parse_media_blocklist_text(&self.media_blocklist_text);
                 }
+                info_tip(ui, "Comma-separated MPRIS players to ignore for now-playing (bus name without org.mpris.MediaPlayer2. or .instance suffix, Identity, or DesktopEntry).");
             });
-            ui.label(egui::RichText::new("Comma-separated MPRIS players to ignore for now-playing (bus name without org.mpris.MediaPlayer2. or .instance suffix, Identity, or DesktopEntry).").small().weak());
             ui.horizontal(|ui| {
                 let l = ui.label("Audio output device");
                 let saved = self.settings.audio_output_device.clone();
@@ -1409,8 +1595,8 @@ impl App {
                     })
                     .response
                     .labelled_by(l.id);
+                info_tip(ui, "Routes scene, video and custom sound to this PulseAudio/PipeWire sink. Web wallpapers pass PULSE_SINK (PulseAudio / pipewire-pulse only).");
             });
-            ui.label(egui::RichText::new("Routes scene, video and custom sound to this PulseAudio/PipeWire sink. Web wallpapers pass PULSE_SINK (PulseAudio / pipewire-pulse only).").small().weak());
             self.audio_recording_ui(ui);
             ui.label("Playback");
             let names = [("play", "Keep running"), ("mute", "Mute"), ("pause", "Pause"), ("stop", "Stop (free memory)")];
@@ -1443,6 +1629,7 @@ impl App {
                     ui.end_row();
                 }
             });
+            self.application_rules_ui(ui);
             ui.horizontal(|ui| {
                 ui.label("Wallpaper Engine folder");
                 if ui.add_enabled(self.pick.is_none(), egui::Button::new("Browse…")).clicked() {
@@ -1455,9 +1642,9 @@ impl App {
             let we = if self.settings.wallpaper_engine.is_empty() { "Found automatically" } else { self.settings.wallpaper_engine.as_str() };
             ui.label(egui::RichText::new(we).small().weak());
             self.controls_ui(ui);
-            ui.label(egui::RichText::new("Saving restarts the wallpaper if it is running, unless only keys changed.").small().weak());
             ui.horizontal(|ui| {
                 save = ui.button("Save").clicked();
+                info_tip(ui, "Saving restarts the wallpaper if it is running, unless only keys changed.");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(egui::RichText::new(concat!("v", env!("CARGO_PKG_VERSION"))).small().weak());
                 });
@@ -1498,6 +1685,73 @@ impl App {
         self.audio_sources_rx = show.then(|| spawn_audio_sources(ctx.clone()));
     }
 
+    /// Settings > Application rules: per-app overrides (app id substring, condition, action).
+    fn application_rules_ui(&mut self, ui: &mut egui::Ui) {
+        let count = self.settings.application_rules.len();
+        let header = if count == 0 { "Application rules".to_string() } else { format!("Application rules ({count})") };
+        egui::CollapsingHeader::new(header).id_salt("application_rules").show(ui, |ui| {
+            let mut remove = None;
+            let conditions = model::APP_CONDITIONS;
+            let actions = [("play", "Keep running"), ("mute", "Mute"), ("pause", "Pause"), ("stop", "Stop (free memory)")];
+            if count == 0 {
+                ui.label(egui::RichText::new("No application rules.").small().weak());
+            } else {
+                egui::ScrollArea::vertical().id_salt("app_rules_scroll").max_height(180.0).show(ui, |ui| {
+                    egui::Grid::new("application_rules_grid").num_columns(4).show(ui, |ui| {
+                        for (i, rule) in self.settings.application_rules.iter_mut().enumerate() {
+                            let r = ui.add(
+                                egui::TextEdit::singleline(&mut rule.app)
+                                    .id_salt(("app_rule_app", i))
+                                    .hint_text("app id")
+                                    .desired_width(110.0)
+                                    .char_limit(model::MAX_APPLICATION_RULE_APP_LEN),
+                            );
+                            if r.changed() && rule.app.len() > model::MAX_APPLICATION_RULE_APP_LEN {
+                                let mut end = model::MAX_APPLICATION_RULE_APP_LEN;
+                                while !rule.app.is_char_boundary(end) {
+                                    end -= 1;
+                                }
+                                rule.app.truncate(end);
+                            }
+                            egui::ComboBox::from_id_salt(("app_rule_cond", i))
+                                .selected_text(conditions.iter().find(|c| c.0 == rule.condition.as_str()).map_or("Is running", |c| c.1))
+                                .width(100.0)
+                                .show_ui(ui, |ui| {
+                                    for (v, n) in conditions {
+                                        ui.selectable_value(&mut rule.condition, v.to_string(), n);
+                                    }
+                                });
+                            egui::ComboBox::from_id_salt(("app_rule_action", i))
+                                .selected_text(actions.iter().find(|a| a.0 == rule.action.as_str()).map_or("Keep running", |a| a.1))
+                                .width(120.0)
+                                .show_ui(ui, |ui| {
+                                    for (v, n) in actions {
+                                        ui.selectable_value(&mut rule.action, v.to_string(), n);
+                                    }
+                                });
+                            if ui.small_button("Remove").clicked() {
+                                remove = Some(i);
+                            }
+                            ui.end_row();
+                        }
+                    });
+                });
+            }
+            if let Some(i) = remove {
+                self.settings.application_rules.remove(i);
+            }
+            let can_add = self.settings.application_rules.len() < model::MAX_APPLICATION_RULES;
+            if ui.add_enabled(can_add, egui::Button::new("Add rule")).clicked() {
+                self.settings.application_rules.push(model::ApplicationRule::default());
+            }
+            ui.label(
+                egui::RichText::new("Matches window app_id (case-insensitive substring). First matching rule overrides the global action for that condition on that window. Max 64 rules.")
+                    .small()
+                    .weak(),
+            );
+        });
+    }
+
     /// Settings > Audio recording: source device, volume (0..=200, 50 = 1.0x), and threshold (0..=10).
     fn audio_recording_ui(&mut self, ui: &mut egui::Ui) {
         egui::CollapsingHeader::new("Audio recording").show(ui, |ui| {
@@ -1507,7 +1761,7 @@ impl App {
                 self.settings.audio_input_device.clone()
             };
             let cur = &mut self.settings.audio_input_device;
-            egui::Grid::new("audio_recording").num_columns(2).show(ui, |ui| {
+            egui::Grid::new("audio_recording").num_columns(3).show(ui, |ui| {
                 let l = ui.label("Recording device");
                 egui::ComboBox::from_id_salt("audioinputdevice")
                     .selected_text(selected_text)
@@ -1525,6 +1779,7 @@ impl App {
                     })
                     .response
                     .labelled_by(l.id);
+                info_tip(ui, "Applies to scenes that react to system audio.");
                 ui.end_row();
 
                 let l = ui.label("Recording volume");
@@ -1532,6 +1787,7 @@ impl App {
                     .add(egui::Slider::new(&mut self.settings.audio_input_volume, 0.0..=model::AUDIO_INPUT_MAX_VOLUME).step_by(1.0))
                     .labelled_by(l.id);
                 self.sliders.insert(r.id);
+                info_tip(ui, "Volume 50 is 1.0x gain (0 to 200).");
                 ui.end_row();
 
                 let l = ui.label("Recording threshold");
@@ -1543,6 +1799,7 @@ impl App {
                     )
                     .labelled_by(l.id);
                 self.sliders.insert(r.id);
+                info_tip(ui, "Zeroes audio peaks below the cutoff (0 disables it).");
                 ui.end_row();
             });
             if self.audio_sources_rx.is_some() {
@@ -1550,11 +1807,6 @@ impl App {
             } else if self.audio_sources_loaded && self.audio_sources.is_empty() {
                 ui.label(egui::RichText::new("No devices found").small().weak());
             }
-            ui.label(
-                egui::RichText::new("Applies to scenes that react to system audio. Volume 50 is 1.0x gain (0 to 200). Threshold zeroes audio peaks below the cutoff (0 disables it).")
-                    .small()
-                    .weak(),
-            );
         });
     }
 
@@ -1580,10 +1832,12 @@ impl App {
                     }
                 });
             });
-            if ui.button("Reset keys to defaults").clicked() {
-                self.settings.keys = keys::Keymap::default();
-            }
-            ui.label(egui::RichText::new("Keys work while this window is focused. A key given to a new action leaves its old one.").small().weak());
+            ui.horizontal(|ui| {
+                if ui.button("Reset keys to defaults").clicked() {
+                    self.settings.keys = keys::Keymap::default();
+                }
+                info_tip(ui, "Keys work while this window is focused. A key given to a new action leaves its old one.");
+            });
         });
     }
 
@@ -1592,7 +1846,10 @@ impl App {
         if self.status.screens.len() < 2 {
             return;
         }
-        ui.label("Displays");
+        ui.horizontal(|ui| {
+            ui.label("Displays");
+            info_tip(ui, "Saved per monitor. A new monitor duplicates the first screen.");
+        });
         let modes = [("own", "Own wallpaper"), ("duplicate", "Duplicate"), ("extend", "Extend")];
         let screens = self.status.screens.clone();
         egui::Grid::new("displays").num_columns(3).show(ui, |ui| {
@@ -1633,7 +1890,6 @@ impl App {
                 ui.end_row();
             }
         });
-        ui.label(egui::RichText::new("Saved per monitor. A new monitor duplicates the first screen.").small().weak());
     }
 
     fn details(&mut self, ctx: &egui::Context) {
@@ -2005,6 +2261,7 @@ impl eframe::App for App {
         self.status_bar(ctx);
         self.settings_window(ctx);
         self.playlists_window(ctx);
+        self.profiles_window(ctx);
         self.preset_window(ctx);
         self.details(ctx);
         self.grid(ctx);
@@ -2039,6 +2296,7 @@ daemon) touch "$d/up"; while [ -f "$d/up" ]; do sleep 0.05; done ;;
 quit) rm -f "$d/up" ;;
 play) [ -f "$d/up" ] || exit 1; echo "\"$2\"" > "$d/playing" ;;
 playlist) [ -f "$d/up" ] || exit 1 ;;
+profile) [ -f "$d/up" ] || exit 1 ;;
 esac
 "#;
 
@@ -2190,6 +2448,46 @@ esac
         assert_eq!(app.status.playing.as_deref(), Some("8"));
         app.stop().unwrap();
         assert!(App::with_cli(dir.join("missing")).cli(&["status"]).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn info_tip_is_focusable_and_not_clickable() {
+        let ctx = egui::Context::default();
+        let mut resp = None;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                resp = Some(info_tip(ui, "Explanation text."));
+            });
+        });
+        let resp = resp.expect("info_tip ran");
+        assert!(resp.sense.is_focusable());
+        assert!(!resp.sense.senses_click());
+        assert!(resp.rect.width() > 0.0 && resp.rect.height() > 0.0);
+    }
+
+    #[test]
+    fn save_and_load_profile_sends_profile_command_to_daemon() {
+        let (dir, cli) = fake_cli("profile");
+        std::fs::write(dir.join("up"), "").unwrap();
+        std::fs::write(dir.join("screens"), r#"[{"name":"eDP-1","key":"Acme L","mode":"own","anchor":"eDP-1","playing":"42","playlist":"Focus"}]"#).unwrap();
+        let mut app = App::with_cli(cli);
+        app.profiles_dir = dir.join("profiles");
+        app.refresh_status();
+        assert_eq!(app.save_current_profile("Work"), Ok(()));
+        assert_eq!(app.profile_selected.as_deref(), Some("Work"));
+        let saved = model::read_json(&dir.join("profiles/Work.json"));
+        assert_eq!(saved["displays"]["Acme L"]["mode"], "own");
+        assert_eq!(saved["screens"]["Acme L"], "42");
+        assert_eq!(saved["playlists"]["Acme L"], "Focus");
+
+        let ctx = egui::Context::default();
+        assert!(app.load_profile_cmd(&ctx, "../evil").is_err());
+        assert_eq!(app.load_profile_cmd(&ctx, "Work"), Ok(()));
+        assert_eq!(app.pending.take().unwrap().recv().unwrap(), Ok(()));
+        let log = std::fs::read_to_string(dir.join("log")).unwrap();
+        assert!(log.lines().any(|l| l == "profile Work"), "{log}");
+        app.stop().unwrap();
         let _ = std::fs::remove_dir_all(dir);
     }
 }

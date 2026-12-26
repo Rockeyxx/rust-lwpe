@@ -6,6 +6,7 @@ use std::error::Error;
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{wl_callback, wl_compositor, wl_output, wl_pointer, wl_region, wl_registry, wl_seat, wl_surface};
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
+use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 use wayland_protocols::xdg::xdg_output::zv1::client::{zxdg_output_manager_v1 as xmgr, zxdg_output_v1 as xout};
 use wayland_protocols_plasma::dpms::client::{org_kde_kwin_dpms as kdpms, org_kde_kwin_dpms_manager as kdpms_mgr};
 use wayland_protocols_plasma::plasma_window_management::client::{org_kde_plasma_window as pwin, org_kde_plasma_window_management as pwins};
@@ -73,13 +74,66 @@ pub struct Output {
     dpms: Option<DpmsState>,
 }
 
+pub const WINDOW_ID: u32 = 0;
+pub const MIN_WINDOW_SIZE: u32 = 64;
+pub const MAX_WINDOW_SIZE: u32 = 8192;
+pub const DEFAULT_WINDOW_SIZE: (u32, u32) = (1280, 720);
+
+pub fn clamp_window_size(width: u32, height: u32) -> (u32, u32) {
+    (width.clamp(MIN_WINDOW_SIZE, MAX_WINDOW_SIZE), height.clamp(MIN_WINDOW_SIZE, MAX_WINDOW_SIZE))
+}
+
+fn resolve_configure_size(current: (u32, u32), width: i32, height: i32) -> (u32, u32) {
+    let w = if width > 0 { width as u32 } else { current.0 };
+    let h = if height > 0 { height as u32 } else { current.1 };
+    clamp_window_size(w, h)
+}
+
+struct WindowId;
+
+pub struct WindowState {
+    requested: (u32, u32),
+    pending_size: Option<(u32, u32)>,
+    pub configured: Option<(u32, u32)>,
+    pub frame_done: bool,
+    pub closed: bool,
+}
+
+impl WindowState {
+    fn new(size: (u32, u32)) -> Self {
+        Self {
+            requested: clamp_window_size(size.0, size.1),
+            pending_size: None,
+            configured: None,
+            frame_done: true,
+            closed: false,
+        }
+    }
+}
+
+struct Toplevel {
+    handle: top::ZwlrForeignToplevelHandleV1,
+    state: [bool; 3],
+    outputs: Vec<wl_output::WlOutput>,
+    app_id: String,
+}
+
+struct PlasmaWindow {
+    handle: pwin::OrgKdePlasmaWindow,
+    state: [bool; 3],
+    geometry: [i32; 4],
+    app_id: String,
+}
+
 pub struct State {
     pub outputs: HashMap<u32, Output>,
+    ignore_outputs: bool,
     xdg: Option<xmgr::ZxdgOutputManagerV1>,
     dpms: Option<kdpms_mgr::OrgKdeKwinDpmsManager>,
+    pub window: Option<WindowState>,
     pub changed: bool,
-    toplevels: Vec<(top::ZwlrForeignToplevelHandleV1, [bool; 3], Vec<wl_output::WlOutput>)>,
-    plasma: Vec<(pwin::OrgKdePlasmaWindow, [bool; 3], [i32; 4])>,
+    toplevels: Vec<Toplevel>,
+    plasma: Vec<PlasmaWindow>,
     wl_pointer: Option<wl_pointer::WlPointer>,
     pub pointer: Option<[f32; 2]>,
     pub pointer_on: Option<u32>,
@@ -87,6 +141,7 @@ pub struct State {
     pub pointer_moved: bool,
 }
 
+#[cfg(test)]
 fn fold(it: impl Iterator<Item = [bool; 3]>) -> [bool; 3] {
     it.fold([false; 3], |a, t| [a[0] | t[0], a[1] | t[1], a[2] | t[2]])
 }
@@ -96,13 +151,21 @@ fn overlaps(r: [i32; 4], s: &ScreenInfo) -> bool {
 }
 
 impl State {
-    /// Focused / maximized / fullscreen, from every window (`None`) or only the windows on one output.
-    pub fn window(&self, on: Option<u32>) -> [bool; 3] {
-        let Some(o) = on.and_then(|id| self.outputs.get(&id)) else {
-            return fold(self.toplevels.iter().map(|t| t.1).chain(self.plasma.iter().map(|t| t.1)));
-        };
-        let wlr = self.toplevels.iter().filter(|t| t.2.contains(&o.wl)).map(|t| t.1);
-        fold(wlr.chain(self.plasma.iter().filter(|t| overlaps(t.2, &o.info)).map(|t| t.1)))
+    /// Mapped windows as `(app_id, [focused, maximized, fullscreen])` from every output (`None`)
+    /// or only the windows on one output (`Some(id)`).
+    pub fn windows(&self, on: Option<u32>) -> impl Iterator<Item = (&str, [bool; 3])> {
+        let out = on.map(|id| self.outputs.get(&id));
+        let wlr = self.toplevels.iter().filter(move |t| match out {
+            None => true,
+            Some(Some(o)) => t.outputs.contains(&o.wl),
+            Some(None) => false,
+        }).map(|t| (t.app_id.as_str(), t.state));
+        let plasma = self.plasma.iter().filter(move |t| match out {
+            None => true,
+            Some(Some(o)) => overlaps(t.geometry, &o.info),
+            Some(None) => false,
+        }).map(|t| (t.app_id.as_str(), t.state));
+        wlr.chain(plasma)
     }
 
     pub fn dpms_supported(&self, id: u32) -> bool {
@@ -153,15 +216,27 @@ fn plasma_state(flags: u32) -> [bool; 3] {
     [focused, focused && flags & 0x4 != 0, focused && flags & 0x8 != 0]
 }
 
+enum SurfaceRole {
+    Layer(lsurf::ZwlrLayerSurfaceV1),
+    Window {
+        toplevel: xdg_toplevel::XdgToplevel,
+        xdg_surface: xdg_surface::XdgSurface,
+    },
+}
+
 pub struct Surface {
     pub id: u32,
     pub wl: wl_surface::WlSurface,
-    layer: lsurf::ZwlrLayerSurfaceV1,
+    role: SurfaceRole,
 }
 
 impl Surface {
     pub fn ptr(&self) -> *mut std::ffi::c_void {
         self.wl.id().as_ptr() as _
+    }
+
+    pub fn is_window(&self) -> bool {
+        matches!(self.role, SurfaceRole::Window { .. })
     }
 }
 
@@ -170,8 +245,20 @@ pub struct Wl {
     pub queue: EventQueue<State>,
     pub state: State,
     compositor: wl_compositor::WlCompositor,
-    shell: shell::ZwlrLayerShellV1,
+    shell: Option<shell::ZwlrLayerShellV1>,
+    wm_base: Option<xdg_wm_base::XdgWmBase>,
     pub level: LayerLevel,
+}
+
+impl Drop for Wl {
+    fn drop(&mut self) {
+        if self.state.window.is_none()
+            && let Some(wm) = self.wm_base.take()
+        {
+            wm.destroy();
+            let _ = self.conn.flush();
+        }
+    }
 }
 
 impl Wl {
@@ -186,7 +273,7 @@ impl Wl {
         let tops: Option<tops::ZwlrForeignToplevelManagerV1> = globals.bind(&qh, 1..=3, ()).ok();
         let _pwins: Option<pwins::OrgKdePlasmaWindowManagement> = if tops.is_none() { globals.bind(&qh, 1..=16, ()).ok() } else { None };
         let _seat: Option<wl_seat::WlSeat> = globals.bind(&qh, 1..=5, ()).ok();
-        let mut state = State { outputs: HashMap::new(), xdg, dpms, changed: true, toplevels: vec![], plasma: vec![], wl_pointer: None, pointer: None, pointer_on: None, pointer_down: false, pointer_moved: false };
+        let mut state = State { outputs: HashMap::new(), ignore_outputs: false, xdg, dpms, window: None, changed: true, toplevels: vec![], plasma: vec![], wl_pointer: None, pointer: None, pointer_on: None, pointer_down: false, pointer_moved: false };
         for g in globals.contents().clone_list() {
             if g.interface == "wl_output" && g.version >= 4 {
                 add_output(&mut state, globals.registry(), g.name, &qh);
@@ -194,7 +281,19 @@ impl Wl {
         }
         queue.roundtrip(&mut state)?;
         queue.roundtrip(&mut state)?;
-        Ok(Wl { conn, queue, state, compositor, shell, level })
+        Ok(Wl { conn, queue, state, compositor, shell: Some(shell), wm_base: None, level })
+    }
+
+    pub fn connect_window() -> Result<Self, Box<dyn Error>> {
+        let conn = Connection::connect_to_env()?;
+        let (globals, mut queue) = registry_queue_init::<State>(&conn)?;
+        let qh = queue.handle();
+        let compositor: wl_compositor::WlCompositor = globals.bind(&qh, 4..=6, ())?;
+        let wm_base: xdg_wm_base::XdgWmBase = globals.bind(&qh, 1..=6, ())?;
+        let _seat: Option<wl_seat::WlSeat> = globals.bind(&qh, 1..=5, ()).ok();
+        let mut state = State { outputs: HashMap::new(), ignore_outputs: true, xdg: None, dpms: None, window: None, changed: false, toplevels: vec![], plasma: vec![], wl_pointer: None, pointer: None, pointer_on: None, pointer_down: false, pointer_moved: false };
+        queue.roundtrip(&mut state)?;
+        Ok(Wl { conn, queue, state, compositor, shell: None, wm_base: Some(wm_base), level: LayerLevel::Background })
     }
 
     /// The output named `name`, else the first screen.
@@ -215,6 +314,9 @@ impl Wl {
 
     /// A layer surface on output `id`, after its first configure; None if the compositor closed it at once.
     pub fn surface(&mut self, id: u32) -> Result<Option<Surface>, Box<dyn Error>> {
+        let Some(shell) = self.shell.as_ref() else {
+            return Err("layer shell not bound".into());
+        };
         let qh = self.queue.handle();
         let Some(o) = self.state.outputs.get_mut(&id) else { return Ok(None) };
         (o.configured, o.frame_done, o.hidden) = (None, true, false);
@@ -222,12 +324,12 @@ impl Wl {
         let region = self.compositor.create_region(&qh, ());
         wl.set_input_region(Some(&region));
         region.destroy();
-        let layer = self.shell.get_layer_surface(&wl, Some(&o.wl), self.level.to_shell(), "rust-lwpe".into(), &qh, id);
+        let layer = shell.get_layer_surface(&wl, Some(&o.wl), self.level.to_shell(), "rust-lwpe".into(), &qh, id);
         layer.set_anchor(lsurf::Anchor::all());
         layer.set_exclusive_zone(-1);
         layer.set_keyboard_interactivity(lsurf::KeyboardInteractivity::None);
         wl.commit();
-        let s = Surface { id, wl, layer };
+        let s = Surface { id, wl, role: SurfaceRole::Layer(layer) };
         while self.state.outputs.get(&id).is_some_and(|o| o.configured.is_none() && !o.closed) {
             self.queue.blocking_dispatch(&mut self.state)?;
         }
@@ -238,21 +340,72 @@ impl Wl {
         Ok(Some(s))
     }
 
+    /// An xdg-shell toplevel window surface, after its first configure; None if the compositor closed it at once.
+    pub fn window(&mut self, title: &str, size: (u32, u32)) -> Result<Option<Surface>, Box<dyn Error>> {
+        let Some(wm_base) = self.wm_base.as_ref() else {
+            return Err("xdg_wm_base not bound".into());
+        };
+        let size = clamp_window_size(size.0, size.1);
+        let qh = self.queue.handle();
+        self.state.window = Some(WindowState::new(size));
+        let wl = self.compositor.create_surface(&qh, WindowId);
+        let xdg_surface = wm_base.get_xdg_surface(&wl, &qh, WindowId);
+        let toplevel = xdg_surface.get_toplevel(&qh, WindowId);
+        toplevel.set_title(title.to_string());
+        toplevel.set_app_id("rust-lwpe-window".to_string());
+        toplevel.set_min_size(MIN_WINDOW_SIZE as i32, MIN_WINDOW_SIZE as i32);
+        wl.commit();
+        let s = Surface { id: WINDOW_ID, wl, role: SurfaceRole::Window { toplevel, xdg_surface } };
+        while self.state.window.as_ref().is_some_and(|w| w.configured.is_none() && !w.closed) {
+            if let Err(e) = self.queue.blocking_dispatch(&mut self.state) {
+                self.destroy(s);
+                return Err(e.into());
+            }
+        }
+        if self.state.window.as_ref().is_none_or(|w| w.closed) {
+            self.destroy(s);
+            return Ok(None);
+        }
+        Ok(Some(s))
+    }
+
+    pub fn window_closed(&self) -> bool {
+        self.state.window.as_ref().is_some_and(|w| w.closed)
+    }
+
     pub fn destroy(&mut self, s: Surface) {
-        s.layer.destroy();
+        match s.role {
+            SurfaceRole::Layer(layer) => layer.destroy(),
+            SurfaceRole::Window { toplevel, xdg_surface } => {
+                toplevel.destroy();
+                xdg_surface.destroy();
+                self.state.window = None;
+            }
+        }
         s.wl.destroy();
         let _ = self.conn.flush();
     }
 
     pub fn configured(&self, s: &Surface) -> Option<(u32, u32)> {
-        self.state.outputs.get(&s.id).and_then(|o| o.configured)
+        if s.is_window() {
+            self.state.window.as_ref().and_then(|w| w.configured)
+        } else {
+            self.state.outputs.get(&s.id).and_then(|o| o.configured)
+        }
     }
 
     pub fn frame_done(&self, s: &Surface) -> bool {
-        self.state.outputs.get(&s.id).is_some_and(|o| o.frame_done)
+        if s.is_window() {
+            self.state.window.as_ref().is_some_and(|w| w.frame_done)
+        } else {
+            self.state.outputs.get(&s.id).is_some_and(|o| o.frame_done)
+        }
     }
 
     pub fn set_mouse(&mut self, s: &Surface, on: bool) {
+        if s.is_window() {
+            return;
+        }
         if on && self.level.takes_mouse() {
             s.wl.set_input_region(None);
         } else {
@@ -265,13 +418,23 @@ impl Wl {
 
     /// Ask for a frame callback; the compositor stops sending them while the output is hidden.
     pub fn request_frame(&mut self, s: &Surface) {
-        if let Some(o) = self.state.outputs.get_mut(&s.id) {
-            o.frame_done = false;
+        if s.is_window() {
+            if let Some(w) = self.state.window.as_mut() {
+                w.frame_done = false;
+            }
+            s.wl.frame(&self.queue.handle(), WindowId);
+        } else {
+            if let Some(o) = self.state.outputs.get_mut(&s.id) {
+                o.frame_done = false;
+            }
+            s.wl.frame(&self.queue.handle(), s.id);
         }
-        s.wl.frame(&self.queue.handle(), s.id);
     }
 
     pub fn hide(&mut self, s: &Surface) {
+        if s.is_window() {
+            return;
+        }
         s.wl.attach(None, 0, 0);
         s.wl.commit();
         if let Some(o) = self.state.outputs.get_mut(&s.id) {
@@ -282,6 +445,9 @@ impl Wl {
     }
 
     pub fn show(&mut self, s: &Surface) -> Result<(), Box<dyn Error>> {
+        if s.is_window() {
+            return Ok(());
+        }
         if let Some(o) = self.state.outputs.get_mut(&s.id) {
             (o.configured, o.hidden) = (None, false);
         }
@@ -318,7 +484,7 @@ fn close_output(o: &mut Output, changed: &mut bool) {
 impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
     fn event(s: &mut Self, reg: &wl_registry::WlRegistry, e: wl_registry::Event, _: &GlobalListContents, _: &Connection, qh: &QueueHandle<Self>) {
         match e {
-            wl_registry::Event::Global { name, interface, version } if interface == "wl_output" && version >= 4 => add_output(s, reg, name, qh),
+            wl_registry::Event::Global { name, interface, version } if !s.ignore_outputs && interface == "wl_output" && version >= 4 => add_output(s, reg, name, qh),
             wl_registry::Event::GlobalRemove { name } => {
                 if let Some(o) = s.outputs.get_mut(&name) {
                     close_output(o, &mut s.changed);
@@ -383,6 +549,50 @@ impl Dispatch<lsurf::ZwlrLayerSurfaceV1, u32> for State {
     }
 }
 
+impl Dispatch<xdg_wm_base::XdgWmBase, ()> for State {
+    fn event(_: &mut Self, wm: &xdg_wm_base::XdgWmBase, e: xdg_wm_base::Event, _: &(), conn: &Connection, _: &QueueHandle<Self>) {
+        if let xdg_wm_base::Event::Ping { serial } = e {
+            wm.pong(serial);
+            let _ = conn.flush();
+        }
+    }
+}
+
+impl Dispatch<xdg_surface::XdgSurface, WindowId> for State {
+    fn event(s: &mut Self, xdg: &xdg_surface::XdgSurface, e: xdg_surface::Event, _: &WindowId, _: &Connection, _: &QueueHandle<Self>) {
+        if let (xdg_surface::Event::Configure { serial }, Some(w)) = (e, s.window.as_mut()) {
+            xdg.ack_configure(serial);
+            w.configured = Some(w.pending_size.take().unwrap_or(w.configured.unwrap_or(w.requested)));
+        }
+    }
+}
+
+impl Dispatch<xdg_toplevel::XdgToplevel, WindowId> for State {
+    fn event(s: &mut Self, _: &xdg_toplevel::XdgToplevel, e: xdg_toplevel::Event, _: &WindowId, _: &Connection, _: &QueueHandle<Self>) {
+        let Some(w) = s.window.as_mut() else { return };
+        match e {
+            xdg_toplevel::Event::Configure { width, height, .. } => {
+                let current = w.configured.unwrap_or(w.requested);
+                w.pending_size = Some(resolve_configure_size(current, width, height));
+            }
+            xdg_toplevel::Event::Close => w.closed = true,
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_surface::WlSurface, WindowId> for State {
+    fn event(_: &mut Self, _: &wl_surface::WlSurface, _: wl_surface::Event, _: &WindowId, _: &Connection, _: &QueueHandle<Self>) {}
+}
+
+impl Dispatch<wl_callback::WlCallback, WindowId> for State {
+    fn event(s: &mut Self, _: &wl_callback::WlCallback, e: wl_callback::Event, _: &WindowId, _: &Connection, _: &QueueHandle<Self>) {
+        if let (wl_callback::Event::Done { .. }, Some(w)) = (e, s.window.as_mut()) {
+            w.frame_done = true;
+        }
+    }
+}
+
 impl Dispatch<wl_callback::WlCallback, u32> for State {
     fn event(s: &mut Self, _: &wl_callback::WlCallback, e: wl_callback::Event, id: &u32, _: &Connection, _: &QueueHandle<Self>) {
         if let (wl_callback::Event::Done { .. }, Some(o)) = (e, s.outputs.get_mut(id)) {
@@ -415,7 +625,7 @@ impl Dispatch<wl_surface::WlSurface, u32> for State {
 impl Dispatch<tops::ZwlrForeignToplevelManagerV1, ()> for State {
     fn event(s: &mut Self, _: &tops::ZwlrForeignToplevelManagerV1, e: tops::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
         if let tops::Event::Toplevel { toplevel } = e {
-            s.toplevels.push((toplevel, [false; 3], Vec::new()));
+            s.toplevels.push(Toplevel { handle: toplevel, state: [false; 3], outputs: Vec::new(), app_id: String::new() });
         }
     }
 
@@ -426,14 +636,15 @@ impl Dispatch<top::ZwlrForeignToplevelHandleV1, ()> for State {
     fn event(s: &mut Self, h: &top::ZwlrForeignToplevelHandleV1, e: top::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
         if let top::Event::Closed = e {
             h.destroy();
-            s.toplevels.retain(|t| &t.0 != h);
+            s.toplevels.retain(|t| &t.handle != h);
             return;
         }
-        let Some(t) = s.toplevels.iter_mut().find(|t| &t.0 == h) else { return };
+        let Some(t) = s.toplevels.iter_mut().find(|t| &t.handle == h) else { return };
         match e {
-            top::Event::State { state } => t.1 = window_state(&state),
-            top::Event::OutputEnter { output } => t.2.push(output),
-            top::Event::OutputLeave { output } => t.2.retain(|o| o != &output),
+            top::Event::AppId { app_id } => t.app_id = app_id,
+            top::Event::State { state } => t.state = window_state(&state),
+            top::Event::OutputEnter { output } => t.outputs.push(output),
+            top::Event::OutputLeave { output } => t.outputs.retain(|o| o != &output),
             _ => {}
         }
     }
@@ -446,7 +657,7 @@ impl Dispatch<pwins::OrgKdePlasmaWindowManagement, ()> for State {
             pwins::Event::WindowWithUuid { uuid, .. } => m.get_window_by_uuid(uuid, qh, ()),
             _ => return,
         };
-        s.plasma.push((w, [false; 3], [0; 4]));
+        s.plasma.push(PlasmaWindow { handle: w, state: [false; 3], geometry: [0; 4], app_id: String::new() });
     }
 }
 
@@ -456,13 +667,14 @@ impl Dispatch<pwin::OrgKdePlasmaWindow, ()> for State {
             if w.version() >= 4 {
                 w.destroy();
             }
-            s.plasma.retain(|t| &t.0 != w);
+            s.plasma.retain(|t| &t.handle != w);
             return;
         }
-        let Some(t) = s.plasma.iter_mut().find(|t| &t.0 == w) else { return };
+        let Some(t) = s.plasma.iter_mut().find(|t| &t.handle == w) else { return };
         match e {
-            pwin::Event::StateChanged { flags } => t.1 = plasma_state(flags),
-            pwin::Event::Geometry { x, y, width, height } => t.2 = [x, y, width as i32, height as i32],
+            pwin::Event::AppIdChanged { app_id } => t.app_id = app_id,
+            pwin::Event::StateChanged { flags } => t.state = plasma_state(flags),
+            pwin::Event::Geometry { x, y, width, height } => t.geometry = [x, y, width as i32, height as i32],
             _ => {}
         }
     }
@@ -483,7 +695,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
     fn event(s: &mut Self, _: &wl_pointer::WlPointer, e: wl_pointer::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
         match e {
             wl_pointer::Event::Enter { surface, surface_x, surface_y, .. } => {
-                s.pointer_on = surface.data::<u32>().copied();
+                s.pointer_on = surface.data::<u32>().copied().or_else(|| surface.data::<WindowId>().map(|_| WINDOW_ID));
                 s.pointer = Some([surface_x as f32, surface_y as f32]);
             }
             wl_pointer::Event::Motion { surface_x, surface_y, .. } => s.pointer = Some([surface_x as f32, surface_y as f32]),
@@ -561,5 +773,22 @@ mod tests {
         assert!(!apply_dpms_done(false, true));
         assert!(!apply_dpms_done(true, false));
         assert!(apply_dpms_done(true, true));
+    }
+
+    #[test]
+    fn window_size_clamps_to_safe_bounds() {
+        assert_eq!(clamp_window_size(1280, 720), (1280, 720));
+        assert_eq!(clamp_window_size(1, 10), (MIN_WINDOW_SIZE, MIN_WINDOW_SIZE));
+        assert_eq!(clamp_window_size(20_000, 9999), (MAX_WINDOW_SIZE, MAX_WINDOW_SIZE));
+        assert_eq!(clamp_window_size(MIN_WINDOW_SIZE, MAX_WINDOW_SIZE), (MIN_WINDOW_SIZE, MAX_WINDOW_SIZE));
+    }
+
+    #[test]
+    fn configure_size_preserves_zero_or_negative_and_clamps() {
+        assert_eq!(resolve_configure_size((1280, 720), 0, 0), (1280, 720));
+        assert_eq!(resolve_configure_size((1280, 720), 800, 0), (800, 720));
+        assert_eq!(resolve_configure_size((1280, 720), 0, 600), (1280, 600));
+        assert_eq!(resolve_configure_size((1280, 720), -50, 900), (1280, 900));
+        assert_eq!(resolve_configure_size((1280, 720), 10, 20_000), (MIN_WINDOW_SIZE, MAX_WINDOW_SIZE));
     }
 }

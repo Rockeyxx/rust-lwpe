@@ -2,12 +2,12 @@
 
 use crate::render::Renderer;
 use crate::scene::{self, Assets};
-use crate::ctl::{Action, Rules};
+use crate::ctl::{Action, ApplicationRule, Rules};
 use crate::playlist::{self, Playlist};
 use crate::script::SoundCmd;
 use crate::screens::{self, Group, Mode, ScreenInfo};
 use crate::tex::TextureResolution;
-use crate::vk::{Gpu, R, Swapchain, Texture};
+use crate::vk::{Gpu, Msaa, R, Swapchain, Texture};
 use crate::wl::{LayerLevel, Surface, Wl};
 use ash::vk;
 use std::collections::HashMap;
@@ -69,15 +69,25 @@ struct Screen {
 }
 
 impl Screen {
-    fn new(gpu: &Gpu, surface: Surface, vk_surface: vk::SurfaceKHR, (w, h): (u32, u32)) -> R<Self> {
-        let sc = Swapchain::new(gpu, vk_surface, w, h)?;
-        let d = &gpu.device;
-        unsafe {
-            let cb = d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(gpu.pool).command_buffer_count(1))?[0];
-            let fence = d.create_fence(&vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED), None)?;
-            let acquired = d.create_semaphore(&vk::SemaphoreCreateInfo::default(), None)?;
-            let rendered = semaphores(gpu, sc.images.len())?;
-            Ok(Screen { surface, vk_surface, sc, cb, fence, acquired, rendered })
+    fn new(gpu: &Gpu, wl: &mut Wl, surface: Surface, vk_surface: vk::SurfaceKHR, (w, h): (u32, u32)) -> R<Self> {
+        let init = (|| -> R<(Swapchain, vk::CommandBuffer, vk::Fence, vk::Semaphore, Vec<vk::Semaphore>)> {
+            let sc = Swapchain::new(gpu, vk_surface, w, h)?;
+            let d = &gpu.device;
+            unsafe {
+                let cb = d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(gpu.pool).command_buffer_count(1))?[0];
+                let fence = d.create_fence(&vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED), None)?;
+                let acquired = d.create_semaphore(&vk::SemaphoreCreateInfo::default(), None)?;
+                let rendered = semaphores(gpu, sc.images.len())?;
+                Ok((sc, cb, fence, acquired, rendered))
+            }
+        })();
+        match init {
+            Ok((sc, cb, fence, acquired, rendered)) => Ok(Screen { surface, vk_surface, sc, cb, fence, acquired, rendered }),
+            Err(e) => {
+                gpu.destroy_surface(vk_surface);
+                wl.destroy(surface);
+                Err(e)
+            }
         }
     }
 
@@ -248,13 +258,16 @@ pub struct Engine {
     displays: HashMap<String, Mode>,
     playback_each: bool,
     layer_level: LayerLevel,
+    window_mode: bool,
     fps: f32,
     pub post_processing: scene::PostProcessing,
     pub texture_resolution: TextureResolution,
+    pub msaa: Msaa,
     pub audio_output_device: Option<String>,
     pub audio_input: crate::audio::AudioInputSettings,
     muted: bool,
     rules: Rules,
+    pub application_rules: Vec<ApplicationRule>,
     listener: Option<crate::sound::Listener>,
     battery: (Option<Instant>, bool),
     sleep: (Option<Instant>, HashMap<String, bool>),
@@ -363,13 +376,16 @@ impl Engine {
             displays: screens::parse_displays(displays),
             playback_each,
             layer_level,
+            window_mode: false,
             fps: 30.0,
             post_processing: Default::default(),
             texture_resolution: Default::default(),
+            msaa: Default::default(),
             audio_output_device: None,
             audio_input: Default::default(),
             muted: true,
             rules: Rules { focused: Action::Run, maximized: Action::Run, fullscreen: Action::Run, audio: Action::Run, battery: Action::Run, sleep: Action::Run },
+            application_rules: Vec::new(),
             listener: None,
             battery: (None, false),
             sleep: (None, HashMap::new()),
@@ -383,6 +399,60 @@ impl Engine {
         Ok(eng)
     }
 
+    pub fn new_window(title: &str, size: (u32, u32)) -> R<Self> {
+        let mut wl = Wl::connect_window()?;
+        let Some(surface) = wl.window(title, size)? else {
+            return Err("window closed by compositor".into());
+        };
+        let size = wl.configured(&surface).unwrap_or(size);
+        let (gpu, vk_surface) = match Gpu::new(wl.display_ptr(), surface.ptr()) {
+            Ok(v) => v,
+            Err(e) => {
+                wl.destroy(surface);
+                return Err(e);
+            }
+        };
+        eprintln!("rust-lwpe: gpu {} (window)", gpu.name);
+        let screen = Screen::new(&gpu, &mut wl, surface, vk_surface, size)?;
+        let mut screens = HashMap::new();
+        screens.insert(crate::wl::WINDOW_ID, screen);
+        let mut eng = Engine {
+            wl,
+            gpu: Some(gpu),
+            screens,
+            groups: Vec::new(),
+            spare: Vec::new(),
+            only_output: None,
+            displays: HashMap::new(),
+            playback_each: false,
+            layer_level: LayerLevel::Background,
+            window_mode: true,
+            fps: 30.0,
+            post_processing: Default::default(),
+            texture_resolution: Default::default(),
+            msaa: Default::default(),
+            audio_output_device: None,
+            audio_input: Default::default(),
+            muted: true,
+            rules: Rules { focused: Action::Run, maximized: Action::Run, fullscreen: Action::Run, audio: Action::Run, battery: Action::Run, sleep: Action::Run },
+            application_rules: Vec::new(),
+            listener: None,
+            battery: (None, false),
+            sleep: (None, HashMap::new()),
+            assets: None,
+            saved: HashMap::new(),
+            playlists: HashMap::new(),
+            changed: false,
+        };
+        eprintln!("rust-lwpe: window {}x{}", size.0, size.1);
+        eng.regroup()?;
+        Ok(eng)
+    }
+
+    pub fn window_closed(&self) -> bool {
+        self.wl.window_closed()
+    }
+
     pub fn set_fps(&mut self, fps: f32) {
         self.fps = fps;
     }
@@ -394,11 +464,24 @@ impl Engine {
     }
 
     pub fn infos(&self) -> Vec<ScreenInfo> {
+        if self.window_mode {
+            return self
+                .screens
+                .get(&crate::wl::WINDOW_ID)
+                .map(|sc| {
+                    let [w, h] = sc.extent();
+                    vec![ScreenInfo { id: crate::wl::WINDOW_ID, name: "window".into(), make: String::new(), model: String::new(), pos: [0, 0], size: [w as i32, h as i32] }]
+                })
+                .unwrap_or_default();
+        }
         self.wl.state.ready().into_iter().filter(|s| self.screens.contains_key(&s.id)).collect()
     }
 
     /// Bring screens and groups in line with the connected outputs.
     fn sync_screens(&mut self) -> R<()> {
+        if self.window_mode {
+            return Ok(());
+        }
         let gone: Vec<u32> = self.screens.keys().copied().filter(|id| self.wl.state.outputs.get(id).is_none_or(|o| o.closed)).collect();
         for id in gone {
             if let (Some(sc), Some(gpu)) = (self.screens.remove(&id), self.gpu.as_ref()) {
@@ -428,7 +511,7 @@ impl Engine {
                 }
             };
             let gpu = self.gpu.as_ref().unwrap();
-            self.screens.insert(info.id, Screen::new(gpu, surface, vk_surface, size)?);
+            self.screens.insert(info.id, Screen::new(gpu, &mut self.wl, surface, vk_surface, size)?);
             eprintln!("rust-lwpe: screen {} ({}) {}x{} at {:?}", info.name, screens::plain_key(&info), size.0, size.1, info.pos);
         }
         self.regroup()
@@ -551,7 +634,7 @@ impl Engine {
     fn load_group(&mut self, gi: usize, dir: &Path, global_assets: Option<&Path>) -> R<()> {
         let t0 = Instant::now();
         let out = self.out_size(gi);
-        let (fps, level, post_processing, texture_resolution) = (self.fps, self.layer_level, self.post_processing, self.texture_resolution);
+        let (fps, level, post_processing, texture_resolution, msaa) = (self.fps, self.layer_level, self.post_processing, self.texture_resolution, self.msaa);
         let audio_output_device = self.audio_output_device.clone();
         let audio_input = self.audio_input.clone();
         let gpu = self.gpu.as_ref().ok_or("no gpu")?;
@@ -562,6 +645,9 @@ impl Engine {
         run.w.drop_sound();
         let w = &mut run.w;
         let (kind, file, _) = crate::ctl::project_meta(dir);
+        if self.window_mode && kind == "web" {
+            return Err("--window is not supported for web wallpapers".into());
+        }
         let content = crate::ctl::content_dir(dir);
         let overrides = crate::ctl::load_wallpaper_props(dir);
         w.volume = crate::ctl::volume(&overrides);
@@ -613,6 +699,7 @@ impl Engine {
                 let assets = Assets::open(&content, global_assets.map(Path::to_owned))?;
                 let sc = scene::load_with_props(&assets, &overrides, post_processing)?;
                 w.renderer.texture_resolution = texture_resolution;
+                w.renderer.msaa = msaa;
                 w.renderer.audio_input = audio_input;
                 w.renderer.load(gpu, &sc, &assets, out, fps)?;
                 w.renderer.load_grade(gpu)?;
@@ -813,6 +900,22 @@ impl Engine {
         Ok(next_id)
     }
 
+    /// Apply a saved profile: replace display layout, saved wallpapers, and playlists, then regroup and reload screens.
+    pub fn apply_profile(
+        &mut self,
+        displays: HashMap<String, Mode>,
+        saved: HashMap<String, String>,
+        playlists: HashMap<String, String>,
+    ) -> R<()> {
+        self.displays = displays;
+        self.saved = saved;
+        self.playlists = playlists;
+        for run in std::mem::take(&mut self.groups) {
+            self.drop_group(run);
+        }
+        self.regroup()
+    }
+
     /// Play a wallpaper folder on screen `name` (None: the first screen). Returns the monitor key it is saved under.
     pub fn load(&mut self, name: Option<&str>, dir: &Path, global_assets: Option<&Path>) -> R<String> {
         let gi = self.target(name)?;
@@ -928,11 +1031,15 @@ impl Engine {
     /// Handle Wayland events, then run and draw every group. Returns how long the caller may sleep.
     pub fn tick(&mut self, fps: f32) -> R<Duration> {
         self.dispatch()?;
+        if self.wl.window_closed() {
+            return Ok(Duration::ZERO);
+        }
         let Some(gpu) = self.gpu.as_ref() else { return Ok(Duration::from_millis(250)) };
         for (&id, sc) in self.screens.iter_mut() {
             if let Some(size) = self.wl.configured(&sc.surface)
                 && [size.0, size.1] != sc.extent()
                 && size.0 > 0
+                && size.1 > 0
             {
                 sc.recreate(gpu, size)?;
                 self.groups.iter_mut().filter(|g| g.group.members.iter().any(|m| m.0 == id)).for_each(|g| g.w.dirty = true);
@@ -942,6 +1049,7 @@ impl Engine {
             && let (Some(on), Some(p)) = (self.wl.state.pointer_on, self.wl.state.pointer)
             && let Some(sc) = self.screens.get(&on)
             && let Some(g) = self.groups.iter_mut().find(|g| g.group.members.iter().any(|m| m.0 == on))
+            && (!self.window_mode || g.w.mouse)
         {
             let rect = g.group.members.iter().find(|m| m.0 == on).map(|m| m.1).unwrap_or_default();
             let p = if g.group.shared { to_picture(p, rect, sc.extent()) } else { p };
@@ -982,7 +1090,8 @@ impl Engine {
                         } else {
                             self.wl.state.outputs.get(&m.0).is_some_and(|o| self.sleep.1.get(&o.info.name).copied().unwrap_or(false))
                         };
-                    crate::ctl::action(self.rules, self.wl.state.window(self.playback_each.then_some(m.0)), loud, battery, asleep)
+                    let on = self.playback_each.then_some(m.0);
+                    crate::ctl::action_with_apps(self.rules, &self.application_rules, self.wl.state.windows(on), loud, battery, asleep)
                 })
                 .min()
                 .unwrap_or(Action::Run);
@@ -1152,11 +1261,19 @@ fn kill_web(run: &mut GroupRun, wl: &mut Wl, screens: &HashMap<u32, Screen>) {
 
 impl Drop for Engine {
     fn drop(&mut self) {
-        let Some(gpu) = self.gpu.as_ref() else { return };
-        for run in &mut self.groups {
-            run.w.set_paused(false);
-            kill_web(run, &mut self.wl, &self.screens);
-            run.w.renderer.unload(gpu);
+        if let Some(gpu) = self.gpu.as_ref() {
+            for run in &mut self.groups {
+                run.w.set_paused(false);
+                kill_web(run, &mut self.wl, &self.screens);
+                run.w.renderer.unload(gpu);
+            }
+            for (_, sc) in self.screens.drain() {
+                sc.destroy(gpu, &mut self.wl);
+            }
+        } else {
+            for (_, sc) in self.screens.drain() {
+                self.wl.destroy(sc.surface);
+            }
         }
     }
 }

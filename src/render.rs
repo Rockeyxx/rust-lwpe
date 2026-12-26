@@ -12,7 +12,7 @@ use crate::tex::{self, Format, TextureResolution};
 use crate::text;
 use crate::timeline::Player;
 use crate::video::{self, VideoPlayer};
-use crate::vk::{self as gvk, Gpu, R, Texture};
+use crate::vk::{self as gvk, Gpu, Msaa, R, Texture};
 use ash::vk;
 use glam::{Mat3, Mat4, Vec3, Vec4};
 use serde_json::Value;
@@ -407,6 +407,7 @@ struct PipeKey {
     mesh_verts: bool,
     /// depth test, depth write and back-face cull on the scene pass
     depth_cull: Option<(bool, bool, bool)>,
+    samples: u32,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -769,6 +770,12 @@ struct HdrPipelines {
     bloom_add: vk::Pipeline,
 }
 
+/// Non-HDR scene particle pipelines compiled for the active MSAA sample count.
+struct MsaaPipelines {
+    quads: [vk::Pipeline; 3],
+    refract: vk::Pipeline,
+}
+
 fn viewport(r: vk::Rect2D) -> vk::Viewport {
     vk::Viewport { x: r.offset.x as f32, y: r.offset.y as f32, width: r.extent.width as f32, height: r.extent.height as f32, min_depth: 0.0, max_depth: 1.0 }
 }
@@ -842,6 +849,7 @@ pub struct Renderer {
     scene_fb: Option<Texture>,
     full_fb: Option<Texture>,
     depth_fb: Option<Texture>,
+    msaa_color_fb: Option<Texture>,
     shadow: Option<Shadows>,
     edge_strip: Option<Texture>,
     pp_targets: HashMap<(u32, u32), [Texture; 2]>,
@@ -858,8 +866,10 @@ pub struct Renderer {
     pub align: Align,
     pub grade: Grade,
     pub texture_resolution: TextureResolution,
+    pub msaa: Msaa,
     pub audio_input: AudioInputSettings,
     halve_textures: bool,
+    msaa_samples: vk::SampleCountFlags,
     insets: [f32; 4],
     lut: Option<usize>,
     post_set: vk::DescriptorSet,
@@ -869,6 +879,7 @@ pub struct Renderer {
     bloom_sets: Vec<vk::DescriptorSet>,
     bloom_add: vk::Pipeline,
     hdr: Option<HdrPipelines>,
+    msaa_pipes: Option<MsaaPipelines>,
     pub edge: bool,
     pub animated: bool,
     pub uses_pointer: bool,
@@ -1016,8 +1027,8 @@ impl Renderer {
             let fx_layout = d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&[fx_set_layout, fx_ubo_layout]), None)?;
             let refract_layout = d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&[fx_set_layout]).push_constant_ranges(&push), None)?;
 
-            let pipelines = Self::build_quad_pipelines(d, format, layout, VERT, FRAG, false)?;
-            let refract_pipe = Self::build_quad_pipelines(d, format, refract_layout, REFRACT_VERT, REFRACT_FRAG, true)?[1];
+            let pipelines = Self::build_quad_pipelines(d, format, layout, VERT, FRAG, false, vk::SampleCountFlags::TYPE_1)?;
+            let refract_pipe = Self::build_quad_pipelines(d, format, refract_layout, REFRACT_VERT, REFRACT_FRAG, true, vk::SampleCountFlags::TYPE_1)?[1];
             let video_pipe = Self::build_video_pipeline(d, format, refract_layout, VIDEO_FRAG, Blend::Opaque)?;
 
             let mut samplers = [vk::Sampler::null(); 4];
@@ -1069,6 +1080,7 @@ impl Renderer {
                 scene_fb: None,
                 full_fb: None,
                 depth_fb: None,
+                msaa_color_fb: None,
                 shadow: None,
                 edge_strip: None,
                 pp_targets: HashMap::new(),
@@ -1085,8 +1097,10 @@ impl Renderer {
                 align: Align::default(),
                 grade: Grade::default(),
                 texture_resolution: TextureResolution::default(),
+                msaa: Msaa::default(),
                 audio_input: AudioInputSettings::default(),
                 halve_textures: false,
+                msaa_samples: vk::SampleCountFlags::TYPE_1,
                 insets: [0.0; 4],
                 lut: None,
                 post_set: vk::DescriptorSet::null(),
@@ -1095,6 +1109,7 @@ impl Renderer {
                 bloom_sets: vec![],
                 bloom_add: vk::Pipeline::null(),
                 hdr: None,
+                msaa_pipes: None,
                 edge: false,
                 animated: false,
                 uses_pointer: false,
@@ -1138,6 +1153,7 @@ impl Renderer {
         vspv: &[u8],
         fspv: &[u8],
         refract_only: bool,
+        samples: vk::SampleCountFlags,
     ) -> R<[vk::Pipeline; 3]> {
         unsafe {
             let (vs, fs) = (shader(d, vspv)?, shader(d, fspv)?);
@@ -1153,7 +1169,7 @@ impl Renderer {
             let ia = vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::TRIANGLE_LIST);
             let vp = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
             let rs = vk::PipelineRasterizationStateCreateInfo::default().cull_mode(vk::CullModeFlags::NONE).line_width(1.0);
-            let ms = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
+            let ms = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(samples);
             let dyns = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
             let ds = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyns);
             let formats = [format];
@@ -1226,7 +1242,7 @@ impl Renderer {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn fx_pipeline(&mut self, gpu: &Gpu, format: vk::Format, vspv: &[u8], fspv: &[u8], blend: Blend, offscreen: bool, skinned: bool, mesh_verts: bool, depth_cull: Option<(bool, bool, bool)>) -> R<vk::Pipeline> {
+    fn fx_pipeline(&mut self, gpu: &Gpu, format: vk::Format, vspv: &[u8], fspv: &[u8], blend: Blend, offscreen: bool, skinned: bool, mesh_verts: bool, depth_cull: Option<(bool, bool, bool)>, samples: vk::SampleCountFlags) -> R<vk::Pipeline> {
         let key = PipeKey {
             format,
             vert: vspv.to_vec(),
@@ -1236,6 +1252,7 @@ impl Renderer {
             skinned,
             mesh_verts,
             depth_cull,
+            samples: samples.as_raw(),
         };
         if let Some(&p) = self.fx_pipelines.get(&key) {
             return Ok(p);
@@ -1279,7 +1296,7 @@ impl Renderer {
             let vp = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
             let cull = if depth_cull.is_some_and(|m| m.2) { vk::CullModeFlags::BACK } else { vk::CullModeFlags::NONE };
             let rs = vk::PipelineRasterizationStateCreateInfo::default().cull_mode(cull).line_width(1.0);
-            let ms = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
+            let ms = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(samples);
             // a perspective draw's winding on screen depends on the camera flip, so its front face is set per draw
             let dyns = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR, vk::DynamicState::FRONT_FACE];
             let ds = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyns[..if depth_cull.is_some() { 3 } else { 2 }]);
@@ -1330,7 +1347,16 @@ impl Renderer {
             self.pool = d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets((pass_est + tex_est * 2 + 8) as u32).pool_sizes(&sizes), None)?;
         }
         self.bloom = sc.bloom;
+        self.msaa_samples = gpu.msaa_samples(self.msaa);
         self.scene_format = if matches!(self.bloom, Some(Bloom::Hdr(_))) { HDR_FORMAT } else { self.format };
+        if !matches!(self.bloom, Some(Bloom::Hdr(_))) && self.msaa_samples != vk::SampleCountFlags::TYPE_1 {
+            unsafe {
+                self.msaa_pipes = Some(MsaaPipelines {
+                    quads: Self::build_quad_pipelines(d, self.format, self.layout, VERT, FRAG, false, self.msaa_samples)?,
+                    refract: Self::build_quad_pipelines(d, self.format, self.refract_layout, REFRACT_VERT, REFRACT_FRAG, true, self.msaa_samples)?[1],
+                });
+            }
+        }
         if let Some(b) = self.bloom {
             unsafe {
                 let sets = match b {
@@ -1340,8 +1366,8 @@ impl Renderer {
                     }
                     Bloom::Hdr(_) => {
                         self.hdr = Some(HdrPipelines {
-                            quads: Self::build_quad_pipelines(d, HDR_FORMAT, self.layout, VERT, FRAG, false)?,
-                            refract: Self::build_quad_pipelines(d, HDR_FORMAT, self.refract_layout, REFRACT_VERT, REFRACT_FRAG, true)?[1],
+                            quads: Self::build_quad_pipelines(d, HDR_FORMAT, self.layout, VERT, FRAG, false, self.msaa_samples)?,
+                            refract: Self::build_quad_pipelines(d, HDR_FORMAT, self.refract_layout, REFRACT_VERT, REFRACT_FRAG, true, self.msaa_samples)?[1],
                             bloom: Self::build_video_pipeline(d, HDR_FORMAT, self.refract_layout, BLOOM_FRAG, Blend::Opaque)?,
                             bloom_add: Self::build_video_pipeline(d, HDR_FORMAT, self.refract_layout, BLOOM_FRAG, Blend::Additive)?,
                         });
@@ -2076,7 +2102,8 @@ impl Renderer {
                 None
             };
             let format = if let PassDst::Named(.., f) = dst { f } else { self.scene_format };
-            let pipe = self.fx_pipeline(gpu, format, &sh.vert_spv, &sh.frag_spv, sp.mat.blend, offscreen, skinned, is_mesh, depth_cull)?;
+            let samples = if offscreen { vk::SampleCountFlags::TYPE_1 } else { self.msaa_samples };
+            let pipe = self.fx_pipeline(gpu, format, &sh.vert_spv, &sh.frag_spv, sp.mat.blend, offscreen, skinned, is_mesh, depth_cull, samples)?;
 
             let align = gpu.ubo_align as usize;
             let aligned = sh.ubo_size.next_multiple_of(align);
@@ -2510,6 +2537,10 @@ impl Renderer {
             if let Some(h) = self.hdr.take() {
                 h.quads.into_iter().chain([h.refract, h.bloom, h.bloom_add]).for_each(|p| d.destroy_pipeline(p, None));
             }
+            if let Some(m) = self.msaa_pipes.take() {
+                m.quads.into_iter().chain([m.refract]).for_each(|p| d.destroy_pipeline(p, None));
+            }
+            self.msaa_samples = vk::SampleCountFlags::TYPE_1;
             self.scene_format = self.format;
             self.halve_textures = false;
             if let Some(s) = self.shadow.take() {
@@ -2824,6 +2855,9 @@ impl Renderer {
         if let Some(t) = self.depth_fb.take() {
             destroy_tex(gpu, t);
         }
+        if let Some(t) = self.msaa_color_fb.take() {
+            destroy_tex(gpu, t);
+        }
         if let Some(t) = self.edge_strip.take() {
             destroy_tex(gpu, t);
         }
@@ -2842,12 +2876,14 @@ impl Renderer {
     }
 
     fn ensure_targets(&mut self, gpu: &Gpu, full: vk::Extent2D, extent: vk::Extent2D) -> R<()> {
+        let msaa = self.msaa_samples != vk::SampleCountFlags::TYPE_1;
         // Bloom reads the scene from the screen image; only a driver that can't sample it costs a full-size copy.
         let scene_fb = self.needs_full_fb || self.post() || (self.bloom.is_some() && !gpu.swap_sampled);
         if self.target_extent == (full, extent)
             && (!self.needs_full_fb || self.full_fb.is_some())
             && (!self.needs_depth || self.depth_fb.is_some())
             && (!scene_fb || self.scene_fb.is_some())
+            && (!msaa || self.msaa_color_fb.is_some())
             && (self.bloom.is_none() || !self.bloom_rts.is_empty())
         {
             // Also verify scratch / named dimensions used by current draws are allocated
@@ -2891,8 +2927,11 @@ impl Renderer {
         if self.needs_full_fb && self.full_fb.is_none() {
             self.full_fb = Some(Texture::target(gpu, self.scene_format, extent.width, extent.height, 1)?);
         }
+        if msaa && self.msaa_color_fb.is_none() {
+            self.msaa_color_fb = Some(Texture::target_msaa(gpu, self.scene_format, full.width, full.height, self.msaa_samples)?);
+        }
         if self.needs_depth && self.depth_fb.is_none() {
-            self.depth_fb = Some(Texture::depth(gpu, full.width, full.height, false)?);
+            self.depth_fb = Some(Texture::depth_msaa(gpu, full.width, full.height, false, self.msaa_samples)?);
         }
         if let (Some(b), true) = (self.bloom, self.bloom_rts.is_empty()) {
             let sizes = match b {
@@ -3352,8 +3391,11 @@ impl Renderer {
             self.apply_patch(gpu, &tl_patch);
         }
         let _ = self.ensure_targets(gpu, full, extent);
-        if self.hdr.is_some() && (self.scene_fb.is_none() || self.bloom_rts.is_empty() || self.post_set == vk::DescriptorSet::null()) {
-            // out of memory or a failed load: the 16-bit pipelines can't draw on the screen image itself
+        let msaa_active = self.msaa_samples != vk::SampleCountFlags::TYPE_1;
+        if (self.hdr.is_some() && (self.scene_fb.is_none() || self.bloom_rts.is_empty() || self.post_set == vk::DescriptorSet::null()))
+            || (msaa_active && self.msaa_color_fb.is_none())
+        {
+            // out of memory or a failed load: the 16-bit or multisampled pipelines can't draw on the screen image itself
             return gvk::barrier(&gpu.device, cb, swap_image, vk::ImageLayout::UNDEFINED, to, 1);
         }
         let strip = self.strip(gpu, full, rect);
@@ -3362,17 +3404,20 @@ impl Renderer {
         let view_proj = place_n * cover(self.scene_size, out_sz) * scene_camera(self.scene_size, self.zoom, shake);
         self.last_view = Some(LastView { rect, out_sz, place_n, view_proj });
         let (scene_img, scene_view) = self.scene_fb.as_ref().map_or((swap_image, swap_view), |t| (t.image, t.view));
+        let (draw_img, draw_view) = self.msaa_color_fb.as_ref().filter(|_| msaa_active).map_or((scene_img, scene_view), |t| (t.image, t.view));
         let res_dim = |w: u32, h: u32| ((if w == 0 { extent.width } else { w }).max(1), (if h == 0 { extent.height } else { h }).max(1));
 
         unsafe {
-            gvk::barrier(d, cb, scene_img, vk::ImageLayout::UNDEFINED, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, 1);
+            gvk::barrier(d, cb, draw_img, vk::ImageLayout::UNDEFINED, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, 1);
             let mut scene_cleared = false;
             let mut in_scene_rp = false;
             let mut depth_cleared = false;
+            let mut msaa_dirty = msaa_active;
+            let mut scene_dst_layout = vk::ImageLayout::UNDEFINED;
             // models see the 2D camera's parallax shift through the perspective camera
             let model_vp = place_n * model_cam * view_proj.inverse();
 
-            let begin_scene = |d: &ash::Device, cleared: &mut bool, in_rp: &mut bool| {
+            let begin_scene = |d: &ash::Device, cleared: &mut bool, in_rp: &mut bool, dirty: &mut bool| {
                 if *in_rp {
                     return;
                 }
@@ -3381,7 +3426,7 @@ impl Renderer {
                 let area = vk::Rect2D { offset: vk::Offset2D::default(), extent: full };
                 let scene_color = vk::ClearValue { color: vk::ClearColorValue { float32: [c[0], c[1], c[2], 1.0] } };
                 let att = [vk::RenderingAttachmentInfo::default()
-                    .image_view(scene_view)
+                    .image_view(draw_view)
                     .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
                     .load_op(load)
                     .store_op(vk::AttachmentStoreOp::STORE)
@@ -3394,6 +3439,9 @@ impl Renderer {
                 d.cmd_set_viewport(cb, 0, &[viewport(rect)]);
                 d.cmd_set_scissor(cb, 0, &[rect]);
                 *in_rp = true;
+                if msaa_active {
+                    *dirty = true;
+                }
             };
 
             let end_scene = |d: &ash::Device, in_rp: &mut bool| {
@@ -3403,12 +3451,20 @@ impl Renderer {
                 }
             };
 
+            let resolve_scene = |d: &ash::Device, dirty: &mut bool, dst_layout: &mut vk::ImageLayout| {
+                if msaa_active && *dirty {
+                    gvk::resolve_image(d, cb, draw_img, scene_img, *dst_layout, full);
+                    *dst_layout = vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL;
+                    *dirty = false;
+                }
+            };
+
             let par_vp: Vec<Mat4> = (0..self.draws.len()).map(|di| view_proj * self.par_shift(di)).collect();
             let anchors: Vec<Mat4> = (0..self.draws.len()).map(|di| self.anchor_shift(di)).collect();
             if let Some(sh) = &self.shadow {
                 self.shadow_pass(d, cb, sh, &anchors);
             }
-            begin_scene(d, &mut scene_cleared, &mut in_scene_rp);
+            begin_scene(d, &mut scene_cleared, &mut in_scene_rp, &mut msaa_dirty);
             let parallax_pos = match self.parallax {
                 Some(_) => [0, 1].map(|i| (self.parallax_cam[i] / self.scene_size[i]).clamp(0.0, 1.0)),
                 None => [0.5, 0.5],
@@ -3421,9 +3477,10 @@ impl Renderer {
                             continue;
                         }
                         if *snapshot_before {
-                            if let Some(full) = &self.full_fb {
+                            if let Some(full_fb) = &self.full_fb {
                                 end_scene(d, &mut in_scene_rp);
-                                gvk::copy_image(d, cb, scene_img, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, full.image, vk::ImageLayout::UNDEFINED, rect);
+                                resolve_scene(d, &mut msaa_dirty, &mut scene_dst_layout);
+                                gvk::copy_image(d, cb, scene_img, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, full_fb.image, vk::ImageLayout::UNDEFINED, rect);
                             }
                         }
                         for p in passes.iter_mut() {
@@ -3603,7 +3660,7 @@ impl Renderer {
                                     }
                                     end_scene(d, &mut in_scene_rp);
                                     let att = [vk::RenderingAttachmentInfo::default()
-                                        .image_view(scene_view)
+                                        .image_view(draw_view)
                                         .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
                                         .load_op(vk::AttachmentLoadOp::LOAD)
                                         .store_op(vk::AttachmentStoreOp::STORE)];
@@ -3625,8 +3682,11 @@ impl Renderer {
                                     d.cmd_set_viewport(cb, 0, &[viewport(rect)]);
                                     d.cmd_set_scissor(cb, 0, &[rect]);
                                     d.cmd_set_front_face(cb, persp_front_face(vp, world, p.mesh.is_some()));
+                                    if msaa_active {
+                                        msaa_dirty = true;
+                                    }
                                 }
-                                PassDst::Scene => begin_scene(d, &mut scene_cleared, &mut in_scene_rp),
+                                PassDst::Scene => begin_scene(d, &mut scene_cleared, &mut in_scene_rp, &mut msaa_dirty),
                                 PassDst::Scratch(w, h, idx) => {
                                     end_scene(d, &mut in_scene_rp);
                                     let (rw, rh) = res_dim(*w, *h);
@@ -3678,9 +3738,10 @@ impl Renderer {
                         }
                         let light = *overbright * if self.hdr.is_some() { *brightness } else { 1.0 };
                         if let Some((ni, rset, tgen)) = norm_tex {
-                            if let Some(full) = &self.full_fb {
+                            if let Some(full_fb) = &self.full_fb {
                                 end_scene(d, &mut in_scene_rp);
-                                gvk::copy_image(d, cb, scene_img, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, full.image, vk::ImageLayout::UNDEFINED, rect);
+                                resolve_scene(d, &mut msaa_dirty, &mut scene_dst_layout);
+                                gvk::copy_image(d, cb, scene_img, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, full_fb.image, vk::ImageLayout::UNDEFINED, rect);
                                 if *tgen != self.target_gen {
                                     let t0 = &self.texs[*tex];
                                     let tn = &self.texs[*ni];
@@ -3688,7 +3749,7 @@ impl Renderer {
                                     let mut infos = [vk::DescriptorImageInfo::default(); FX_SLOTS];
                                     infos[0] = vk::DescriptorImageInfo::default().sampler(self.samplers[t0.sampler]).image_view(v0).image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
                                     infos[1] = vk::DescriptorImageInfo::default().sampler(self.samplers[tn.sampler]).image_view(tn.images[0].view).image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
-                                    infos[2] = vk::DescriptorImageInfo::default().sampler(self.samplers[2]).image_view(full.view).image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+                                    infos[2] = vk::DescriptorImageInfo::default().sampler(self.samplers[2]).image_view(full_fb.view).image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
                                     for i in 3..FX_SLOTS {
                                         infos[i] = vk::DescriptorImageInfo::default().sampler(self.samplers[2]).image_view(self.dummy.view).image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
                                     }
@@ -3697,23 +3758,25 @@ impl Renderer {
                                     *tgen = self.target_gen;
                                 }
                             }
-                            begin_scene(d, &mut scene_cleared, &mut in_scene_rp);
+                            begin_scene(d, &mut scene_cleared, &mut in_scene_rp, &mut msaa_dirty);
                             let m = particle_mvp(self.scene_size, out_sz, place_n, vp, self.fov, *flags, *xform);
                             let t0 = &self.texs[*tex];
                             let tn = &self.texs[*ni];
                             let push = Push { mvp: m.to_cols_array(), uv: t0.uv, color: [light, light, light, 1.0], size: [1.0, 1.0], extra: [*refract_amount, tn.fmt_code as f32] };
-                            d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, self.hdr.as_ref().map_or(self.refract_pipe, |h| h.refract));
+                            let pipe = self.hdr.as_ref().map(|h| h.refract).or_else(|| self.msaa_pipes.as_ref().map(|m| m.refract)).unwrap_or(self.refract_pipe);
+                            d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, pipe);
                             d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::GRAPHICS, self.refract_layout, 0, &[*rset], &[]);
                             d.cmd_push_constants(cb, self.refract_layout, vk::ShaderStageFlags::VERTEX, 0, bytes(std::slice::from_ref(&push)));
                             d.cmd_bind_vertex_buffers(cb, 0, &[*buf], &[0]);
                             d.cmd_draw(cb, 6, *count, 0, 0);
                         } else {
-                            begin_scene(d, &mut scene_cleared, &mut in_scene_rp);
+                            begin_scene(d, &mut scene_cleared, &mut in_scene_rp, &mut msaa_dirty);
                             let m = particle_mvp(self.scene_size, out_sz, place_n, vp, self.fov, *flags, *xform);
                             let t = &self.texs[*tex];
                             let push = Push { mvp: m.to_cols_array(), uv: t.uv, color: [light, light, light, 1.0], size: [1.0, 1.0], extra: [0.0; 2] };
                             let bi = match blend { Blend::Opaque => 0, Blend::Translucent => 1, Blend::Additive => 2 };
-                            d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, self.hdr.as_ref().map_or(self.pipelines, |h| h.quads)[bi]);
+                            let pipe = self.hdr.as_ref().map(|h| h.quads).or_else(|| self.msaa_pipes.as_ref().map(|m| m.quads)).unwrap_or(self.pipelines)[bi];
+                            d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, pipe);
                             d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::GRAPHICS, self.layout, 0, &[t.sets[0]], &[]);
                             d.cmd_push_constants(cb, self.layout, vk::ShaderStageFlags::VERTEX, 0, bytes(std::slice::from_ref(&push)));
                             d.cmd_bind_vertex_buffers(cb, 0, &[*buf], &[0]);
@@ -3724,6 +3787,7 @@ impl Renderer {
             }
 
             end_scene(d, &mut in_scene_rp);
+            resolve_scene(d, &mut msaa_dirty, &mut scene_dst_layout);
             if let (Some(Bloom::Standard { strength, threshold, tint: [r, g, b] }), [q, e, bl]) = (self.bloom, &self.bloom_rts[..]) {
                 // WE's standard bloom: threshold to 1/4, blur x to 1/8, blur y, then add onto the scene.
                 gvk::barrier(d, cb, scene_img, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, 1);
