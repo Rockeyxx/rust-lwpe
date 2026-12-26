@@ -82,9 +82,14 @@ fn is_bus_name_blocked(bus_name: &str, blocklist: &[String]) -> bool {
     let bus_low = bus_name.to_lowercase();
     let rest_low = rest.to_lowercase();
     let base_low = base.to_lowercase();
+    let prefix_low = MPRIS_PREFIX.to_lowercase();
     blocklist.iter().any(|entry| {
         let e = entry.trim().to_lowercase();
-        !e.is_empty() && (e == bus_low || e == rest_low || e == base_low)
+        if e.is_empty() {
+            return false;
+        }
+        let e_short = e.strip_prefix(&prefix_low).unwrap_or(&e);
+        e == bus_low || e_short == rest_low || e_short == base_low
     })
 }
 
@@ -362,6 +367,8 @@ mod tests {
         assert!(is_bus_name_blocked("org.mpris.MediaPlayer2.chromium.instance1234", &["chromium".into()]));
         assert!(is_bus_name_blocked("org.mpris.MediaPlayer2.firefox.instance_1_234", &["FIREFOX".into()]));
         assert!(is_bus_name_blocked("org.mpris.MediaPlayer2.chromium.instance1234", &["chromium.instance1234".into()]));
+        assert!(is_bus_name_blocked("org.mpris.MediaPlayer2.chromium.instance1234", &["org.mpris.MediaPlayer2.chromium".into()]));
+        assert!(!is_bus_name_blocked("org.mpris.MediaPlayer2.chromium.instance5678", &["org.mpris.MediaPlayer2.chromium.instance1234".into()]));
         assert!(!is_bus_name_blocked("org.mpris.MediaPlayer2.chromium.instance5678", &["chromium.instance1234".into()]));
         assert!(is_bus_name_blocked("org.mpris.MediaPlayer2.instance123", &["instance123".into()]));
         assert_eq!(strip_instance("instance123"), "instance123");
