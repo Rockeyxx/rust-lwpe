@@ -25,9 +25,9 @@ Methods and full numbers: [docs/measurements.md](docs/measurements.md).
 - **Scenes:** image, text (with multi-script fallback, BiDi, emoji and justification), particle, puppet, light-shaft and perspective/3D model layers; Wallpaper Engine's shaders and effects; SceneScript; keyframe animation; lights and spot light shadows; bloom, including HDR bloom; camera shake; audio reactivity; mouse input and parallax.
 - **Videos and web wallpapers,** with their sound.
 - **Per-wallpaper options:** the wallpaper's own settings, scaling and position, volume or a custom sound, playback rate, flip, color and image filters.
-- **The app:** library with previews, search, filters and sorting; local presets (save, load and JSON/Base64 share); playlists; multiple monitors; playback rules for fullscreen apps, audio, battery and display asleep; texture resolution (`full`, `half`, `auto`); process priority (`normal`, `belownormal`); audio output and recording device settings; CLI hotkey commands (`pause`, `mute`, `next`); now-playing info with media blocklist; start at login; keyboard navigation with keys you can change.
+- **The app:** library with previews, search, filters and sorting; local presets (save, load and JSON/Base64 share); profiles (save/load display layout, wallpapers and playlists); playlists; multiple monitors; playback rules (fullscreen apps, audio, battery, display asleep) and per-app rules; texture resolution (`full`, `half`, `auto`); anti-aliasing MSAA (`none`, `x2`, `x4`, `x8`); process priority (`normal`, `belownormal`); audio output and recording device settings; CLI hotkey commands (`pause`, `mute`, `next`, `profile`); CLI play in a window (`run --window`); now-playing info with media blocklist; start at login; keyboard navigation with keys you can change.
 
-About 65% of Wallpaper Engine's features are done; most of what is missing is app settings such as application rules, profiles and a tray menu. See [docs/we-features.md](docs/we-features.md).
+About 69% of Wallpaper Engine's features are done; most of what is missing is app settings such as monitor splits, more display actions and a tray menu. See [docs/we-features.md](docs/we-features.md).
 
 ## Requirements
 
