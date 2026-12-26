@@ -1,8 +1,8 @@
 # Wallpaper Engine features in rust-lwpe
 
-This list compares rust-lwpe with Wallpaper Engine 2.8.42 (its settings, its SceneScript API and the scenes in one Workshop library). It was last counted after adding CLI hotkey commands (`pause`, `mute`, `next`).
+This list compares rust-lwpe with Wallpaper Engine 2.8.42 (its settings, its SceneScript API and the scenes in one Workshop library). It was last counted after adding Display asleep, local presets, library filters/sort and texture resolution.
 
-After CLI hotkey commands (unreleased after v1.8.1): 58 features, 27 done, 8 partly done and 23 missing, so 53% is done and 47% is still to do. Most of the missing features are app settings; the scene features that installed wallpapers use are mostly done.
+After adding Display asleep, local presets, library filters/sort and texture resolution (unreleased after v1.8.1): 58 features, 30 done, 8 partly done and 20 missing, so 59% is done and 41% is still to do. Most of the missing features are app settings; the scene features that installed wallpapers use are mostly done.
 
 Each feature counts as 1 when it is done, as 0.5 when only part of it is done, and as 0 when it is missing. Not counted: Windows-only settings, the editor, browsing the Workshop (Steam does that), application wallpapers, Take screenshot and the wallpaper and lock screen image.
 
@@ -55,23 +55,23 @@ Each feature counts as 1 when it is done, as 0.5 when only part of it is done, a
 
 | Feature | Status | Not done yet |
 |---|---|---|
-| Library with previews and search | partly | filters by resolution, genre and age rating; sorting |
+| Library with previews and search | done | |
 | Playlists | partly | presets per entry, day of week, day and night, change at login or when a video ends, change while paused, transitions |
 | Playback rules (focused, maximized, fullscreen, audio, battery) | done | |
-| Display asleep rule | missing | |
+| Display asleep rule | done | |
 | Application rules | missing | |
 | Multiple monitors (own wallpaper, duplicate, extend) | done | |
 | Monitor splits | missing | |
 | More display actions (mute one display, copy, swap, flip a clone) | missing | |
 | Profiles | missing | |
-| Local presets | missing | |
+| Local presets | done | |
 | Hotkeys | partly | compositor key bindings via CLI (`play`, `playlist`, `stop`, `pause`, `mute`, `next`); no built-in global grab, toggle audio recording, or profiles |
 | Tray menu | missing | |
 | Start at login | done | |
 | FPS limit | done | |
 | Now playing (media integration) | done | |
 | Media blocklist | missing | |
-| Texture resolution | missing | |
+| Texture resolution | partly | perspective scenes in Automatic mode use the orthographic area rule against the default 1920x1080 size instead of WE's screen-area rule |
 | Anti-aliasing (MSAA) | missing | |
 | Audio recording settings | missing | |
 | Audio output device | missing | |

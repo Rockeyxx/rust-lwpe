@@ -235,22 +235,26 @@ pub struct Settings {
     pub discrete_gpu: bool,
     pub wallpaper_engine: String,
     pub muted: bool,
-    pub playback: [String; 5],
+    pub playback: [String; 6],
     pub playback_screens: String,
     pub post_processing: String,
+    pub resolution: String,
     pub displays: Value,
     /// The app's own keys; the daemon ignores them.
     pub keys: crate::keys::Keymap,
 }
 
-pub const PLAYBACK_KEYS: [&str; 5] = ["playback_focused", "playback_maximized", "playback_fullscreen", "playback_audio", "playback_battery"];
+pub const PLAYBACK_KEYS: [&str; 6] = ["playback_focused", "playback_maximized", "playback_fullscreen", "playback_audio", "playback_battery", "playback_sleep"];
 
 /// Wallpaper Engine's Post-processing levels: settings value and name.
 pub const POST_PROCESSING: [(&str, &str); 3] = [("disabled", "Disabled"), ("enabled", "Enabled"), ("ultra", "Ultra")];
 
+/// Wallpaper Engine's Texture resolution levels (`resolution` in `config.json`): settings value and name.
+pub const TEXTURE_RESOLUTION: [(&str, &str); 3] = [("full", "High Quality"), ("half", "High Performance"), ("auto", "Automatic")];
+
 impl Default for Settings {
     fn default() -> Self {
-        Self { fix_for_kde: false, override_wallpaper: true, fps: 30.0, output: String::new(), discrete_gpu: false, wallpaper_engine: String::new(), muted: true, playback: ["play", "pause", "stop", "mute", "play"].map(String::from), playback_screens: "each".into(), post_processing: "enabled".into(), displays: Value::Null, keys: Default::default() }
+        Self { fix_for_kde: false, override_wallpaper: true, fps: 30.0, output: String::new(), discrete_gpu: false, wallpaper_engine: String::new(), muted: true, playback: ["play", "pause", "stop", "mute", "play", "stop"].map(String::from), playback_screens: "each".into(), post_processing: "enabled".into(), resolution: "full".into(), displays: Value::Null, keys: Default::default() }
     }
 }
 
@@ -267,6 +271,7 @@ impl Settings {
             muted: v.get("muted").and_then(Value::as_bool).unwrap_or(d.muted),
             playback_screens: if v.get("playback_screens").and_then(Value::as_str) == Some("all") { "all".into() } else { d.playback_screens.clone() },
             post_processing: v.get("post_processing").and_then(Value::as_str).filter(|p| POST_PROCESSING.iter().any(|l| l.0 == *p)).unwrap_or(&d.post_processing).to_string(),
+            resolution: v.get("resolution").and_then(Value::as_str).filter(|r| TEXTURE_RESOLUTION.iter().any(|l| l.0 == *r)).unwrap_or(&d.resolution).to_string(),
             displays: v.get("displays").filter(|d| d.is_object()).cloned().unwrap_or(Value::Null),
             keys: crate::keys::Keymap::from_json(v.get("keys")),
             playback: {
@@ -282,6 +287,7 @@ impl Settings {
                         _ => None,
                     },
                     (!flag("auto_mute")).then_some("play"),
+                    None,
                     None,
                 ];
                 std::array::from_fn(|i| {
@@ -308,8 +314,10 @@ impl Settings {
             "playback_fullscreen": self.playback[2],
             "playback_audio": self.playback[3],
             "playback_battery": self.playback[4],
+            "playback_sleep": self.playback[5],
             "playback_screens": self.playback_screens,
             "post_processing": self.post_processing,
+            "resolution": self.resolution,
             "displays": self.displays,
             "keys": self.keys.to_json(),
         })
@@ -908,15 +916,29 @@ mod tests {
     }
 
     #[test]
+    fn texture_resolution_round_trips_and_restarts_the_daemon() {
+        let d = Settings::default();
+        assert_eq!(d.resolution, "full");
+        let s = Settings { resolution: "half".into(), ..d.clone() };
+        assert_eq!(s.to_json()["resolution"], "half");
+        assert_eq!(Settings::from_json(&s.to_json()), s);
+        let a = Settings { resolution: "auto".into(), ..d.clone() };
+        assert_eq!(a.to_json()["resolution"], "auto");
+        assert_eq!(Settings::from_json(&a.to_json()), a);
+        assert_eq!(Settings::from_json(&json!({"resolution": "nope"})).resolution, "full");
+        assert!(needs_restart(&d, &s));
+    }
+
+    #[test]
     fn settings_round_trip_matches_cli_schema() {
         let we = "/drive2/SteamLibrary/steamapps/common/wallpaper_engine";
-        let s = Settings { fix_for_kde: true, fps: 60.0, output: " DP-1 ".into(), discrete_gpu: true, wallpaper_engine: we.into(), muted: false, playback: ["pause".into(), "play".into(), "mute".into(), "stop".into(), "pause".into()], ..Settings::default() };
+        let s = Settings { fix_for_kde: true, fps: 60.0, output: " DP-1 ".into(), discrete_gpu: true, wallpaper_engine: we.into(), muted: false, playback: ["pause".into(), "play".into(), "mute".into(), "stop".into(), "pause".into(), "play".into()], ..Settings::default() };
         let j = s.to_json();
         assert_eq!(j["output"], "DP-1");
         assert_eq!(j["fix_for_kde"], true);
         assert_eq!(j["wallpaper_engine"], we);
         assert_eq!((&j["playback_focused"], &j["playback_maximized"], &j["playback_fullscreen"], &j["playback_audio"]), (&json!("pause"), &json!("play"), &json!("mute"), &json!("stop")));
-        assert_eq!(j["playback_battery"], "pause");
+        assert_eq!((&j["playback_battery"], &j["playback_sleep"]), (&json!("pause"), &json!("play")));
         assert!(j.get("fullscreen").is_none() && j.get("volume").is_none() && j.get("auto_mute").is_none());
         assert_eq!(Settings::from_json(&j).fps, 60.0);
         assert_eq!(Settings::from_json(&j).wallpaper_engine, we);
@@ -927,13 +949,14 @@ mod tests {
         assert!(Settings::from_json(&json!({})).override_wallpaper);
         assert_eq!(Settings::from_json(&j), Settings { output: "DP-1".into(), ..s });
         let d = Settings::default();
-        assert!(d.muted && d.playback == ["play", "pause", "stop", "mute", "play"]);
+        assert!(d.muted && d.playback == ["play", "pause", "stop", "mute", "play", "stop"]);
         let pb = |v: Value| Settings::from_json(&v).playback;
         assert_eq!(pb(json!({"fullscreen": "play", "auto_mute": false}))[2..4], ["mute", "play"]);
         assert_eq!(pb(json!({"fullscreen": "play", "mute_fullscreen": false}))[2], "play");
         assert_eq!(pb(json!({"pause_fullscreen": false}))[2], "mute");
         assert_eq!(pb(json!({"fullscreen": "pause", "playback_fullscreen": "play"}))[2], "play");
         assert_eq!(pb(json!({"playback_fullscreen": "bogus"}))[2], "stop");
+        assert_eq!(pb(json!({"playback_sleep": "bogus"}))[5], "stop");
         assert_eq!(Settings::from_json(&Value::Null), d);
         assert_eq!((d.playback_screens.as_str(), &d.displays), ("each", &Value::Null));
         let multi = Settings { playback_screens: "all".into(), displays: json!({"Acme B": {"mode": "own"}}), ..d };

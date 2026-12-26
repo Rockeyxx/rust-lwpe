@@ -15,6 +15,7 @@ How to use rust-lwpe once it is installed. Installation is in the [README](../RE
 - [Multiple monitors](#multiple-monitors)
 - [Screen shape](#screen-shape)
 - [Flip, color and image filter](#flip-color-and-image-filter)
+- [Local presets](#local-presets)
 - [Mouse](#mouse)
 - [Particles and playback rate](#particles-and-playback-rate)
 - [Playback rules](#playback-rules)
@@ -54,13 +55,23 @@ Playlists are saved in `~/.config/rust-lwpe/playlists/<name>.json` in Wallpaper 
 
 Start it with `rust-lwpe-gui`, or run the AppImage without arguments. It runs the `rust-lwpe` next to its own binary, or the one on `PATH`.
 
+Below the search box and type filters (`All`, `Scene`, `Video`, `Web`), a second toolbar row filters and sorts the library:
+
+- **Age rating** reads `contentrating` (`Everyone`, `Questionable`, `Mature`); items without a valid rating appear under **Unrated** when any are present.
+- **Genre** reads `tags` from `project.json` and lists the genres present in the loaded library; items with no tags appear under **Unspecified**.
+- **Resolution** uses Wallpaper Engine's categories (plus `7680 x 4320`). It reads `resolution` from `project.json` if set, `general.orthogonalprojection` from loose scene JSON or a scene `.pkg` header (without unpacking the package), and the `tkhd` box of MP4, M4V and MOV videos (skipping media data). No external probe runs during library load, and web wallpapers or other video formats appear under **Unknown**. Resolution loads in the background after the grid opens.
+- **Source** (`Workshop`, `Local`, `Official`) appears when more than one source is present, based on `official`, `workshopid`, and whether the folder sits under `workshop/content/431960`.
+- **Sort** orders by **Name**, **Modified** (`project.json` modification time, or the folder's time), **Age rating** (from `contentrating`; Steam upvote ratings are not stored on disk), or **Type**, with an **Asc** / **Desc** toggle. Missing dates and ratings stay at the end in both directions.
+
+When any filter or search is active, the toolbar shows `(shown of total)` and enables **Reset** to clear filters while keeping the chosen sort order.
+
 ### Keyboard
 
 The app works without a mouse while its window is focused:
 
 | Key | Does |
 |---|---|
-| Tab, Shift+Tab | move to the next or previous area: Search, the type filters, Start/Stop wallpaper, the library, the wallpaper's options, Playlists, Settings, Refresh. When Playlists or Settings is open, Tab from its button goes into it |
+| Tab, Shift+Tab | move to the next or previous area: Search, the type filters, Start/Stop wallpaper, the library, the wallpaper's options, Playlists, Settings, Refresh. From the type filters, Down/Arrow keys step into Age rating, Genre, Resolution, Source and Sort. When Playlists or Settings is open, Tab from its button goes into it |
 | Arrow keys, W A S D | move inside an area: between wallpapers in the library, between controls in the options and windows |
 | Enter | on a wallpaper: play it and open its options; on a button or checkbox: press it; on a slider: go inside, so Left and Right change it, and Enter again to leave |
 | Esc | leave a slider or text field, close an open list, close the wallpaper's options, then open or close Settings |
@@ -151,6 +162,14 @@ Each wallpaper's options also have these, as in Wallpaper Engine:
 
 Flip costs nothing. Color and the filter add one drawing pass to scenes, and only while one of them is on; videos apply them while drawing each frame. On web wallpapers, Flip and Color use the browser's own CSS filters, which are close to Wallpaper Engine's but not identical.
 
+## Local presets
+
+In the desktop app, the **Presets** row above a wallpaper's options saves, loads and shares named option sets for that wallpaper:
+
+- **Save** stores the current edited options under `~/.config/rust-lwpe/presets/<id>/<name>.json`. Saving under an existing name overwrites it.
+- **Load** lists saved presets for the selected wallpaper, or every saved preset when **Show all** is checked. Double-click a preset or press **OK** to replace the currently selected wallpaper's saved options in `wallpapers/<id>.json` and reload it if it is playing; **Delete** removes the selected preset.
+- **Share JSON** opens a window to copy or paste preset options as pretty-printed JSON or standard padded Base64. Pasting Base64 into the text box decodes it automatically. Wallpaper Engine shortcut values starting with `cmd:`, `file:`, `directory:` or `web:` and rust-lwpe's local `_sound` path are stripped during share and import, and malformed JSON, non-object JSON, invalid Base64 and JSON payloads over 256 KB are rejected. On Wayland, the **Paste** buttons read the clipboard with `wl-paste` when installed; `Ctrl+V` inside the text box also works.
+
 ## Post-processing
 
 **Settings > Post-processing** is Wallpaper Engine's setting of the same name. It applies to every scene wallpaper:
@@ -162,6 +181,18 @@ Flip costs nothing. Color and the filter add one drawing pass to scenes, and onl
 | Ultra | HDR bloom in scenes made for it, standard bloom in the others |
 
 HDR bloom gives bright lights a wide glow without washing out the rest of the picture. Such a scene is drawn in 16-bit color, so it needs more video memory and GPU time. On an integrated GPU at 1080p, a scene made for 1080p went from 127 to 191 MB of video memory and one made for 8K from about 710 to 1160 MB. Scenes without HDR bloom look the same and use the same memory at Enabled and Ultra. With **Color** or an image filter on, Ultra applies them to linear light, as Wallpaper Engine does, so the same slider values look different than at Enabled.
+
+## Texture resolution
+
+**Settings > Texture resolution** (`resolution` in `settings.json`) matches Wallpaper Engine's setting of the same name:
+
+| Level | `settings.json` | What it loads |
+|---|---|---|
+| High Quality (default) | `"full"` | full textures (mip 0 unchanged) |
+| High Performance | `"half"` | skips the largest mip level on eligible multi-mip scene textures |
+| Automatic | `"auto"` | skips the largest mip level when the scene area exceeds 3.9 times the screen area (such as 4K or 8K scenes on a 1080p screen; perspective scenes currently use their default 1920x1080 scene size) |
+
+Single-mip textures, pixel-art textures, sprite sheets, LUTs, masks, morph maps, video textures, and render targets stay at full resolution, and BC/DXT compressed textures skip mip 0 only when mip 1 is 4x4 block-aligned and at least 4x4 pixels. Normalized UVs and logical layer sizes stay unchanged so framing, scaling, and scripts behave the same.
 
 ## Mouse
 
@@ -184,6 +215,7 @@ The **Playback** settings decide what the wallpaper does while another app needs
 | Other app fullscreen | Stop | `playback_fullscreen` |
 | Other app playing audio | Mute | `playback_audio` |
 | Laptop on battery | Keep running | `playback_battery` |
+| Display asleep | Stop (free memory) | `playback_sleep` |
 
 The choices are:
 
@@ -192,11 +224,11 @@ The choices are:
 - **Pause** (`"pause"`) keeps everything in memory but stops it: no frames are drawn, and the wallpaper's processes are frozen. When the situation ends, everything continues from where it stopped, including a sound track mid-way through.
 - **Stop (free memory)** (`"stop"`) unloads the wallpaper, so its memory, its GPU memory and its video, sound, audio capture and web helper processes are all freed. When the situation ends, the wallpaper loads again and starts over; the scenes, videos and web wallpapers tried so far took 0.1 to 0.8 seconds. In one test, the 8K video scene 3648491942 went from 470 MB of memory and 260 MB of GPU memory to 19 MB and none, and Persona (2955378002) freed 1.8 GB of GPU memory.
 
-With more than one screen, **Apply to** (`playback_screens`) sets where the window rules look. **Each screen** (`"each"`, the default) applies them per screen, so a fullscreen game on one screen stops only the wallpaper there; a mirrored or extended group pauses or stops only when every screen in it would. **All screens** (`"all"`) applies a window on any screen to every wallpaper.
+With more than one screen, **Apply to** (`playback_screens`) sets where the window rules look. **Each screen** (`"each"`, the default) applies them per screen, so a fullscreen game on one screen stops only the wallpaper there; a mirrored or extended group pauses or stops only when every screen in it would. **All screens** (`"all"`) applies a window on any screen to every wallpaper. Display asleep always applies per screen; a mirrored or extended group stops or pauses only when every screen in it is asleep.
 
 When several situations apply at once, the strongest choice wins, in the order above. For audio, every 2 seconds rust-lwpe listens to the other apps' audio streams for a moment, and the situation lasts until 5 seconds after they go quiet. A stream that is open but silent, such as an idle voice chat, does not count.
 
-A laptop counts as on battery when its charger is unplugged; rust-lwpe checks every 5 seconds, and only when this rule is not **Keep running**. The window situations need `wlr-foreign-toplevel-management` (Hyprland, Sway) or Plasma's window management protocol (KDE Plasma 6); on other compositors they do nothing. Settings saved by earlier versions keep their meaning: the old fullscreen choice and its mute option become **Other app fullscreen**, and turning off the old automatic mute becomes **Keep running** for audio.
+A laptop counts as on battery when its charger is unplugged; rust-lwpe checks every 5 seconds, and only when this rule is not **Keep running**. Display asleep is detected through KWin's DPMS protocol on Plasma 6, Hyprland and Sway IPC sockets, and `/sys/class/drm` connector DPMS elsewhere, without taking exclusive `zwlr_output_power_v1` control. The window situations need `wlr-foreign-toplevel-management` (Hyprland, Sway) or Plasma's window management protocol (KDE Plasma 6); on other compositors they do nothing. Settings saved by earlier versions keep their meaning: the old fullscreen choice and its mute option become **Other app fullscreen**, and turning off the old automatic mute becomes **Keep running** for audio.
 
 ## KDE Plasma
 Plasma 6 supports `wlr-layer-shell`, but its desktop covers the background layer and hides the wallpaper. Turn on **Fix for KDE** in the app's settings, or pass `--layer bottom`, to draw on the bottom layer instead. Desktop icons are then covered. GNOME does not support `wlr-layer-shell`, so rust-lwpe does not run there.
@@ -209,6 +241,6 @@ Plasma 6 supports `wlr-layer-shell`, but its desktop covers the background layer
 | `RUST_LWPE_ASSETS` | `steamapps/common/wallpaper_engine/assets` in the same library |
 | `RUST_LWPE_GPU=discrete` | use the discrete GPU instead of the integrated one |
 
-Saved settings live in `~/.config/rust-lwpe/settings.json` (`fix_for_kde`, `override_wallpaper`, `fps`, `output`, `discrete_gpu`, `post_processing` (`"disabled"`, `"enabled"` or `"ultra"`), `wallpaper_engine`, `muted`, the five `playback_` keys, `playback_screens`, `keys` (the app's keys, see [Keyboard](#keyboard)), and `displays`, which maps a monitor's make and model to `{"mode": "own"}`, `{"mode": "duplicate", "of": "<make> <model>"}` or `{"mode": "extend", "of": "<make> <model>"}`); command-line flags override them. The wallpaper each monitor plays is kept in `~/.local/state/rust-lwpe/screens.json`. A wallpaper's changed options live in `~/.config/rust-lwpe/wallpapers/<id>.json` and apply the next time it plays. The same file holds `_scaling` (`"fill"`, `"fit"`, `"stretch"`, `"center"` or `"free"`), `_position`, `_x` and `_y` (0 to 100), `_zoom` (0 to 200), `_bars` (`"black"` or `"edge"`), `_mouse` (`false` turns the mouse off), `_particles` and `_audio` (`false` turns particles or audio reactivity off), `_volume` (0 to 100), `_rate` (a scene's or video's **Playback rate**, 10 to 200, 100 by default), `_flip`, `_color`, `_brightness`, `_contrast`, `_saturation` and `_hue` (0 to 100), `_filter` (a filter's file name, such as `"lutx32_amber"`), `_filter_amount` (0 to 100) and `_sound` (the custom sound's full path).
+Saved settings live in `~/.config/rust-lwpe/settings.json` (`fix_for_kde`, `override_wallpaper`, `fps`, `output`, `discrete_gpu`, `post_processing` (`"disabled"`, `"enabled"` or `"ultra"`), `resolution` (`"full"`, `"half"` or `"auto"`), `wallpaper_engine`, `muted`, the six `playback_` keys, `playback_screens`, `keys` (the app's keys, see [Keyboard](#keyboard)), and `displays`, which maps a monitor's make and model to `{"mode": "own"}`, `{"mode": "duplicate", "of": "<make> <model>"}` or `{"mode": "extend", "of": "<make> <model>"}`); command-line flags override them. The wallpaper each monitor plays is kept in `~/.local/state/rust-lwpe/screens.json`. Saved local presets live under `~/.config/rust-lwpe/presets/<id>/<name>.json`. A wallpaper's changed options live in `~/.config/rust-lwpe/wallpapers/<id>.json` and apply the next time it plays. The same file holds `_scaling` (`"fill"`, `"fit"`, `"stretch"`, `"center"` or `"free"`), `_position`, `_x` and `_y` (0 to 100), `_zoom` (0 to 200), `_bars` (`"black"` or `"edge"`), `_mouse` (`false` turns the mouse off), `_particles` and `_audio` (`false` turns particles or audio reactivity off), `_volume` (0 to 100), `_rate` (a scene's or video's **Playback rate**, 10 to 200, 100 by default), `_flip`, `_color`, `_brightness`, `_contrast`, `_saturation` and `_hue` (0 to 100), `_filter` (a filter's file name, such as `"lutx32_amber"`), `_filter_amount` (0 to 100) and `_sound` (the custom sound's full path).
 
 By default only the boot GPU's Vulkan driver is loaded and implicit Vulkan layers are off. Setting `VK_LOADER_DRIVERS_SELECT` or `VK_LOADER_LAYERS_DISABLE` yourself overrides that.
