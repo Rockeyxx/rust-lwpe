@@ -55,13 +55,23 @@ Playlists are saved in `~/.config/rust-lwpe/playlists/<name>.json` in Wallpaper 
 
 Start it with `rust-lwpe-gui`, or run the AppImage without arguments. It runs the `rust-lwpe` next to its own binary, or the one on `PATH`.
 
+Below the search box and type filters (`All`, `Scene`, `Video`, `Web`), a second toolbar row filters and sorts the library:
+
+- **Age rating** reads `contentrating` (`Everyone`, `Questionable`, `Mature`); items without a valid rating appear under **Unrated** when any are present.
+- **Genre** reads `tags` from `project.json` and lists the genres present in the loaded library; items with no tags appear under **Unspecified**.
+- **Resolution** uses Wallpaper Engine's categories (plus `7680 x 4320`). It reads `resolution` from `project.json` if set, `general.orthogonalprojection` from loose scene JSON or a scene `.pkg` header (without unpacking the package), and the `tkhd` box of MP4, M4V and MOV videos (skipping media data). No external probe runs during library load, and web wallpapers or other video formats appear under **Unknown**. Resolution loads in the background after the grid opens.
+- **Source** (`Workshop`, `Local`, `Official`) appears when more than one source is present, based on `official`, `workshopid`, and whether the folder sits under `workshop/content/431960`.
+- **Sort** orders by **Name**, **Modified** (`project.json` modification time, or the folder's time), **Age rating** (from `contentrating`; Steam upvote ratings are not stored on disk), or **Type**, with an **Asc** / **Desc** toggle. Missing dates and ratings stay at the end in both directions.
+
+When any filter or search is active, the toolbar shows `(shown of total)` and enables **Reset** to clear filters while keeping the chosen sort order.
+
 ### Keyboard
 
 The app works without a mouse while its window is focused:
 
 | Key | Does |
 |---|---|
-| Tab, Shift+Tab | move to the next or previous area: Search, the type filters, Start/Stop wallpaper, the library, the wallpaper's options, Playlists, Settings, Refresh. When Playlists or Settings is open, Tab from its button goes into it |
+| Tab, Shift+Tab | move to the next or previous area: Search, the type filters, Start/Stop wallpaper, the library, the wallpaper's options, Playlists, Settings, Refresh. From the type filters, Down/Arrow keys step into Age rating, Genre, Resolution, Source and Sort. When Playlists or Settings is open, Tab from its button goes into it |
 | Arrow keys, W A S D | move inside an area: between wallpapers in the library, between controls in the options and windows |
 | Enter | on a wallpaper: play it and open its options; on a button or checkbox: press it; on a slider: go inside, so Left and Right change it, and Enter again to leave |
 | Esc | leave a slider or text field, close an open list, close the wallpaper's options, then open or close Settings |
