@@ -2397,17 +2397,22 @@ impl Renderer {
     }
 
     fn texture_ex(&mut self, gpu: &Gpu, assets: &Assets, cache: &mut HashMap<String, usize>, name: &str, force_full: bool) -> Option<usize> {
-        if let Some(&i) = cache.get(name) {
+        let skip_top_mip = self.halve_textures && !force_full && !keep_full_texture_path(name);
+        let cache_key = if force_full && self.halve_textures && !keep_full_texture_path(name) {
+            format!("{name}\0full")
+        } else {
+            name.to_string()
+        };
+        if let Some(&i) = cache.get(&cache_key) {
             return Some(i);
         }
         if let Some(k) = name.strip_prefix("$media") {
             let i = self.upload_rgba_tex(gpu, 1, 1, &[0; 4]).ok()?;
             self.media_tex.push((i, k == "PreviousThumbnail"));
-            cache.insert(name.into(), i);
+            cache.insert(cache_key, i);
             return Some(i);
         }
         let path = scene::tex_path(name);
-        let skip_top_mip = self.halve_textures && !force_full && !keep_full_texture_path(name);
         let loaded = match assets.read(&path) {
             None => Err("file not found".into()),
             Some(raw) => match tex::video_range(&raw) {
@@ -2446,7 +2451,7 @@ impl Renderer {
             v.tex = self.texs.len() - 1;
             self.video_texs.push(v);
         }
-        cache.insert(name.into(), self.texs.len() - 1);
+        cache.insert(cache_key, self.texs.len() - 1);
         Some(self.texs.len() - 1)
     }
 

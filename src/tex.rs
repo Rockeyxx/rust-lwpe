@@ -243,7 +243,7 @@ fn can_skip_mip(format: Format, fif: i32, h0: &MipHeader, h1: &MipHeader) -> boo
     if h1.width % block != 0 || h1.height % block != 0 {
         return false;
     }
-    if h1.width > h0.width || h1.height > h0.height || (h1.width == h0.width && h1.height == h0.height) {
+    if h1.width != (h0.width / 2).max(1) || h1.height != (h0.height / 2).max(1) {
         return false;
     }
     if fif < 0 {
@@ -341,7 +341,38 @@ pub fn parse_each_with_skip(
             if allow_skip {
                 r.0.set_position(h0.data_end);
                 let h1 = read_mip_header(&mut r, buf.len(), ver, flags)?;
-                if can_skip_mip(format, fif, &h0, &h1) {
+                let mut chain_ok = can_skip_mip(format, fif, &h0, &h1);
+                if chain_ok && mip_count > 2 {
+                    let saved = r.0.position();
+                    let mut prev_pos = h1.data_end;
+                    for i in 2..mip_count {
+                        r.0.set_position(prev_pos);
+                        let Ok(hi) = read_mip_header(&mut r, buf.len(), ver, flags) else {
+                            chain_ok = false;
+                            break;
+                        };
+                        let want_w = (h1.width >> (i - 1)).max(1);
+                        let want_h = (h1.height >> (i - 1)).max(1);
+                        let decoded = if hi.lz4 { hi.raw_size as usize } else { hi.stored as usize };
+                        let size_ok = if fif < 0 {
+                            format.expected_mip_bytes(want_w, want_h).is_some_and(|want| decoded >= want)
+                        } else {
+                            true
+                        };
+                        if hi.width != want_w
+                            || hi.height != want_h
+                            || hi.stored == 0
+                            || (hi.lz4 && hi.raw_size > MAX_MIP_BYTES)
+                            || !size_ok
+                        {
+                            chain_ok = false;
+                            break;
+                        }
+                        prev_pos = hi.data_end;
+                    }
+                    r.0.set_position(saved);
+                }
+                if chain_ok {
                     mips.push(read_mip_data(&mut r, &h1)?);
                     start_idx = 2;
                     skipped = 1;
@@ -768,6 +799,44 @@ mod tests {
         let mip_count_off = 18 + 7 * 4 + 9 + 4 + 4;
         trunc[mip_count_off..mip_count_off + 4].copy_from_slice(&2u32.to_le_bytes());
         assert!(parse_with_skip(&trunc, true).is_err());
+
+        // Non-standard halved mip chain (8x8 -> 7x7 -> 2x2) keeps mip 0 instead of reading past staging data.
+        let non_half = build_tex(
+            b"TEXB0002",
+            0,
+            FLAG_CLAMP,
+            (8, 8),
+            (8, 8),
+            -1,
+            false,
+            &[
+                (8, 8, false, 0, vec![1; 8 * 8 * 4]),
+                (7, 7, false, 0, vec![2; 7 * 7 * 4]),
+                (2, 2, false, 0, vec![3; 2 * 2 * 4]),
+            ],
+        );
+        let t_nh = parse_with_skip(&non_half, true).unwrap();
+        assert_eq!(t_nh.skipped_mips, 0);
+        assert_eq!(t_nh.images[0].len(), 3);
+
+        // Bad later mip (16x16 -> 8x8 -> 3x3) also falls back to keeping mip 0.
+        let bad_tail = build_tex(
+            b"TEXB0002",
+            0,
+            FLAG_CLAMP,
+            (16, 16),
+            (16, 16),
+            -1,
+            false,
+            &[
+                (16, 16, false, 0, vec![1; 16 * 16 * 4]),
+                (8, 8, false, 0, vec![2; 8 * 8 * 4]),
+                (3, 3, false, 0, vec![3; 3 * 3 * 4]),
+            ],
+        );
+        let t_bt = parse_with_skip(&bad_tail, true).unwrap();
+        assert_eq!(t_bt.skipped_mips, 0);
+        assert_eq!(t_bt.images[0].len(), 3);
     }
 }
 

@@ -171,7 +171,7 @@ HDR bloom gives bright lights a wide glow without washing out the rest of the pi
 |---|---|---|
 | High Quality (default) | `"full"` | full textures (mip 0 unchanged) |
 | High Performance | `"half"` | skips the largest mip level on eligible multi-mip scene textures |
-| Automatic | `"auto"` | skips the largest mip level when the scene area exceeds 3.9 times the screen area (such as 4K or 8K scenes on a 1080p screen) |
+| Automatic | `"auto"` | skips the largest mip level when the scene area exceeds 3.9 times the screen area (such as 4K or 8K scenes on a 1080p screen; perspective scenes currently use their default 1920x1080 scene size) |
 
 Single-mip textures, pixel-art textures, sprite sheets, LUTs, masks, morph maps, video textures, and render targets stay at full resolution, and BC/DXT compressed textures skip mip 0 only when mip 1 is 4x4 block-aligned and at least 4x4 pixels. Normalized UVs and logical layer sizes stay unchanged so framing, scaling, and scripts behave the same.
 
