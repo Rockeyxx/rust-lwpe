@@ -1356,6 +1356,19 @@ impl App {
             });
             ui.label(egui::RichText::new("High Performance skips the largest mip level on eligible scene textures to use less memory. Automatic does so when the scene is much larger than the screen.").small().weak());
             ui.horizontal(|ui| {
+                let l = ui.label("Anti-aliasing");
+                let cur = &mut self.settings.msaa;
+                egui::ComboBox::from_id_salt("msaa")
+                    .selected_text(model::MSAA.iter().find(|m| m.0 == cur.as_str()).map_or("None", |m| m.1))
+                    .show_ui(ui, |ui| {
+                        for (v, n) in model::MSAA {
+                            ui.selectable_value(cur, v.to_string(), n);
+                        }
+                    })
+                    .response
+                    .labelled_by(l.id);
+            });
+            ui.horizontal(|ui| {
                 let l = ui.label("Process priority");
                 let cur = &mut self.settings.process_priority;
                 egui::ComboBox::from_id_salt("process_priority")

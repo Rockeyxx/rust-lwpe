@@ -6,7 +6,7 @@ use crate::engine::Engine;
 use crate::render::{Align, Grade, Scaling};
 use crate::scene::PostProcessing;
 use crate::tex::TextureResolution;
-use crate::vk::R;
+use crate::vk::{Msaa, R};
 use crate::wl::LayerLevel;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -223,6 +223,7 @@ pub struct Settings {
     pub playback_each: bool,
     pub post_processing: PostProcessing,
     pub resolution: TextureResolution,
+    pub msaa: Msaa,
     pub process_priority: ProcessPriority,
     pub media_blocklist: Vec<String>,
     pub audio_input: AudioInputSettings,
@@ -298,7 +299,7 @@ fn parse_action(v: Option<&Value>) -> Option<Action> {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { fix_for_kde: false, override_wallpaper: true, fps: 30.0, output: None, discrete_gpu: false, wallpaper_engine: None, muted: true, audio_output_device: None, rules: Rules::default(), displays: Value::Null, playback_each: true, post_processing: PostProcessing::default(), resolution: TextureResolution::default(), process_priority: ProcessPriority::default(), media_blocklist: Vec::new(), audio_input: AudioInputSettings::default() }
+        Self { fix_for_kde: false, override_wallpaper: true, fps: 30.0, output: None, discrete_gpu: false, wallpaper_engine: None, muted: true, audio_output_device: None, rules: Rules::default(), displays: Value::Null, playback_each: true, post_processing: PostProcessing::default(), resolution: TextureResolution::default(), msaa: Msaa::default(), process_priority: ProcessPriority::default(), media_blocklist: Vec::new(), audio_input: AudioInputSettings::default() }
     }
 }
 
@@ -502,6 +503,7 @@ pub fn load_settings_from(path: &Path) -> Settings {
         playback_each: v.get("playback_screens").and_then(Value::as_str) != Some("all"),
         post_processing: PostProcessing::parse(v.get("post_processing")),
         resolution: TextureResolution::parse(v.get("resolution")),
+        msaa: Msaa::parse(v.get("msaa")),
         process_priority: ProcessPriority::parse(v.get("process_priority")),
         media_blocklist: parse_media_blocklist(v.get("media_blocklist")),
         audio_input: AudioInputSettings::parse(v.get("audioinputdevice"), v.get("audioinputvolume"), v.get("audioinputthreshold")),
@@ -825,6 +827,7 @@ pub fn daemon(output: Option<&str>, fps: f32, layer: LayerLevel, sound: &Setting
     eng.audio_output_device = sound.audio_output_device.clone();
     eng.post_processing = sound.post_processing;
     eng.texture_resolution = sound.resolution;
+    eng.msaa = sound.msaa;
     crate::media::set_blocklist(&sound.media_blocklist);
     eng.audio_input = sound.audio_input.clone();
     let infos = eng.infos();
@@ -1059,6 +1062,22 @@ mod tests {
     }
 
     #[test]
+    fn msaa_reads_we_levels_and_defaults_to_none() {
+        for (v, want) in [
+            (json!("none"), Msaa::None),
+            (json!("x2"), Msaa::X2),
+            (json!("x4"), Msaa::X4),
+            (json!("x8"), Msaa::X8),
+            (json!("nope"), Msaa::None),
+            (json!(4), Msaa::None),
+        ] {
+            assert_eq!(Msaa::parse(Some(&v)), want, "{v}");
+        }
+        assert_eq!(Msaa::parse(None), Msaa::None);
+        assert_eq!(Settings::default().msaa, Msaa::None);
+    }
+
+    #[test]
     fn process_priority_never_raises_existing_lower_nice() {
         assert_eq!(parse_nice_from_stat("123 (rust (lwpe)) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 35 15 1"), Some(15));
         assert_eq!(parse_nice_from_stat("123 (rust-lwpe) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 20 0 1"), Some(0));
@@ -1138,14 +1157,16 @@ mod tests {
         assert_eq!(s.displays, Value::Null);
         assert_eq!(s.post_processing, PostProcessing::Enabled);
         assert_eq!(s.resolution, TextureResolution::Full);
+        assert_eq!(s.msaa, Msaa::None);
         assert_eq!(s.process_priority, ProcessPriority::Normal);
-        std::fs::write(&p, r#"{"playback_screens":"all","displays":{"Acme X":{"mode":"own"}},"override_wallpaper":false,"resolution":"half"}"#).unwrap();
+        std::fs::write(&p, r#"{"playback_screens":"all","displays":{"Acme X":{"mode":"own"}},"override_wallpaper":false,"resolution":"half","msaa":"x4"}"#).unwrap();
         let s = load_settings_from(&p);
         assert!(!s.override_wallpaper);
         let _ = std::fs::remove_file(&p);
         assert!(!s.playback_each);
         assert_eq!(s.displays["Acme X"]["mode"], "own");
         assert_eq!(s.resolution, TextureResolution::Half);
+        assert_eq!(s.msaa, Msaa::X4);
         std::fs::write(&p, r#"{"resolution":"auto"}"#).unwrap();
         let s = load_settings_from(&p);
         let _ = std::fs::remove_file(&p);

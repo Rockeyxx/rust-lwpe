@@ -161,6 +161,7 @@ fn run(id: &str, output: Option<&str>, fps: f32, layer: wl::LayerLevel, sound: &
     eng.audio_output_device = sound.audio_output_device.clone();
     eng.post_processing = sound.post_processing;
     eng.texture_resolution = sound.resolution;
+    eng.msaa = sound.msaa;
     media::set_blocklist(&sound.media_blocklist);
     eng.audio_input = sound.audio_input.clone();
     eng.load(None, &dir, ctl::assets().as_deref())?;
