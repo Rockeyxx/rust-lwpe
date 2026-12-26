@@ -37,11 +37,13 @@ How to use rust-lwpe once it is installed. Installation is in the [README](../RE
 | `rust-lwpe quit` | stop the daemon |
 | `rust-lwpe autostart [on\|off]` | start the daemon at login; without an argument, print `on` or `off` |
 | `rust-lwpe daemon [--output NAME] [--fps N] [--layer background\|bottom\|above]` | the background service |
-| `rust-lwpe run <id or folder> [--output NAME] [--fps N] [--layer background\|bottom\|above]` | play in the foreground, for testing |
+| `rust-lwpe run <id or folder> [--output NAME] [--fps N] [--layer background\|bottom\|above] [--window] [--size WxH]` | play in the foreground, for testing, or in a window |
 
 Each screen's last played wallpaper comes back when the daemon restarts.
 
 Bind `pause`, `mute`, `next` or `stop` in your Wayland compositor config (for example Hyprland `bind` or Sway `bindsym`) to control wallpapers with global hotkeys without running an extra background process. `pause` and `mute` apply to every screen when `--output` is omitted; `next` acts on the first screen (or the screen given to `--output`), clears a manual pause on that screen, and returns an error on a time-of-day playlist. Manual `pause` and `mute` are runtime state and reset when the daemon restarts. Unmuting from the command line starts audio for currently loaded wallpapers without reloading the scene.
+
+Pass `--window` to `rust-lwpe run` to play a scene or video wallpaper in a regular Wayland (`xdg-shell`) window instead of a layer-shell background surface. `--size WxH` sets the initial window size (default `1280x720`, each side `64` to `8192`); the compositor may resize the window, and closing it exits `rust-lwpe run`. Interactive scenes receive pointer input inside the window. `--window` is not supported with `daemon` or web wallpapers.
 
 ## Playlists
 

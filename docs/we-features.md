@@ -77,4 +77,4 @@ Each feature counts as 1 when it is done, as 0.5 when only part of it is done, a
 | Audio output device | partly | routes scene, video and custom sound via `pacat --device=<sink>` and passes `PULSE_SINK` to the web helper (PulseAudio / `pipewire-pulse` only; native `pipewiresink` is unaffected; WE itself only has an on/off toggle and reload-on-change setting) |
 | Process priority | done | |
 | Pause when GPU memory runs out | missing | |
-| Play in a window | missing | |
+| Play in a window | partly | CLI only (`rust-lwpe run <id> --window [--size WxH]`) for scene and video wallpapers; no GUI menu action or web wallpaper window |
