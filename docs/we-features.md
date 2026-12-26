@@ -64,7 +64,7 @@ Each feature counts as 1 when it is done, as 0.5 when only part of it is done, a
 | Monitor splits | missing | |
 | More display actions (mute one display, copy, swap, flip a clone) | missing | |
 | Profiles | missing | |
-| Local presets | missing | |
+| Local presets | done | |
 | Hotkeys | partly | compositor key bindings via CLI (`play`, `playlist`, `stop`, `pause`, `mute`, `next`); no built-in global grab, toggle audio recording, or profiles |
 | Tray menu | missing | |
 | Start at login | done | |

@@ -15,6 +15,7 @@ How to use rust-lwpe once it is installed. Installation is in the [README](../RE
 - [Multiple monitors](#multiple-monitors)
 - [Screen shape](#screen-shape)
 - [Flip, color and image filter](#flip-color-and-image-filter)
+- [Local presets](#local-presets)
 - [Mouse](#mouse)
 - [Particles and playback rate](#particles-and-playback-rate)
 - [Playback rules](#playback-rules)
@@ -151,6 +152,14 @@ Each wallpaper's options also have these, as in Wallpaper Engine:
 
 Flip costs nothing. Color and the filter add one drawing pass to scenes, and only while one of them is on; videos apply them while drawing each frame. On web wallpapers, Flip and Color use the browser's own CSS filters, which are close to Wallpaper Engine's but not identical.
 
+## Local presets
+
+In the desktop app, the **Presets** row above a wallpaper's options saves, loads and shares named option sets for that wallpaper:
+
+- **Save** stores the current edited options under `~/.config/rust-lwpe/presets/<id>/<name>.json`. Saving under an existing name overwrites it.
+- **Load** lists saved presets for the selected wallpaper, or every saved preset when **Show all** is checked. Double-click a preset or press **OK** to replace the wallpaper's saved options in `wallpapers/<id>.json` and reload it if it is playing; **Delete** removes the selected preset.
+- **Share JSON** opens a window to copy or paste preset options as pretty-printed JSON or standard padded Base64. Pasting Base64 into the text box decodes it automatically. Wallpaper Engine shortcut values starting with `cmd:`, `file:`, `directory:` or `web:` are stripped during share and import, and malformed JSON, non-object JSON, invalid Base64 and JSON payloads over 256 KB are rejected. On Wayland, the **Paste** buttons read the clipboard with `wl-paste` when installed; `Ctrl+V` inside the text box also works.
+
 ## Post-processing
 
 **Settings > Post-processing** is Wallpaper Engine's setting of the same name. It applies to every scene wallpaper:
@@ -209,6 +218,6 @@ Plasma 6 supports `wlr-layer-shell`, but its desktop covers the background layer
 | `RUST_LWPE_ASSETS` | `steamapps/common/wallpaper_engine/assets` in the same library |
 | `RUST_LWPE_GPU=discrete` | use the discrete GPU instead of the integrated one |
 
-Saved settings live in `~/.config/rust-lwpe/settings.json` (`fix_for_kde`, `override_wallpaper`, `fps`, `output`, `discrete_gpu`, `post_processing` (`"disabled"`, `"enabled"` or `"ultra"`), `wallpaper_engine`, `muted`, the five `playback_` keys, `playback_screens`, `keys` (the app's keys, see [Keyboard](#keyboard)), and `displays`, which maps a monitor's make and model to `{"mode": "own"}`, `{"mode": "duplicate", "of": "<make> <model>"}` or `{"mode": "extend", "of": "<make> <model>"}`); command-line flags override them. The wallpaper each monitor plays is kept in `~/.local/state/rust-lwpe/screens.json`. A wallpaper's changed options live in `~/.config/rust-lwpe/wallpapers/<id>.json` and apply the next time it plays. The same file holds `_scaling` (`"fill"`, `"fit"`, `"stretch"`, `"center"` or `"free"`), `_position`, `_x` and `_y` (0 to 100), `_zoom` (0 to 200), `_bars` (`"black"` or `"edge"`), `_mouse` (`false` turns the mouse off), `_particles` and `_audio` (`false` turns particles or audio reactivity off), `_volume` (0 to 100), `_rate` (a scene's or video's **Playback rate**, 10 to 200, 100 by default), `_flip`, `_color`, `_brightness`, `_contrast`, `_saturation` and `_hue` (0 to 100), `_filter` (a filter's file name, such as `"lutx32_amber"`), `_filter_amount` (0 to 100) and `_sound` (the custom sound's full path).
+Saved settings live in `~/.config/rust-lwpe/settings.json` (`fix_for_kde`, `override_wallpaper`, `fps`, `output`, `discrete_gpu`, `post_processing` (`"disabled"`, `"enabled"` or `"ultra"`), `wallpaper_engine`, `muted`, the five `playback_` keys, `playback_screens`, `keys` (the app's keys, see [Keyboard](#keyboard)), and `displays`, which maps a monitor's make and model to `{"mode": "own"}`, `{"mode": "duplicate", "of": "<make> <model>"}` or `{"mode": "extend", "of": "<make> <model>"}`); command-line flags override them. The wallpaper each monitor plays is kept in `~/.local/state/rust-lwpe/screens.json`. Saved local presets live under `~/.config/rust-lwpe/presets/<id>/<name>.json`. A wallpaper's changed options live in `~/.config/rust-lwpe/wallpapers/<id>.json` and apply the next time it plays. The same file holds `_scaling` (`"fill"`, `"fit"`, `"stretch"`, `"center"` or `"free"`), `_position`, `_x` and `_y` (0 to 100), `_zoom` (0 to 200), `_bars` (`"black"` or `"edge"`), `_mouse` (`false` turns the mouse off), `_particles` and `_audio` (`false` turns particles or audio reactivity off), `_volume` (0 to 100), `_rate` (a scene's or video's **Playback rate**, 10 to 200, 100 by default), `_flip`, `_color`, `_brightness`, `_contrast`, `_saturation` and `_hue` (0 to 100), `_filter` (a filter's file name, such as `"lutx32_amber"`), `_filter_amount` (0 to 100) and `_sound` (the custom sound's full path).
 
 By default only the boot GPU's Vulkan driver is loaded and implicit Vulkan layers are off. Setting `VK_LOADER_DRIVERS_SELECT` or `VK_LOADER_LAYERS_DISABLE` yourself overrides that.
