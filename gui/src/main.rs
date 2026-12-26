@@ -1,11 +1,12 @@
 mod keys;
 mod model;
+mod presets;
 
 use eframe::egui;
 use egui::epaint::text::{FontInsert, FontPriority, InsertFontFamily};
 use keys::{Action, BackStep, Shortcut};
 use model::{Item, Kind, Prop, Settings, Status};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -203,6 +204,47 @@ fn run_cli(cli: &Path, args: &[&str]) -> Result<String, String> {
     }
 }
 
+fn read_clipboard() -> Result<String, String> {
+    use std::io::Read;
+    let mut child = Command::new("wl-paste")
+        .args(["--no-newline"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| "Press Ctrl+V in the box above to paste (wl-paste not found).".to_string())?;
+    let limit = presets::MAX_BASE64_BYTES + 1;
+    let mut buf = Vec::new();
+    let read_res = match child.stdout.take() {
+        Some(stdout) => stdout.take(limit as u64).read_to_end(&mut buf),
+        None => Ok(0),
+    };
+    if buf.len() > presets::MAX_BASE64_BYTES {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!("Clipboard data is too large (max {} KB).", presets::MAX_IMPORT_BYTES / 1024));
+    }
+    let status = child.wait().map_err(|_| "Could not read clipboard.".to_string())?;
+    read_res.map_err(|_| "Could not read clipboard.".to_string())?;
+    if !status.success() {
+        return Err("Clipboard is empty or has no text.".into());
+    }
+    String::from_utf8(buf).map_err(|_| "Clipboard data is not valid UTF-8.".to_string())
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum PresetModal {
+    Save { name: String, error: String },
+    Load { show_all: bool, for_wallpaper: String, entries: Vec<presets::LocalPreset>, selected: Option<(String, String)>, error: String },
+    Share { text: String, error: String, status: String },
+}
+
+enum ModalOutcome {
+    Keep,
+    Close,
+    Apply(Map<String, Value>),
+}
+
 struct App {
     cli: PathBuf,
     pending: Option<Receiver<Result<(), String>>>,
@@ -213,6 +255,8 @@ struct App {
     show_playlists: bool,
     playlists_dir: PathBuf,
     playlist_names: Vec<String>,
+    presets_dir: PathBuf,
+    preset_modal: Option<PresetModal>,
     /// The playlist open in the Playlists window: its name and Wallpaper Engine JSON.
     editing: Option<(String, Value)>,
     new_name: String,
@@ -267,6 +311,8 @@ impl App {
             show_playlists: false,
             playlists_dir: model::playlists_dir(),
             playlist_names: vec![],
+            presets_dir: presets::presets_dir(),
+            preset_modal: None,
             editing: None,
             new_name: String::new(),
             search: String::new(),
@@ -407,6 +453,9 @@ impl App {
 
     fn select(&mut self, ctx: &egui::Context, id: &str) {
         let Some(item) = self.items.iter().find(|i| i.id == id) else { return };
+        if self.selected.as_deref() != Some(id) {
+            self.preset_modal = None;
+        }
         self.props = model::wallpaper_props(&item.path);
         let position = model::shapes_differ(item.aspect, self.status.size_of(self.play_on.as_deref()));
         self.props.splice(0..0, model::layout_props(&item.kind, item.sound, item.mouse, item.particles, item.audio, position, item.align));
@@ -422,6 +471,15 @@ impl App {
         load_fallback_fonts(ctx, &labels, &mut self.font_chars, &mut self.font_files);
     }
 
+    fn reload_playing(&mut self, ctx: &egui::Context, id: &str) {
+        self.select(ctx, id);
+        let own = self.status.own_playing(id);
+        let cmds: Vec<Vec<String>> = if own.is_empty() { vec![play_args(id, None)] } else { own.into_iter().map(|n| play_args(id, Some(n))).collect() };
+        if self.status.plays(id) {
+            self.cli_bg(ctx, cmds);
+        }
+    }
+
     fn save_props(&mut self, ctx: &egui::Context, reset: bool) -> Result<(), String> {
         let Some(id) = self.selected.clone() else { return Ok(()) };
         let path = model::props_path(&id);
@@ -431,13 +489,284 @@ impl App {
         } else {
             model::write_json(&path, &ov).map_err(|e| format!("cannot save {}: {e}", path.display()))?;
         }
-        self.select(ctx, &id);
-        let own = self.status.own_playing(&id);
-        let cmds: Vec<Vec<String>> = if own.is_empty() { vec![play_args(&id, None)] } else { own.into_iter().map(|n| play_args(&id, Some(n))).collect() };
-        if self.status.plays(&id) {
-            self.cli_bg(ctx, cmds);
-        }
+        self.reload_playing(ctx, &id);
         Ok(())
+    }
+
+    fn apply_preset(&mut self, ctx: &egui::Context, preset: &Map<String, Value>) -> Result<(), String> {
+        let Some(id) = self.selected.clone() else {
+            return Err("No wallpaper selected.".into());
+        };
+        presets::apply_preset_to_file(&model::props_path(&id), &self.props, preset)?;
+        self.reload_playing(ctx, &id);
+        Ok(())
+    }
+
+    fn preset_window(&mut self, ctx: &egui::Context) {
+        let Some(wp_id) = self.selected.clone() else {
+            self.preset_modal = None;
+            return;
+        };
+        let Some(mut modal) = self.preset_modal.take() else { return };
+        let (title, width, resizable) = match &modal {
+            PresetModal::Save { .. } => ("Save Local Preset", 360.0, false),
+            PresetModal::Load { .. } => ("Load Local Preset", 380.0, true),
+            PresetModal::Share { .. } => ("Share Preset", 480.0, true),
+        };
+        let mut open = true;
+        let mut outcome = ModalOutcome::Keep;
+        egui::Window::new(title)
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(resizable)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .default_width(width)
+            .show(ctx, |ui| match &mut modal {
+                PresetModal::Save { name, error } => {
+                    let mut submit = false;
+                    ui.horizontal(|ui| {
+                        let l = ui.label("Name");
+                        let r = ui.add(egui::TextEdit::singleline(name).desired_width(240.0)).labelled_by(l.id);
+                        submit = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    });
+                    ui.label(egui::RichText::new("If a preset with the same name exists already, it will be overwritten.").small().weak());
+                    if !error.is_empty() {
+                        ui.colored_label(ui.visuals().error_fg_color, error.as_str());
+                    }
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        let can_save = !name.trim().is_empty();
+                        let save_clicked = ui.add_enabled(can_save, egui::Button::new("Save")).clicked();
+                        if save_clicked || (submit && can_save) {
+                            let ov = presets::current_overrides_map(&self.props, &self.values);
+                            match presets::save_preset(&self.presets_dir, &wp_id, name, &ov) {
+                                Ok(_) => outcome = ModalOutcome::Close,
+                                Err(e) => *error = e,
+                            }
+                        }
+                        if ui.button("Cancel").clicked() {
+                            outcome = ModalOutcome::Close;
+                        }
+                    });
+                }
+                PresetModal::Load { show_all, for_wallpaper, entries, selected, error } => {
+                    let prev_show_all = *show_all;
+                    ui.checkbox(show_all, "Show all");
+                    if *show_all != prev_show_all || (!*show_all && *for_wallpaper != wp_id) {
+                        *for_wallpaper = wp_id.clone();
+                        *entries = if *show_all {
+                            presets::list_all_presets(&self.presets_dir)
+                        } else {
+                            presets::list_presets(&self.presets_dir, &wp_id)
+                        };
+                    }
+                    if selected.as_ref().is_some_and(|sel| !entries.iter().any(|p| p.wallpaper == sel.0 && p.name == sel.1)) {
+                        *selected = None;
+                    }
+                    let mut load_target = None;
+                    egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                        if entries.is_empty() {
+                            let empty = if *show_all {
+                                "No local presets saved yet."
+                            } else {
+                                "You have not created any presets for this wallpaper yet."
+                            };
+                            ui.label(egui::RichText::new(empty).weak());
+                        }
+                        for p in entries.iter() {
+                            let is_sel = selected.as_ref().is_some_and(|sel| sel.0 == p.wallpaper && sel.1 == p.name);
+                            let label = if *show_all {
+                                format!("{}  ({})", p.name, self.title_of(&p.wallpaper))
+                            } else {
+                                p.name.clone()
+                            };
+                            let r = ui.selectable_label(is_sel, label);
+                            if r.clicked() {
+                                *selected = Some((p.wallpaper.clone(), p.name.clone()));
+                                error.clear();
+                            }
+                            if r.double_clicked() {
+                                load_target = Some((p.wallpaper.clone(), p.name.clone()));
+                            }
+                        }
+                    });
+                    if !error.is_empty() {
+                        ui.colored_label(ui.visuals().error_fg_color, error.as_str());
+                    }
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        let has_sel = selected.is_some();
+                        if ui.add_enabled(has_sel, egui::Button::new("Delete")).clicked()
+                            && let Some((wp, name)) = selected.clone()
+                        {
+                            match presets::delete_preset(&self.presets_dir, &wp, &name) {
+                                Ok(()) => {
+                                    entries.retain(|p| !(p.wallpaper == wp && p.name == name));
+                                    *selected = None;
+                                    error.clear();
+                                }
+                                Err(e) => *error = e,
+                            }
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("Cancel").clicked() {
+                                outcome = ModalOutcome::Close;
+                            }
+                            if ui.add_enabled(has_sel, egui::Button::new("OK")).clicked() {
+                                load_target = selected.clone();
+                            }
+                        });
+                    });
+                    if let Some((wp, name)) = load_target {
+                        match presets::load_preset(&self.presets_dir, &wp, &name) {
+                            Ok(preset) => outcome = ModalOutcome::Apply(preset.properties),
+                            Err(e) => *error = e,
+                        }
+                    }
+                }
+                PresetModal::Share { text, error, status } => {
+                    ui.label(
+                        egui::RichText::new(
+                            "Back up or share this wallpaper's options as JSON. Paste JSON or Base64 below and press OK to apply it.",
+                        )
+                        .small(),
+                    );
+                    egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                        let resp = ui.add(
+                            egui::TextEdit::multiline(text)
+                                .code_editor()
+                                .desired_rows(12)
+                                .desired_width(f32::INFINITY),
+                        );
+                        if resp.changed() {
+                            status.clear();
+                            if text.len() > presets::MAX_BASE64_BYTES {
+                                *error = format!("Preset data is too large (max {} KB).", presets::MAX_IMPORT_BYTES / 1024);
+                            } else {
+                                let trimmed = text.strip_prefix('\u{feff}').unwrap_or(text).trim();
+                                if trimmed.is_empty() {
+                                    error.clear();
+                                } else if trimmed.starts_with('{') {
+                                    *error = presets::parse_preset_json(trimmed).err().unwrap_or_default();
+                                } else {
+                                    let decoded = presets::parse_preset_base64(trimmed).and_then(|m| presets::format_preset_json(&m));
+                                    match decoded {
+                                        Ok(pretty) => {
+                                            *text = pretty;
+                                            error.clear();
+                                            *status = "Decoded Base64 preset.".into();
+                                        }
+                                        Err(_) => {
+                                            *error = presets::parse_preset_import(text).err().unwrap_or_default();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    });
+                    if !error.is_empty() {
+                        ui.colored_label(ui.visuals().error_fg_color, error.as_str());
+                    } else if !status.is_empty() {
+                        ui.label(egui::RichText::new(status.as_str()).small().weak());
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label("JSON");
+                        if ui.button("Copy").clicked() {
+                            match presets::parse_preset_json(text).and_then(|m| presets::format_preset_json(&m)) {
+                                Ok(pretty) => {
+                                    ctx.copy_text(pretty);
+                                    error.clear();
+                                    *status = "Copied JSON.".into();
+                                }
+                                Err(e) => {
+                                    *error = e;
+                                    status.clear();
+                                }
+                            }
+                        }
+                        if ui.button("Paste").clicked() {
+                            match read_clipboard().and_then(|c| presets::parse_preset_json(&c)).and_then(|m| presets::format_preset_json(&m)) {
+                                Ok(pretty) => {
+                                    *text = pretty;
+                                    error.clear();
+                                    *status = "Pasted JSON.".into();
+                                }
+                                Err(e) => {
+                                    *error = e;
+                                    status.clear();
+                                }
+                            }
+                        }
+                    });
+                    ui.separator();
+                    ui.label(
+                        egui::RichText::new("If JSON formatting breaks when shared online, use Base64 Copy and Paste instead.")
+                            .small()
+                            .weak(),
+                    );
+                    ui.horizontal(|ui| {
+                        ui.label("Base64");
+                        if ui.button("Copy").clicked() {
+                            match presets::parse_preset_json(text).and_then(|m| presets::encode_preset_base64(&m)) {
+                                Ok(b64) => {
+                                    ctx.copy_text(b64);
+                                    error.clear();
+                                    *status = "Copied Base64.".into();
+                                }
+                                Err(e) => {
+                                    *error = e;
+                                    status.clear();
+                                }
+                            }
+                        }
+                        if ui.button("Paste").clicked() {
+                            match read_clipboard().and_then(|c| presets::parse_preset_base64(&c)).and_then(|m| presets::format_preset_json(&m)) {
+                                Ok(pretty) => {
+                                    *text = pretty;
+                                    error.clear();
+                                    *status = "Pasted Base64.".into();
+                                }
+                                Err(e) => {
+                                    *error = e;
+                                    status.clear();
+                                }
+                            }
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("Cancel").clicked() {
+                                outcome = ModalOutcome::Close;
+                            }
+                            let can_apply = error.is_empty() && !text.trim().is_empty();
+                            if ui.add_enabled(can_apply, egui::Button::new("OK")).clicked() {
+                                match presets::parse_preset_import(text) {
+                                    Ok(map) => outcome = ModalOutcome::Apply(map),
+                                    Err(e) => {
+                                        *error = e;
+                                        status.clear();
+                                    }
+                                }
+                            }
+                        });
+                    });
+                }
+            });
+        if !open {
+            return;
+        }
+        match outcome {
+            ModalOutcome::Keep => self.preset_modal = Some(modal),
+            ModalOutcome::Close => {}
+            ModalOutcome::Apply(map) => {
+                if let Err(e) = self.apply_preset(ctx, &map) {
+                    match &mut modal {
+                        PresetModal::Save { error, .. }
+                        | PresetModal::Load { error, .. }
+                        | PresetModal::Share { error, .. } => *error = e,
+                    }
+                    self.preset_modal = Some(modal);
+                }
+            }
+        }
     }
 
     fn playlist_file(&self, name: &str) -> PathBuf {
@@ -1016,6 +1345,39 @@ impl App {
                     ui.label("Not supported: missing file or helper.");
                 }
                 ui.separator();
+                ui.heading("Presets");
+                ui.horizontal(|ui| {
+                    if ui.button("Load").clicked() {
+                        let entries = presets::list_presets(&self.presets_dir, &item.id);
+                        self.preset_modal = Some(PresetModal::Load {
+                            show_all: false,
+                            for_wallpaper: item.id.clone(),
+                            entries,
+                            selected: None,
+                            error: String::new(),
+                        });
+                    }
+                    if ui.button("Save").clicked() {
+                        self.preset_modal = Some(PresetModal::Save {
+                            name: String::new(),
+                            error: String::new(),
+                        });
+                    }
+                    if ui.button("Share JSON").clicked() {
+                        let ov = presets::current_overrides_map(&self.props, &self.values);
+                        match presets::format_preset_json(&ov) {
+                            Ok(text) => {
+                                self.preset_modal = Some(PresetModal::Share {
+                                    text,
+                                    error: String::new(),
+                                    status: String::new(),
+                                });
+                            }
+                            Err(e) => self.message = e,
+                        }
+                    }
+                });
+                ui.separator();
                 ui.heading("Options");
                 if self.props.is_empty() {
                     ui.label("This wallpaper has no options.");
@@ -1259,6 +1621,7 @@ impl eframe::App for App {
         self.status_bar(ctx);
         self.settings_window(ctx);
         self.playlists_window(ctx);
+        self.preset_window(ctx);
         self.details(ctx);
         self.grid(ctx);
         if let Some(r) = ctx.memory(|m| m.focused()).filter(|_| self.by_keys).and_then(|id| ctx.read_response(id)) {
