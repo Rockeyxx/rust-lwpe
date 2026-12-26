@@ -266,6 +266,7 @@ struct App {
     items: Vec<Item>,
     status: Status,
     settings: Settings,
+    media_blocklist_text: String,
     show_settings: bool,
     show_playlists: bool,
     playlists_dir: PathBuf,
@@ -324,6 +325,7 @@ impl App {
             items: vec![],
             status: Status::default(),
             keys: settings.keys.clone(),
+            media_blocklist_text: settings.media_blocklist.join(", "),
             settings,
             show_settings: false,
             show_playlists: false,
@@ -1260,6 +1262,20 @@ impl App {
             ui.label(egui::RichText::new("High Performance skips the largest mip level on eligible scene textures to use less memory. Automatic does so when the scene is much larger than the screen.").small().weak());
             ui.checkbox(&mut self.settings.muted, "Mute all wallpapers");
             ui.label(egui::RichText::new("Each wallpaper has its own Volume in its options.").small().weak());
+            ui.horizontal(|ui| {
+                let l = ui.label("Media blocklist");
+                let r = ui
+                    .add(
+                        egui::TextEdit::singleline(&mut self.media_blocklist_text)
+                            .hint_text("e.g. spotify, chromium, vlc")
+                            .desired_width(220.0),
+                    )
+                    .labelled_by(l.id);
+                if r.changed() {
+                    self.settings.media_blocklist = model::parse_media_blocklist_text(&self.media_blocklist_text);
+                }
+            });
+            ui.label(egui::RichText::new("Comma-separated MPRIS players to ignore for now-playing (bus name without org.mpris.MediaPlayer2. or .instance suffix, Identity, or DesktopEntry).").small().weak());
             ui.label("Playback");
             let names = [("play", "Keep running"), ("mute", "Mute"), ("pause", "Pause"), ("stop", "Stop (free memory)")];
             egui::Grid::new("playback").num_columns(2).show(ui, |ui| {
@@ -1335,6 +1351,7 @@ impl App {
         self.show_settings = show;
         self.capturing = None;
         self.settings = Settings::from_json(&model::read_json(&model::config_dir().join("settings.json")));
+        self.media_blocklist_text = self.settings.media_blocklist.join(", ");
     }
 
     /// Settings > Controls: each action's keys, a button to add one, and a reset.
