@@ -1443,6 +1443,7 @@ impl App {
                     ui.end_row();
                 }
             });
+            self.application_rules_ui(ui);
             ui.horizontal(|ui| {
                 ui.label("Wallpaper Engine folder");
                 if ui.add_enabled(self.pick.is_none(), egui::Button::new("Browse…")).clicked() {
@@ -1496,6 +1497,66 @@ impl App {
         self.audio_sources.clear();
         self.audio_sources_loaded = false;
         self.audio_sources_rx = show.then(|| spawn_audio_sources(ctx.clone()));
+    }
+
+    /// Settings > Application rules: per-app overrides (app id substring, condition, action).
+    fn application_rules_ui(&mut self, ui: &mut egui::Ui) {
+        let count = self.settings.application_rules.len();
+        let header = if count == 0 { "Application rules".to_string() } else { format!("Application rules ({count})") };
+        egui::CollapsingHeader::new(header).id_salt("application_rules").show(ui, |ui| {
+            let mut remove = None;
+            let conditions = model::APP_CONDITIONS;
+            let actions = [("play", "Keep running"), ("mute", "Mute"), ("pause", "Pause"), ("stop", "Stop (free memory)")];
+            if count == 0 {
+                ui.label(egui::RichText::new("No application rules.").small().weak());
+            } else {
+                egui::ScrollArea::vertical().id_salt("app_rules_scroll").max_height(180.0).show(ui, |ui| {
+                    egui::Grid::new("application_rules_grid").num_columns(4).show(ui, |ui| {
+                        for (i, rule) in self.settings.application_rules.iter_mut().enumerate() {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut rule.app)
+                                    .id_salt(("app_rule_app", i))
+                                    .hint_text("app id")
+                                    .desired_width(110.0)
+                                    .char_limit(model::MAX_APPLICATION_RULE_APP_LEN),
+                            );
+                            egui::ComboBox::from_id_salt(("app_rule_cond", i))
+                                .selected_text(conditions.iter().find(|c| c.0 == rule.condition.as_str()).map_or("Is running", |c| c.1))
+                                .width(100.0)
+                                .show_ui(ui, |ui| {
+                                    for (v, n) in conditions {
+                                        ui.selectable_value(&mut rule.condition, v.to_string(), n);
+                                    }
+                                });
+                            egui::ComboBox::from_id_salt(("app_rule_action", i))
+                                .selected_text(actions.iter().find(|a| a.0 == rule.action.as_str()).map_or("Keep running", |a| a.1))
+                                .width(120.0)
+                                .show_ui(ui, |ui| {
+                                    for (v, n) in actions {
+                                        ui.selectable_value(&mut rule.action, v.to_string(), n);
+                                    }
+                                });
+                            if ui.small_button("Remove").clicked() {
+                                remove = Some(i);
+                            }
+                            ui.end_row();
+                        }
+                    });
+                });
+            }
+            if let Some(i) = remove {
+                self.settings.application_rules.remove(i);
+            }
+            let can_add = self.settings.application_rules.len() < model::MAX_APPLICATION_RULES;
+            if ui.add_enabled(can_add, egui::Button::new("Add rule")).clicked() {
+                self.settings.application_rules.push(model::ApplicationRule::default());
+            }
+            ui.label(
+                egui::RichText::new("Matches window app_id (case-insensitive substring). First matching rule overrides the global action for that condition on that window. Max 64 rules.")
+                    .small()
+                    .weak(),
+            );
+        });
     }
 
     /// Settings > Audio recording: source device, volume (0..=200, 50 = 1.0x), and threshold (0..=10).

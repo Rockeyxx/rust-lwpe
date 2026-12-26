@@ -208,6 +208,67 @@ pub fn config_dir() -> PathBuf {
     std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| home().join(".config")).join("rust-lwpe")
 }
 
+/// Maximum number of application rules loaded from `settings.json`.
+pub const MAX_APPLICATION_RULES: usize = 64;
+/// Maximum byte length of an application rule's `app` pattern.
+pub const MAX_APPLICATION_RULE_APP_LEN: usize = 256;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AppCondition {
+    Running,
+    Focused,
+    Maximized,
+    Fullscreen,
+}
+
+impl AppCondition {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "running" => Some(Self::Running),
+            "focused" => Some(Self::Focused),
+            "maximized" => Some(Self::Maximized),
+            "fullscreen" => Some(Self::Fullscreen),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApplicationRule {
+    pub app: String,
+    pub condition: AppCondition,
+    pub action: Action,
+}
+
+pub fn sanitize_app_name(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    (!s.is_empty() && s.len() <= MAX_APPLICATION_RULE_APP_LEN && !s.chars().any(char::is_control)).then(|| s.to_string())
+}
+
+pub fn app_matches(pattern: &str, app_id: &str) -> bool {
+    let Some(p) = sanitize_app_name(pattern) else { return false };
+    let id = app_id.trim();
+    !id.is_empty() && id.to_lowercase().contains(&p.to_lowercase())
+}
+
+pub fn parse_application_rules(v: Option<&Value>) -> Vec<ApplicationRule> {
+    let Some(arr) = v.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in arr {
+        if out.len() >= MAX_APPLICATION_RULES {
+            break;
+        }
+        let Some(obj) = entry.as_object() else { continue };
+        let Some(app) = obj.get("app").and_then(Value::as_str).and_then(sanitize_app_name) else { continue };
+        let Some(condition) = obj.get("condition").and_then(Value::as_str).and_then(AppCondition::parse) else { continue };
+        let Some(action) = parse_action(obj.get("action")) else { continue };
+        out.push(ApplicationRule { app, condition, action });
+    }
+    out
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     pub fix_for_kde: bool,
@@ -219,6 +280,7 @@ pub struct Settings {
     pub muted: bool,
     pub audio_output_device: Option<String>,
     pub rules: Rules,
+    pub application_rules: Vec<ApplicationRule>,
     pub displays: Value,
     pub playback_each: bool,
     pub post_processing: PostProcessing,
@@ -298,7 +360,7 @@ fn parse_action(v: Option<&Value>) -> Option<Action> {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { fix_for_kde: false, override_wallpaper: true, fps: 30.0, output: None, discrete_gpu: false, wallpaper_engine: None, muted: true, audio_output_device: None, rules: Rules::default(), displays: Value::Null, playback_each: true, post_processing: PostProcessing::default(), resolution: TextureResolution::default(), process_priority: ProcessPriority::default(), media_blocklist: Vec::new(), audio_input: AudioInputSettings::default() }
+        Self { fix_for_kde: false, override_wallpaper: true, fps: 30.0, output: None, discrete_gpu: false, wallpaper_engine: None, muted: true, audio_output_device: None, rules: Rules::default(), application_rules: Vec::new(), displays: Value::Null, playback_each: true, post_processing: PostProcessing::default(), resolution: TextureResolution::default(), process_priority: ProcessPriority::default(), media_blocklist: Vec::new(), audio_input: AudioInputSettings::default() }
     }
 }
 
@@ -319,13 +381,58 @@ impl Settings {
     }
 }
 
-pub fn action(rules: Rules, window: [bool; 3], loud: Option<bool>, battery: bool, asleep: bool) -> Action {
+/// Resolve the effective playback action for a set of mapped windows and system states.
+///
+/// Precedence:
+/// - For each window, each active condition (`focused`, `maximized`, `fullscreen`) starts
+///   at its global default from `rules`; the first matching `application_rules` entry for
+///   that window and condition overrides it (so `"play"` can exempt an app from global
+///   `"pause"` or `"stop"`).
+/// - The first matching `"running"` rule for each window adds its action on top.
+/// - System-wide rules (`audio`, `battery`, `sleep`) fold in with `Action::max`.
+/// - Across all windows and conditions, the strongest action wins (`Run < Mute < Pause < Stop`).
+pub fn action_with_apps<'a>(
+    rules: Rules,
+    app_rules: &[ApplicationRule],
+    windows: impl IntoIterator<Item = (&'a str, [bool; 3])>,
+    loud: Option<bool>,
+    battery: bool,
+    asleep: bool,
+) -> Action {
     let audio = match loud {
         Some(true) => rules.audio,
         None if rules.audio == Action::Mute => Action::Mute,
         _ => Action::Run,
     };
-    [(window[0], rules.focused), (window[1], rules.maximized), (window[2], rules.fullscreen), (battery, rules.battery), (asleep, rules.sleep)].into_iter().filter(|w| w.0).map(|w| w.1).fold(audio, Action::max)
+    let mut best = [(battery, rules.battery), (asleep, rules.sleep)].into_iter().filter(|w| w.0).map(|w| w.1).fold(audio, Action::max);
+    for (app_id, state) in windows {
+        let mut win_action = Action::Run;
+        let active = [
+            (AppCondition::Focused, state[0], rules.focused),
+            (AppCondition::Maximized, state[1], rules.maximized),
+            (AppCondition::Fullscreen, state[2], rules.fullscreen),
+        ];
+        for (cond, on, default) in active {
+            if !on {
+                continue;
+            }
+            let a = app_rules
+                .iter()
+                .find(|r| r.condition == cond && app_matches(&r.app, app_id))
+                .map_or(default, |r| r.action);
+            win_action = win_action.max(a);
+        }
+        if let Some(r) = app_rules.iter().find(|r| r.condition == AppCondition::Running && app_matches(&r.app, app_id)) {
+            win_action = win_action.max(r.action);
+        }
+        best = best.max(win_action);
+    }
+    best
+}
+
+#[cfg(test)]
+pub fn action(rules: Rules, window: [bool; 3], loud: Option<bool>, battery: bool, asleep: bool) -> Action {
+    action_with_apps(rules, &[], [("", window)], loud, battery, asleep)
 }
 
 pub fn on_battery(power_supply: &Path) -> bool {
@@ -505,6 +612,7 @@ pub fn load_settings_from(path: &Path) -> Settings {
         process_priority: ProcessPriority::parse(v.get("process_priority")),
         media_blocklist: parse_media_blocklist(v.get("media_blocklist")),
         audio_input: AudioInputSettings::parse(v.get("audioinputdevice"), v.get("audioinputvolume"), v.get("audioinputthreshold")),
+        application_rules: parse_application_rules(v.get("application_rules")),
         rules: {
             let flag = |k: &str| v.get(k).and_then(Value::as_bool).unwrap_or(true);
             let play = if flag("mute_fullscreen") { Action::Mute } else { Action::Run };
@@ -822,6 +930,7 @@ pub fn daemon(output: Option<&str>, fps: f32, layer: LayerLevel, sound: &Setting
     let mut eng = Engine::new(output, layer, &sound.displays, sound.playback_each)?;
     eng.set_fps(fps);
     eng.set_sound(sound.muted, sound.rules);
+    eng.application_rules = sound.application_rules.clone();
     eng.audio_output_device = sound.audio_output_device.clone();
     eng.post_processing = sound.post_processing;
     eng.texture_resolution = sound.resolution;
@@ -1222,6 +1331,110 @@ mod tests {
             assert_eq!(load_settings_from(&p).rules, want, "{json}");
         }
         let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn application_rules_parse_validate_and_enforce_bounds() {
+        assert!(parse_application_rules(None).is_empty());
+        assert!(parse_application_rules(Some(&json!(null))).is_empty());
+        assert!(parse_application_rules(Some(&json!("firefox"))).is_empty());
+        let overlong = "x".repeat(MAX_APPLICATION_RULE_APP_LEN + 1);
+        let max_valid = "a".repeat(MAX_APPLICATION_RULE_APP_LEN);
+        let parsed = parse_application_rules(Some(&json!([
+            {"app": "  Firefox  ", "condition": "maximized", "action": "play"},
+            {"app": "", "condition": "running", "action": "stop"},
+            {"app": "   ", "condition": "running", "action": "stop"},
+            {"app": "bad\napp", "condition": "running", "action": "stop"},
+            {"app": "bad\0app", "condition": "running", "action": "stop"},
+            {"app": overlong, "condition": "running", "action": "stop"},
+            {"app": max_valid, "condition": "running", "action": "mute"},
+            {"app": "vlc", "condition": "audio", "action": "pause"},
+            {"app": "vlc", "condition": "bogus", "action": "pause"},
+            {"app": "vlc", "condition": "focused", "action": "bogus"},
+            {"app": 42, "condition": "focused", "action": "pause"},
+            "not an object",
+            {"app": "blender", "condition": "running", "action": "stop"},
+            {"app": "mpv", "condition": "fullscreen", "action": "pause"},
+        ])));
+        assert_eq!(parsed, vec![
+            ApplicationRule { app: "Firefox".into(), condition: AppCondition::Maximized, action: Action::Run },
+            ApplicationRule { app: max_valid, condition: AppCondition::Running, action: Action::Mute },
+            ApplicationRule { app: "blender".into(), condition: AppCondition::Running, action: Action::Stop },
+            ApplicationRule { app: "mpv".into(), condition: AppCondition::Fullscreen, action: Action::Pause },
+        ]);
+
+        let many: Vec<Value> = (0..MAX_APPLICATION_RULES + 10)
+            .map(|i| json!({"app": format!("app{i}"), "condition": "running", "action": "pause"}))
+            .collect();
+        assert_eq!(parse_application_rules(Some(&json!(many))).len(), MAX_APPLICATION_RULES);
+
+        let p = std::env::temp_dir().join(format!("rust_lwpe_app_rules_{}.json", std::process::id()));
+        std::fs::write(&p, r#"{"application_rules":[{"app":"steam_app_","condition":"fullscreen","action":"stop"}]}"#).unwrap();
+        let s = load_settings_from(&p);
+        let _ = std::fs::remove_file(&p);
+        assert_eq!(s.application_rules, vec![ApplicationRule { app: "steam_app_".into(), condition: AppCondition::Fullscreen, action: Action::Stop }]);
+        assert!(Settings::default().application_rules.is_empty());
+    }
+
+    #[test]
+    fn application_rule_app_matching_is_case_insensitive_and_rejects_invalid_inputs() {
+        assert!(app_matches("firefox", "org.mozilla.firefox"));
+        assert!(app_matches("  FIREFOX  ", "firefox.desktop"));
+        assert!(app_matches("steam_app_", "Steam_App_1091500"));
+        assert!(!app_matches("vlc", "org.mozilla.firefox"));
+        assert!(!app_matches("firefox", ""));
+        assert!(!app_matches("firefox", "   "));
+        assert!(!app_matches("", "org.mozilla.firefox"));
+        assert!(!app_matches("   ", "org.mozilla.firefox"));
+        assert!(!app_matches("fire\nfox", "org.mozilla.firefox"));
+        assert!(!app_matches("fire\0fox", "org.mozilla.firefox"));
+        assert!(!app_matches(&"a".repeat(MAX_APPLICATION_RULE_APP_LEN + 1), &"a".repeat(MAX_APPLICATION_RULE_APP_LEN + 1)));
+    }
+
+    #[test]
+    fn application_rules_override_global_condition_per_window_and_respect_precedence() {
+        let r = Rules::default();
+        let rule = |app: &str, condition: AppCondition, action: Action| ApplicationRule { app: app.into(), condition, action };
+
+        // Global maximized=Pause, Firefox maximized=Run -> Run when only Firefox is maximized.
+        let rules_ff = [rule("firefox", AppCondition::Maximized, Action::Run)];
+        assert_eq!(action_with_apps(r, &rules_ff, [("org.mozilla.firefox", [true, true, false])], Some(false), false, false), Action::Run);
+
+        // Firefox exempted, another window maximized -> global Pause wins across windows.
+        assert_eq!(action_with_apps(r, &rules_ff, [("org.mozilla.firefox", [true, true, false]), ("code", [true, true, false])], Some(false), false, false), Action::Pause);
+
+        // Global fullscreen=Stop, mpv fullscreen=Mute -> Mute overrides Stop for mpv.
+        let rules_mpv = [rule("mpv", AppCondition::Fullscreen, Action::Mute)];
+        assert_eq!(action_with_apps(r, &rules_mpv, [("mpv", [true, false, true])], Some(false), false, false), Action::Mute);
+
+        // Running rule applies even when the window is unfocused.
+        let rules_blender = [rule("blender", AppCondition::Running, Action::Stop)];
+        assert_eq!(action_with_apps(r, &rules_blender, [("blender", [false, false, false])], Some(false), false, false), Action::Stop);
+        assert_eq!(action_with_apps(r, &rules_blender, [("org.mozilla.firefox", [true, false, false])], Some(false), false, false), Action::Run);
+
+        // Running rule folds with global window rules rather than disabling them.
+        let rules_obs = [rule("obs", AppCondition::Running, Action::Run)];
+        assert_eq!(action_with_apps(r, &rules_obs, [("com.obsproject.Studio", [true, false, true])], Some(false), false, false), Action::Stop);
+
+        // Focused override applies to focused condition.
+        let rules_focus = [rule("godot", AppCondition::Focused, Action::Pause)];
+        assert_eq!(action_with_apps(r, &rules_focus, [("org.godotengine.Editor", [true, false, false])], Some(false), false, false), Action::Pause);
+
+        // First matching rule wins for the same (window, condition), enabling specific exceptions before broad rules.
+        let rules_order = [
+            rule("code-insiders", AppCondition::Maximized, Action::Run),
+            rule("code", AppCondition::Maximized, Action::Pause),
+        ];
+        assert_eq!(action_with_apps(r, &rules_order, [("code-insiders", [true, true, false])], Some(false), false, false), Action::Run);
+        assert_eq!(action_with_apps(r, &rules_order, [("code", [true, true, false])], Some(false), false, false), Action::Pause);
+
+        // System-wide rules (audio, battery, sleep) still apply alongside a "play" window override.
+        assert_eq!(action_with_apps(r, &rules_ff, [("org.mozilla.firefox", [true, true, false])], Some(true), false, false), Action::Mute);
+        assert_eq!(action_with_apps(Rules { battery: Action::Pause, ..r }, &rules_ff, [("org.mozilla.firefox", [true, true, false])], Some(false), true, false), Action::Pause);
+        assert_eq!(action_with_apps(r, &rules_ff, [("org.mozilla.firefox", [true, true, false])], Some(false), false, true), Action::Stop);
+
+        // Empty app_id never matches an application rule, so global defaults still apply.
+        assert_eq!(action_with_apps(r, &rules_ff, [("", [true, true, false])], Some(false), false, false), Action::Pause);
     }
 
     #[test]

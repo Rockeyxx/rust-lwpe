@@ -59,7 +59,7 @@ Each feature counts as 1 when it is done, as 0.5 when only part of it is done, a
 | Playlists | partly | presets per entry, day of week, day and night, change at login or when a video ends, change while paused, transitions |
 | Playback rules (focused, maximized, fullscreen, audio, battery) | done | |
 | Display asleep rule | done | |
-| Application rules | missing | |
+| Application rules | partly | `play`/`mute`/`pause`/`stop` actions on mapped windows matching `app_id` (`running`, `focused`, `maximized`, `fullscreen`); no `audio` condition, background processes without a window, or load wallpaper/playlist/profile actions |
 | Multiple monitors (own wallpaper, duplicate, extend) | done | |
 | Monitor splits | missing | |
 | More display actions (mute one display, copy, swap, flip a clone) | missing | |

@@ -2,7 +2,7 @@
 
 use crate::render::Renderer;
 use crate::scene::{self, Assets};
-use crate::ctl::{Action, Rules};
+use crate::ctl::{Action, ApplicationRule, Rules};
 use crate::playlist::{self, Playlist};
 use crate::script::SoundCmd;
 use crate::screens::{self, Group, Mode, ScreenInfo};
@@ -255,6 +255,7 @@ pub struct Engine {
     pub audio_input: crate::audio::AudioInputSettings,
     muted: bool,
     rules: Rules,
+    pub application_rules: Vec<ApplicationRule>,
     listener: Option<crate::sound::Listener>,
     battery: (Option<Instant>, bool),
     sleep: (Option<Instant>, HashMap<String, bool>),
@@ -370,6 +371,7 @@ impl Engine {
             audio_input: Default::default(),
             muted: true,
             rules: Rules { focused: Action::Run, maximized: Action::Run, fullscreen: Action::Run, audio: Action::Run, battery: Action::Run, sleep: Action::Run },
+            application_rules: Vec::new(),
             listener: None,
             battery: (None, false),
             sleep: (None, HashMap::new()),
@@ -982,7 +984,8 @@ impl Engine {
                         } else {
                             self.wl.state.outputs.get(&m.0).is_some_and(|o| self.sleep.1.get(&o.info.name).copied().unwrap_or(false))
                         };
-                    crate::ctl::action(self.rules, self.wl.state.window(self.playback_each.then_some(m.0)), loud, battery, asleep)
+                    let on = self.playback_each.then_some(m.0);
+                    crate::ctl::action_with_apps(self.rules, &self.application_rules, self.wl.state.windows(on), loud, battery, asleep)
                 })
                 .min()
                 .unwrap_or(Action::Run);

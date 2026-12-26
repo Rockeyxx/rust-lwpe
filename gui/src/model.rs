@@ -226,6 +226,75 @@ pub fn shapes_differ(aspect: Option<f64>, screen: Option<[f64; 2]>) -> bool {
     }
 }
 
+pub const MAX_APPLICATION_RULES: usize = 64;
+pub const MAX_APPLICATION_RULE_APP_LEN: usize = 256;
+
+/// Application rule conditions supported by the daemon (settings value and UI label).
+/// `"audio"` is intentionally omitted because per-app audio attribution is not wired yet.
+pub const APP_CONDITIONS: [(&str, &str); 4] = [
+    ("running", "Is running"),
+    ("focused", "Is focused"),
+    ("maximized", "Is maximized"),
+    ("fullscreen", "Is fullscreen"),
+];
+
+pub const APP_ACTIONS: [&str; 4] = ["play", "mute", "pause", "stop"];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApplicationRule {
+    pub app: String,
+    pub condition: String,
+    pub action: String,
+}
+
+impl Default for ApplicationRule {
+    fn default() -> Self {
+        Self { app: String::new(), condition: "running".into(), action: "pause".into() }
+    }
+}
+
+pub fn sanitize_app_name(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    (!s.is_empty() && s.len() <= MAX_APPLICATION_RULE_APP_LEN && !s.chars().any(char::is_control)).then(|| s.to_string())
+}
+
+impl ApplicationRule {
+    pub fn normalized(&self) -> Option<Self> {
+        let app = sanitize_app_name(&self.app)?;
+        let condition = APP_CONDITIONS.iter().find(|c| c.0 == self.condition.as_str())?.0.to_string();
+        let action = APP_ACTIONS.iter().copied().find(|&a| a == self.action.as_str())?.to_string();
+        Some(Self { app, condition, action })
+    }
+
+    pub fn to_json(&self) -> Option<Value> {
+        let n = self.normalized()?;
+        Some(json!({ "app": n.app, "condition": n.condition, "action": n.action }))
+    }
+}
+
+/// Normalize application rules: drop empty or invalid entries and cap list length.
+pub fn normalize_application_rules(rules: &[ApplicationRule]) -> Vec<ApplicationRule> {
+    rules.iter().filter_map(ApplicationRule::normalized).take(MAX_APPLICATION_RULES).collect()
+}
+
+pub fn parse_application_rules_json(v: Option<&Value>) -> Vec<ApplicationRule> {
+    let Some(arr) = v.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in arr {
+        if out.len() >= MAX_APPLICATION_RULES {
+            break;
+        }
+        let Some(obj) = entry.as_object() else { continue };
+        let Some(app) = obj.get("app").and_then(Value::as_str).and_then(sanitize_app_name) else { continue };
+        let Some(condition) = obj.get("condition").and_then(Value::as_str).filter(|c| APP_CONDITIONS.iter().any(|k| k.0 == *c)) else { continue };
+        let Some(action) = obj.get("action").and_then(Value::as_str).filter(|a| APP_ACTIONS.contains(a)) else { continue };
+        out.push(ApplicationRule { app, condition: condition.to_string(), action: action.to_string() });
+    }
+    out
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     pub fix_for_kde: bool,
@@ -238,6 +307,7 @@ pub struct Settings {
     pub audio_output_device: Option<String>,
     pub playback: [String; 6],
     pub playback_screens: String,
+    pub application_rules: Vec<ApplicationRule>,
     pub post_processing: String,
     pub resolution: String,
     pub process_priority: String,
@@ -377,7 +447,7 @@ pub fn parse_pactl_sources(output: &str) -> Vec<String> {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { fix_for_kde: false, override_wallpaper: true, fps: 30.0, output: String::new(), discrete_gpu: false, wallpaper_engine: String::new(), muted: true, audio_output_device: None, playback: ["play", "pause", "stop", "mute", "play", "stop"].map(String::from), playback_screens: "each".into(), post_processing: "enabled".into(), resolution: "full".into(), process_priority: "normal".into(), media_blocklist: Vec::new(), audio_input_device: AUDIO_INPUT_DEFAULT_DEVICE.into(), audio_input_volume: AUDIO_INPUT_DEFAULT_VOLUME, audio_input_threshold: AUDIO_INPUT_DEFAULT_THRESHOLD, displays: Value::Null, keys: Default::default() }
+        Self { fix_for_kde: false, override_wallpaper: true, fps: 30.0, output: String::new(), discrete_gpu: false, wallpaper_engine: String::new(), muted: true, audio_output_device: None, playback: ["play", "pause", "stop", "mute", "play", "stop"].map(String::from), playback_screens: "each".into(), application_rules: Vec::new(), post_processing: "enabled".into(), resolution: "full".into(), process_priority: "normal".into(), media_blocklist: Vec::new(), audio_input_device: AUDIO_INPUT_DEFAULT_DEVICE.into(), audio_input_volume: AUDIO_INPUT_DEFAULT_VOLUME, audio_input_threshold: AUDIO_INPUT_DEFAULT_THRESHOLD, displays: Value::Null, keys: Default::default() }
     }
 }
 
@@ -394,6 +464,7 @@ impl Settings {
             muted: v.get("muted").and_then(Value::as_bool).unwrap_or(d.muted),
             audio_output_device: v.get("audio_output_device").and_then(Value::as_str).and_then(parse_audio_output_device),
             playback_screens: if v.get("playback_screens").and_then(Value::as_str) == Some("all") { "all".into() } else { d.playback_screens.clone() },
+            application_rules: parse_application_rules_json(v.get("application_rules")),
             post_processing: v.get("post_processing").and_then(Value::as_str).filter(|p| POST_PROCESSING.iter().any(|l| l.0 == *p)).unwrap_or(&d.post_processing).to_string(),
             resolution: v.get("resolution").and_then(Value::as_str).filter(|r| TEXTURE_RESOLUTION.iter().any(|l| l.0 == *r)).unwrap_or(&d.resolution).to_string(),
             process_priority: v.get("process_priority").and_then(Value::as_str).filter(|p| PROCESS_PRIORITY.iter().any(|l| l.0 == *p)).unwrap_or(&d.process_priority).to_string(),
@@ -446,6 +517,7 @@ impl Settings {
             "playback_battery": self.playback[4],
             "playback_sleep": self.playback[5],
             "playback_screens": self.playback_screens,
+            "application_rules": self.application_rules.iter().filter_map(ApplicationRule::to_json).take(MAX_APPLICATION_RULES).collect::<Vec<_>>(),
             "post_processing": self.post_processing,
             "resolution": self.resolution,
             "process_priority": self.process_priority,
@@ -461,7 +533,9 @@ impl Settings {
 
 /// Whether saving `new` over `saved` changes anything the daemon reads; the app's keys are not.
 pub fn needs_restart(saved: &Settings, new: &Settings) -> bool {
-    Settings { keys: new.keys.clone(), ..saved.clone() } != *new
+    let left = Settings { keys: new.keys.clone(), application_rules: normalize_application_rules(&saved.application_rules), ..saved.clone() };
+    let right = Settings { application_rules: normalize_application_rules(&new.application_rules), ..new.clone() };
+    left != right
 }
 
 pub fn config_dir() -> PathBuf {
@@ -1037,6 +1111,54 @@ mod tests {
         let j = s.to_json();
         assert_eq!(j["keys"]["stop_daemon"], json!(["Ctrl+Q"]));
         assert_eq!(Settings::from_json(&j).keys, s.keys);
+    }
+
+    #[test]
+    fn application_rules_round_trip_validate_cap_and_restart_daemon() {
+        let d = Settings::default();
+        assert!(d.application_rules.is_empty());
+        assert_eq!(d.to_json()["application_rules"], json!([]));
+        assert!(Settings::from_json(&json!({"application_rules": "firefox"})).application_rules.is_empty());
+
+        let overlong = "x".repeat(MAX_APPLICATION_RULE_APP_LEN + 1);
+        let max_valid = "a".repeat(MAX_APPLICATION_RULE_APP_LEN);
+        let raw = json!({"application_rules": [
+            {"app": "  Firefox  ", "condition": "maximized", "action": "play"},
+            {"app": "", "condition": "running", "action": "stop"},
+            {"app": "bad\napp", "condition": "running", "action": "stop"},
+            {"app": overlong, "condition": "running", "action": "stop"},
+            {"app": max_valid, "condition": "running", "action": "mute"},
+            {"app": "vlc", "condition": "audio", "action": "pause"},
+            {"app": "vlc", "condition": "focused", "action": "bogus"},
+            {"app": "blender", "condition": "running", "action": "stop"},
+        ]});
+        let loaded = Settings::from_json(&raw);
+        assert_eq!(loaded.application_rules, vec![
+            ApplicationRule { app: "Firefox".into(), condition: "maximized".into(), action: "play".into() },
+            ApplicationRule { app: max_valid.clone(), condition: "running".into(), action: "mute".into() },
+            ApplicationRule { app: "blender".into(), condition: "running".into(), action: "stop".into() },
+        ]);
+        let j = loaded.to_json();
+        assert_eq!(j["application_rules"], json!([
+            {"app": "Firefox", "condition": "maximized", "action": "play"},
+            {"app": max_valid, "condition": "running", "action": "mute"},
+            {"app": "blender", "condition": "running", "action": "stop"},
+        ]));
+        assert_eq!(Settings::from_json(&j), loaded);
+        assert!(needs_restart(&d, &loaded));
+
+        let with_blank = Settings { application_rules: vec![ApplicationRule::default()], ..d.clone() };
+        assert!(!needs_restart(&d, &with_blank));
+        assert_eq!(with_blank.to_json()["application_rules"], json!([]));
+
+        let many: Vec<Value> = (0..MAX_APPLICATION_RULES + 8)
+            .map(|i| json!({"app": format!("app{i}"), "condition": "running", "action": "pause"}))
+            .collect();
+        assert_eq!(Settings::from_json(&json!({"application_rules": many})).application_rules.len(), MAX_APPLICATION_RULES);
+        let too_many: Vec<ApplicationRule> = (0..MAX_APPLICATION_RULES + 8)
+            .map(|i| ApplicationRule { app: format!("app{i}"), condition: "running".into(), action: "pause".into() })
+            .collect();
+        assert_eq!(Settings { application_rules: too_many, ..d }.to_json()["application_rules"].as_array().unwrap().len(), MAX_APPLICATION_RULES);
     }
 
     #[test]
