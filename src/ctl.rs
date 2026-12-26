@@ -289,6 +289,7 @@ pub struct Settings {
     pub process_priority: ProcessPriority,
     pub media_blocklist: Vec<String>,
     pub audio_input: AudioInputSettings,
+    pub pause_vram: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -361,7 +362,7 @@ fn parse_action(v: Option<&Value>) -> Option<Action> {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { fix_for_kde: false, override_wallpaper: true, fps: 30.0, output: None, discrete_gpu: false, wallpaper_engine: None, muted: true, audio_output_device: None, rules: Rules::default(), application_rules: Vec::new(), displays: Value::Null, playback_each: true, post_processing: PostProcessing::default(), resolution: TextureResolution::default(), msaa: Msaa::default(), process_priority: ProcessPriority::default(), media_blocklist: Vec::new(), audio_input: AudioInputSettings::default() }
+        Self { fix_for_kde: false, override_wallpaper: true, fps: 30.0, output: None, discrete_gpu: false, wallpaper_engine: None, muted: true, audio_output_device: None, rules: Rules::default(), application_rules: Vec::new(), displays: Value::Null, playback_each: true, post_processing: PostProcessing::default(), resolution: TextureResolution::default(), msaa: Msaa::default(), process_priority: ProcessPriority::default(), media_blocklist: Vec::new(), audio_input: AudioInputSettings::default(), pause_vram: false }
     }
 }
 
@@ -614,6 +615,7 @@ pub fn load_settings_from(path: &Path) -> Settings {
         process_priority: ProcessPriority::parse(v.get("process_priority")),
         media_blocklist: parse_media_blocklist(v.get("media_blocklist")),
         audio_input: AudioInputSettings::parse(v.get("audioinputdevice"), v.get("audioinputvolume"), v.get("audioinputthreshold")),
+        pause_vram: v.get("pause_vram").and_then(Value::as_bool).unwrap_or(false),
         application_rules: parse_application_rules(v.get("application_rules")),
         rules: {
             let flag = |k: &str| v.get(k).and_then(Value::as_bool).unwrap_or(true);
@@ -866,9 +868,10 @@ pub fn send(cmd: &str, as_json: bool) -> R<()> {
 
 fn status_lines(v: &Value) -> Vec<String> {
     let layer = v["layer"].as_str().unwrap_or("?");
+    let vram_note = if v["vram_paused"] == true { " (paused: VRAM exhausted)" } else { "" };
     let mut out = vec![match v.get("playing").and_then(Value::as_str) {
-        Some(id) => format!("playing {id} on {} ({layer})  rss {} kB  private_dirty {} kB", v["output"].as_str().unwrap_or("default screen"), v["rss_kb"], v["private_dirty_kb"]),
-        None => format!("idle ({layer})  rss {} kB  private_dirty {} kB", v["rss_kb"], v["private_dirty_kb"]),
+        Some(id) => format!("playing {id} on {} ({layer})  rss {} kB  private_dirty {} kB{vram_note}", v["output"].as_str().unwrap_or("default screen"), v["rss_kb"], v["private_dirty_kb"]),
+        None => format!("idle ({layer})  rss {} kB  private_dirty {} kB{vram_note}", v["rss_kb"], v["private_dirty_kb"]),
     }];
     for s in v.get("screens").and_then(Value::as_array).into_iter().flatten() {
         let (name, key) = (s["name"].as_str().unwrap_or("?"), s["key"].as_str().unwrap_or(""));
@@ -883,6 +886,9 @@ fn status_lines(v: &Value) -> Vec<String> {
         let mut flags = Vec::new();
         if s["paused"] == true {
             flags.push("paused");
+        }
+        if s["vram_paused"] == true {
+            flags.push("VRAM exhausted");
         }
         if s["muted"] == true {
             flags.push("muted");
@@ -988,6 +994,7 @@ pub fn daemon(output: Option<&str>, fps: f32, layer: LayerLevel, sound: &Setting
     eng.msaa = sound.msaa;
     crate::media::set_blocklist(&sound.media_blocklist);
     eng.audio_input = sound.audio_input.clone();
+    eng.pause_vram = sound.pause_vram;
     let infos = eng.infos();
     let first_key = crate::screens::first(&infos).map(|i| crate::screens::keys(&infos)[i].clone());
     eng.saved = load_screens(&screens_file(), &state_file(), first_key.as_deref());
@@ -1077,6 +1084,7 @@ fn handle(eng: &mut Engine, s: UnixStream, assets: Option<&Path>, output: Option
             "screen": eng.first().1,
             "screens": eng.status(),
             "paused": eng.all_paused(),
+            "vram_paused": eng.is_vram_paused(),
             "muted": eng.is_muted(),
             "fps": fps,
             "layer": layer.as_str(),
@@ -1979,6 +1987,36 @@ mod tests {
             "  DP-1 (Acme B): playing 7 (paused)",
             "  DP-2 (Acme C): playing 8 (muted)",
             "  DP-3 (Acme D): playing 9 (paused, muted)",
+        ]);
+    }
+
+    #[test]
+    fn pause_vram_defaults_false_and_parses_booleans() {
+        assert!(!Settings::default().pause_vram);
+        let p = std::env::temp_dir().join(format!("rust_lwpe_settings_pause_vram_{}.json", std::process::id()));
+        for (raw, want) in [
+            (r#"{}"#, false),
+            (r#"{"pause_vram":false}"#, false),
+            (r#"{"pause_vram":true}"#, true),
+            (r#"{"pause_vram":"true"}"#, false),
+            (r#"{"pause_vram":1}"#, false),
+        ] {
+            std::fs::write(&p, raw).unwrap();
+            assert_eq!(load_settings_from(&p).pause_vram, want, "{raw}");
+        }
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn status_marks_vram_exhausted_only_when_set() {
+        let v = json!({"playing": "42", "output": null, "layer": "background", "vram_paused": true, "rss_kb": 1, "private_dirty_kb": 2, "screens": [
+            {"name": "eDP-1", "key": "Acme A", "anchor": "eDP-1", "playing": "42", "paused": false, "vram_paused": true, "muted": false},
+            {"name": "DP-1", "key": "Acme B", "anchor": "DP-1", "playing": "7", "paused": true, "vram_paused": true, "muted": true},
+        ]});
+        assert_eq!(status_lines(&v), [
+            "playing 42 on default screen (background)  rss 1 kB  private_dirty 2 kB (paused: VRAM exhausted)",
+            "  eDP-1 (Acme A): playing 42 (VRAM exhausted)",
+            "  DP-1 (Acme B): playing 7 (paused, VRAM exhausted, muted)",
         ]);
     }
 }

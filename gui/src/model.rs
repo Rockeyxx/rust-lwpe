@@ -302,6 +302,7 @@ pub struct Settings {
     pub fps: f32,
     pub output: String,
     pub discrete_gpu: bool,
+    pub pause_vram: bool,
     pub wallpaper_engine: String,
     pub muted: bool,
     pub audio_output_device: Option<String>,
@@ -451,7 +452,7 @@ pub fn parse_pactl_sources(output: &str) -> Vec<String> {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { fix_for_kde: false, override_wallpaper: true, fps: 30.0, output: String::new(), discrete_gpu: false, wallpaper_engine: String::new(), muted: true, audio_output_device: None, playback: ["play", "pause", "stop", "mute", "play", "stop"].map(String::from), playback_screens: "each".into(), application_rules: Vec::new(), post_processing: "enabled".into(), resolution: "full".into(), msaa: "none".into(), process_priority: "normal".into(), media_blocklist: Vec::new(), audio_input_device: AUDIO_INPUT_DEFAULT_DEVICE.into(), audio_input_volume: AUDIO_INPUT_DEFAULT_VOLUME, audio_input_threshold: AUDIO_INPUT_DEFAULT_THRESHOLD, displays: Value::Null, keys: Default::default() }
+        Self { fix_for_kde: false, override_wallpaper: true, fps: 30.0, output: String::new(), discrete_gpu: false, pause_vram: false, wallpaper_engine: String::new(), muted: true, audio_output_device: None, playback: ["play", "pause", "stop", "mute", "play", "stop"].map(String::from), playback_screens: "each".into(), application_rules: Vec::new(), post_processing: "enabled".into(), resolution: "full".into(), msaa: "none".into(), process_priority: "normal".into(), media_blocklist: Vec::new(), audio_input_device: AUDIO_INPUT_DEFAULT_DEVICE.into(), audio_input_volume: AUDIO_INPUT_DEFAULT_VOLUME, audio_input_threshold: AUDIO_INPUT_DEFAULT_THRESHOLD, displays: Value::Null, keys: Default::default() }
     }
 }
 
@@ -464,6 +465,7 @@ impl Settings {
             fps: v.get("fps").and_then(Value::as_f64).map(|x| x as f32).unwrap_or(d.fps),
             output: v.get("output").and_then(Value::as_str).unwrap_or("").to_string(),
             discrete_gpu: v.get("discrete_gpu").and_then(Value::as_bool).unwrap_or(d.discrete_gpu),
+            pause_vram: v.get("pause_vram").and_then(Value::as_bool).unwrap_or(d.pause_vram),
             wallpaper_engine: v.get("wallpaper_engine").and_then(Value::as_str).unwrap_or("").to_string(),
             muted: v.get("muted").and_then(Value::as_bool).unwrap_or(d.muted),
             audio_output_device: v.get("audio_output_device").and_then(Value::as_str).and_then(parse_audio_output_device),
@@ -512,6 +514,7 @@ impl Settings {
             "fps": self.fps,
             "output": if out.is_empty() { Value::Null } else { Value::from(out) },
             "discrete_gpu": self.discrete_gpu,
+            "pause_vram": self.pause_vram,
             "wallpaper_engine": if we.is_empty() { Value::Null } else { Value::from(we) },
             "muted": self.muted,
             "audio_output_device": self.audio_output_device.as_deref().and_then(parse_audio_output_device).map_or(Value::Null, Value::from),
@@ -1249,6 +1252,20 @@ malformed line without tabs
             assert_eq!(Settings::from_json(&json!({"msaa": bad})).msaa, "none", "{bad}");
         }
         assert!(!needs_restart(&d, &Settings::from_json(&json!({"msaa": "none"}))));
+    }
+
+    #[test]
+    fn pause_vram_round_trips_and_restarts_the_daemon() {
+        let d = Settings::default();
+        assert!(!d.pause_vram);
+        assert_eq!(d.to_json()["pause_vram"], false);
+        let s = Settings { pause_vram: true, ..d.clone() };
+        assert_eq!(s.to_json()["pause_vram"], true);
+        assert_eq!(Settings::from_json(&s.to_json()), s);
+        assert!(!Settings::from_json(&json!({"pause_vram": "yes"})).pause_vram);
+        assert!(!Settings::from_json(&json!({})).pause_vram);
+        assert!(needs_restart(&d, &s));
+        assert!(needs_restart(&s, &d));
     }
 
     #[test]
