@@ -69,15 +69,25 @@ struct Screen {
 }
 
 impl Screen {
-    fn new(gpu: &Gpu, surface: Surface, vk_surface: vk::SurfaceKHR, (w, h): (u32, u32)) -> R<Self> {
-        let sc = Swapchain::new(gpu, vk_surface, w, h)?;
-        let d = &gpu.device;
-        unsafe {
-            let cb = d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(gpu.pool).command_buffer_count(1))?[0];
-            let fence = d.create_fence(&vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED), None)?;
-            let acquired = d.create_semaphore(&vk::SemaphoreCreateInfo::default(), None)?;
-            let rendered = semaphores(gpu, sc.images.len())?;
-            Ok(Screen { surface, vk_surface, sc, cb, fence, acquired, rendered })
+    fn new(gpu: &Gpu, wl: &mut Wl, surface: Surface, vk_surface: vk::SurfaceKHR, (w, h): (u32, u32)) -> R<Self> {
+        let init = (|| -> R<(Swapchain, vk::CommandBuffer, vk::Fence, vk::Semaphore, Vec<vk::Semaphore>)> {
+            let sc = Swapchain::new(gpu, vk_surface, w, h)?;
+            let d = &gpu.device;
+            unsafe {
+                let cb = d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(gpu.pool).command_buffer_count(1))?[0];
+                let fence = d.create_fence(&vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED), None)?;
+                let acquired = d.create_semaphore(&vk::SemaphoreCreateInfo::default(), None)?;
+                let rendered = semaphores(gpu, sc.images.len())?;
+                Ok((sc, cb, fence, acquired, rendered))
+            }
+        })();
+        match init {
+            Ok((sc, cb, fence, acquired, rendered)) => Ok(Screen { surface, vk_surface, sc, cb, fence, acquired, rendered }),
+            Err(e) => {
+                gpu.destroy_surface(vk_surface);
+                wl.destroy(surface);
+                Err(e)
+            }
         }
     }
 
@@ -399,13 +409,7 @@ impl Engine {
             }
         };
         eprintln!("rust-lwpe: gpu {} (window)", gpu.name);
-        let screen = match Screen::new(&gpu, surface, vk_surface, size) {
-            Ok(s) => s,
-            Err(e) => {
-                gpu.destroy_surface(vk_surface);
-                return Err(e);
-            }
-        };
+        let screen = Screen::new(&gpu, &mut wl, surface, vk_surface, size)?;
         let mut screens = HashMap::new();
         screens.insert(crate::wl::WINDOW_ID, screen);
         let mut eng = Engine {
@@ -501,7 +505,7 @@ impl Engine {
                 }
             };
             let gpu = self.gpu.as_ref().unwrap();
-            self.screens.insert(info.id, Screen::new(gpu, surface, vk_surface, size)?);
+            self.screens.insert(info.id, Screen::new(gpu, &mut self.wl, surface, vk_surface, size)?);
             eprintln!("rust-lwpe: screen {} ({}) {}x{} at {:?}", info.name, screens::plain_key(&info), size.0, size.1, info.pos);
         }
         self.regroup()
