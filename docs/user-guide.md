@@ -201,7 +201,7 @@ Single-mip textures, pixel-art textures, sprite sheets, LUTs, masks, morph maps,
 | Level | `settings.json` | Behavior |
 |---|---|---|
 | Normal (default) | `"normal"` | leaves the daemon at the priority it was launched with |
-| Below normal | `"belownormal"` | sets the daemon to nice 10 with `setpriority` before starting threads or helper processes, so video, sound, audio capture and web helpers inherit the lower priority |
+| Below normal | `"belownormal"` | sets the daemon to nice 10 (or leaves it lower if already at nice 10 or above) with `setpriority` before starting threads or helper processes, so video, sound, audio capture and web helpers inherit the lower priority |
 
 **Normal** never raises priority above the launch value, which would require extra privileges. Changing this setting in the desktop app restarts a running daemon so switching from **Below normal** back to **Normal** takes effect. If `setpriority` fails, the daemon logs a warning to stderr and keeps running.
 

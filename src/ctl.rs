@@ -35,6 +35,16 @@ pub enum ProcessPriority {
     BelowNormal,
 }
 
+fn parse_nice_from_stat(stat: &str) -> Option<i32> {
+    let rest = stat.rsplit_once(')')?.1;
+    // After ") ", field 3 (state) is index 0, so field 19 (nice) is index 16.
+    rest.split_whitespace().nth(16)?.parse().ok()
+}
+
+fn should_lower_nice(current: Option<i32>, target: i32) -> bool {
+    current.is_none_or(|c| c < target)
+}
+
 impl ProcessPriority {
     pub fn parse(v: Option<&Value>) -> Self {
         match v.and_then(Value::as_str) {
@@ -54,6 +64,10 @@ impl ProcessPriority {
 
     pub fn apply(self) {
         let Some(prio) = self.nice_target() else { return };
+        let current = std::fs::read_to_string("/proc/self/stat").ok().and_then(|s| parse_nice_from_stat(&s));
+        if !should_lower_nice(current, prio) {
+            return;
+        }
         // On Linux `who = 0` targets the calling thread; calling this before spawning threads or helpers
         // ensures they inherit the nice value.
         if unsafe { setpriority(PRIO_PROCESS, 0, prio) } != 0 {
@@ -1025,6 +1039,18 @@ mod tests {
             assert_eq!(TextureResolution::parse(Some(&v)), want, "{v}");
         }
         assert_eq!(TextureResolution::parse(None), TextureResolution::Full);
+    }
+
+    #[test]
+    fn process_priority_never_raises_existing_lower_nice() {
+        assert_eq!(parse_nice_from_stat("123 (rust (lwpe)) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 35 15 1"), Some(15));
+        assert_eq!(parse_nice_from_stat("123 (rust-lwpe) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 20 0 1"), Some(0));
+        assert_eq!(parse_nice_from_stat("bad"), None);
+        assert!(should_lower_nice(None, 10));
+        assert!(should_lower_nice(Some(0), 10));
+        assert!(should_lower_nice(Some(9), 10));
+        assert!(!should_lower_nice(Some(10), 10));
+        assert!(!should_lower_nice(Some(15), 10));
     }
 
     #[test]
