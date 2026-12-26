@@ -111,6 +111,20 @@ impl WindowState {
     }
 }
 
+struct Toplevel {
+    handle: top::ZwlrForeignToplevelHandleV1,
+    state: [bool; 3],
+    outputs: Vec<wl_output::WlOutput>,
+    app_id: String,
+}
+
+struct PlasmaWindow {
+    handle: pwin::OrgKdePlasmaWindow,
+    state: [bool; 3],
+    geometry: [i32; 4],
+    app_id: String,
+}
+
 pub struct State {
     pub outputs: HashMap<u32, Output>,
     ignore_outputs: bool,
@@ -118,8 +132,8 @@ pub struct State {
     dpms: Option<kdpms_mgr::OrgKdeKwinDpmsManager>,
     pub window: Option<WindowState>,
     pub changed: bool,
-    toplevels: Vec<(top::ZwlrForeignToplevelHandleV1, [bool; 3], Vec<wl_output::WlOutput>)>,
-    plasma: Vec<(pwin::OrgKdePlasmaWindow, [bool; 3], [i32; 4])>,
+    toplevels: Vec<Toplevel>,
+    plasma: Vec<PlasmaWindow>,
     wl_pointer: Option<wl_pointer::WlPointer>,
     pub pointer: Option<[f32; 2]>,
     pub pointer_on: Option<u32>,
@@ -127,6 +141,7 @@ pub struct State {
     pub pointer_moved: bool,
 }
 
+#[cfg(test)]
 fn fold(it: impl Iterator<Item = [bool; 3]>) -> [bool; 3] {
     it.fold([false; 3], |a, t| [a[0] | t[0], a[1] | t[1], a[2] | t[2]])
 }
@@ -136,13 +151,21 @@ fn overlaps(r: [i32; 4], s: &ScreenInfo) -> bool {
 }
 
 impl State {
-    /// Focused / maximized / fullscreen, from every window (`None`) or only the windows on one output.
-    pub fn window(&self, on: Option<u32>) -> [bool; 3] {
-        let Some(o) = on.and_then(|id| self.outputs.get(&id)) else {
-            return fold(self.toplevels.iter().map(|t| t.1).chain(self.plasma.iter().map(|t| t.1)));
-        };
-        let wlr = self.toplevels.iter().filter(|t| t.2.contains(&o.wl)).map(|t| t.1);
-        fold(wlr.chain(self.plasma.iter().filter(|t| overlaps(t.2, &o.info)).map(|t| t.1)))
+    /// Mapped windows as `(app_id, [focused, maximized, fullscreen])` from every output (`None`)
+    /// or only the windows on one output (`Some(id)`).
+    pub fn windows(&self, on: Option<u32>) -> impl Iterator<Item = (&str, [bool; 3])> {
+        let out = on.map(|id| self.outputs.get(&id));
+        let wlr = self.toplevels.iter().filter(move |t| match out {
+            None => true,
+            Some(Some(o)) => t.outputs.contains(&o.wl),
+            Some(None) => false,
+        }).map(|t| (t.app_id.as_str(), t.state));
+        let plasma = self.plasma.iter().filter(move |t| match out {
+            None => true,
+            Some(Some(o)) => overlaps(t.geometry, &o.info),
+            Some(None) => false,
+        }).map(|t| (t.app_id.as_str(), t.state));
+        wlr.chain(plasma)
     }
 
     pub fn dpms_supported(&self, id: u32) -> bool {
@@ -602,7 +625,7 @@ impl Dispatch<wl_surface::WlSurface, u32> for State {
 impl Dispatch<tops::ZwlrForeignToplevelManagerV1, ()> for State {
     fn event(s: &mut Self, _: &tops::ZwlrForeignToplevelManagerV1, e: tops::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
         if let tops::Event::Toplevel { toplevel } = e {
-            s.toplevels.push((toplevel, [false; 3], Vec::new()));
+            s.toplevels.push(Toplevel { handle: toplevel, state: [false; 3], outputs: Vec::new(), app_id: String::new() });
         }
     }
 
@@ -613,14 +636,15 @@ impl Dispatch<top::ZwlrForeignToplevelHandleV1, ()> for State {
     fn event(s: &mut Self, h: &top::ZwlrForeignToplevelHandleV1, e: top::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
         if let top::Event::Closed = e {
             h.destroy();
-            s.toplevels.retain(|t| &t.0 != h);
+            s.toplevels.retain(|t| &t.handle != h);
             return;
         }
-        let Some(t) = s.toplevels.iter_mut().find(|t| &t.0 == h) else { return };
+        let Some(t) = s.toplevels.iter_mut().find(|t| &t.handle == h) else { return };
         match e {
-            top::Event::State { state } => t.1 = window_state(&state),
-            top::Event::OutputEnter { output } => t.2.push(output),
-            top::Event::OutputLeave { output } => t.2.retain(|o| o != &output),
+            top::Event::AppId { app_id } => t.app_id = app_id,
+            top::Event::State { state } => t.state = window_state(&state),
+            top::Event::OutputEnter { output } => t.outputs.push(output),
+            top::Event::OutputLeave { output } => t.outputs.retain(|o| o != &output),
             _ => {}
         }
     }
@@ -633,7 +657,7 @@ impl Dispatch<pwins::OrgKdePlasmaWindowManagement, ()> for State {
             pwins::Event::WindowWithUuid { uuid, .. } => m.get_window_by_uuid(uuid, qh, ()),
             _ => return,
         };
-        s.plasma.push((w, [false; 3], [0; 4]));
+        s.plasma.push(PlasmaWindow { handle: w, state: [false; 3], geometry: [0; 4], app_id: String::new() });
     }
 }
 
@@ -643,13 +667,14 @@ impl Dispatch<pwin::OrgKdePlasmaWindow, ()> for State {
             if w.version() >= 4 {
                 w.destroy();
             }
-            s.plasma.retain(|t| &t.0 != w);
+            s.plasma.retain(|t| &t.handle != w);
             return;
         }
-        let Some(t) = s.plasma.iter_mut().find(|t| &t.0 == w) else { return };
+        let Some(t) = s.plasma.iter_mut().find(|t| &t.handle == w) else { return };
         match e {
-            pwin::Event::StateChanged { flags } => t.1 = plasma_state(flags),
-            pwin::Event::Geometry { x, y, width, height } => t.2 = [x, y, width as i32, height as i32],
+            pwin::Event::AppIdChanged { app_id } => t.app_id = app_id,
+            pwin::Event::StateChanged { flags } => t.state = plasma_state(flags),
+            pwin::Event::Geometry { x, y, width, height } => t.geometry = [x, y, width as i32, height as i32],
             _ => {}
         }
     }
