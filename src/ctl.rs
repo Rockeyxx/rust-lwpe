@@ -161,6 +161,7 @@ pub struct Settings {
     pub discrete_gpu: bool,
     pub wallpaper_engine: Option<PathBuf>,
     pub muted: bool,
+    pub audio_output_device: Option<String>,
     pub rules: Rules,
     pub displays: Value,
     pub playback_each: bool,
@@ -238,7 +239,7 @@ fn parse_action(v: Option<&Value>) -> Option<Action> {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { fix_for_kde: false, override_wallpaper: true, fps: 30.0, output: None, discrete_gpu: false, wallpaper_engine: None, muted: true, rules: Rules::default(), displays: Value::Null, playback_each: true, post_processing: PostProcessing::default(), resolution: TextureResolution::default() }
+        Self { fix_for_kde: false, override_wallpaper: true, fps: 30.0, output: None, discrete_gpu: false, wallpaper_engine: None, muted: true, audio_output_device: None, rules: Rules::default(), displays: Value::Null, playback_each: true, post_processing: PostProcessing::default(), resolution: TextureResolution::default() }
     }
 }
 
@@ -430,6 +431,7 @@ pub fn load_settings_from(path: &Path) -> Settings {
         discrete_gpu: v.get("discrete_gpu").and_then(Value::as_bool).unwrap_or(false),
         wallpaper_engine: v.get("wallpaper_engine").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(PathBuf::from),
         muted: v.get("muted").and_then(Value::as_bool).unwrap_or(true),
+        audio_output_device: v.get("audio_output_device").and_then(Value::as_str).and_then(crate::sound::parse_output_device),
         displays: v.get("displays").cloned().unwrap_or(Value::Null),
         playback_each: v.get("playback_screens").and_then(Value::as_str) != Some("all"),
         post_processing: PostProcessing::parse(v.get("post_processing")),
@@ -750,6 +752,7 @@ pub fn daemon(output: Option<&str>, fps: f32, layer: LayerLevel, sound: &Setting
     let mut eng = Engine::new(output, layer, &sound.displays, sound.playback_each)?;
     eng.set_fps(fps);
     eng.set_sound(sound.muted, sound.rules);
+    eng.audio_output_device = sound.audio_output_device.clone();
     eng.post_processing = sound.post_processing;
     eng.texture_resolution = sound.resolution;
     let infos = eng.infos();
@@ -1012,6 +1015,32 @@ mod tests {
         let s = load_settings_from(&p);
         let _ = std::fs::remove_file(&p);
         assert_eq!(s.resolution, TextureResolution::Auto);
+    }
+
+    #[test]
+    fn audio_output_device_validates_and_defaults_to_none() {
+        let p = std::env::temp_dir().join(format!("rust_lwpe_settings_audio_out_{}.json", std::process::id()));
+        assert_eq!(Settings::default().audio_output_device, None);
+        for (raw, want) in [
+            (r#"{}"#, None),
+            (r#"{"audio_output_device":null}"#, None),
+            (r#"{"audio_output_device":""}"#, None),
+            (r#"{"audio_output_device":"default"}"#, None),
+            (r#"{"audio_output_device":"Default"}"#, None),
+            (r#"{"audio_output_device":"--device=evil"}"#, None),
+            (r#"{"audio_output_device":"-d"}"#, None),
+            (r#"{"audio_output_device":"bad\nsink"}"#, None),
+            (r#"{"audio_output_device":"bad sink"}"#, None),
+            (r#"{"audio_output_device":42}"#, None),
+            (r#"{"audio_output_device":"  alsa_output.pci-0000_06_00.6.analog-stereo  "}"#, Some("alsa_output.pci-0000_06_00.6.analog-stereo")),
+        ] {
+            std::fs::write(&p, raw).unwrap();
+            assert_eq!(load_settings_from(&p).audio_output_device.as_deref(), want, "{raw}");
+        }
+        let too_long = format!(r#"{{"audio_output_device":"{}"}}"#, "a".repeat(crate::sound::MAX_OUTPUT_DEVICE_LEN + 1));
+        std::fs::write(&p, too_long).unwrap();
+        assert_eq!(load_settings_from(&p).audio_output_device, None);
+        let _ = std::fs::remove_file(&p);
     }
 
     #[test]
