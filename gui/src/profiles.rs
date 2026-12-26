@@ -471,6 +471,7 @@ mod tests {
                 playing: Some("111".into()),
                 size: None,
                 playlist: Some("Morning".into()),
+                ..Default::default()
             },
             model::ScreenStatus {
                 name: "DP-1".into(),
@@ -481,6 +482,7 @@ mod tests {
                 playing: Some("111".into()),
                 size: None,
                 playlist: Some("Morning".into()),
+                ..Default::default()
             },
             model::ScreenStatus {
                 name: "DP-2".into(),
@@ -491,6 +493,7 @@ mod tests {
                 playing: Some("222".into()),
                 size: None,
                 playlist: None,
+                ..Default::default()
             },
         ];
         let (displays, screens, playlists) = capture_from_status(&status);

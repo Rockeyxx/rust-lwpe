@@ -62,7 +62,7 @@ Each feature counts as 1 when it is done, as 0.5 when only part of it is done, a
 | Application rules | partly | `play`/`mute`/`pause`/`stop` actions on mapped windows matching `app_id` (`running`, `focused`, and focus-gated `maximized`/`fullscreen`); no unfocused `maximized`/`fullscreen`, `audio` condition, background processes without a window, or load wallpaper/playlist/profile actions |
 | Multiple monitors (own wallpaper, duplicate, extend) | done | |
 | Monitor splits | missing | |
-| More display actions (mute one display, copy, swap, flip a clone) | missing | |
+| More display actions (mute one display, copy, swap, flip a clone) | done | |
 | Profiles | partly | saves and loads display layout, wallpapers, and playlists under a name (`rust-lwpe profile <name>`, GUI **Profiles** window); does not snapshot per-wallpaper options |
 | Local presets | done | |
 | Hotkeys | partly | compositor key bindings via CLI (`play`, `playlist`, `profile`, `stop`, `pause`, `mute`, `next`); no built-in global grab or toggle audio recording |
