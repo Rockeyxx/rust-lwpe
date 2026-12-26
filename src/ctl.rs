@@ -179,6 +179,17 @@ fn playlists_file() -> PathBuf {
     state_file().with_file_name("playlists.json")
 }
 
+fn try_save_screens(file: &Path, m: &HashMap<String, String>) -> Result<(), String> {
+    let encoded = serde_json::to_vec(m).map_err(|e| format!("cannot encode {}: {e}", file.display()))?;
+    crate::profile::write_bytes_atomic(file, &encoded, "screens")
+        .map_err(|e| format!("cannot save {}: {e}", file.display()))
+}
+
+fn try_save_state(eng: &Engine) -> Result<(), String> {
+    try_save_screens(&screens_file(), &eng.saved)?;
+    try_save_screens(&playlists_file(), &eng.playlists)
+}
+
 fn save_state(eng: &Engine) {
     save_screens(&screens_file(), &eng.saved);
     save_screens(&playlists_file(), &eng.playlists);
@@ -893,6 +904,9 @@ fn status_lines(v: &Value) -> Vec<String> {
         if s["muted"] == true {
             flags.push("muted");
         }
+        if s["flip"] == true {
+            flags.push("flipped");
+        }
         let suffix = if flags.is_empty() { String::new() } else { format!(" ({})", flags.join(", ")) };
         out.push(format!("  {name} ({key}): {what}{suffix}"));
     }
@@ -954,6 +968,31 @@ fn write_settings_displays(path: &Path, mut doc: Value, displays: &Value) -> Res
     }
     crate::profile::write_bytes_atomic(path, &encoded, "settings")
         .map_err(|e| format!("cannot save {}: {e}", path.display()))
+}
+
+fn save_display_keys(eng: &Engine, keys: &[String]) -> Result<(), String> {
+    if keys.is_empty() {
+        return Ok(());
+    }
+    let settings_path = config_dir().join("settings.json");
+    let doc = read_settings_object(&settings_path)?;
+    let mut displays = doc.get("displays").filter(|v| v.is_object()).cloned().unwrap_or_else(|| json!({}));
+    for key in keys {
+        let (mode, flip, muted) = eng.display_entry(key);
+        crate::screens::write_display_entry(&mut displays, key, &mode, flip, muted);
+    }
+    write_settings_displays(&settings_path, doc, &displays)
+}
+
+fn parse_pair_cmd<'a>(line: &'a str, cmd: &str) -> Result<(&'a str, &'a str), String> {
+    let mut it = line.split_whitespace();
+    let _ = it.next();
+    let a = it.next().ok_or_else(|| format!("usage: {cmd} <from> <to>"))?;
+    let b = it.next().ok_or_else(|| format!("usage: {cmd} <from> <to>"))?;
+    if let Some(extra) = it.next() {
+        return Err(format!("{cmd}: unexpected argument {extra:?}"));
+    }
+    Ok((a, b))
 }
 
 fn apply_profile(eng: &mut Engine, name: &str) -> Result<(), (bool, String)> {
@@ -1070,7 +1109,34 @@ fn handle(eng: &mut Engine, s: UnixStream, assets: Option<&Path>, output: Option
             Err(e) => json!({"error": e}),
         },
         (Some("mute"), ..) => match parse_toggle_cmd(&line).and_then(|(mode, name)| eng.set_muted(name, mode).map_err(|e| e.to_string())) {
-            Ok(muted) => json!({"ok": true, "muted": muted}),
+            Ok((muted, changed_keys)) => match save_display_keys(eng, &changed_keys) {
+                Ok(()) => json!({"ok": true, "muted": muted}),
+                Err(e) => json!({"error": e}),
+            },
+            Err(e) => json!({"error": e}),
+        },
+        (Some("flip"), ..) => match parse_toggle_cmd(&line).and_then(|(mode, name)| {
+            let screen = name.ok_or_else(|| "usage: flip <on|off|toggle> <output>".to_string())?;
+            eng.set_flip(screen, mode).map_err(|e| e.to_string())
+        }) {
+            Ok((flipped, key)) => match save_display_keys(eng, &[key]) {
+                Ok(()) => json!({"ok": true, "flip": flipped}),
+                Err(e) => json!({"error": e}),
+            },
+            Err(e) => json!({"error": e}),
+        },
+        (Some("copy"), ..) => match parse_pair_cmd(&line, "copy").and_then(|(from, to)| eng.copy(from, to).map_err(|e| e.to_string())) {
+            Ok(changed_keys) => match try_save_state(eng).and_then(|()| save_display_keys(eng, &changed_keys)) {
+                Ok(()) => json!({"ok": true}),
+                Err(e) => json!({"error": e}),
+            },
+            Err(e) => json!({"error": e}),
+        },
+        (Some("swap"), ..) => match parse_pair_cmd(&line, "swap").and_then(|(a, b)| eng.swap(a, b).map_err(|e| e.to_string())) {
+            Ok(()) => match try_save_state(eng) {
+                Ok(()) => json!({"ok": true}),
+                Err(e) => json!({"error": e}),
+            },
             Err(e) => json!({"error": e}),
         },
         (Some("next"), name, None) => match eng.next(name) {
@@ -1982,6 +2048,7 @@ mod tests {
             {"name": "DP-1", "key": "Acme B", "anchor": "DP-1", "playing": "7", "paused": true, "muted": false},
             {"name": "DP-2", "key": "Acme C", "anchor": "DP-2", "playing": "8", "paused": false, "muted": true},
             {"name": "DP-3", "key": "Acme D", "anchor": "DP-3", "playing": "9", "paused": true, "muted": true},
+            {"name": "DP-4", "key": "Acme E", "anchor": "eDP-1", "playing": "42", "paused": false, "muted": false, "flip": true},
         ]});
         assert_eq!(status_lines(&v), [
             "playing 42 on default screen (background)  rss 1 kB  private_dirty 2 kB",
@@ -1989,6 +2056,7 @@ mod tests {
             "  DP-1 (Acme B): playing 7 (paused)",
             "  DP-2 (Acme C): playing 8 (muted)",
             "  DP-3 (Acme D): playing 9 (paused, muted)",
+            "  DP-4 (Acme E): shows eDP-1 (flipped)",
         ]);
     }
 
@@ -2020,5 +2088,29 @@ mod tests {
             "  eDP-1 (Acme A): playing 42 (VRAM exhausted)",
             "  DP-1 (Acme B): playing 7 (paused, VRAM exhausted, muted)",
         ]);
+    }
+
+    #[test]
+    fn pair_command_parses_two_outputs_and_rejects_bad_arity() {
+        assert_eq!(parse_pair_cmd("copy eDP-1 DP-1\n", "copy"), Ok(("eDP-1", "DP-1")));
+        assert_eq!(parse_pair_cmd("swap DP-1 HDMI-A-1", "swap"), Ok(("DP-1", "HDMI-A-1")));
+        assert!(parse_pair_cmd("copy", "copy").is_err());
+        assert!(parse_pair_cmd("copy eDP-1", "copy").is_err());
+        assert!(parse_pair_cmd("swap a b c", "swap").is_err());
+    }
+
+    #[test]
+    fn try_save_screens_writes_atomically_and_reports_errors() {
+        let dir = std::env::temp_dir().join(format!("rust_lwpe_try_save_screens_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("screens.json");
+        let mut m = HashMap::new();
+        m.insert("Acme A".into(), "42".into());
+        assert!(try_save_screens(&file, &m).is_ok());
+        assert_eq!(load_screens(&file, &dir.join("current"), None).get("Acme A").map(String::as_str), Some("42"));
+        // Destination is a directory, so atomic replace fails cleanly.
+        assert!(try_save_screens(&dir, &m).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

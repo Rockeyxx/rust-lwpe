@@ -116,8 +116,8 @@ fn is_drm_card_name(name: &str) -> bool {
 }
 
 /// Reads VRAM usage from Linux DRM sysfs (`<drm>/card*/device/mem_info_vram_{used,total}`).
-/// When `match_ids` is `Some((vendor_id, device_id))`, only a card whose sysfs `vendor` and
-/// `device` hex IDs match is accepted, avoiding false readings from another GPU.
+/// When `match_ids` is `Some((vendor_id, device_id))`, only a unique card whose sysfs `vendor`
+/// and `device` hex IDs match is accepted, avoiding false readings from another or duplicate GPU.
 pub fn read_sysfs_vram(drm: &std::path::Path, match_ids: Option<(u32, u32)>) -> Option<VramUsage> {
     let mut cards: Vec<(String, std::path::PathBuf)> = std::fs::read_dir(drm)
         .ok()?
@@ -128,6 +128,7 @@ pub fn read_sysfs_vram(drm: &std::path::Path, match_ids: Option<(u32, u32)>) -> 
         })
         .collect();
     cards.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut found: Option<VramUsage> = None;
     for (_, dev) in cards {
         if let Some((want_vid, want_did)) = match_ids {
             let (Some(vid), Some(did)) = (read_sysfs_hex(&dev.join("vendor")), read_sysfs_hex(&dev.join("device"))) else {
@@ -144,10 +145,16 @@ pub fn read_sysfs_vram(drm: &std::path::Path, match_ids: Option<(u32, u32)>) -> 
             continue;
         };
         if budget_bytes > 0 {
-            return Some(VramUsage { used_bytes, budget_bytes });
+            if match_ids.is_none() {
+                return Some(VramUsage { used_bytes, budget_bytes });
+            }
+            if found.is_some() {
+                return None;
+            }
+            found = Some(VramUsage { used_bytes, budget_bytes });
         }
     }
-    None
+    found
 }
 
 pub struct Gpu {
@@ -575,13 +582,20 @@ pub fn blit(d: &ash::Device, cb: vk::CommandBuffer, src: &Texture, dst: &Texture
     barrier(d, cb, dst.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, ro, 1);
 }
 
-pub fn blit_to_swapchain(d: &ash::Device, cb: vk::CommandBuffer, src: vk::Image, rect: [f32; 4], dst: vk::Image, size: vk::Extent2D) {
+pub fn blit_dst_offsets(size: vk::Extent2D, flip: bool) -> [vk::Offset3D; 2] {
+    if flip {
+        [vk::Offset3D { x: size.width as i32, y: 0, z: 0 }, vk::Offset3D { x: 0, y: size.height as i32, z: 1 }]
+    } else {
+        [vk::Offset3D::default(), vk::Offset3D { x: size.width as i32, y: size.height as i32, z: 1 }]
+    }
+}
+
+pub fn blit_to_swapchain(d: &ash::Device, cb: vk::CommandBuffer, src: vk::Image, rect: [f32; 4], dst: vk::Image, size: vk::Extent2D, flip: bool) {
     let sub = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
     let at = |x: f32, y: f32| vk::Offset3D { x: x.round() as i32, y: y.round() as i32, z: 0 };
-    let mut to = vk::Offset3D { x: size.width as i32, y: size.height as i32, z: 1 };
     let mut src_end = at(rect[0] + rect[2], rect[1] + rect[3]);
-    (src_end.z, to.z) = (1, 1);
-    let r = [vk::ImageBlit::default().src_subresource(sub).src_offsets([at(rect[0], rect[1]), src_end]).dst_subresource(sub).dst_offsets([vk::Offset3D::default(), to])];
+    src_end.z = 1;
+    let r = [vk::ImageBlit::default().src_subresource(sub).src_offsets([at(rect[0], rect[1]), src_end]).dst_subresource(sub).dst_offsets(blit_dst_offsets(size, flip))];
     barrier(d, cb, dst, vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL, 1);
     unsafe { d.cmd_blit_image(cb, src, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &r, vk::Filter::LINEAR) };
     barrier(d, cb, dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::PRESENT_SRC_KHR, 1);
@@ -813,9 +827,14 @@ mod tests {
         );
 
         // Out-of-bounds memory_heap_count clamps safely to MAX_MEMORY_HEAPS.
-        mem.memory_heap_count = u32::MAX;
+        let mut clamped_mem = vk::PhysicalDeviceMemoryProperties::default();
+        let mut clamped_budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        clamped_mem.memory_heap_count = u32::MAX;
+        clamped_mem.memory_heaps[0].flags = vk::MemoryHeapFlags::DEVICE_LOCAL;
+        clamped_budget.heap_usage[0] = 5000 * mib;
+        clamped_budget.heap_budget[0] = 4000 * mib;
         assert_eq!(
-            summarize_vk_memory_budget(&mem, &budget),
+            summarize_vk_memory_budget(&clamped_mem, &clamped_budget),
             Some(VramUsage { used_bytes: 5000 * mib, budget_bytes: 4000 * mib })
         );
     }
@@ -857,6 +876,21 @@ mod tests {
         );
         assert_eq!(read_sysfs_vram(&root, Some((0x8086, 0x9999))), None);
 
+        // Two identical GPUs sharing vendor/device IDs are ambiguous and return None.
+        write_card("card5", Some("0x10de\n"), Some("0xbbbb\n"), Some("2000000000\n"), Some("8589934592\n"));
+        assert_eq!(read_sysfs_vram(&root, Some((0x10de, 0xbbbb))), None);
+
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn blit_dst_offsets_flips_x_horizontally() {
+        let size = vk::Extent2D { width: 1920, height: 1080 };
+        let normal = blit_dst_offsets(size, false);
+        assert_eq!((normal[0].x, normal[0].y, normal[0].z), (0, 0, 0));
+        assert_eq!((normal[1].x, normal[1].y, normal[1].z), (1920, 1080, 1));
+        let flipped = blit_dst_offsets(size, true);
+        assert_eq!((flipped[0].x, flipped[0].y, flipped[0].z), (1920, 0, 0));
+        assert_eq!((flipped[1].x, flipped[1].y, flipped[1].z), (0, 1080, 1));
     }
 }

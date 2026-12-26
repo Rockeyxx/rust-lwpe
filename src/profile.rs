@@ -150,7 +150,7 @@ fn parse_displays_obj(v: &Value) -> Result<HashMap<String, Mode>, String> {
     Ok(out)
 }
 
-fn validate_options(v: Option<&Value>) -> Result<BTreeMap<String, Value>, String> {
+fn validate_options(v: Option<&Value>, screens: &HashMap<String, String>) -> Result<BTreeMap<String, Value>, String> {
     match v {
         None | Some(Value::Null) => Ok(BTreeMap::new()),
         Some(Value::Object(obj)) => {
@@ -158,6 +158,9 @@ fn validate_options(v: Option<&Value>) -> Result<BTreeMap<String, Value>, String
             for (id, val) in obj {
                 if !valid_wallpaper_id(id) {
                     return Err(format!("Invalid profile file: bad wallpaper options id {id:?}."));
+                }
+                if !screens.values().any(|s| s == id) {
+                    return Err(format!("Invalid profile file: options for {id:?} do not match any screen."));
                 }
                 if !val.is_object() {
                     return Err(format!("Invalid profile file: options for {id:?} must be a JSON object."));
@@ -246,7 +249,7 @@ pub fn parse_profile(bytes: &[u8], name: &str) -> Result<Profile, String> {
         Some(_) => return Err("Invalid profile file: playlists must be an object.".into()),
     };
 
-    let options = validate_options(obj.get("options"))?;
+    let options = validate_options(obj.get("options"), &screens)?;
 
     Ok(Profile {
         name: name.to_string(),
@@ -456,6 +459,7 @@ mod tests {
             br#"{"displays":{},"screens":{},"playlists":[]}"#.as_slice(),
             br#"{"displays":{},"screens":{},"playlists":{"A":"../evil"}}"#.as_slice(),
             br#"{"displays":{},"screens":{},"playlists":{"A":".hidden"}}"#.as_slice(),
+            br#"{"displays":{},"screens":{"A":"111"},"options":{"222":{"_volume":50}}}"#.as_slice(),
         ] {
             assert!(parse_profile(bad, "x").is_err(), "expected error for {:?}", String::from_utf8_lossy(bad));
         }

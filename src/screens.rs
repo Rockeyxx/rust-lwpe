@@ -1,7 +1,9 @@
 //! Which screens show which wallpaper: monitor keys, display modes, and groups of screens sharing one picture.
 
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+
+pub const FLIP_LIMITATION_MSG: &str = "At least one display must be the source display and cannot be flipped.";
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScreenInfo {
@@ -42,6 +44,177 @@ pub fn parse_displays(v: &Value) -> HashMap<String, Mode> {
             Some((k.clone(), mode))
         })
         .collect()
+}
+
+/// Reads per-display horizontal flip flags for `duplicate` (clone) entries.
+pub fn parse_flips(v: &Value) -> HashMap<String, bool> {
+    let Some(m) = v.as_object() else { return HashMap::new() };
+    m.iter()
+        .filter_map(|(k, e)| {
+            let mode = e.get("mode").and_then(Value::as_str);
+            let flip = e.get("flip").and_then(Value::as_bool)?;
+            (mode == Some("duplicate") && flip).then(|| (k.clone(), true))
+        })
+        .collect()
+}
+
+/// Reads per-display mute flags from `displays` entries.
+pub fn parse_muted(v: &Value) -> HashMap<String, bool> {
+    let Some(m) = v.as_object() else { return HashMap::new() };
+    m.iter()
+        .filter_map(|(k, e)| {
+            let muted = e.get("muted").and_then(Value::as_bool)?;
+            muted.then(|| (k.clone(), true))
+        })
+        .collect()
+}
+
+/// Writes one monitor's `displays.<key>` object, omitting false optional flags.
+/// `flip` is only emitted for `Mode::Duplicate`.
+pub fn write_display_entry(displays: &mut Value, key: &str, mode: &Mode, flip: bool, muted: bool) {
+    if !displays.is_object() {
+        *displays = serde_json::json!({});
+    }
+    let mut entry = serde_json::Map::new();
+    match mode {
+        Mode::Own => {
+            entry.insert("mode".into(), serde_json::json!("own"));
+        }
+        Mode::Duplicate(of) => {
+            entry.insert("mode".into(), serde_json::json!("duplicate"));
+            entry.insert("of".into(), serde_json::json!(of));
+            if flip {
+                entry.insert("flip".into(), serde_json::json!(true));
+            }
+        }
+        Mode::Extend(of) => {
+            entry.insert("mode".into(), serde_json::json!("extend"));
+            entry.insert("of".into(), serde_json::json!(of));
+        }
+    }
+    if muted {
+        entry.insert("muted".into(), serde_json::json!(true));
+    }
+    displays[key] = Value::Object(entry);
+}
+
+/// Which screen IDs in each resolved group should be flipped horizontally.
+/// Only `duplicate` follower displays can be flipped; a group's anchor (source) display is never flipped.
+pub fn resolve_flips(
+    s: &[ScreenInfo],
+    displays: &HashMap<String, Mode>,
+    flips: &HashMap<String, bool>,
+    groups: &[Group],
+) -> Vec<HashSet<u32>> {
+    let ks = keys(s);
+    groups
+        .iter()
+        .map(|g| {
+            let mut set = HashSet::new();
+            for &(id, _) in g.members.iter().skip(1) {
+                let Some(i) = s.iter().position(|sc| sc.id == id) else { continue };
+                let is_dup = matches!(lookup(displays, &ks[i], &s[i]), Some(Mode::Duplicate(_)) | None);
+                if is_dup && lookup(flips, &ks[i], &s[i]).copied().unwrap_or(false) {
+                    set.insert(id);
+                }
+            }
+            set
+        })
+        .collect()
+}
+
+/// Validates that `name` refers to a connected `duplicate` (clone) display and not a source/anchor display.
+/// Returns `(screen_key, duplicate_target_key)`.
+pub fn validate_flip(
+    infos: &[ScreenInfo],
+    displays: &HashMap<String, Mode>,
+    groups: &[Group],
+    name: &str,
+) -> Result<(String, String), String> {
+    let Some(idx) = infos.iter().position(|s| s.name == name) else {
+        let names: Vec<_> = infos.iter().map(|s| s.name.as_str()).collect();
+        return Err(format!("screen {name} not connected (have {names:?})"));
+    };
+    let id = infos[idx].id;
+    let Some(g) = groups.iter().find(|g| g.members.iter().any(|m| m.0 == id)) else {
+        return Err("no screens connected".into());
+    };
+    if g.members[0].0 == id {
+        return Err(FLIP_LIMITATION_MSG.into());
+    }
+    let ks = keys(infos);
+    let f = first(infos).ok_or("no screens connected")?;
+    match lookup(displays, &ks[idx], &infos[idx]) {
+        Some(Mode::Duplicate(of)) => Ok((ks[idx].clone(), of.clone())),
+        None => Ok((ks[idx].clone(), ks[f].clone())),
+        Some(Mode::Own) => Err(FLIP_LIMITATION_MSG.into()),
+        Some(Mode::Extend(_)) => Err("only a duplicate (clone) display can be flipped".into()),
+    }
+}
+
+/// Copy `src_key`'s wallpaper and playlist assignments to `dst_key`.
+/// Switches `dst_key` to `Mode::Own` and clears any clone flip flag on it.
+/// Returns whether `dst_key`'s display mode or flip flag changed.
+pub fn copy_assignments(
+    displays: &mut HashMap<String, Mode>,
+    flips: &mut HashMap<String, bool>,
+    saved: &mut HashMap<String, String>,
+    playlists: &mut HashMap<String, String>,
+    src_key: &str,
+    dst_key: &str,
+) -> Result<bool, String> {
+    if src_key == dst_key {
+        return Err("cannot copy a display to itself".into());
+    }
+    match saved.get(src_key).cloned() {
+        Some(id) => {
+            saved.insert(dst_key.to_string(), id);
+        }
+        None => {
+            saved.remove(dst_key);
+        }
+    }
+    match playlists.get(src_key).cloned() {
+        Some(name) => {
+            playlists.insert(dst_key.to_string(), name);
+        }
+        None => {
+            playlists.remove(dst_key);
+        }
+    }
+    let flip_changed = flips.remove(dst_key).unwrap_or(false);
+    let mode_changed = displays.get(dst_key) != Some(&Mode::Own) || flip_changed;
+    displays.insert(dst_key.to_string(), Mode::Own);
+    Ok(mode_changed)
+}
+
+/// Atomically swap two displays' assigned wallpapers and playlists.
+pub fn swap_assignments(
+    saved: &mut HashMap<String, String>,
+    playlists: &mut HashMap<String, String>,
+    key_a: &str,
+    key_b: &str,
+) -> Result<(), String> {
+    if key_a == key_b {
+        return Err("cannot swap a display with itself".into());
+    }
+    let wp_a = saved.remove(key_a);
+    let wp_b = saved.remove(key_b);
+    if let Some(id) = wp_b {
+        saved.insert(key_a.to_string(), id);
+    }
+    if let Some(id) = wp_a {
+        saved.insert(key_b.to_string(), id);
+    }
+    let pl_a = playlists.remove(key_a);
+    let pl_b = playlists.remove(key_b);
+    if let Some(name) = pl_b {
+        playlists.insert(key_a.to_string(), name);
+    }
+    if let Some(name) = pl_a {
+        playlists.insert(key_b.to_string(), name);
+    }
+    Ok(())
 }
 
 pub fn plain_key(s: &ScreenInfo) -> String {
@@ -263,5 +436,126 @@ mod tests {
         let g = resolve(&s, &modes(json!({"Acme L": {"mode": "own"}, "Acme A": {"mode": "extend", "of": "Acme L"}, "Acme B": {"mode": "duplicate", "of": "Acme A"}})));
         assert_eq!(g[0].picture, [3840, 1080]);
         assert_eq!(g[0].members[2], (3, [1920.0, 0.0, 1920.0, 1080.0]));
+    }
+
+    #[test]
+    fn displays_parse_flip_and_muted_with_backward_compat() {
+        let raw = json!({
+            "A": {"mode": "own", "muted": true, "flip": true},
+            "B": {"mode": "duplicate", "of": "A", "flip": true, "muted": false},
+            "C": {"mode": "duplicate", "of": "A", "flip": false},
+            "D": {"mode": "extend", "of": "A", "flip": true, "muted": true},
+            "E": {"mode": "own"},
+            "F": {"muted": true},
+            "G": {"mode": "duplicate", "of": "A", "flip": "yes", "muted": 1}
+        });
+        let m = parse_displays(&raw);
+        assert_eq!(m.len(), 6);
+        assert_eq!(m["A"], Mode::Own);
+        assert_eq!(m["B"], Mode::Duplicate("A".into()));
+        assert_eq!(m["D"], Mode::Extend("A".into()));
+
+        let flips = parse_flips(&raw);
+        assert_eq!(flips, HashMap::from([("B".to_string(), true)]));
+
+        let muted = parse_muted(&raw);
+        assert_eq!(muted, HashMap::from([("A".to_string(), true), ("D".to_string(), true), ("F".to_string(), true)]));
+        assert!(parse_flips(&Value::Null).is_empty());
+        assert!(parse_muted(&Value::Null).is_empty());
+    }
+
+    #[test]
+    fn write_display_entry_omits_false_flags_and_strips_flip_from_non_duplicates() {
+        let mut d = Value::Null;
+        write_display_entry(&mut d, "A", &Mode::Own, true, true);
+        assert_eq!(d["A"], json!({"mode": "own", "muted": true}));
+        write_display_entry(&mut d, "B", &Mode::Duplicate("A".into()), true, false);
+        assert_eq!(d["B"], json!({"mode": "duplicate", "of": "A", "flip": true}));
+        write_display_entry(&mut d, "B", &Mode::Duplicate("A".into()), false, false);
+        assert_eq!(d["B"], json!({"mode": "duplicate", "of": "A"}));
+        write_display_entry(&mut d, "C", &Mode::Extend("A".into()), true, true);
+        assert_eq!(d["C"], json!({"mode": "extend", "of": "A", "muted": true}));
+    }
+
+    #[test]
+    fn clone_flip_validates_and_never_flips_the_source_display() {
+        let one = [scr(1, "eDP-1", "L", [0, 0], [1920, 1080])];
+        let g_one = resolve(&one, &HashMap::new());
+        assert_eq!(validate_flip(&one, &HashMap::new(), &g_one, "eDP-1"), Err(FLIP_LIMITATION_MSG.into()));
+        assert_eq!(resolve_flips(&one, &HashMap::new(), &HashMap::from([("Acme L".into(), true)]), &g_one), vec![HashSet::new()]);
+
+        let s = [
+            scr(1, "eDP-1", "L", [0, 0], [1920, 1080]),
+            scr(2, "DP-1", "M", [1920, 0], [1920, 1080]),
+            scr(3, "DP-2", "N", [3840, 0], [1920, 1080]),
+        ];
+        let displays = modes(json!({
+            "Acme L": {"mode": "own"},
+            "Acme M": {"mode": "duplicate", "of": "Acme L"},
+            "Acme N": {"mode": "extend", "of": "Acme L"}
+        }));
+        let groups = resolve(&s, &displays);
+        assert_eq!(validate_flip(&s, &displays, &groups, "eDP-1"), Err(FLIP_LIMITATION_MSG.into()));
+        assert_eq!(validate_flip(&s, &displays, &groups, "DP-1"), Ok(("Acme M".into(), "Acme L".into())));
+        assert!(validate_flip(&s, &displays, &groups, "DP-2").is_err());
+        assert!(validate_flip(&s, &displays, &groups, "NOPE").is_err());
+
+        let flips = HashMap::from([("Acme L".into(), true), ("Acme M".into(), true), ("Acme N".into(), true)]);
+        assert_eq!(resolve_flips(&s, &displays, &flips, &groups), vec![HashSet::from([2])]);
+
+        // Even a loop where both screens request flip keeps the chosen anchor unflipped.
+        let loop_disp = modes(json!({
+            "Acme L": {"mode": "duplicate", "of": "Acme M"},
+            "Acme M": {"mode": "duplicate", "of": "Acme L"}
+        }));
+        let loop_groups = resolve(&s[..2], &loop_disp);
+        let loop_flips = HashMap::from([("Acme L".into(), true), ("Acme M".into(), true)]);
+        assert_eq!(validate_flip(&s[..2], &loop_disp, &loop_groups, "eDP-1"), Err(FLIP_LIMITATION_MSG.into()));
+        assert_eq!(resolve_flips(&s[..2], &loop_disp, &loop_flips, &loop_groups), vec![HashSet::from([2])]);
+    }
+
+    #[test]
+    fn copy_assignments_copies_wallpaper_and_playlist_and_sets_target_own() {
+        let mut displays = modes(json!({"A": {"mode": "own"}, "B": {"mode": "duplicate", "of": "A"}}));
+        let mut flips = HashMap::from([("B".to_string(), true)]);
+        let mut saved = HashMap::from([("A".to_string(), "111".to_string())]);
+        let mut playlists = HashMap::from([("A".to_string(), "Mix".to_string()), ("B".to_string(), "Old".to_string())]);
+
+        assert_eq!(copy_assignments(&mut displays, &mut flips, &mut saved, &mut playlists, "A", "A"), Err("cannot copy a display to itself".into()));
+        assert_eq!(copy_assignments(&mut displays, &mut flips, &mut saved, &mut playlists, "A", "B"), Ok(true));
+        assert_eq!(displays["B"], Mode::Own);
+        assert!(!flips.contains_key("B"));
+        assert_eq!(saved.get("B").map(String::as_str), Some("111"));
+        assert_eq!(playlists.get("B").map(String::as_str), Some("Mix"));
+
+        // Copying again when target is already own reports no mode change.
+        playlists.remove("A");
+        assert_eq!(copy_assignments(&mut displays, &mut flips, &mut saved, &mut playlists, "A", "B"), Ok(false));
+        assert!(!playlists.contains_key("B"));
+
+        // Copying from an empty screen clears the target.
+        saved.remove("A");
+        assert_eq!(copy_assignments(&mut displays, &mut flips, &mut saved, &mut playlists, "A", "B"), Ok(false));
+        assert!(!saved.contains_key("B"));
+    }
+
+    #[test]
+    fn swap_assignments_swaps_wallpapers_and_playlists_including_missing_entries() {
+        let mut saved = HashMap::from([("A".to_string(), "111".to_string()), ("B".to_string(), "222".to_string())]);
+        let mut playlists = HashMap::from([("A".to_string(), "Day".to_string())]);
+
+        assert_eq!(swap_assignments(&mut saved, &mut playlists, "A", "A"), Err("cannot swap a display with itself".into()));
+        swap_assignments(&mut saved, &mut playlists, "A", "B").unwrap();
+        assert_eq!(saved.get("A").map(String::as_str), Some("222"));
+        assert_eq!(saved.get("B").map(String::as_str), Some("111"));
+        assert!(!playlists.contains_key("A"));
+        assert_eq!(playlists.get("B").map(String::as_str), Some("Day"));
+
+        saved.remove("A");
+        swap_assignments(&mut saved, &mut playlists, "A", "B").unwrap();
+        assert_eq!(saved.get("A").map(String::as_str), Some("111"));
+        assert!(!saved.contains_key("B"));
+        assert_eq!(playlists.get("A").map(String::as_str), Some("Day"));
+        assert!(!playlists.contains_key("B"));
     }
 }

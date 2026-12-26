@@ -10,7 +10,7 @@ use crate::tex::TextureResolution;
 use crate::vk::{Gpu, Msaa, R, Swapchain, Texture};
 use crate::wl::{LayerLevel, Surface, Wl};
 use ash::vk;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -249,6 +249,7 @@ impl Wallpaper {
 
 struct GroupRun {
     group: Group,
+    flipped: HashSet<u32>,
     w: Wallpaper,
     picture: Option<Texture>,
     playlist: Option<Running>,
@@ -262,6 +263,8 @@ pub struct Engine {
     spare: Vec<Renderer>,
     only_output: Option<String>,
     displays: HashMap<String, Mode>,
+    flips: HashMap<String, bool>,
+    muted_screens: HashMap<String, bool>,
     playback_each: bool,
     layer_level: LayerLevel,
     window_mode: bool,
@@ -317,6 +320,28 @@ fn to_picture(p: [f32; 2], rect: [f32; 4], surface: [u32; 2]) -> [f32; 2] {
     [rect[0] + p[0] * rect[2] / surface[0].max(1) as f32, rect[1] + p[1] * rect[3] / surface[1].max(1) as f32]
 }
 
+fn to_picture_flipped(p: [f32; 2], rect: [f32; 4], surface: [u32; 2], flip: bool) -> [f32; 2] {
+    let x = if flip { surface[0] as f32 - p[0] } else { p[0] };
+    to_picture([x, p[1]], rect, surface)
+}
+
+/// Effective mute state for a display group.
+/// Global mute silences every group. Otherwise a shared/cloned group plays
+/// audio unless its anchor display is muted or every member display is muted.
+fn group_is_muted(global: bool, anchor_muted: bool, member_mutes: &[bool]) -> bool {
+    global || anchor_muted || (!member_mutes.is_empty() && member_mutes.iter().all(|&m| m))
+}
+
+fn remove_aliases<T>(map: &mut HashMap<String, T>, key: &str, s: &ScreenInfo) {
+    let plain = screens::plain_key(s);
+    let suffixed = format!("{plain} ({})", s.name);
+    for alias in [plain, suffixed] {
+        if alias != key {
+            map.remove(&alias);
+        }
+    }
+}
+
 fn effective_action(action: Action, manual_paused: bool, vram_paused: bool) -> Action {
     if manual_paused || vram_paused { action.max(Action::Pause) } else { action }
 }
@@ -325,7 +350,7 @@ fn effective_action(action: Action, manual_paused: bool, vram_paused: bool) -> A
 ///
 /// - Ignores `None` or zero-budget readings (keeps current state unchanged).
 /// - Enters paused when `used >= 95%` of budget OR `remaining < 256 MiB`.
-/// - Exits paused only when `used <= 85%` of budget AND `remaining >= 512 MiB`.
+/// - Exits paused only when `used <= 85%` of budget AND (`remaining >= 512 MiB` or total budget `<= 512 MiB`).
 pub(crate) fn next_vram_paused(currently_paused: bool, usage: Option<crate::vk::VramUsage>) -> bool {
     let Some(u) = usage.filter(|u| u.budget_bytes > 0) else {
         return currently_paused;
@@ -335,7 +360,7 @@ pub(crate) fn next_vram_paused(currently_paused: bool, usage: Option<crate::vk::
     let budget = u128::from(u.budget_bytes);
     if currently_paused {
         let pct_ok = used <= budget * u128::from(VRAM_RESUME_USED_PCT);
-        let free_ok = remaining >= VRAM_RESUME_MIN_FREE_BYTES;
+        let free_ok = remaining >= VRAM_RESUME_MIN_FREE_BYTES || u.budget_bytes <= VRAM_RESUME_MIN_FREE_BYTES;
         !(pct_ok && free_ok)
     } else {
         let pct_high = used >= budget * u128::from(VRAM_PAUSE_USED_PCT);
@@ -406,6 +431,8 @@ impl Engine {
             spare: Vec::new(),
             only_output: only_output.map(str::to_string),
             displays: screens::parse_displays(displays),
+            flips: screens::parse_flips(displays),
+            muted_screens: screens::parse_muted(displays),
             playback_each,
             layer_level,
             window_mode: false,
@@ -459,6 +486,8 @@ impl Engine {
             spare: Vec::new(),
             only_output: None,
             displays: HashMap::new(),
+            flips: HashMap::new(),
+            muted_screens: HashMap::new(),
             playback_each: false,
             layer_level: LayerLevel::Background,
             window_mode: true,
@@ -557,7 +586,9 @@ impl Engine {
 
     fn regroup(&mut self) -> R<()> {
         let infos = self.infos();
+        let ks = screens::keys(&infos);
         let mut fresh = screens::resolve(&infos, &self.displays);
+        let mut fresh_flips = screens::resolve_flips(&infos, &self.displays, &self.flips, &fresh);
         let mut old = std::mem::take(&mut self.groups);
         let mut kept: Vec<Option<GroupRun>> = fresh.iter().map(|g| old.iter().position(|o| o.group.members[0].0 == g.members[0].0).map(|i| old.remove(i))).collect();
         for run in old {
@@ -568,13 +599,20 @@ impl Engine {
                 *run = Some(self.new_group(g.clone())?);
             }
         }
-        for (run, g) in kept.into_iter().zip(fresh.drain(..)) {
+        for ((run, g), flipped) in kept.into_iter().zip(fresh.drain(..)).zip(fresh_flips.drain(..)) {
             let mut run = run.unwrap();
             let fresh = run.w.current.is_none() && run.w.loaded.is_none();
             let resized = out_size(&run.group, &self.screens) != out_size(&g, &self.screens);
             let moved = run.group.members.iter().map(|m| m.0).ne(g.members.iter().map(|m| m.0));
+            let flip_changed = run.flipped != flipped;
             let web = !run.w.web.is_empty();
             run.group = g;
+            run.flipped = flipped;
+            if fresh
+                && let Some(i) = infos.iter().position(|s| s.id == run.group.members[0].0)
+            {
+                run.w.muted = screens::lookup(&self.muted_screens, &ks[i], &infos[i]).copied().unwrap_or(false);
+            }
             self.groups.push(run);
             let gi = self.groups.len() - 1;
             self.fit_picture(gi)?;
@@ -587,7 +625,7 @@ impl Engine {
             self.groups[gi].w.dirty = true;
             if fresh {
                 self.restore(gi);
-            } else if (resized || (web && moved))
+            } else if (resized || (web && (moved || flip_changed)))
                 && let Some((dir, assets)) = self.groups[gi].w.loaded.clone()
                 && let Err(e) = self.load_group(gi, &dir, assets.as_deref())
             {
@@ -604,7 +642,7 @@ impl Engine {
             Some(i) => self.spare.swap_remove(i),
             None => Renderer::new(gpu, format)?,
         };
-        Ok(GroupRun { group, w: Wallpaper::new(renderer), picture: None, playlist: None })
+        Ok(GroupRun { group, flipped: HashSet::new(), w: Wallpaper::new(renderer), picture: None, playlist: None })
     }
 
     fn drop_group(&mut self, mut run: GroupRun) {
@@ -669,18 +707,58 @@ impl Engine {
         out_size(&self.groups[gi].group, &self.screens)
     }
 
+    fn group_muted(&self, infos: &[ScreenInfo], ks: &[String], run: &GroupRun) -> bool {
+        let member_mutes: Vec<bool> = run
+            .group
+            .members
+            .iter()
+            .filter_map(|&(id, _)| {
+                let i = infos.iter().position(|s| s.id == id)?;
+                Some(screens::lookup(&self.muted_screens, &ks[i], &infos[i]).copied().unwrap_or(false))
+            })
+            .collect();
+        group_is_muted(self.muted, run.w.muted, &member_mutes)
+    }
+
+    /// Returns `(mode, flip, muted)` for monitor key `key` (using its effective mode if not saved yet).
+    pub fn display_entry(&self, key: &str) -> (Mode, bool, bool) {
+        let infos = self.infos();
+        let ks = screens::keys(&infos);
+        let first = screens::first(&infos);
+        let screen = infos.iter().enumerate().find(|(i, _)| ks[*i] == key);
+        let mode = match screen {
+            Some((i, s)) => screens::lookup(&self.displays, key, s)
+                .cloned()
+                .unwrap_or_else(|| if Some(i) == first { Mode::Own } else { Mode::Duplicate(first.map(|f| ks[f].clone()).unwrap_or_default()) }),
+            None => self.displays.get(key).cloned().unwrap_or(Mode::Own),
+        };
+        let flip = matches!(mode, Mode::Duplicate(_))
+            && match screen {
+                Some((_, s)) => screens::lookup(&self.flips, key, s).copied().unwrap_or(false),
+                None => self.flips.get(key).copied().unwrap_or(false),
+            };
+        let muted = match screen {
+            Some((_, s)) => screens::lookup(&self.muted_screens, key, s).copied().unwrap_or(false),
+            None => self.muted_screens.get(key).copied().unwrap_or(false),
+        };
+        (mode, flip, muted)
+    }
+
     fn load_group(&mut self, gi: usize, dir: &Path, global_assets: Option<&Path>) -> R<()> {
         let t0 = Instant::now();
         let out = self.out_size(gi);
         let (fps, level, post_processing, texture_resolution, msaa) = (self.fps, self.layer_level, self.post_processing, self.texture_resolution, self.msaa);
         let audio_output_device = self.audio_output_device.clone();
         let audio_input = self.audio_input.clone();
+        let infos = self.infos();
+        let ks = screens::keys(&infos);
+        let muted = self.group_muted(&infos, &ks, &self.groups[gi]);
         let gpu = self.gpu.as_ref().ok_or("no gpu")?;
         let run = &mut self.groups[gi];
-        let muted = self.muted || run.w.muted;
         run.w.set_paused(false);
         kill_web(run, &mut self.wl, &self.screens);
         run.w.drop_sound();
+        let flipped = &run.flipped;
         let w = &mut run.w;
         let (kind, file, _) = crate::ctl::project_meta(dir);
         if self.window_mode && kind == "web" {
@@ -728,7 +806,11 @@ impl Engine {
                     self.wl.hide(&sc.surface);
                     let name = self.wl.state.outputs.get(&sc.surface.id).map(|o| o.info.name.clone());
                     let volume = if custom.is_some() || k > 0 { 0.0 } else { w.volume };
-                    w.web.push(crate::web::spawn(&path, name.as_deref(), level, props_file.as_deref(), volume, &w.renderer.grade, &dirs, audio_output_device.as_deref())?);
+                    let mut member_grade = w.renderer.grade.clone();
+                    if flipped.contains(&sc.surface.id) {
+                        member_grade.flip = !member_grade.flip;
+                    }
+                    w.web.push(crate::web::spawn(&path, name.as_deref(), level, props_file.as_deref(), volume, &member_grade, &dirs, audio_output_device.as_deref())?);
                 }
                 eprintln!("rust-lwpe: loaded web {} ({file}) in {:?}", dir.display(), t0.elapsed());
                 w.dirty = false;
@@ -860,15 +942,43 @@ impl Engine {
         Ok(paused)
     }
 
-    pub fn set_muted(&mut self, name: Option<&str>, mode: crate::ctl::Switch) -> R<bool> {
+    /// Update global or per-display mute state.
+    /// Returns `(new_muted_state, changed_display_keys)` where `changed_display_keys` is non-empty
+    /// only when targeting a specific `--output` (so global `mute` stays runtime-only).
+    pub fn set_muted(&mut self, name: Option<&str>, mode: crate::ctl::Switch) -> R<(bool, Vec<String>)> {
         let gi = match name {
             Some(_) => Some(self.target(name)?),
             None => None,
         };
         let mut flags: Vec<bool> = self.groups.iter().map(|g| g.w.muted).collect();
         let muted = apply_mute(&mut self.muted, &mut flags, gi, mode);
-        for (g, m) in self.groups.iter_mut().zip(flags) {
+        let mut changed_keys = Vec::new();
+        let infos = self.infos();
+        for (i, (g, m)) in self.groups.iter_mut().zip(flags).enumerate() {
+            let changed = g.w.muted != m;
             g.w.muted = m;
+            if gi.is_some() && (changed || Some(i) == gi) {
+                let key = g.group.anchor_key.clone();
+                if let Some(info) = infos.iter().find(|s| s.id == g.group.members[0].0) {
+                    remove_aliases(&mut self.muted_screens, &key, info);
+                }
+                if m {
+                    self.muted_screens.insert(key.clone(), true);
+                } else {
+                    self.muted_screens.remove(&key);
+                }
+                changed_keys.push(key);
+            }
+        }
+        if gi.is_none() && !self.muted {
+            for g in &mut self.groups {
+                let key = &g.group.anchor_key;
+                if let Some(info) = infos.iter().find(|s| s.id == g.group.members[0].0)
+                    && screens::lookup(&self.muted_screens, key, info).copied().unwrap_or(false)
+                {
+                    g.w.muted = true;
+                }
+            }
         }
         if !self.muted {
             if self.rules.audio >= Action::Mute && self.listener.is_none() {
@@ -880,12 +990,15 @@ impl Engine {
                 }
             }
         }
-        Ok(muted)
+        Ok((muted, changed_keys))
     }
 
     fn ensure_tracks(&mut self, gi: usize) {
+        let infos = self.infos();
+        let ks = screens::keys(&infos);
+        let is_muted = self.group_muted(&infos, &ks, &self.groups[gi]);
         let w = &self.groups[gi].w;
-        if self.muted || w.muted || w.stopped || !w.tracks.is_empty() {
+        if is_muted || w.stopped || !w.tracks.is_empty() {
             return;
         }
         let Some((dir, global_assets)) = w.loaded.clone() else { return };
@@ -902,6 +1015,139 @@ impl Engine {
             }
         };
         self.groups[gi].w.tracks = tracks;
+    }
+
+    /// Toggle horizontal flip on a `duplicate` (clone) display.
+    /// Rejects flipping an `own` / source display or an `extend` display.
+    pub fn set_flip(&mut self, name: &str, mode: crate::ctl::Switch) -> R<(bool, String)> {
+        let infos = self.infos();
+        let groups: Vec<Group> = self.groups.iter().map(|g| g.group.clone()).collect();
+        let (key, of) = screens::validate_flip(&infos, &self.displays, &groups, name)?;
+        let idx = infos.iter().position(|s| s.name == name).ok_or("screen not connected")?;
+        let id = infos[idx].id;
+        let cur = screens::lookup(&self.flips, &key, &infos[idx]).copied().unwrap_or(false);
+        let next = mode.apply(cur);
+        remove_aliases(&mut self.flips, &key, &infos[idx]);
+        if next {
+            self.flips.insert(key.clone(), true);
+        } else {
+            self.flips.remove(&key);
+        }
+        remove_aliases(&mut self.displays, &key, &infos[idx]);
+        self.displays.insert(key.clone(), Mode::Duplicate(of));
+        let gi = self.groups.iter().position(|g| g.group.members.iter().any(|m| m.0 == id)).ok_or("screen not connected")?;
+        if next {
+            self.groups[gi].flipped.insert(id);
+        } else {
+            self.groups[gi].flipped.remove(&id);
+        }
+        self.groups[gi].w.dirty = true;
+        if !self.groups[gi].w.web.is_empty()
+            && let Some((dir, assets)) = self.groups[gi].w.loaded.clone()
+        {
+            self.load_group(gi, &dir, assets.as_deref())?;
+        }
+        Ok((next, key))
+    }
+
+    fn reload_group_from_state(&mut self, gi: usize) {
+        let infos = self.infos();
+        let Some(info) = infos.iter().find(|s| s.id == self.groups[gi].group.members[0].0) else { return };
+        let key = self.groups[gi].group.anchor_key.clone();
+        let has_wp = screens::lookup(&self.saved, &key, info).is_some();
+        let has_pl = screens::lookup(&self.playlists, &key, info).is_some();
+        if !has_wp && !has_pl {
+            self.unload_group(gi);
+            return;
+        }
+        self.groups[gi].playlist = None;
+        self.groups[gi].w.paused = false;
+        self.restore(gi);
+    }
+
+    /// Copy `from`'s wallpaper and playlist assignments to `to`.
+    /// Switches `to` to `own` (clearing any clone flip) and returns the updated display key to persist.
+    pub fn copy(&mut self, from: &str, to: &str) -> R<Vec<String>> {
+        let infos = self.infos();
+        let ks = screens::keys(&infos);
+        let find = |n: &str| {
+            infos.iter().position(|s| s.name == n).ok_or_else(|| {
+                let names: Vec<_> = infos.iter().map(|s| s.name.as_str()).collect();
+                format!("screen {n} not connected (have {names:?})")
+            })
+        };
+        let src_idx = find(from)?;
+        let dst_idx = find(to)?;
+        if src_idx == dst_idx {
+            return Err("cannot copy a display to itself".into());
+        }
+        let src_gi = self.groups.iter().position(|g| g.group.members.iter().any(|m| m.0 == infos[src_idx].id)).ok_or("no screens connected")?;
+        let dst_gi = self.groups.iter().position(|g| g.group.members.iter().any(|m| m.0 == infos[dst_idx].id)).ok_or("no screens connected")?;
+        let src_anchor_id = self.groups[src_gi].group.members[0].0;
+        let dst_id = infos[dst_idx].id;
+        if src_anchor_id == dst_id {
+            return Err("cannot copy a display onto its own source display".into());
+        }
+        let src_anchor_key = self.groups[src_gi].group.anchor_key.clone();
+        let dst_key = ks[dst_idx].clone();
+        let dst_was_anchor = self.groups[dst_gi].group.members[0].0 == dst_id;
+        let src_info = infos.iter().find(|s| s.id == src_anchor_id).ok_or("source screen missing")?;
+        if let Some(wp) = screens::lookup(&self.saved, &src_anchor_key, src_info).cloned() {
+            remove_aliases(&mut self.saved, &src_anchor_key, src_info);
+            self.saved.insert(src_anchor_key.clone(), wp);
+        }
+        if let Some(pl) = screens::lookup(&self.playlists, &src_anchor_key, src_info).cloned() {
+            remove_aliases(&mut self.playlists, &src_anchor_key, src_info);
+            self.playlists.insert(src_anchor_key.clone(), pl);
+        }
+        let dst_muted = screens::lookup(&self.muted_screens, &dst_key, &infos[dst_idx]).copied().unwrap_or(false);
+        remove_aliases(&mut self.saved, &dst_key, &infos[dst_idx]);
+        remove_aliases(&mut self.playlists, &dst_key, &infos[dst_idx]);
+        remove_aliases(&mut self.displays, &dst_key, &infos[dst_idx]);
+        remove_aliases(&mut self.flips, &dst_key, &infos[dst_idx]);
+        remove_aliases(&mut self.muted_screens, &dst_key, &infos[dst_idx]);
+        if dst_muted {
+            self.muted_screens.insert(dst_key.clone(), true);
+        }
+        screens::copy_assignments(&mut self.displays, &mut self.flips, &mut self.saved, &mut self.playlists, &src_anchor_key, &dst_key)?;
+        self.regroup()?;
+        if dst_was_anchor
+            && let Some(new_dst_gi) = self.groups.iter().position(|g| g.group.members[0].0 == dst_id)
+        {
+            self.reload_group_from_state(new_dst_gi);
+        }
+        Ok(vec![dst_key])
+    }
+
+    /// Atomically swap the assigned wallpapers and playlists of two `own` displays.
+    pub fn swap(&mut self, a: &str, b: &str) -> R<()> {
+        if a == b {
+            return Err("cannot swap a display with itself".into());
+        }
+        let gi_a = self.target(Some(a))?;
+        let gi_b = self.target(Some(b))?;
+        if gi_a == gi_b {
+            return Err("cannot swap a display with itself".into());
+        }
+        let infos = self.infos();
+        let (key_a, id_a) = (self.groups[gi_a].group.anchor_key.clone(), self.groups[gi_a].group.members[0].0);
+        let (key_b, id_b) = (self.groups[gi_b].group.anchor_key.clone(), self.groups[gi_b].group.members[0].0);
+        for (key, id) in [(&key_a, id_a), (&key_b, id_b)] {
+            if let Some(info) = infos.iter().find(|s| s.id == id) {
+                if let Some(wp) = screens::lookup(&self.saved, key, info).cloned() {
+                    remove_aliases(&mut self.saved, key, info);
+                    self.saved.insert(key.clone(), wp);
+                }
+                if let Some(pl) = screens::lookup(&self.playlists, key, info).cloned() {
+                    remove_aliases(&mut self.playlists, key, info);
+                    self.playlists.insert(key.clone(), pl);
+                }
+            }
+        }
+        screens::swap_assignments(&mut self.saved, &mut self.playlists, &key_a, &key_b)?;
+        self.reload_group_from_state(gi_a);
+        self.reload_group_from_state(gi_b);
+        Ok(())
     }
 
     /// Advance to the next wallpaper in the active playlist, or in the supported Workshop library.
@@ -950,6 +1196,8 @@ impl Engine {
         playlists: HashMap<String, String>,
     ) -> R<()> {
         self.displays = displays;
+        self.flips.clear();
+        self.muted_screens.clear();
         self.saved = saved;
         self.playlists = playlists;
         for run in std::mem::take(&mut self.groups) {
@@ -967,8 +1215,7 @@ impl Engine {
         Ok(self.remember(gi))
     }
 
-    pub fn unload(&mut self, name: Option<&str>) -> R<String> {
-        let gi = self.target(name)?;
+    fn unload_group(&mut self, gi: usize) {
         let gpu = self.gpu.as_ref().expect("gpu");
         let run = &mut self.groups[gi];
         run.w.set_paused(false);
@@ -985,6 +1232,11 @@ impl Engine {
         (run.w.current, run.w.loaded, run.w.stopped, run.w.dirty) = (None, None, false, true);
         run.playlist = None;
         trim();
+    }
+
+    pub fn unload(&mut self, name: Option<&str>) -> R<String> {
+        let gi = self.target(name)?;
+        self.unload_group(gi);
         Ok(self.forget(gi))
     }
 
@@ -1017,6 +1269,7 @@ impl Engine {
                     Mode::Extend(o) => ("extend", Some(o)),
                 };
                 let g = self.groups.iter().find(|g| g.group.members.iter().any(|m| m.0 == s.id));
+                let screen_muted = screens::lookup(&self.muted_screens, &keys[i], s).copied().unwrap_or(false);
                 serde_json::json!({
                     "name": s.name,
                     "key": keys[i],
@@ -1027,7 +1280,9 @@ impl Engine {
                     "playlist": g.and_then(|g| g.playlist.as_ref().map(|p| p.name.clone())),
                     "paused": g.is_some_and(|g| g.w.paused),
                     "vram_paused": self.is_vram_paused(),
-                    "muted": g.is_some_and(|g| self.muted || g.w.muted),
+                    "muted": g.is_some_and(|g| self.group_muted(&infos, &keys, g)),
+                    "screen_muted": screen_muted,
+                    "flip": g.is_some_and(|g| g.flipped.contains(&s.id)),
                     "size": s.size,
                     "position": s.pos,
                 })
@@ -1095,7 +1350,7 @@ impl Engine {
             && (!self.window_mode || g.w.mouse)
         {
             let rect = g.group.members.iter().find(|m| m.0 == on).map(|m| m.1).unwrap_or_default();
-            let p = if g.group.shared { to_picture(p, rect, sc.extent()) } else { p };
+            let p = if g.group.shared { to_picture_flipped(p, rect, sc.extent(), g.flipped.contains(&on)) } else { p };
             (g.w.renderer.pointer, g.w.renderer.pointer_down) = (Some(p), self.wl.state.pointer_down);
             g.w.dirty |= g.w.renderer.uses_pointer;
         }
@@ -1168,9 +1423,12 @@ impl Engine {
     fn tick_group(&mut self, gi: usize, action: Action, fps: f32) -> R<Duration> {
         let idle = Duration::from_millis(250);
         let vram_paused = self.pause_vram && self.vram_paused;
+        let infos = self.infos();
+        let ks = screens::keys(&infos);
+        let base_muted = self.group_muted(&infos, &ks, &self.groups[gi]);
         let w = &mut self.groups[gi].w;
         let effective = effective_action(action, w.paused, vram_paused);
-        let group_muted = self.muted || w.muted || effective >= Action::Mute;
+        let group_muted = base_muted || effective >= Action::Mute;
         if let Some(ch) = w.web.first_mut()
             && group_muted != w.web_muted
         {
@@ -1280,7 +1538,7 @@ impl Engine {
                     run.w.renderer.record(gpu, anchor.cb, pic.image, pic.rt_view, vk::Extent2D { width: pic.width, height: pic.height }, time);
                     for &(sc, i) in &targets {
                         let rect = run.group.members.iter().find(|m| m.0 == sc.surface.id).map(|m| m.1).unwrap_or_default();
-                        crate::vk::blit_to_swapchain(d, anchor.cb, pic.image, rect, sc.sc.images[i as usize], sc.sc.extent);
+                        crate::vk::blit_to_swapchain(d, anchor.cb, pic.image, rect, sc.sc.images[i as usize], sc.sc.extent, run.flipped.contains(&sc.surface.id));
                     }
                 }
             }
@@ -1470,6 +1728,10 @@ mod tests {
         assert!(next_vram_paused(true, u(1537, 2048)));   // 511 MiB free
         assert!(!next_vram_paused(true, u(1536, 2048)));  // 75.0% used and 512 MiB free
 
+        // Tiny budget (<= 512 MiB) can still recover once usage drops to <= 85%.
+        assert!(next_vram_paused(true, u(436, 512)));
+        assert!(!next_vram_paused(true, u(435, 512)));
+
         // Huge u64 values do not overflow percentage arithmetic.
         let huge = Some(VramUsage { used_bytes: u64::MAX / 2, budget_bytes: u64::MAX });
         assert!(!next_vram_paused(false, huge));
@@ -1531,5 +1793,24 @@ mod tests {
         assert_eq!((global, per), (false, [false, true]));
         assert!(!apply_mute(&mut global, &mut per, Some(1), crate::ctl::Switch::Off));
         assert_eq!((global, per), (false, [false, false]));
+    }
+
+    #[test]
+    fn group_mute_silences_when_global_anchor_or_all_members_are_muted() {
+        assert!(!group_is_muted(false, false, &[false, false]));
+        assert!(group_is_muted(true, false, &[false, false]));
+        assert!(group_is_muted(false, true, &[true, false]));
+        // Muting only a clone does not silence the shared anchor's audio.
+        assert!(!group_is_muted(false, false, &[false, true]));
+        assert!(group_is_muted(false, false, &[true, true]));
+        assert!(group_is_muted(false, true, &[]));
+        assert!(!group_is_muted(false, false, &[]));
+    }
+
+    #[test]
+    fn flipped_clone_maps_pointer_x_mirrored_into_picture() {
+        assert_eq!(to_picture_flipped([100.0, 50.0], [0.0, 0.0, 1920.0, 1080.0], [1920, 1080], false), [100.0, 50.0]);
+        assert_eq!(to_picture_flipped([100.0, 50.0], [0.0, 0.0, 1920.0, 1080.0], [1920, 1080], true), [1820.0, 50.0]);
+        assert_eq!(to_picture_flipped([960.0, 540.0], [1920.0, 0.0, 1920.0, 1080.0], [1920, 1080], true), [2880.0, 540.0]);
     }
 }

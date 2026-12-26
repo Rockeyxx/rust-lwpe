@@ -68,6 +68,22 @@ fn play_in_window_command(cli: &Path, id: &str) -> Command {
     cmd
 }
 
+fn mute_args(screen: &str, muted: bool) -> Vec<String> {
+    vec!["mute".into(), if muted { "on" } else { "off" }.into(), "--output".into(), screen.into()]
+}
+
+fn copy_args(from: &str, to: &str) -> Vec<String> {
+    vec!["copy".into(), from.into(), to.into()]
+}
+
+fn swap_args(a: &str, b: &str) -> Vec<String> {
+    vec!["swap".into(), a.into(), b.into()]
+}
+
+fn flip_args(screen: &str, flip: bool) -> Vec<String> {
+    vec!["flip".into(), if flip { "on" } else { "off" }.into(), "--output".into(), screen.into()]
+}
+
 fn resolve_cli_path(exe: Option<&Path>) -> PathBuf {
     exe.and_then(|e| e.parent().map(|d| d.join("rust-lwpe")))
         .filter(|p| p.is_file())
@@ -1551,7 +1567,7 @@ impl App {
                 ui.add(egui::TextEdit::singleline(&mut self.settings.output).hint_text("all screens")).labelled_by(l.id);
                 info_tip(ui, "Limits rust-lwpe to one output name (for example DP-1 or eDP-1). Leave empty to draw on all screens.");
             });
-            self.displays_ui(ui);
+            self.displays_ui(ui, ctx);
             ui.horizontal(|ui| {
                 ui.checkbox(&mut self.settings.discrete_gpu, "Use discrete GPU");
                 info_tip(ui, "Uses the dedicated GPU instead of the integrated GPU. Uses more power and keeps the discrete GPU awake.");
@@ -1916,9 +1932,9 @@ impl App {
         });
     }
 
-    /// One row per connected screen: show its own wallpaper, duplicate another screen, or extend one.
-    fn displays_ui(&mut self, ui: &mut egui::Ui) {
-        if self.status.screens.len() < 2 {
+    /// One row per connected screen: mode selector plus per-display actions (mute, copy, swap, flip clone).
+    fn displays_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        if self.status.screens.is_empty() {
             return;
         }
         ui.horizontal(|ui| {
@@ -1927,44 +1943,114 @@ impl App {
         });
         let modes = [("own", "Own wallpaper"), ("duplicate", "Duplicate"), ("extend", "Extend")];
         let screens = self.status.screens.clone();
+        let mut cmds: Vec<Vec<String>> = Vec::new();
+        let multi = screens.len() >= 2;
+        let can_cmd = self.status.running && self.pending.is_none();
+        let own_count = screens.iter().filter(|s| s.anchor == s.name).count();
         egui::Grid::new("displays").num_columns(3).show(ui, |ui| {
             for s in &screens {
                 let (mut mode, mut of) = model::display_mode(&self.settings.displays, s);
                 let l = ui.label(&s.name).on_hover_text(&s.key);
                 let before = (mode.clone(), of.clone());
-                egui::ComboBox::from_id_salt(("mode", &s.key))
-                    .selected_text(modes.iter().find(|m| m.0 == mode).map_or("Own wallpaper", |m| m.1))
-                    .show_ui(ui, |ui| {
-                        for (v, n) in modes {
-                            ui.selectable_value(&mut mode, v.to_string(), n);
-                        }
-                    })
-                    .response
-                    .labelled_by(l.id);
-                if mode == "own" {
-                    ui.label("");
-                } else {
-                    let others: Vec<&model::ScreenStatus> = screens.iter().filter(|o| o.key != s.key).collect();
-                    if !others.iter().any(|o| o.key == of) {
-                        of = others.first().map(|o| o.key.clone()).unwrap_or_default();
-                    }
-                    let name = others.iter().find(|o| o.key == of).map_or(String::new(), |o| format!("of {}", o.name));
-                    egui::ComboBox::from_id_salt(("of", &s.key))
-                        .selected_text(name)
+                if multi {
+                    egui::ComboBox::from_id_salt(("mode", &s.key))
+                        .selected_text(modes.iter().find(|m| m.0 == mode).map_or("Own wallpaper", |m| m.1))
                         .show_ui(ui, |ui| {
-                            for o in &others {
-                                ui.selectable_value(&mut of, o.key.clone(), format!("of {}", o.name));
+                            for (v, n) in modes {
+                                ui.selectable_value(&mut mode, v.to_string(), n);
                             }
                         })
                         .response
                         .labelled_by(l.id);
+                    if mode == "own" {
+                        ui.label("");
+                    } else {
+                        let others: Vec<&model::ScreenStatus> = screens.iter().filter(|o| o.key != s.key).collect();
+                        if !others.iter().any(|o| o.key == of) {
+                            of = others.first().map(|o| o.key.clone()).unwrap_or_default();
+                        }
+                        let name = others.iter().find(|o| o.key == of).map_or(String::new(), |o| format!("of {}", o.name));
+                        egui::ComboBox::from_id_salt(("of", &s.key))
+                            .selected_text(name)
+                            .show_ui(ui, |ui| {
+                                for o in &others {
+                                    ui.selectable_value(&mut of, o.key.clone(), format!("of {}", o.name));
+                                }
+                            })
+                            .response
+                            .labelled_by(l.id);
+                    }
+                    if (mode.clone(), of.clone()) != before {
+                        model::set_display(&mut self.settings.displays, &s.key, &mode, &of);
+                    }
+                } else {
+                    ui.label("Own wallpaper");
+                    ui.label("");
                 }
-                if (mode.clone(), of.clone()) != before {
-                    model::set_display(&mut self.settings.displays, &s.key, &mode, &of);
-                }
+                ui.end_row();
+
+                ui.label("");
+                ui.horizontal_wrapped(|ui| {
+                    let is_anchor = s.anchor == s.name;
+                    let muted = model::display_muted(&self.settings.displays, s);
+                    let mute_label = if muted { "Unmute" } else { "Mute" };
+                    let mute_btn = ui.add_enabled(can_cmd && is_anchor, egui::Button::new(mute_label));
+                    if mute_btn.clicked() {
+                        model::set_display_muted(&mut self.settings.displays, &s.key, &mode, &of, !muted);
+                        cmds.push(mute_args(&s.name, !muted));
+                    }
+                    if !is_anchor {
+                        info_tip(ui, &format!("Shares audio with {}. Mute {} or set this display to Own wallpaper.", s.anchor, s.anchor));
+                    }
+
+                    if multi {
+                        let copy_targets: Vec<&model::ScreenStatus> = screens.iter().filter(|o| o.key != s.key && o.name != s.anchor).collect();
+                        ui.add_enabled_ui(can_cmd && !copy_targets.is_empty(), |ui| {
+                            ui.menu_button("Copy to", |ui| {
+                                for dst in copy_targets {
+                                    if ui.button(&dst.name).clicked() {
+                                        model::set_display(&mut self.settings.displays, &dst.key, "own", "");
+                                        cmds.push(copy_args(&s.name, &dst.name));
+                                        ui.close_menu();
+                                    }
+                                }
+                            });
+                        });
+                        ui.add_enabled_ui(can_cmd && is_anchor && own_count >= 2, |ui| {
+                            ui.menu_button("Swap with", |ui| {
+                                for other in screens.iter().filter(|o| o.key != s.key && o.anchor == o.name) {
+                                    if ui.button(&other.name).clicked() {
+                                        cmds.push(swap_args(&s.name, &other.name));
+                                        ui.close_menu();
+                                    }
+                                }
+                            });
+                        });
+                    }
+
+                    let mut flipped = model::display_flip(&self.settings.displays, s);
+                    let flip_check = model::can_flip_display(&mode);
+                    let flip_ready = !self.status.running || self.pending.is_none();
+                    let r = ui.add_enabled(flip_check.is_ok() && flip_ready, egui::Checkbox::new(&mut flipped, "Flip clone display"));
+                    if r.changed()
+                        && let Ok(()) = model::set_display_flip(&mut self.settings.displays, &s.key, &mode, &of, flipped)
+                        && can_cmd
+                        && s.mode == "duplicate"
+                        && s.anchor != s.name
+                    {
+                        cmds.push(flip_args(&s.name, flipped));
+                    }
+                    if let Err(msg) = flip_check {
+                        info_tip(ui, &format!("Flip Clone Display: {msg}"));
+                    }
+                });
+                ui.label("");
                 ui.end_row();
             }
         });
+        if !cmds.is_empty() {
+            self.cli_bg(ctx, cmds);
+        }
     }
 
     fn details(&mut self, ctx: &egui::Context) {
@@ -2386,6 +2472,7 @@ quit) rm -f "$d/up" ;;
 play) [ -f "$d/up" ] || exit 1; echo "\"$2\"" > "$d/playing" ;;
 playlist) [ -f "$d/up" ] || exit 1 ;;
 profile) [ -f "$d/up" ] || exit 1 ;;
+mute|flip|copy|swap) [ -f "$d/up" ] || exit 1 ;;
 esac
 "#;
 
@@ -2643,5 +2730,15 @@ esac
         let log = std::fs::read_to_string(dir.join("log")).unwrap();
         assert_eq!(log.lines().collect::<Vec<_>>(), ["run 99 --window"]);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn display_action_args_match_cli_syntax() {
+        assert_eq!(mute_args("DP-1", true), ["mute", "on", "--output", "DP-1"]);
+        assert_eq!(mute_args("eDP-1", false), ["mute", "off", "--output", "eDP-1"]);
+        assert_eq!(copy_args("eDP-1", "DP-1"), ["copy", "eDP-1", "DP-1"]);
+        assert_eq!(swap_args("eDP-1", "DP-1"), ["swap", "eDP-1", "DP-1"]);
+        assert_eq!(flip_args("DP-1", true), ["flip", "on", "--output", "DP-1"]);
+        assert_eq!(flip_args("DP-1", false), ["flip", "off", "--output", "DP-1"]);
     }
 }

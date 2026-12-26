@@ -111,6 +111,17 @@ fn read_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>, String> {
 }
 
 fn read_bounded_opt(path: &Path, max_bytes: usize) -> Result<Option<Vec<u8>>, String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(format!("Refusing to read symlink {}.", path.display()));
+        }
+        Ok(meta) if !meta.file_type().is_file() => {
+            return Err(format!("{} is not a regular file.", path.display()));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+        Ok(_) => {}
+    }
     let file = match std::fs::File::open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -131,7 +142,7 @@ fn read_bounded_opt(path: &Path, max_bytes: usize) -> Result<Option<Vec<u8>>, St
     Ok(Some(buf))
 }
 
-fn validate_options(v: Option<&Value>) -> Result<BTreeMap<String, Value>, String> {
+fn validate_options(v: Option<&Value>, screens: &BTreeMap<String, String>) -> Result<BTreeMap<String, Value>, String> {
     match v {
         None | Some(Value::Null) => Ok(BTreeMap::new()),
         Some(Value::Object(obj)) => {
@@ -139,6 +150,9 @@ fn validate_options(v: Option<&Value>) -> Result<BTreeMap<String, Value>, String
             for (id, val) in obj {
                 if !valid_wallpaper_id(id) {
                     return Err(format!("Invalid profile file: bad wallpaper options id {id:?}."));
+                }
+                if !screens.values().any(|s| s == id) {
+                    return Err(format!("Invalid profile file: options for {id:?} do not match any screen."));
                 }
                 if !val.is_object() {
                     return Err(format!("Invalid profile file: options for {id:?} must be a JSON object."));
@@ -418,7 +432,7 @@ fn parse_profile_file(path: &Path, name: &str) -> Result<LocalProfile, String> {
         Some(_) => return Err("Invalid profile file: playlists must be an object.".into()),
     };
 
-    let options = validate_options(obj.get("options"))?;
+    let options = validate_options(obj.get("options"), &screens)?;
 
     Ok(LocalProfile {
         name: name.to_string(),
@@ -680,6 +694,22 @@ mod tests {
         mixed.insert("zzz".into(), json!(42));
         assert!(restore_options(&wallpapers, &mixed).is_err());
         assert_eq!(std::fs::read_to_string(wallpapers.join("111.json")).unwrap(), r#"{"_volume":42}"#);
+
+        // Options for a wallpaper not assigned to any screen are rejected.
+        let orphan_path = profiles.join("orphan.json");
+        std::fs::write(&orphan_path, br#"{"displays":{},"screens":{"A":"111"},"options":{"222":{"_volume":50}}}"#).unwrap();
+        assert!(parse_profile_file(&orphan_path, "orphan").is_err());
+
+        // Symlinked wallpaper options file is rejected by snapshot_options.
+        #[cfg(unix)]
+        {
+            let secret = tmp.0.join("secret.json");
+            std::fs::write(&secret, r#"{"_volume":1}"#).unwrap();
+            let link = wallpapers.join("444.json");
+            std::os::unix::fs::symlink(&secret, &link).unwrap();
+            let sym_screen = BTreeMap::from([("A".to_string(), "444".to_string())]);
+            assert!(snapshot_options(&wallpapers, &sym_screen).is_err());
+        }
     }
 
     #[test]
@@ -707,6 +737,7 @@ mod tests {
                 playing: Some("111".into()),
                 size: None,
                 playlist: Some("Morning".into()),
+                ..Default::default()
             },
             model::ScreenStatus {
                 name: "DP-1".into(),
@@ -717,6 +748,7 @@ mod tests {
                 playing: Some("111".into()),
                 size: None,
                 playlist: Some("Morning".into()),
+                ..Default::default()
             },
             model::ScreenStatus {
                 name: "DP-2".into(),
@@ -727,6 +759,7 @@ mod tests {
                 playing: Some("222".into()),
                 size: None,
                 playlist: None,
+                ..Default::default()
             },
         ];
         let (displays, screens, playlists) = capture_from_status(&status);
