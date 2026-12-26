@@ -1,11 +1,12 @@
 //! Saved display and wallpaper profiles under `~/.config/rust-lwpe/profiles/<name>.json`.
 //!
 //! Each profile captures the `displays` layout (`own` / `duplicate` / `extend`),
-//! per-screen wallpaper ids (`screens`), and optional per-screen playlists (`playlists`).
+//! per-screen wallpaper ids (`screens`), optional per-screen playlists (`playlists`),
+//! and snapshotted per-wallpaper options (`options`).
 
 use crate::model;
 use serde_json::{Map, Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -24,15 +25,25 @@ pub struct LocalProfile {
     pub displays: Map<String, Value>,
     pub screens: BTreeMap<String, String>,
     pub playlists: BTreeMap<String, String>,
+    pub options: BTreeMap<String, Value>,
 }
 
 pub fn profiles_dir() -> PathBuf {
     model::config_dir().join("profiles")
 }
 
+pub fn wallpapers_dir() -> PathBuf {
+    model::config_dir().join("wallpapers")
+}
+
 /// Validates a plain profile name used as a single path component.
 pub fn valid_profile_name(name: &str) -> bool {
     !name.is_empty() && name == name.trim() && name.len() <= MAX_NAME_BYTES && model::valid_name(name)
+}
+
+/// Validates a wallpaper ID used as a single file stem under `wallpapers/`.
+pub fn valid_wallpaper_id(id: &str) -> bool {
+    valid_profile_name(id) && !id.contains("..")
 }
 
 fn valid_text(s: &str) -> bool {
@@ -46,7 +57,14 @@ fn profile_path(dir: &Path, name: &str) -> Result<PathBuf, String> {
     Ok(dir.join(format!("{name}.json")))
 }
 
-fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+fn options_path(wallpapers_dir: &Path, id: &str) -> Result<PathBuf, String> {
+    if !valid_wallpaper_id(id) {
+        return Err(format!("Invalid wallpaper id {id:?}."));
+    }
+    Ok(wallpapers_dir.join(format!("{id}.json")))
+}
+
+fn write_bytes_atomic(path: &Path, bytes: &[u8], prefix: &str) -> std::io::Result<()> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -54,7 +72,7 @@ fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     std::fs::create_dir_all(parent)?;
     let pid = std::process::id();
     let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp = parent.join(format!(".profile-{pid}-{seq}.tmp"));
+    let tmp = parent.join(format!(".{prefix}-{pid}-{seq}.tmp"));
     let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
     let res = file
         .write_all(bytes)
@@ -90,6 +108,97 @@ fn read_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>, String> {
         return Err(format!("Profile file is too large (max {} KB).", max_bytes / 1024));
     }
     Ok(buf)
+}
+
+fn read_bounded_opt(path: &Path, max_bytes: usize) -> Result<Option<Vec<u8>>, String> {
+    let file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+    };
+    if let Ok(meta) = file.metadata()
+        && meta.len() > max_bytes as u64
+    {
+        return Err(format!("{} is too large (max {} KB).", path.display(), max_bytes / 1024));
+    }
+    let mut buf = Vec::new();
+    file.take(max_bytes as u64 + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    if buf.len() > max_bytes {
+        return Err(format!("{} is too large (max {} KB).", path.display(), max_bytes / 1024));
+    }
+    Ok(Some(buf))
+}
+
+fn validate_options(v: Option<&Value>) -> Result<BTreeMap<String, Value>, String> {
+    match v {
+        None | Some(Value::Null) => Ok(BTreeMap::new()),
+        Some(Value::Object(obj)) => {
+            let mut out = BTreeMap::new();
+            for (id, val) in obj {
+                if !valid_wallpaper_id(id) {
+                    return Err(format!("Invalid profile file: bad wallpaper options id {id:?}."));
+                }
+                if !val.is_object() {
+                    return Err(format!("Invalid profile file: options for {id:?} must be a JSON object."));
+                }
+                out.insert(id.clone(), val.clone());
+            }
+            Ok(out)
+        }
+        Some(_) => Err("Invalid profile file: options must be an object.".into()),
+    }
+}
+
+/// Reads saved `wallpapers/<id>.json` options for each distinct wallpaper ID in `screens`.
+/// Missing files are skipped; invalid IDs, oversized files, invalid JSON, and non-objects fail.
+pub fn snapshot_options(
+    wallpapers_dir: &Path,
+    screens: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, Value>, String> {
+    let ids: BTreeSet<&str> = screens.values().map(String::as_str).collect();
+    let mut out = BTreeMap::new();
+    for id in ids {
+        let path = options_path(wallpapers_dir, id)?;
+        let Some(bytes) = read_bounded_opt(&path, MAX_PROFILE_BYTES)? else {
+            continue;
+        };
+        let body = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
+        let val: Value = serde_json::from_slice(body)
+            .map_err(|e| format!("Invalid wallpaper options for {id:?}: {e}"))?;
+        if !val.is_object() {
+            return Err(format!("Invalid wallpaper options for {id:?}: must be a JSON object."));
+        }
+        out.insert(id.to_string(), val);
+    }
+    Ok(out)
+}
+
+/// Atomically writes each snapshotted wallpaper options object to `wallpapers_dir/<id>.json`.
+/// Validates every entry before writing any file and leaves unrelated files untouched.
+pub fn restore_options(wallpapers_dir: &Path, options: &BTreeMap<String, Value>) -> Result<(), String> {
+    if options.is_empty() {
+        return Ok(());
+    }
+    let mut staged = Vec::with_capacity(options.len());
+    for (id, val) in options {
+        let dest = options_path(wallpapers_dir, id)?;
+        if !val.is_object() {
+            return Err(format!("Invalid wallpaper options for {id:?}: must be a JSON object."));
+        }
+        let encoded = serde_json::to_vec_pretty(val)
+            .map_err(|e| format!("cannot encode options for {id:?}: {e}"))?;
+        if encoded.len() > MAX_PROFILE_BYTES {
+            return Err(format!("Wallpaper options for {id:?} are too large (max {} KB).", MAX_PROFILE_BYTES / 1024));
+        }
+        staged.push((dest, encoded));
+    }
+    for (dest, encoded) in staged {
+        write_bytes_atomic(&dest, &encoded, "wallpaper-opt")
+            .map_err(|e| format!("cannot save {}: {e}", dest.display()))?;
+    }
+    Ok(())
 }
 
 fn validate_displays(v: &Value) -> Result<Map<String, Value>, String> {
@@ -146,7 +255,7 @@ pub fn capture_from_status(
         };
         displays.insert(s.key.clone(), entry);
         if s.anchor == s.name {
-            if let Some(id) = s.playing.as_deref().filter(|id| valid_text(id)) {
+            if let Some(id) = s.playing.as_deref().filter(|id| valid_wallpaper_id(id)) {
                 wallpapers.insert(s.key.clone(), id.to_string());
             }
             if let Some(pl) = s.playlist.as_deref().filter(|pl| valid_profile_name(pl)) {
@@ -184,7 +293,7 @@ pub fn capture_from_saved(
         .map(|obj| {
             obj.iter()
                 .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string())))
-                .filter(|(k, v)| valid_text(k) && valid_text(v))
+                .filter(|(k, v)| valid_text(k) && valid_wallpaper_id(v))
                 .collect()
         })
         .unwrap_or_default();
@@ -206,18 +315,25 @@ pub fn summary(p: &LocalProfile) -> String {
     let s = p.screens.len();
     let d_word = if d == 1 { "screen" } else { "screens" };
     let s_word = if s == 1 { "wallpaper" } else { "wallpapers" };
-    if p.playlists.is_empty() {
-        format!("{d} {d_word}, {s} {s_word}")
-    } else {
+    let mut out = format!("{d} {d_word}, {s} {s_word}");
+    if !p.playlists.is_empty() {
         let pl = p.playlists.len();
         let pl_word = if pl == 1 { "playlist" } else { "playlists" };
-        format!("{d} {d_word}, {s} {s_word}, {pl} {pl_word}")
+        out.push_str(&format!(", {pl} {pl_word}"));
     }
+    if !p.options.is_empty() {
+        let o = p.options.len();
+        let o_word = if o == 1 { "option set" } else { "option sets" };
+        out.push_str(&format!(", {o} {o_word}"));
+    }
+    out
 }
 
-/// Saves (or overwrites) a named profile under `dir`.
+/// Saves (or overwrites) a named profile under `dir`, snapshotting `wallpapers_dir/<id>.json`
+/// for each distinct wallpaper ID referenced in `screens`.
 pub fn save_profile(
     dir: &Path,
+    wallpapers_dir: &Path,
     name: &str,
     displays: &Map<String, Value>,
     screens: &BTreeMap<String, String>,
@@ -227,7 +343,7 @@ pub fn save_profile(
     let path = profile_path(dir, name)?;
     let clean_displays = validate_displays(&Value::Object(displays.clone()))?;
     for (key, id) in screens {
-        if !valid_text(key) || !valid_text(id) {
+        if !valid_text(key) || !valid_wallpaper_id(id) {
             return Err(format!("Invalid screen entry {key:?}."));
         }
     }
@@ -236,22 +352,25 @@ pub fn save_profile(
             return Err(format!("Invalid playlist entry {key:?}."));
         }
     }
+    let options = snapshot_options(wallpapers_dir, screens)?;
     let doc = json!({
         "name": name,
         "displays": Value::Object(clean_displays.clone()),
         "screens": screens,
         "playlists": playlists,
+        "options": options,
     });
     let encoded = serde_json::to_string_pretty(&doc).map_err(|e| format!("cannot encode profile: {e}"))?;
     if encoded.len() > MAX_PROFILE_BYTES {
         return Err(format!("Profile data is too large (max {} KB).", MAX_PROFILE_BYTES / 1024));
     }
-    write_bytes_atomic(&path, encoded.as_bytes()).map_err(|e| format!("cannot save {}: {e}", path.display()))?;
+    write_bytes_atomic(&path, encoded.as_bytes(), "profile").map_err(|e| format!("cannot save {}: {e}", path.display()))?;
     Ok(LocalProfile {
         name: name.to_string(),
         displays: clean_displays,
         screens: screens.clone(),
         playlists: playlists.clone(),
+        options,
     })
 }
 
@@ -275,8 +394,8 @@ fn parse_profile_file(path: &Path, name: &str) -> Result<LocalProfile, String> {
         if !valid_text(key) {
             return Err(format!("Invalid profile file: bad screen key {key:?}."));
         }
-        let Some(id) = val.as_str().filter(|s| valid_text(s)) else {
-            return Err(format!("Invalid profile file: screen {key:?} must map to a non-empty string."));
+        let Some(id) = val.as_str().filter(|s| valid_wallpaper_id(s)) else {
+            return Err(format!("Invalid profile file: screen {key:?} has an invalid wallpaper id."));
         };
         screens.insert(key.clone(), id.to_string());
     }
@@ -299,11 +418,14 @@ fn parse_profile_file(path: &Path, name: &str) -> Result<LocalProfile, String> {
         Some(_) => return Err("Invalid profile file: playlists must be an object.".into()),
     };
 
+    let options = validate_options(obj.get("options"))?;
+
     Ok(LocalProfile {
         name: name.to_string(),
         displays,
         screens,
         playlists,
+        options,
     })
 }
 
@@ -369,22 +491,25 @@ mod tests {
     #[test]
     fn save_overwrite_list_load_and_delete_profile() {
         let tmp = TempDir::new("crud");
+        let wallpapers = tmp.0.join("wallpapers");
+        std::fs::create_dir_all(&wallpapers).unwrap();
         let displays1 = obj(json!({"Acme L": {"mode": "own"}, "Acme M": {"mode": "duplicate", "of": "Acme L"}}));
         let screens1 = BTreeMap::from([("Acme L".to_string(), "111".to_string())]);
         let playlists1 = BTreeMap::new();
-        let saved = save_profile(&tmp.0, "  Work  ", &displays1, &screens1, &playlists1).unwrap();
+        let saved = save_profile(&tmp.0, &wallpapers, "  Work  ", &displays1, &screens1, &playlists1).unwrap();
         assert_eq!(saved.name, "Work");
+        assert!(saved.options.is_empty());
         assert_eq!(list_profiles(&tmp.0), vec![saved.clone()]);
         assert_eq!(load_profile(&tmp.0, "Work").unwrap(), saved);
 
         let displays2 = obj(json!({"Acme L": {"mode": "own"}, "Acme M": {"mode": "own"}}));
         let screens2 = BTreeMap::from([("Acme L".to_string(), "222".to_string()), ("Acme M".to_string(), "333".to_string())]);
         let playlists2 = BTreeMap::from([("Acme M".to_string(), "Focus".to_string())]);
-        let overwritten = save_profile(&tmp.0, "Work", &displays2, &screens2, &playlists2).unwrap();
+        let overwritten = save_profile(&tmp.0, &wallpapers, "Work", &displays2, &screens2, &playlists2).unwrap();
         assert_eq!(list_profiles(&tmp.0).len(), 1);
         assert_eq!(load_profile(&tmp.0, "Work").unwrap(), overwritten);
 
-        save_profile(&tmp.0, "Alpha", &displays1, &screens1, &playlists1).unwrap();
+        save_profile(&tmp.0, &wallpapers, "Alpha", &displays1, &screens1, &playlists1).unwrap();
         let names: Vec<String> = list_profiles(&tmp.0).into_iter().map(|p| p.name).collect();
         assert_eq!(names, ["Alpha", "Work"]);
 
@@ -396,6 +521,7 @@ mod tests {
     #[test]
     fn rejects_invalid_profile_names() {
         let tmp = TempDir::new("names");
+        let wallpapers = tmp.0.join("wallpapers");
         let displays = Map::new();
         let screens = BTreeMap::new();
         let playlists = BTreeMap::new();
@@ -416,7 +542,7 @@ mod tests {
             too_long.as_str(),
         ] {
             assert!(!valid_profile_name(bad), "expected invalid: {bad:?}");
-            assert!(save_profile(&tmp.0, bad, &displays, &screens, &playlists).is_err());
+            assert!(save_profile(&tmp.0, &wallpapers, bad, &displays, &screens, &playlists).is_err());
             assert!(load_profile(&tmp.0, bad).is_err());
             assert!(delete_profile(&tmp.0, bad).is_err());
         }
@@ -427,34 +553,144 @@ mod tests {
     #[test]
     fn rejects_malformed_and_oversized_profile_files() {
         let tmp = TempDir::new("bad");
+        let wallpapers = tmp.0.join("wallpapers");
         std::fs::write(tmp.0.join("bad_json.json"), "not json").unwrap();
         std::fs::write(tmp.0.join("array.json"), "[1,2]").unwrap();
         std::fs::write(tmp.0.join("no_screens.json"), r#"{"displays":{}}"#).unwrap();
         std::fs::write(tmp.0.join("bad_display.json"), r#"{"displays":{"A":{"mode":"extend"}},"screens":{}}"#).unwrap();
         std::fs::write(tmp.0.join("bad_screen.json"), r#"{"displays":{},"screens":{"A":42}}"#).unwrap();
+        std::fs::write(tmp.0.join("bad_screen_id.json"), r#"{"displays":{},"screens":{"A":"../evil"}}"#).unwrap();
         std::fs::write(tmp.0.join("bad_playlist.json"), r#"{"displays":{},"screens":{},"playlists":{"A":"../evil"}}"#).unwrap();
+        std::fs::write(tmp.0.join("bad_options_type.json"), r#"{"displays":{},"screens":{},"options":[]}"#).unwrap();
+        std::fs::write(tmp.0.join("bad_options_entry.json"), r#"{"displays":{},"screens":{},"options":{"111":"nope"}}"#).unwrap();
+        std::fs::write(tmp.0.join("bad_options_id.json"), r#"{"displays":{},"screens":{},"options":{"../evil":{}}}"#).unwrap();
+        std::fs::write(tmp.0.join("bad_options_dots.json"), r#"{"displays":{},"screens":{},"options":{"a..b":{}}}"#).unwrap();
         std::fs::write(tmp.0.join("ignored.json.tmp"), r#"{"displays":{},"screens":{}}"#).unwrap();
 
         let big = format!(r#"{{"displays":{{}},"screens":{{"A":"{}"}}}}"#, "x".repeat(MAX_PROFILE_BYTES));
         std::fs::write(tmp.0.join("big.json"), &big).unwrap();
 
-        for name in ["bad_json", "array", "no_screens", "bad_display", "bad_screen", "bad_playlist", "big", "missing"] {
+        for name in [
+            "bad_json",
+            "array",
+            "no_screens",
+            "bad_display",
+            "bad_screen",
+            "bad_screen_id",
+            "bad_playlist",
+            "bad_options_type",
+            "bad_options_entry",
+            "bad_options_id",
+            "bad_options_dots",
+            "big",
+            "missing",
+        ] {
             assert!(load_profile(&tmp.0, name).is_err(), "{name} should fail");
         }
         assert!(list_profiles(&tmp.0).is_empty());
 
         let too_big_map = BTreeMap::from([("A".to_string(), "x".repeat(MAX_PROFILE_BYTES))]);
-        assert!(save_profile(&tmp.0, "Huge", &Map::new(), &too_big_map, &BTreeMap::new()).is_err());
+        assert!(save_profile(&tmp.0, &wallpapers, "Huge", &Map::new(), &too_big_map, &BTreeMap::new()).is_err());
+    }
+
+    #[test]
+    fn snapshots_and_restores_wallpaper_options_deterministically_and_enforces_limits() {
+        let tmp = TempDir::new("options");
+        let profiles = tmp.0.join("profiles");
+        let wallpapers = tmp.0.join("wallpapers");
+        std::fs::create_dir_all(&wallpapers).unwrap();
+        // Include a UTF-8 BOM on one file, omit 333.json, and keep an unrelated 999.json.
+        std::fs::write(wallpapers.join("222.json"), "\u{feff}{\"z\":1,\"a\":true}").unwrap();
+        std::fs::write(wallpapers.join("111.json"), r#"{"_volume":80}"#).unwrap();
+        std::fs::write(wallpapers.join("999.json"), r#"{"_volume":15}"#).unwrap();
+
+        let displays = obj(json!({"A": {"mode": "own"}, "B": {"mode": "own"}, "C": {"mode": "own"}, "D": {"mode": "own"}}));
+        let screens = BTreeMap::from([
+            ("A".to_string(), "222".to_string()),
+            ("B".to_string(), "111".to_string()),
+            ("C".to_string(), "222".to_string()), // duplicate id
+            ("D".to_string(), "333".to_string()), // missing options file
+        ]);
+        let saved = save_profile(&profiles, &wallpapers, "Opts", &displays, &screens, &BTreeMap::new()).unwrap();
+        let keys: Vec<&str> = saved.options.keys().map(String::as_str).collect();
+        assert_eq!(keys, ["111", "222"]);
+        assert_eq!(saved.options["111"], json!({"_volume": 80}));
+        assert_eq!(saved.options["222"], json!({"a": true, "z": 1}));
+
+        let raw1 = std::fs::read_to_string(profiles.join("Opts.json")).unwrap();
+        let loaded = load_profile(&profiles, "Opts").unwrap();
+        assert_eq!(loaded, saved);
+        let resaved = save_profile(&profiles, &wallpapers, "Opts2", &displays, &screens, &BTreeMap::new()).unwrap();
+        let raw2 = std::fs::read_to_string(profiles.join("Opts2.json")).unwrap();
+        assert_eq!(raw1.replace("\"name\": \"Opts\"", "\"name\": \"Opts2\""), raw2);
+        assert_eq!(resaved.options, loaded.options);
+
+        // Old profile without "options" loads cleanly without touching existing files.
+        std::fs::write(profiles.join("Legacy.json"), r#"{"name":"Legacy","displays":{},"screens":{"A":"111"}}"#).unwrap();
+        let legacy = load_profile(&profiles, "Legacy").unwrap();
+        assert!(legacy.options.is_empty());
+        std::fs::write(wallpapers.join("111.json"), r#"{"_volume":25}"#).unwrap();
+        restore_options(&wallpapers, &legacy.options).unwrap();
+        assert_eq!(std::fs::read_to_string(wallpapers.join("111.json")).unwrap(), r#"{"_volume":25}"#);
+
+        // Restoring the snapshotted profile overwrites 111.json and 222.json without touching 999.json.
+        let victim = tmp.0.join("victim.json");
+        std::fs::write(&victim, "untouched").unwrap();
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(wallpapers.join("222.json")).unwrap();
+            std::os::unix::fs::symlink(&victim, wallpapers.join("222.json")).unwrap();
+        }
+        restore_options(&wallpapers, &loaded.options).unwrap();
+        let r111: Value = serde_json::from_slice(&std::fs::read(wallpapers.join("111.json")).unwrap()).unwrap();
+        let r222: Value = serde_json::from_slice(&std::fs::read(wallpapers.join("222.json")).unwrap()).unwrap();
+        assert_eq!(r111, json!({"_volume": 80}));
+        assert_eq!(r222, json!({"a": true, "z": 1}));
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "untouched");
+        assert_eq!(std::fs::read_to_string(wallpapers.join("999.json")).unwrap(), r#"{"_volume":15}"#);
+
+        // Invalid wallpaper options file (non-object or invalid JSON) fails on save.
+        std::fs::write(wallpapers.join("333.json"), r#"[1,2]"#).unwrap();
+        assert!(save_profile(&profiles, &wallpapers, "BadObj", &displays, &screens, &BTreeMap::new()).is_err());
+        std::fs::write(wallpapers.join("333.json"), r#"{bad"#).unwrap();
+        assert!(save_profile(&profiles, &wallpapers, "BadJson", &displays, &screens, &BTreeMap::new()).is_err());
+
+        // Invalid wallpaper ID in screens fails on save.
+        for bad in ["../evil", "a/b", "a\\b", "a..b", ".hidden", "bad\nid"] {
+            let bad_screens = BTreeMap::from([("A".to_string(), bad.to_string())]);
+            assert!(save_profile(&profiles, &wallpapers, "BadId", &Map::new(), &bad_screens, &BTreeMap::new()).is_err());
+        }
+
+        // Combined serialized profile payload exceeding MAX_PROFILE_BYTES is rejected.
+        let half = "x".repeat(MAX_PROFILE_BYTES / 2 + 1024);
+        std::fs::write(wallpapers.join("111.json"), format!(r#"{{"k":"{half}"}}"#)).unwrap();
+        std::fs::write(wallpapers.join("222.json"), format!(r#"{{"k":"{half}"}}"#)).unwrap();
+        let two_screens = BTreeMap::from([("A".to_string(), "111".to_string()), ("B".to_string(), "222".to_string())]);
+        assert!(save_profile(&profiles, &wallpapers, "TooBig", &Map::new(), &two_screens, &BTreeMap::new()).is_err());
+
+        // Single oversized wallpaper options file is rejected by bounded read.
+        std::fs::write(wallpapers.join("111.json"), format!(r#"{{"k":"{}"}}"#, "x".repeat(MAX_PROFILE_BYTES))).unwrap();
+        let one_screen = BTreeMap::from([("A".to_string(), "111".to_string())]);
+        assert!(save_profile(&profiles, &wallpapers, "OneBig", &Map::new(), &one_screen, &BTreeMap::new()).is_err());
+
+        // Invalid entry in restore_options aborts before writing any earlier entry.
+        std::fs::write(wallpapers.join("111.json"), r#"{"_volume":42}"#).unwrap();
+        let mut mixed = BTreeMap::new();
+        mixed.insert("111".into(), json!({"_volume": 99}));
+        mixed.insert("zzz".into(), json!(42));
+        assert!(restore_options(&wallpapers, &mixed).is_err());
+        assert_eq!(std::fs::read_to_string(wallpapers.join("111.json")).unwrap(), r#"{"_volume":42}"#);
     }
 
     #[test]
     fn atomic_write_ignores_legacy_tmp_symlink() {
         let tmp = TempDir::new("symlink");
+        let wallpapers = tmp.0.join("wallpapers");
         let target = tmp.0.join("victim.txt");
         std::fs::write(&target, "untouched").unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink(&target, tmp.0.join("Safe.json.tmp")).unwrap();
-        save_profile(&tmp.0, "Safe", &obj(json!({"A": {"mode": "own"}})), &BTreeMap::new(), &BTreeMap::new()).unwrap();
+        save_profile(&tmp.0, &wallpapers, "Safe", &obj(json!({"A": {"mode": "own"}})), &BTreeMap::new(), &BTreeMap::new()).unwrap();
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "untouched");
         assert!(tmp.0.join("Safe.json").is_file());
     }
@@ -517,11 +753,16 @@ mod tests {
             displays: obj(json!({"A": {"mode": "own"}})),
             screens: BTreeMap::from([("A".into(), "1".into())]),
             playlists: BTreeMap::new(),
+            options: BTreeMap::new(),
         };
         assert_eq!(summary(&p), "1 screen, 1 wallpaper");
         p.displays.insert("B".into(), json!({"mode": "own"}));
         p.screens.insert("B".into(), "2".into());
         p.playlists.insert("A".into(), "Mix".into());
         assert_eq!(summary(&p), "2 screens, 2 wallpapers, 1 playlist");
+        p.options.insert("1".into(), json!({"_volume": 80}));
+        assert_eq!(summary(&p), "2 screens, 2 wallpapers, 1 playlist, 1 option set");
+        p.options.insert("2".into(), json!({"_flip": true}));
+        assert_eq!(summary(&p), "2 screens, 2 wallpapers, 1 playlist, 2 option sets");
     }
 }

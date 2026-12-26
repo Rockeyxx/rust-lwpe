@@ -30,7 +30,7 @@ How to use rust-lwpe once it is installed. Installation is in the [README](../RE
 | `rust-lwpe list [--json]` | list Workshop items; `-` marks items missing a file or helper |
 | `rust-lwpe play <id or folder> [--output NAME]` | play a scene, video, or web wallpaper, on the first screen or on screen NAME |
 | `rust-lwpe playlist <name> [--output NAME]` | play a saved playlist, on the first screen or on screen NAME |
-| `rust-lwpe profile <name>` | load a saved display layout, wallpaper, and playlist profile |
+| `rust-lwpe profile <name>` | load a saved display layout, wallpaper, playlist, and options profile |
 | `rust-lwpe stop [--output NAME]` | show nothing on the first screen or on screen NAME |
 | `rust-lwpe pause [on\|off\|toggle] [--output NAME]` | pause or resume wallpapers (default: toggle), on all screens or on screen NAME |
 | `rust-lwpe mute [on\|off\|toggle] [--output NAME]` | mute or unmute wallpaper sound (default: toggle), on all screens or on screen NAME |
@@ -55,9 +55,9 @@ Playlists are saved in `~/.config/rust-lwpe/playlists/<name>.json` in Wallpaper 
 
 ## Profiles
 
-A profile saves your display layout (`own`, `duplicate` and `extend` modes), each anchor screen's wallpaper, and any active playlist under a name. Open **Profiles** in the desktop app's top bar to save the current setup (overwriting if the name already exists), load a saved profile, or delete one. Profiles are stored in `~/.config/rust-lwpe/profiles/<name>.json`.
+A profile saves your display layout (`own`, `duplicate` and `extend` modes), each anchor screen's wallpaper, any active playlist, and each saved wallpaper's options from `wallpapers/<id>.json` under a name. Open **Profiles** in the desktop app's top bar to save the current setup (overwriting if the name already exists), load a saved profile, or delete one. Profiles are stored in `~/.config/rust-lwpe/profiles/<name>.json`.
 
-Run `rust-lwpe profile <name>` to load a saved profile from the command line or a compositor key binding. Loading a profile updates `displays` in `settings.json`, regroups connected screens, and reloads the saved wallpapers and playlists. Per-wallpaper options in `wallpapers/<id>.json` are shared across profiles rather than snapshotted per profile.
+Run `rust-lwpe profile <name>` to load a saved profile from the command line or a compositor key binding. Loading a profile writes any snapshotted wallpaper options back to `wallpapers/<id>.json` before updating `displays` in `settings.json`, regrouping connected screens, and reloading the saved wallpapers and playlists. Older profiles without an `options` object still load without changing existing `wallpapers/<id>.json` files, and options for wallpapers not listed in the profile are left untouched.
 
 ## Desktop app
 
