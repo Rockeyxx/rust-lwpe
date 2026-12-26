@@ -375,7 +375,7 @@ impl Settings {
             "resolution": self.resolution,
             "audioinputdevice": sanitize_audio_input_device(Some(&self.audio_input_device)),
             "audioinputvolume": clamp_audio_param(Some(&json!(self.audio_input_volume)), AUDIO_INPUT_MAX_VOLUME, AUDIO_INPUT_DEFAULT_VOLUME),
-            "audioinputthreshold": clamp_audio_param(Some(&json!(self.audio_input_threshold)), AUDIO_INPUT_MAX_THRESHOLD, AUDIO_INPUT_DEFAULT_THRESHOLD),
+            "audioinputthreshold": (f64::from(clamp_audio_param(Some(&json!(self.audio_input_threshold)), AUDIO_INPUT_MAX_THRESHOLD, AUDIO_INPUT_DEFAULT_THRESHOLD)) * 100.0).round() / 100.0,
             "displays": self.displays,
             "keys": self.keys.to_json(),
         })

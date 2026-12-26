@@ -173,14 +173,17 @@ impl AudioMonitor {
                 if out.read_exact(&mut raw).is_err() {
                     break;
                 }
-                for (i, ch) in raw.chunks_exact(4).enumerate() {
-                    let s = f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
+                for (i, ch) in raw.as_chunks::<4>().0.iter().enumerate() {
+                    let s = f32::from_le_bytes(*ch);
                     samples[i] = if s.is_finite() { s } else { 0.0 };
                 }
                 let (l64, r64) = spectrum_from_stereo_1024_with_settings(&samples, gain, gate);
                 if let Ok(mut g) = tgt_t.lock() {
                     *g = (l64, r64);
                 }
+            }
+            if let Ok(mut g) = tgt_t.lock() {
+                *g = ([0.0; 64], [0.0; 64]);
             }
             if let Ok(mut g) = child_t.lock()
                 && let Some(mut c) = g.take()
@@ -257,11 +260,11 @@ pub fn spectrum_from_stereo_1024_with_settings(interleaved: &[f32], gain: f32, g
         let r = if r.is_finite() { r } else { 0.0 };
         left[i] = l;
         right[i] = r;
-        if gate > f32::EPSILON {
+        if gate > 0.0 {
             peak = peak.max(l.abs()).max(r.abs());
         }
     }
-    if gate > f32::EPSILON && peak < gate {
+    if gate > 0.0 && peak < gate {
         return ([0.0; 64], [0.0; 64]);
     }
     let mut l64 = fft_bands_64(&left);

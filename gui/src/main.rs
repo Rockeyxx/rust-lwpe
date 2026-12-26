@@ -91,7 +91,6 @@ fn spawn_resolutions(items: Vec<(String, PathBuf, String)>, ctx: egui::Context) 
     rx
 }
 
-/// `file_type` None picks a folder.
 const MAX_PACTL_BYTES: u64 = 64 * 1024;
 const PACTL_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -143,6 +142,7 @@ fn list_audio_sources() -> Vec<String> {
     model::parse_pactl_sources(&String::from_utf8_lossy(&buf))
 }
 
+/// `file_type` None picks a folder.
 fn spawn_pick(ctx: egui::Context, title: String, file_type: Option<String>) -> Receiver<Option<PathBuf>> {
     let (tx, rx) = channel();
     std::thread::spawn(move || {
