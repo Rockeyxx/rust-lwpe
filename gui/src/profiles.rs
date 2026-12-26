@@ -66,6 +66,15 @@ fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     res
 }
 
+pub fn read_json_bounded(path: &Path) -> Result<Value, String> {
+    if !path.exists() {
+        return Ok(Value::Null);
+    }
+    let bytes = read_bounded(path, MAX_PROFILE_BYTES)?;
+    let stripped = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
+    Ok(serde_json::from_slice(stripped).unwrap_or(Value::Null))
+}
+
 fn read_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>, String> {
     let file = std::fs::File::open(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     if let Ok(meta) = file.metadata()

@@ -65,7 +65,7 @@ Each feature counts as 1 when it is done, as 0.5 when only part of it is done, a
 | More display actions (mute one display, copy, swap, flip a clone) | missing | |
 | Profiles | partly | saves and loads display layout, wallpapers, and playlists under a name (`rust-lwpe profile <name>`, GUI **Profiles** window); does not snapshot per-wallpaper options |
 | Local presets | done | |
-| Hotkeys | partly | compositor key bindings via CLI (`play`, `playlist`, `stop`, `pause`, `mute`, `next`); no built-in global grab, toggle audio recording, or profiles |
+| Hotkeys | partly | compositor key bindings via CLI (`play`, `playlist`, `profile`, `stop`, `pause`, `mute`, `next`); no built-in global grab or toggle audio recording |
 | Tray menu | missing | |
 | Start at login | done | |
 | FPS limit | done | |

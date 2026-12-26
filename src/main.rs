@@ -162,10 +162,14 @@ fn next_cmd(args: &[String]) -> Result<String, String> {
 }
 
 fn profile_cmd(args: &[String]) -> Result<String, String> {
-    let (mut name, mut i) = (None, 1);
+    let (mut name, mut literal, mut i) = (None, false, 1);
     while i < args.len() {
         match args[i].as_str() {
-            "--json" => i += 1,
+            "--" if !literal => {
+                literal = true;
+                i += 1;
+            }
+            "--json" if !literal => i += 1,
             a if name.is_none() => {
                 name = Some(a);
                 i += 1;

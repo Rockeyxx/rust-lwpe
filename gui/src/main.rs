@@ -1119,13 +1119,13 @@ impl App {
         let (displays, screens, playlists) = if self.status.running && !self.status.screens.is_empty() {
             profiles::capture_from_status(&self.status.screens)
         } else {
-            let settings_displays = model::read_json(&model::config_dir().join("settings.json"))
+            let settings_displays = profiles::read_json_bounded(&model::config_dir().join("settings.json"))?
                 .get("displays")
                 .cloned()
                 .unwrap_or(Value::Null);
             let state_dir = log_path().parent().map(Path::to_path_buf).unwrap_or_default();
-            let screens_json = model::read_json(&state_dir.join("screens.json"));
-            let playlists_json = model::read_json(&state_dir.join("playlists.json"));
+            let screens_json = profiles::read_json_bounded(&state_dir.join("screens.json"))?;
+            let playlists_json = profiles::read_json_bounded(&state_dir.join("playlists.json"))?;
             profiles::capture_from_saved(&settings_displays, &screens_json, &playlists_json)
         };
         let saved = profiles::save_profile(&self.profiles_dir, name, &displays, &screens, &playlists)?;
