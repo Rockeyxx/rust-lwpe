@@ -1,7 +1,7 @@
 //! Scene renderer: WE GLSL material & effect passes, offscreen ping-pong/FBOs,
 //! `_rt_FullFrameBuffer` snapshots, and instanced sprite/trail/refract particles.
 
-use crate::audio::AudioMonitor;
+use crate::audio::{AudioInputSettings, AudioMonitor};
 use crate::mdl;
 use crate::media::{self, MediaEvent, MediaInfo};
 use crate::particles::{self, Inst, ParticleEvent, Sim};
@@ -858,6 +858,7 @@ pub struct Renderer {
     pub align: Align,
     pub grade: Grade,
     pub texture_resolution: TextureResolution,
+    pub audio_input: AudioInputSettings,
     halve_textures: bool,
     insets: [f32; 4],
     lut: Option<usize>,
@@ -1084,6 +1085,7 @@ impl Renderer {
                 align: Align::default(),
                 grade: Grade::default(),
                 texture_resolution: TextureResolution::default(),
+                audio_input: AudioInputSettings::default(),
                 halve_textures: false,
                 insets: [0.0; 4],
                 lut: None,
@@ -1518,7 +1520,7 @@ impl Renderer {
             || self.scripts.as_ref().is_some_and(ScriptRuntime::has_audio_buffers);
         if uses_audio && crate::ctl::audio(&sc.user_props) {
             self.animated = true;
-            self.audio = Some(AudioMonitor::start());
+            self.audio = Some(AudioMonitor::start(&self.audio_input));
         }
         if self.scripts.as_ref().is_some_and(|rt| rt.uses_media) || !self.media_tex.is_empty() {
             self.animated = true;

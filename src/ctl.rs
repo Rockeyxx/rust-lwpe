@@ -1,6 +1,7 @@
 //! Controller and daemon: library discovery, the control socket, and the commands
 //! the CLI sends. The CLI process exits after each command.
 
+use crate::audio::AudioInputSettings;
 use crate::engine::Engine;
 use crate::render::{Align, Grade, Scaling};
 use crate::scene::PostProcessing;
@@ -224,6 +225,7 @@ pub struct Settings {
     pub resolution: TextureResolution,
     pub process_priority: ProcessPriority,
     pub media_blocklist: Vec<String>,
+    pub audio_input: AudioInputSettings,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -296,7 +298,7 @@ fn parse_action(v: Option<&Value>) -> Option<Action> {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { fix_for_kde: false, override_wallpaper: true, fps: 30.0, output: None, discrete_gpu: false, wallpaper_engine: None, muted: true, audio_output_device: None, rules: Rules::default(), displays: Value::Null, playback_each: true, post_processing: PostProcessing::default(), resolution: TextureResolution::default(), process_priority: ProcessPriority::default(), media_blocklist: Vec::new() }
+        Self { fix_for_kde: false, override_wallpaper: true, fps: 30.0, output: None, discrete_gpu: false, wallpaper_engine: None, muted: true, audio_output_device: None, rules: Rules::default(), displays: Value::Null, playback_each: true, post_processing: PostProcessing::default(), resolution: TextureResolution::default(), process_priority: ProcessPriority::default(), media_blocklist: Vec::new(), audio_input: AudioInputSettings::default() }
     }
 }
 
@@ -502,6 +504,7 @@ pub fn load_settings_from(path: &Path) -> Settings {
         resolution: TextureResolution::parse(v.get("resolution")),
         process_priority: ProcessPriority::parse(v.get("process_priority")),
         media_blocklist: parse_media_blocklist(v.get("media_blocklist")),
+        audio_input: AudioInputSettings::parse(v.get("audioinputdevice"), v.get("audioinputvolume"), v.get("audioinputthreshold")),
         rules: {
             let flag = |k: &str| v.get(k).and_then(Value::as_bool).unwrap_or(true);
             let play = if flag("mute_fullscreen") { Action::Mute } else { Action::Run };
@@ -823,6 +826,7 @@ pub fn daemon(output: Option<&str>, fps: f32, layer: LayerLevel, sound: &Setting
     eng.post_processing = sound.post_processing;
     eng.texture_resolution = sound.resolution;
     crate::media::set_blocklist(&sound.media_blocklist);
+    eng.audio_input = sound.audio_input.clone();
     let infos = eng.infos();
     let first_key = crate::screens::first(&infos).map(|i| crate::screens::keys(&infos)[i].clone());
     eng.saved = load_screens(&screens_file(), &state_file(), first_key.as_deref());
@@ -1172,6 +1176,27 @@ mod tests {
         std::fs::write(&p, too_long).unwrap();
         assert_eq!(load_settings_from(&p).audio_output_device, None);
         let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn settings_load_parses_and_validates_audio_input_settings() {
+        let p = std::env::temp_dir().join(format!("rust_lwpe_audio_input_settings_{}.json", std::process::id()));
+        std::fs::write(&p, r#"{"audioinputdevice":"alsa_output.test.monitor","audioinputvolume":120,"audioinputthreshold":3.5}"#).unwrap();
+        let s = load_settings_from(&p);
+        assert_eq!(s.audio_input, AudioInputSettings { device: Some("alsa_output.test.monitor".into()), volume: 120.0, threshold: 3.5 });
+
+        std::fs::write(&p, r#"{"audioinputdevice":"--bad","audioinputvolume":500,"audioinputthreshold":-2}"#).unwrap();
+        let s = load_settings_from(&p);
+        assert_eq!(s.audio_input, AudioInputSettings { device: None, volume: 200.0, threshold: 0.0 });
+
+        std::fs::write(&p, r#"{"audioinputdevice":"default"}"#).unwrap();
+        let s = load_settings_from(&p);
+        assert_eq!(s.audio_input, AudioInputSettings::default());
+
+        std::fs::write(&p, r#"{}"#).unwrap();
+        let s = load_settings_from(&p);
+        let _ = std::fs::remove_file(&p);
+        assert_eq!(s.audio_input, AudioInputSettings::default());
     }
 
     #[test]

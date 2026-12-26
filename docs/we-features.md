@@ -73,7 +73,7 @@ Each feature counts as 1 when it is done, as 0.5 when only part of it is done, a
 | Media blocklist | done | |
 | Texture resolution | partly | perspective scenes in Automatic mode use the orthographic area rule against the default 1920x1080 size instead of WE's screen-area rule |
 | Anti-aliasing (MSAA) | missing | |
-| Audio recording settings | missing | |
+| Audio recording settings | done | |
 | Audio output device | partly | routes scene, video and custom sound via `pacat --device=<sink>` and passes `PULSE_SINK` to the web helper (PulseAudio / `pipewire-pulse` only; native `pipewiresink` is unaffected; WE itself only has an on/off toggle and reload-on-change setting) |
 | Process priority | done | |
 | Pause when GPU memory runs out | missing | |
