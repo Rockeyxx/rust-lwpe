@@ -886,6 +886,10 @@ fn status_lines(v: &Value) -> Vec<String> {
     }];
     for s in v.get("screens").and_then(Value::as_array).into_iter().flatten() {
         let (name, key) = (s["name"].as_str().unwrap_or("?"), s["key"].as_str().unwrap_or(""));
+        let split_note = match (s.get("split").and_then(|sp| sp.get("cols")).and_then(Value::as_u64), s.get("split").and_then(|sp| sp.get("rows")).and_then(Value::as_u64), s.get("physical_name").and_then(Value::as_str)) {
+            (Some(c), Some(r), Some(p)) if c > 1 || r > 1 => format!(" [split {c}x{r} of {p}]"),
+            _ => String::new(),
+        };
         let what = match (s["anchor"].as_str(), s["playing"].as_str()) {
             (Some(a), _) if a != name => format!("shows {a}"),
             (_, Some(id)) => match s["playlist"].as_str() {
@@ -908,7 +912,7 @@ fn status_lines(v: &Value) -> Vec<String> {
             flags.push("flipped");
         }
         let suffix = if flags.is_empty() { String::new() } else { format!(" ({})", flags.join(", ")) };
-        out.push(format!("  {name} ({key}): {what}{suffix}"));
+        out.push(format!("  {name} ({key}){split_note}: {what}{suffix}"));
     }
     out
 }
@@ -995,14 +999,36 @@ fn parse_pair_cmd<'a>(line: &'a str, cmd: &str) -> Result<(&'a str, &'a str), St
     Ok((a, b))
 }
 
+fn parse_split_cmd(line: &str) -> Result<(crate::screens::Split, &str), String> {
+    let mut it = line.split_whitespace();
+    let _ = it.next();
+    let spec = it.next().ok_or_else(|| "usage: split <CxR|off> <output>".to_string())?;
+    let split = crate::screens::Split::parse(spec).ok_or_else(|| {
+        format!("invalid split {spec:?} (expected off or CxR with 1..={} per axis, e.g. 2x1)", crate::screens::MAX_SPLIT_AXIS)
+    })?;
+    let output = it.next().ok_or_else(|| "usage: split <CxR|off> <output>".to_string())?;
+    if let Some(extra) = it.next() {
+        return Err(format!("split: unexpected argument {extra:?}"));
+    }
+    Ok((split, output))
+}
+
+fn save_display_split(key: &str, split: crate::screens::Split) -> Result<(), String> {
+    let settings_path = config_dir().join("settings.json");
+    let doc = read_settings_object(&settings_path)?;
+    let mut displays = doc.get("displays").filter(|v| v.is_object()).cloned().unwrap_or_else(|| json!({}));
+    crate::screens::write_display_split(&mut displays, key, split);
+    write_settings_displays(&settings_path, doc, &displays)
+}
+
 fn apply_profile(eng: &mut Engine, name: &str) -> Result<(), (bool, String)> {
     let profile = crate::profile::load(name).map_err(|e| (false, e))?;
-    let displays_val = crate::profile::displays_to_json(&profile.displays);
+    let displays_val = crate::profile::displays_to_json_with_splits(&profile.displays, &profile.splits);
     let settings_path = config_dir().join("settings.json");
     let doc = read_settings_object(&settings_path).map_err(|e| (false, e))?;
     let wallpapers_dir = config_dir().join("wallpapers");
     crate::profile::restore_options(&wallpapers_dir, &profile.options).map_err(|e| (false, e))?;
-    eng.apply_profile(profile.displays, profile.screens, profile.playlists)
+    eng.apply_profile(profile.displays, profile.splits, profile.screens, profile.playlists)
         .map_err(|e| (true, e.to_string()))?;
     write_settings_displays(&settings_path, doc, &displays_val).map_err(|e| (true, e))
 }
@@ -1123,6 +1149,16 @@ fn handle(eng: &mut Engine, s: UnixStream, assets: Option<&Path>, output: Option
                 Ok(()) => json!({"ok": true, "flip": flipped}),
                 Err(e) => json!({"error": e}),
             },
+            Err(e) => json!({"error": e}),
+        },
+        (Some("split"), ..) => match parse_split_cmd(&line).and_then(|(split, out)| eng.set_split(out, split).map_err(|e| e.to_string())) {
+            Ok((key, split, state_changed)) => {
+                let save_res = if state_changed { try_save_state(eng) } else { Ok(()) };
+                match save_res.and_then(|()| save_display_split(&key, split)) {
+                    Ok(()) => json!({"ok": true, "split": split.format_short()}),
+                    Err(e) => json!({"error": e}),
+                }
+            }
             Err(e) => json!({"error": e}),
         },
         (Some("copy"), ..) => match parse_pair_cmd(&line, "copy").and_then(|(from, to)| eng.copy(from, to).map_err(|e| e.to_string())) {
@@ -1276,6 +1312,19 @@ mod tests {
             "  DP-1 (Acme B): shows eDP-1",
             "  DP-2 (Acme C): idle",
         ]);
+    }
+
+    #[test]
+    fn status_formats_split_regions_and_parse_split_cmd_validates() {
+        let v = json!({"playing": "42", "output": null, "layer": "background", "rss_kb": 1, "private_dirty_kb": 2, "screens": [
+            {"name": "DP-1#1", "key": "Acme UW#1", "physical_name": "DP-1", "physical_key": "Acme UW", "split": {"cols": 2, "rows": 1}, "region": 1, "anchor": "DP-1#1", "playing": "42"},
+        ]});
+        assert_eq!(status_lines(&v)[1], "  DP-1#1 (Acme UW#1) [split 2x1 of DP-1]: playing 42");
+        assert_eq!(parse_split_cmd("split 2x1 DP-1\n"), Ok((crate::screens::Split { cols: 2, rows: 1 }, "DP-1")));
+        assert_eq!(parse_split_cmd("split off DP-1"), Ok((crate::screens::Split::unsplit(), "DP-1")));
+        assert!(parse_split_cmd("split 5x1 DP-1").is_err());
+        assert!(parse_split_cmd("split 2x1").is_err());
+        assert!(parse_split_cmd("split 2x1 DP-1 extra").is_err());
     }
 
     #[test]

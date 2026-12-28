@@ -582,23 +582,37 @@ pub fn blit(d: &ash::Device, cb: vk::CommandBuffer, src: &Texture, dst: &Texture
     barrier(d, cb, dst.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, ro, 1);
 }
 
-pub fn blit_dst_offsets(size: vk::Extent2D, flip: bool) -> [vk::Offset3D; 2] {
+pub fn blit_dst_rect_offsets(dst: [u32; 4], flip: bool) -> [vk::Offset3D; 2] {
+    let [x, y, w, h] = dst;
+    let x0 = x as i32;
+    let y0 = y as i32;
+    let x1 = x.saturating_add(w) as i32;
+    let y1 = y.saturating_add(h) as i32;
     if flip {
-        [vk::Offset3D { x: size.width as i32, y: 0, z: 0 }, vk::Offset3D { x: 0, y: size.height as i32, z: 1 }]
+        [vk::Offset3D { x: x1, y: y0, z: 0 }, vk::Offset3D { x: x0, y: y1, z: 1 }]
     } else {
-        [vk::Offset3D::default(), vk::Offset3D { x: size.width as i32, y: size.height as i32, z: 1 }]
+        [vk::Offset3D { x: x0, y: y0, z: 0 }, vk::Offset3D { x: x1, y: y1, z: 1 }]
     }
 }
 
-pub fn blit_to_swapchain(d: &ash::Device, cb: vk::CommandBuffer, src: vk::Image, rect: [f32; 4], dst: vk::Image, size: vk::Extent2D, flip: bool) {
+/// Blit `src_rect` from `src` (already in `TRANSFER_SRC_OPTIMAL`) into `dst_rect` of `dst`
+/// (already in `TRANSFER_DST_OPTIMAL`). Caller owns the layout transitions on `dst`.
+pub fn blit_region(d: &ash::Device, cb: vk::CommandBuffer, src: vk::Image, src_rect: [f32; 4], dst: vk::Image, dst_rect: [u32; 4], flip: bool) {
     let sub = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
     let at = |x: f32, y: f32| vk::Offset3D { x: x.round() as i32, y: y.round() as i32, z: 0 };
-    let mut src_end = at(rect[0] + rect[2], rect[1] + rect[3]);
+    let mut src_end = at(src_rect[0] + src_rect[2], src_rect[1] + src_rect[3]);
     src_end.z = 1;
-    let r = [vk::ImageBlit::default().src_subresource(sub).src_offsets([at(rect[0], rect[1]), src_end]).dst_subresource(sub).dst_offsets(blit_dst_offsets(size, flip))];
-    barrier(d, cb, dst, vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL, 1);
+    let r = [vk::ImageBlit::default()
+        .src_subresource(sub)
+        .src_offsets([at(src_rect[0], src_rect[1]), src_end])
+        .dst_subresource(sub)
+        .dst_offsets(blit_dst_rect_offsets(dst_rect, flip))];
     unsafe { d.cmd_blit_image(cb, src, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &r, vk::Filter::LINEAR) };
-    barrier(d, cb, dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::PRESENT_SRC_KHR, 1);
+}
+
+pub fn clear_dst_black(d: &ash::Device, cb: vk::CommandBuffer, dst: vk::Image) {
+    let color = vk::ClearColorValue { float32: [0.0, 0.0, 0.0, 1.0] };
+    unsafe { d.cmd_clear_color_image(cb, dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &color, &[color_range(1)]) };
 }
 
 pub fn copy_image(
@@ -885,12 +899,18 @@ mod tests {
 
     #[test]
     fn blit_dst_offsets_flips_x_horizontally() {
-        let size = vk::Extent2D { width: 1920, height: 1080 };
-        let normal = blit_dst_offsets(size, false);
+        let normal = blit_dst_rect_offsets([0, 0, 1920, 1080], false);
         assert_eq!((normal[0].x, normal[0].y, normal[0].z), (0, 0, 0));
         assert_eq!((normal[1].x, normal[1].y, normal[1].z), (1920, 1080, 1));
-        let flipped = blit_dst_offsets(size, true);
+        let flipped = blit_dst_rect_offsets([0, 0, 1920, 1080], true);
         assert_eq!((flipped[0].x, flipped[0].y, flipped[0].z), (1920, 0, 0));
         assert_eq!((flipped[1].x, flipped[1].y, flipped[1].z), (0, 1080, 1));
+
+        let sub = blit_dst_rect_offsets([960, 100, 960, 540], false);
+        assert_eq!((sub[0].x, sub[0].y, sub[0].z), (960, 100, 0));
+        assert_eq!((sub[1].x, sub[1].y, sub[1].z), (1920, 640, 1));
+        let sub_flip = blit_dst_rect_offsets([960, 100, 960, 540], true);
+        assert_eq!((sub_flip[0].x, sub_flip[0].y, sub_flip[0].z), (1920, 100, 0));
+        assert_eq!((sub_flip[1].x, sub_flip[1].y, sub_flip[1].z), (960, 640, 1));
     }
 }

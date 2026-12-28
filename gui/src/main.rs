@@ -84,6 +84,10 @@ fn flip_args(screen: &str, flip: bool) -> Vec<String> {
     vec!["flip".into(), if flip { "on" } else { "off" }.into(), "--output".into(), screen.into()]
 }
 
+fn split_args(phys_screen: &str, split: Option<(u8, u8)>) -> Vec<String> {
+    vec!["split".into(), model::format_split(split), "--output".into(), phys_screen.into()]
+}
+
 fn resolve_cli_path(exe: Option<&Path>) -> PathBuf {
     exe.and_then(|e| e.parent().map(|d| d.join("rust-lwpe")))
         .filter(|p| p.is_file())
@@ -1947,6 +1951,51 @@ impl App {
         let multi = screens.len() >= 2;
         let can_cmd = self.status.running && self.pending.is_none();
         let own_count = screens.iter().filter(|s| s.anchor == s.name).count();
+        let mut physical: Vec<(String, String, model::ScreenStatus)> = Vec::new();
+        for s in &screens {
+            let pk = if s.physical_key.is_empty() { s.key.clone() } else { s.physical_key.clone() };
+            let pn = if s.physical_name.is_empty() { s.name.clone() } else { s.physical_name.clone() };
+            if !physical.iter().any(|(k, _, _)| k == &pk) {
+                physical.push((pk, pn, s.clone()));
+            }
+        }
+        let split_presets: &[(Option<(u8, u8)>, &str)] = &[
+            (None, "Off"),
+            (Some((2, 1)), "2×1"),
+            (Some((3, 1)), "3×1"),
+            (Some((4, 1)), "4×1"),
+            (Some((1, 2)), "1×2"),
+            (Some((2, 2)), "2×2"),
+            (Some((3, 2)), "3×2"),
+        ];
+        let split_ready = !self.status.running || self.pending.is_none();
+        ui.horizontal_wrapped(|ui| {
+            for (pk, pn, sample) in &physical {
+                let cur = model::display_split(&self.settings.displays, sample);
+                let mut next = cur;
+                let selected = match cur {
+                    Some((c, r)) => format!("{c}×{r}"),
+                    None => "Off".into(),
+                };
+                ui.label(format!("Split {pn}:")).on_hover_text(pk);
+                ui.add_enabled_ui(split_ready, |ui| {
+                    egui::ComboBox::from_id_salt(("split", pk))
+                        .selected_text(selected)
+                        .show_ui(ui, |ui| {
+                            for &(val, label) in split_presets {
+                                ui.selectable_value(&mut next, val, label);
+                            }
+                        });
+                });
+                if next != cur {
+                    model::set_display_split(&mut self.settings.displays, pk, next);
+                    if can_cmd {
+                        cmds.push(split_args(pn, next));
+                    }
+                }
+            }
+            info_tip(ui, "Splits a physical monitor into an equal grid of regions (e.g. DP-1#1, DP-1#2). Each region can play its own scene or video wallpaper.");
+        });
         egui::Grid::new("displays").num_columns(3).show(ui, |ui| {
             for s in &screens {
                 let (mut mode, mut of) = model::display_mode(&self.settings.displays, s);
@@ -2740,5 +2789,7 @@ esac
         assert_eq!(swap_args("eDP-1", "DP-1"), ["swap", "eDP-1", "DP-1"]);
         assert_eq!(flip_args("DP-1", true), ["flip", "on", "--output", "DP-1"]);
         assert_eq!(flip_args("DP-1", false), ["flip", "off", "--output", "DP-1"]);
+        assert_eq!(split_args("DP-1", Some((2, 1))), ["split", "2x1", "--output", "DP-1"]);
+        assert_eq!(split_args("DP-1", None), ["split", "off", "--output", "DP-1"]);
     }
 }

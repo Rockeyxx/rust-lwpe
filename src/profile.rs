@@ -1,6 +1,6 @@
 //! Saved display and wallpaper profiles under `~/.config/rust-lwpe/profiles/<name>.json`.
 
-use crate::screens::Mode;
+use crate::screens::{Mode, Split};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Write};
@@ -19,6 +19,7 @@ static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 pub struct Profile {
     pub name: String,
     pub displays: HashMap<String, Mode>,
+    pub splits: HashMap<String, Split>,
     pub screens: HashMap<String, String>,
     pub playlists: HashMap<String, String>,
     pub options: BTreeMap<String, Value>,
@@ -100,28 +101,43 @@ pub fn write_bytes_atomic(path: &Path, bytes: &[u8], prefix: &str) -> std::io::R
     res
 }
 
-/// Encodes display modes into the `displays` JSON object shape used by `settings.json`.
-pub fn displays_to_json(displays: &HashMap<String, Mode>) -> Value {
+/// Encodes display modes (and optional splits) into the `displays` JSON object shape used by `settings.json`.
+pub fn displays_to_json_with_splits(displays: &HashMap<String, Mode>, splits: &HashMap<String, Split>) -> Value {
     let mut map = Map::new();
     for (key, mode) in displays {
-        let entry = match mode {
+        let mut entry = match mode {
             Mode::Own => json!({"mode": "own"}),
             Mode::Duplicate(of) => json!({"mode": "duplicate", "of": of}),
             Mode::Extend(of) => json!({"mode": "extend", "of": of}),
         };
+        if let Some(split) = splits.get(key).filter(|s| s.is_active()) {
+            entry["split"] = json!({"cols": split.cols, "rows": split.rows});
+        }
         map.insert(key.clone(), entry);
+    }
+    for (key, split) in splits {
+        if split.is_active() && !map.contains_key(key) {
+            map.insert(key.clone(), json!({"mode": "own", "split": {"cols": split.cols, "rows": split.rows}}));
+        }
     }
     Value::Object(map)
 }
 
-fn parse_displays_obj(v: &Value) -> Result<HashMap<String, Mode>, String> {
+/// Encodes display modes into the `displays` JSON object shape used by `settings.json`.
+#[cfg(test)]
+pub fn displays_to_json(displays: &HashMap<String, Mode>) -> Value {
+    displays_to_json_with_splits(displays, &HashMap::new())
+}
+
+fn parse_displays_obj(v: &Value) -> Result<(HashMap<String, Mode>, HashMap<String, Split>), String> {
     if v.is_null() {
-        return Ok(HashMap::new());
+        return Ok((HashMap::new(), HashMap::new()));
     }
     let Some(obj) = v.as_object() else {
         return Err("Invalid profile file: displays must be an object.".into());
     };
     let mut out = HashMap::with_capacity(obj.len());
+    let mut splits = HashMap::new();
     for (key, entry) in obj {
         if !valid_text(key) {
             return Err(format!("Invalid profile file: bad display key {key:?}."));
@@ -145,9 +161,15 @@ fn parse_displays_obj(v: &Value) -> Result<HashMap<String, Mode>, String> {
             }
             _ => return Err(format!("Invalid profile file: display {key:?} has unknown mode.")),
         };
+        if let Some(split_val) = entry_obj.get("split") {
+            let Some(split) = crate::screens::parse_split_value(split_val) else {
+                return Err(format!("Invalid profile file: display {key:?} has invalid split."));
+            };
+            splits.insert(key.clone(), split);
+        }
         out.insert(key.clone(), mode);
     }
-    Ok(out)
+    Ok((out, splits))
 }
 
 fn validate_options(v: Option<&Value>, screens: &HashMap<String, String>) -> Result<BTreeMap<String, Value>, String> {
@@ -212,7 +234,7 @@ pub fn parse_profile(bytes: &[u8], name: &str) -> Result<Profile, String> {
     let displays_val = obj
         .get("displays")
         .ok_or_else(|| "Invalid profile file: missing displays object.".to_string())?;
-    let displays = parse_displays_obj(displays_val)?;
+    let (displays, splits) = parse_displays_obj(displays_val)?;
 
     let Some(screens_obj) = obj.get("screens").and_then(Value::as_object) else {
         return Err("Invalid profile file: missing screens object.".into());
@@ -254,6 +276,7 @@ pub fn parse_profile(bytes: &[u8], name: &str) -> Result<Profile, String> {
     Ok(Profile {
         name: name.to_string(),
         displays,
+        splits,
         screens,
         playlists,
         options,
@@ -482,7 +505,21 @@ mod tests {
         assert_eq!(val["Acme A"], json!({"mode": "own"}));
         assert_eq!(val["Acme B"], json!({"mode": "duplicate", "of": "Acme A"}));
         assert_eq!(val["Acme C"], json!({"mode": "extend", "of": "Acme A"}));
-        assert_eq!(parse_displays_obj(&val).unwrap(), displays);
+        let (parsed, splits) = parse_displays_obj(&val).unwrap();
+        assert_eq!(parsed, displays);
+        assert!(splits.is_empty());
+
+        let mut sp = HashMap::new();
+        sp.insert("Acme A".into(), Split { cols: 2, rows: 1 });
+        let val_sp = displays_to_json_with_splits(&displays, &sp);
+        assert_eq!(val_sp["Acme A"], json!({"mode": "own", "split": {"cols": 2, "rows": 1}}));
+        let (parsed2, splits2) = parse_displays_obj(&val_sp).unwrap();
+        assert_eq!(parsed2, displays);
+        assert_eq!(splits2, sp);
+
+        assert!(parse_displays_obj(&json!({"Acme A": {"mode": "own", "split": {"cols": 5, "rows": 1}}})).is_err());
+        assert!(parse_displays_obj(&json!({"Acme A": {"mode": "own", "split": {"cols": 1, "rows": 1}}})).is_err());
+        assert!(parse_displays_obj(&json!({"Acme A": {"mode": "own", "split": "2x1"}})).is_err());
     }
 
     #[test]

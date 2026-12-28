@@ -46,6 +46,10 @@ pub fn parse_items(json: &str) -> Vec<Item> {
 pub struct ScreenStatus {
     pub name: String,
     pub key: String,
+    pub physical_name: String,
+    pub physical_key: String,
+    pub split: Option<(u8, u8)>,
+    pub region: Option<usize>,
     pub mode: String,
     pub of: String,
     pub anchor: String,
@@ -126,10 +130,57 @@ pub fn can_flip_display(mode: &str) -> Result<(), &'static str> {
     }
 }
 
+pub const MAX_SPLIT_AXIS: u8 = 4;
+
+pub fn parse_split_value(v: &Value) -> Option<(u8, u8)> {
+    let obj = v.as_object()?;
+    let cols = obj.get("cols")?.as_u64().and_then(|n| u8::try_from(n).ok())?;
+    let rows = obj.get("rows")?.as_u64().and_then(|n| u8::try_from(n).ok())?;
+    ((1..=MAX_SPLIT_AXIS).contains(&cols) && (1..=MAX_SPLIT_AXIS).contains(&rows) && (cols > 1 || rows > 1)).then_some((cols, rows))
+}
+
+pub fn format_split(split: Option<(u8, u8)>) -> String {
+    match split {
+        Some((c, r)) if c > 1 || r > 1 => format!("{c}x{r}"),
+        _ => "off".into(),
+    }
+}
+
+pub fn display_split(displays: &Value, s: &ScreenStatus) -> Option<(u8, u8)> {
+    let phys_key = if s.physical_key.is_empty() { &s.key } else { &s.physical_key };
+    if let Some(entry) = displays.get(phys_key) {
+        if let Some(sp) = entry.get("split") {
+            return parse_split_value(sp);
+        }
+        return None;
+    }
+    s.split
+}
+
+pub fn set_display_split(displays: &mut Value, phys_key: &str, split: Option<(u8, u8)>) {
+    if !displays.is_object() {
+        *displays = json!({});
+    }
+    let mut entry = displays.get(phys_key).and_then(Value::as_object).cloned().unwrap_or_default();
+    if !entry.contains_key("mode") {
+        entry.insert("mode".into(), json!("own"));
+    }
+    match split.filter(|&(c, r)| (1..=MAX_SPLIT_AXIS).contains(&c) && (1..=MAX_SPLIT_AXIS).contains(&r) && (c > 1 || r > 1)) {
+        Some((c, r)) => {
+            entry.insert("split".into(), json!({"cols": c, "rows": r}));
+        }
+        None => {
+            entry.remove("split");
+        }
+    }
+    displays[phys_key] = Value::Object(entry);
+}
+
 fn write_display_entry(displays: &mut Value, key: &str, mode: &str, of: &str, flip: bool, muted: bool) {
     if !displays.is_object() {
         *displays = json!({});
     }
+    let existing_split = displays.get(key).and_then(|e| e.get("split")).and_then(parse_split_value);
     let mut entry = Map::new();
     entry.insert("mode".into(), json!(mode));
     if mode != "own" {
@@ -140,6 +191,9 @@ fn write_display_entry(displays: &mut Value, key: &str, mode: &str, of: &str, fl
     }
     if muted {
         entry.insert("muted".into(), json!(true));
+    }
+    if let Some((c, r)) = existing_split {
+        entry.insert("split".into(), json!({"cols": c, "rows": r}));
     }
     displays[key] = Value::Object(entry);
 }
@@ -179,9 +233,17 @@ pub fn parse_status(json: Option<&str>) -> Status {
             .flatten()
             .map(|s| {
                 let text = |k: &str| s.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+                let name = text("name");
+                let key = text("key");
+                let physical_name = s.get("physical_name").and_then(Value::as_str).filter(|v| !v.is_empty()).unwrap_or(&name).to_string();
+                let physical_key = s.get("physical_key").and_then(Value::as_str).filter(|v| !v.is_empty()).unwrap_or(&key).to_string();
                 ScreenStatus {
-                    name: text("name"),
-                    key: text("key"),
+                    name,
+                    key,
+                    physical_name,
+                    physical_key,
+                    split: s.get("split").and_then(parse_split_value),
+                    region: s.get("region").and_then(Value::as_u64).map(|n| n as usize),
                     mode: text("mode"),
                     of: text("of"),
                     anchor: text("anchor"),
@@ -1108,7 +1170,7 @@ mod tests {
             {"name":"DP-1","key":"Acme B","mode":"duplicate","of":"Acme A","anchor":"eDP-1","playing":"42","size":[2560,1080]},
             {"name":"DP-2","key":"Acme C","mode":"own","of":null,"anchor":"DP-2","playing":"42","size":[1280,1024]}]}"#));
         assert_eq!(s.screens.len(), 3);
-        assert_eq!(s.screens[1], ScreenStatus { name: "DP-1".into(), key: "Acme B".into(), mode: "duplicate".into(), of: "Acme A".into(), anchor: "eDP-1".into(), playing: Some("42".into()), size: Some([2560.0, 1080.0]), playlist: None, muted: false, screen_muted: false, flip: false });
+        assert_eq!(s.screens[1], ScreenStatus { name: "DP-1".into(), key: "Acme B".into(), physical_name: "DP-1".into(), physical_key: "Acme B".into(), split: None, region: None, mode: "duplicate".into(), of: "Acme A".into(), anchor: "eDP-1".into(), playing: Some("42".into()), size: Some([2560.0, 1080.0]), playlist: None, muted: false, screen_muted: false, flip: false });
         assert_eq!(s.own_screens(), ["eDP-1", "DP-2"]);
         assert_eq!(s.own_playing("42"), ["eDP-1", "DP-2"]);
         assert!(s.own_playing("7").is_empty());
@@ -1166,6 +1228,29 @@ mod tests {
         ]}"#));
         assert!(s.screens[0].muted && s.screens[0].screen_muted && !s.screens[0].flip);
         assert!(s.screens[1].muted && !s.screens[1].screen_muted && s.screens[1].flip);
+    }
+
+    #[test]
+    fn split_status_parses_and_settings_preserve_split_entries() {
+        let s = parse_status(Some(r#"{"playing":"42","screens":[
+            {"name":"DP-1#1","key":"Acme UW#1","physical_name":"DP-1","physical_key":"Acme UW","split":{"cols":2,"rows":1},"region":1,"mode":"own","anchor":"DP-1#1"}
+        ]}"#));
+        assert_eq!(s.screens[0].physical_name, "DP-1");
+        assert_eq!(s.screens[0].physical_key, "Acme UW");
+        assert_eq!(s.screens[0].split, Some((2, 1)));
+        assert_eq!(s.screens[0].region, Some(1));
+        let mut d = Value::Null;
+        assert_eq!(display_split(&d, &s.screens[0]), Some((2, 1)));
+        set_display_split(&mut d, "Acme UW", Some((3, 1)));
+        assert_eq!(d["Acme UW"], json!({"mode": "own", "split": {"cols": 3, "rows": 1}}));
+        assert_eq!(display_split(&d, &s.screens[0]), Some((3, 1)));
+        set_display(&mut d, "Acme UW", "own", "");
+        assert_eq!(d["Acme UW"], json!({"mode": "own", "split": {"cols": 3, "rows": 1}}));
+        set_display_split(&mut d, "Acme UW", None);
+        assert_eq!(d["Acme UW"], json!({"mode": "own"}));
+        assert_eq!(display_split(&d, &s.screens[0]), None);
+        assert_eq!(format_split(Some((2, 3))), "2x3");
+        assert_eq!(format_split(None), "off");
     }
 
     #[test]

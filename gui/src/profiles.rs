@@ -230,7 +230,7 @@ fn validate_displays(v: &Value) -> Result<Map<String, Value>, String> {
         let Some(entry_obj) = entry.as_object() else {
             return Err(format!("Invalid profile file: display {key:?} must be an object."));
         };
-        let norm = match entry_obj.get("mode").and_then(Value::as_str) {
+        let mut norm = match entry_obj.get("mode").and_then(Value::as_str) {
             Some("own") => json!({"mode": "own"}),
             Some("duplicate") => {
                 let Some(of) = entry_obj.get("of").and_then(Value::as_str).filter(|s| valid_text(s)) else {
@@ -246,6 +246,12 @@ fn validate_displays(v: &Value) -> Result<Map<String, Value>, String> {
             }
             _ => return Err(format!("Invalid profile file: display {key:?} has unknown mode.")),
         };
+        if let Some(split_val) = entry_obj.get("split") {
+            let Some((c, r)) = model::parse_split_value(split_val) else {
+                return Err(format!("Invalid profile file: display {key:?} has invalid split."));
+            };
+            norm["split"] = json!({"cols": c, "rows": r});
+        }
         out.insert(key.clone(), norm);
     }
     Ok(out)
@@ -268,6 +274,13 @@ pub fn capture_from_status(
             _ => json!({"mode": "own"}),
         };
         displays.insert(s.key.clone(), entry);
+        if let Some((c, r)) = s.split {
+            let phys_key = if s.physical_key.is_empty() { &s.key } else { &s.physical_key };
+            if valid_text(phys_key) {
+                let phys_entry = displays.entry(phys_key.clone()).or_insert_with(|| json!({"mode": "own"}));
+                phys_entry["split"] = json!({"cols": c, "rows": r});
+            }
+        }
         if s.anchor == s.name {
             if let Some(id) = s.playing.as_deref().filter(|id| valid_wallpaper_id(id)) {
                 wallpapers.insert(s.key.clone(), id.to_string());
@@ -293,12 +306,15 @@ pub fn capture_from_saved(
             if !valid_text(key) {
                 continue;
             }
-            let norm = match (entry.get("mode").and_then(Value::as_str), entry.get("of").and_then(Value::as_str)) {
+            let mut norm = match (entry.get("mode").and_then(Value::as_str), entry.get("of").and_then(Value::as_str)) {
                 (Some("own"), _) => json!({"mode": "own"}),
                 (Some("duplicate"), Some(of)) if valid_text(of) => json!({"mode": "duplicate", "of": of}),
                 (Some("extend"), Some(of)) if valid_text(of) => json!({"mode": "extend", "of": of}),
                 _ => continue,
             };
+            if let Some((c, r)) = entry.get("split").and_then(model::parse_split_value) {
+                norm["split"] = json!({"cols": c, "rows": r});
+            }
             displays.insert(key.clone(), norm);
         }
     }
@@ -777,6 +793,41 @@ mod tests {
         assert_eq!(d2.len(), 2);
         assert_eq!(s2, BTreeMap::from([("Acme L".into(), "999".into())]));
         assert_eq!(p2, BTreeMap::from([("Acme L".into(), "Night".into())]));
+
+        // Split regions capture the physical monitor split entry, and validation preserves valid splits / rejects bad ones.
+        let split_status = vec![
+            model::ScreenStatus {
+                name: "DP-1#1".into(),
+                key: "Acme UW#1".into(),
+                physical_name: "DP-1".into(),
+                physical_key: "Acme UW".into(),
+                split: Some((2, 1)),
+                region: Some(1),
+                mode: "own".into(),
+                anchor: "DP-1#1".into(),
+                playing: Some("333".into()),
+                ..Default::default()
+            },
+            model::ScreenStatus {
+                name: "DP-1#2".into(),
+                key: "Acme UW#2".into(),
+                physical_name: "DP-1".into(),
+                physical_key: "Acme UW".into(),
+                split: Some((2, 1)),
+                region: Some(2),
+                mode: "own".into(),
+                anchor: "DP-1#2".into(),
+                playing: Some("444".into()),
+                ..Default::default()
+            },
+        ];
+        let (ds, ss, _) = capture_from_status(&split_status);
+        assert_eq!(ds["Acme UW"], json!({"mode": "own", "split": {"cols": 2, "rows": 1}}));
+        assert_eq!(ss, BTreeMap::from([("Acme UW#1".into(), "333".into()), ("Acme UW#2".into(), "444".into())]));
+        let validated = validate_displays(&Value::Object(ds)).unwrap();
+        assert_eq!(validated["Acme UW"]["split"], json!({"cols": 2, "rows": 1}));
+        assert!(validate_displays(&json!({"Acme UW": {"mode": "own", "split": {"cols": 5, "rows": 1}}})).is_err());
+        assert!(validate_displays(&json!({"Acme UW": {"mode": "own", "split": {"cols": 1, "rows": 1}}})).is_err());
     }
 
     #[test]
