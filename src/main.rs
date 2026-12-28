@@ -35,6 +35,7 @@ const USAGE: &str = "usage: rust-lwpe <command>
   copy <FROM> <TO>              copy a display's wallpaper and playlist to another display
   swap <A> <B>                  swap two displays' wallpapers and playlists
   flip [on|off|toggle] --output NAME   flip a duplicate (clone) display horizontally (default: toggle)
+  split <CxR|off> --output NAME  split a monitor into an equal grid of regions (1..=4 per axis) or unsplit
   next [--output NAME]          play the next wallpaper (in the playlist or library)
   status [--json]               what the daemon is playing, its memory
   quit                          stop the daemon
@@ -90,6 +91,13 @@ fn main() {
             }
         },
         (Some("flip"), _) => match flip_cmd(&args) {
+            Ok(cmd) => ctl::send(&cmd, json),
+            Err(e) => {
+                eprintln!("rust-lwpe: {e}");
+                std::process::exit(2);
+            }
+        },
+        (Some("split"), _) => match split_cmd(&args) {
             Ok(cmd) => ctl::send(&cmd, json),
             Err(e) => {
                 eprintln!("rust-lwpe: {e}");
@@ -175,6 +183,37 @@ fn flip_cmd(args: &[String]) -> Result<String, String> {
         return Err("flip: --output requires a screen name".into());
     }
     Ok(cmd)
+}
+
+fn split_cmd(args: &[String]) -> Result<String, String> {
+    let (mut spec, mut output, mut i) = (None, None, 1);
+    while i < args.len() {
+        match args[i].as_str() {
+            "--output" => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err("split: --output requires a screen name".into());
+                };
+                output = Some(val.as_str());
+                i += 2;
+            }
+            "--json" => i += 1,
+            a if spec.is_none() => {
+                spec = Some(a);
+                i += 1;
+            }
+            a => return Err(format!("split: unexpected argument {a:?}")),
+        }
+    }
+    let Some(spec) = spec else {
+        return Err("usage: rust-lwpe split <CxR|off> --output <NAME>".into());
+    };
+    let split = screens::Split::parse(spec).ok_or_else(|| {
+        format!("invalid split {spec:?} (expected off or CxR with 1..={} per axis, e.g. 2x1)", screens::MAX_SPLIT_AXIS)
+    })?;
+    let Some(out) = output.filter(|s| !s.is_empty() && !s.chars().any(char::is_whitespace)) else {
+        return Err("split: --output requires a screen name".into());
+    };
+    Ok(format!("split {} {out}", split.format_short()))
 }
 
 fn pair_cmd(cmd: &str, args: &[String]) -> Result<String, String> {
@@ -535,5 +574,19 @@ mod tests {
         assert!(pair_cmd("copy", &s(&["copy", "eDP-1", "eDP-1"])).is_err());
         assert!(pair_cmd("swap", &s(&["swap", "a", "b", "c"])).is_err());
         assert!(pair_cmd("copy", &s(&["copy", "a b", "c"])).is_err());
+    }
+
+    #[test]
+    fn cli_builds_and_validates_split_command() {
+        assert_eq!(split_cmd(&s(&["split", "2x1", "--output", "DP-1"])), Ok("split 2x1 DP-1".into()));
+        assert_eq!(split_cmd(&s(&["split", "3×2", "--output", "HDMI-A-1", "--json"])), Ok("split 3x2 HDMI-A-1".into()));
+        assert_eq!(split_cmd(&s(&["split", "off", "--output", "DP-1"])), Ok("split off DP-1".into()));
+        assert_eq!(split_cmd(&s(&["split", "1x1", "--output", "DP-1"])), Ok("split off DP-1".into()));
+        assert!(split_cmd(&s(&["split"])).is_err());
+        assert!(split_cmd(&s(&["split", "2x1"])).is_err());
+        assert!(split_cmd(&s(&["split", "2x1", "--output"])).is_err());
+        assert!(split_cmd(&s(&["split", "5x1", "--output", "DP-1"])).is_err());
+        assert!(split_cmd(&s(&["split", "0x2", "--output", "DP-1"])).is_err());
+        assert!(split_cmd(&s(&["split", "2x1", "--output", "DP-1", "extra"])).is_err());
     }
 }

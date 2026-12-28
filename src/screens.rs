@@ -4,6 +4,121 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
 pub const FLIP_LIMITATION_MSG: &str = "At least one display must be the source display and cannot be flipped.";
+pub const MAX_SPLIT_AXIS: u8 = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Split {
+    pub cols: u8,
+    pub rows: u8,
+}
+
+impl Default for Split {
+    fn default() -> Self {
+        Self::unsplit()
+    }
+}
+
+impl Split {
+    pub const fn unsplit() -> Self {
+        Self { cols: 1, rows: 1 }
+    }
+
+    pub fn new(cols: u8, rows: u8) -> Option<Self> {
+        ((1..=MAX_SPLIT_AXIS).contains(&cols) && (1..=MAX_SPLIT_AXIS).contains(&rows)).then_some(Self { cols, rows })
+    }
+
+    pub fn is_active(self) -> bool {
+        self.cols > 1 || self.rows > 1
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        let t = s.trim();
+        if t.eq_ignore_ascii_case("off") || t.eq_ignore_ascii_case("none") {
+            return Some(Self::unsplit());
+        }
+        let (c, r) = t.split_once(['x', 'X', '×'])?;
+        let cols: u8 = c.trim().parse().ok()?;
+        let rows: u8 = r.trim().parse().ok()?;
+        Self::new(cols, rows)
+    }
+
+    pub fn format_short(self) -> String {
+        if self.is_active() { format!("{}x{}", self.cols, self.rows) } else { "off".into() }
+    }
+
+    /// Exact integer sub-rectangle `[x, y, w, h]` for `(col, row)` inside `extent`,
+    /// guaranteeing adjacent cells share exact edges with no gaps or overlaps.
+    pub fn cell_rect_u32(self, col: u8, row: u8, extent: [u32; 2]) -> [u32; 4] {
+        let (cols, rows) = (u64::from(self.cols.max(1)), u64::from(self.rows.max(1)));
+        let (c, r) = (u64::from(col), u64::from(row));
+        let (w, h) = (u64::from(extent[0]), u64::from(extent[1]));
+        let x0 = (c * w / cols) as u32;
+        let x1 = ((c + 1) * w / cols) as u32;
+        let y0 = (r * h / rows) as u32;
+        let y1 = ((r + 1) * h / rows) as u32;
+        [x0, y0, x1.saturating_sub(x0).max(1), y1.saturating_sub(y0).max(1)]
+    }
+
+    /// Exact integer logical `(pos, size)` for `(col, row)` inside a physical monitor rect.
+    pub fn cell_rect_i32(self, col: u8, row: u8, pos: [i32; 2], size: [i32; 2]) -> ([i32; 2], [i32; 2]) {
+        let (cols, rows) = (i64::from(self.cols.max(1)), i64::from(self.rows.max(1)));
+        let (c, r) = (i64::from(col), i64::from(row));
+        let (w, h) = (i64::from(size[0].max(1)), i64::from(size[1].max(1)));
+        let x0 = (c * w / cols) as i32;
+        let x1 = ((c + 1) * w / cols) as i32;
+        let y0 = (r * h / rows) as i32;
+        let y1 = ((r + 1) * h / rows) as i32;
+        ([pos[0] + x0, pos[1] + y0], [(x1 - x0).max(1), (y1 - y0).max(1)])
+    }
+}
+
+/// One logical display region derived from a physical Wayland output.
+/// An unsplit output produces one `Region` with `split == 1x1`, keeping its physical name, key, and id.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Region {
+    pub output_id: u32,
+    pub index: usize,
+    pub split: Split,
+    pub col: u8,
+    pub row: u8,
+    pub info: ScreenInfo,
+    pub key: String,
+    pub physical_key: String,
+    pub physical_plain: String,
+    pub physical_name: String,
+}
+
+impl Region {
+    pub fn plain_key(&self) -> String {
+        if self.split.is_active() {
+            format!("{}#{}", self.physical_plain, self.index + 1)
+        } else {
+            self.physical_plain.clone()
+        }
+    }
+
+    pub fn suffixed_key(&self) -> String {
+        if self.split.is_active() {
+            format!("{} ({})#{}", self.physical_plain, self.physical_name, self.index + 1)
+        } else {
+            format!("{} ({})", self.physical_plain, self.physical_name)
+        }
+    }
+
+    pub fn lookup_in<'a, T>(&self, map: &'a HashMap<String, T>) -> Option<&'a T> {
+        let plain = self.plain_key();
+        let suffixed = self.suffixed_key();
+        map.get(&self.key).or_else(|| map.get(&plain)).or_else(|| map.get(&suffixed))
+    }
+
+    pub fn remove_aliases_from<T>(&self, map: &mut HashMap<String, T>) {
+        for alias in [self.plain_key(), self.suffixed_key()] {
+            if alias != self.key {
+                map.remove(&alias);
+            }
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScreenInfo {
@@ -69,12 +184,30 @@ pub fn parse_muted(v: &Value) -> HashMap<String, bool> {
         .collect()
 }
 
+/// Parse a JSON `"split": {"cols": N, "rows": M}` object.
+/// Returns `Some(Split)` only for valid active splits (`1..=MAX_SPLIT_AXIS`, at least one `> 1`).
+pub fn parse_split_value(v: &Value) -> Option<Split> {
+    let obj = v.as_object()?;
+    let cols = obj.get("cols")?.as_u64().and_then(|n| u8::try_from(n).ok())?;
+    let rows = obj.get("rows")?.as_u64().and_then(|n| u8::try_from(n).ok())?;
+    Split::new(cols, rows).filter(|s| s.is_active())
+}
+
+/// Reads active per-monitor split grids from `displays` entries.
+pub fn parse_splits(v: &Value) -> HashMap<String, Split> {
+    let Some(m) = v.as_object() else { return HashMap::new() };
+    m.iter()
+        .filter_map(|(k, e)| Some((k.clone(), parse_split_value(e.get("split")?)?)))
+        .collect()
+}
+
 /// Writes one monitor's `displays.<key>` object, omitting false optional flags.
-/// `flip` is only emitted for `Mode::Duplicate`.
+/// `flip` is only emitted for `Mode::Duplicate`. Preserves any existing `split` field.
 pub fn write_display_entry(displays: &mut Value, key: &str, mode: &Mode, flip: bool, muted: bool) {
     if !displays.is_object() {
         *displays = serde_json::json!({});
     }
+    let existing_split = displays.get(key).and_then(|e| e.get("split")).and_then(parse_split_value);
     let mut entry = serde_json::Map::new();
     match mode {
         Mode::Own => {
@@ -95,26 +228,108 @@ pub fn write_display_entry(displays: &mut Value, key: &str, mode: &Mode, flip: b
     if muted {
         entry.insert("muted".into(), serde_json::json!(true));
     }
+    if let Some(split) = existing_split {
+        entry.insert("split".into(), serde_json::json!({"cols": split.cols, "rows": split.rows}));
+    }
     displays[key] = Value::Object(entry);
+}
+
+/// Sets or clears a physical monitor's `displays.<key>.split` field while preserving other fields.
+pub fn write_display_split(displays: &mut Value, key: &str, split: Split) {
+    if !displays.is_object() {
+        *displays = serde_json::json!({});
+    }
+    let mut entry = displays.get(key).and_then(Value::as_object).cloned().unwrap_or_default();
+    if !entry.contains_key("mode") {
+        entry.insert("mode".into(), serde_json::json!("own"));
+    }
+    if split.is_active() {
+        entry.insert("split".into(), serde_json::json!({"cols": split.cols, "rows": split.rows}));
+    } else {
+        entry.remove("split");
+    }
+    displays[key] = Value::Object(entry);
+}
+
+/// Expands physical outputs into logical `Region`s according to `splits`.
+pub fn expand_splits(
+    physical: &[ScreenInfo],
+    splits: &HashMap<String, Split>,
+    alloc_id: &mut impl FnMut(u32, usize) -> u32,
+) -> Vec<Region> {
+    let phys_keys = keys(physical);
+    let mut out = Vec::with_capacity(physical.len());
+    for (i, s) in physical.iter().enumerate() {
+        let phys_plain = plain_key(s);
+        let phys_key = phys_keys[i].clone();
+        let split = lookup(splits, &phys_key, s).copied().filter(|sp| sp.is_active()).unwrap_or_else(Split::unsplit);
+        if !split.is_active() {
+            out.push(Region {
+                output_id: s.id,
+                index: 0,
+                split,
+                col: 0,
+                row: 0,
+                info: s.clone(),
+                key: phys_key.clone(),
+                physical_key: phys_key,
+                physical_plain: phys_plain,
+                physical_name: s.name.clone(),
+            });
+            continue;
+        }
+        let mut idx = 0usize;
+        for row in 0..split.rows {
+            for col in 0..split.cols {
+                let (pos, size) = split.cell_rect_i32(col, row, s.pos, s.size);
+                let info = ScreenInfo {
+                    id: alloc_id(s.id, idx),
+                    name: format!("{}#{}", s.name, idx + 1),
+                    make: s.make.clone(),
+                    model: s.model.clone(),
+                    pos,
+                    size,
+                };
+                out.push(Region {
+                    output_id: s.id,
+                    index: idx,
+                    split,
+                    col,
+                    row,
+                    info,
+                    key: format!("{phys_key}#{}", idx + 1),
+                    physical_key: phys_key.clone(),
+                    physical_plain: phys_plain.clone(),
+                    physical_name: s.name.clone(),
+                });
+                idx += 1;
+            }
+        }
+    }
+    out
 }
 
 /// Which screen IDs in each resolved group should be flipped horizontally.
 /// Only `duplicate` follower displays can be flipped; a group's anchor (source) display is never flipped.
-pub fn resolve_flips(
-    s: &[ScreenInfo],
+pub fn resolve_flips_regions(
+    regions: &[Region],
     displays: &HashMap<String, Mode>,
     flips: &HashMap<String, bool>,
     groups: &[Group],
 ) -> Vec<HashSet<u32>> {
-    let ks = keys(s);
     groups
         .iter()
         .map(|g| {
             let mut set = HashSet::new();
             for &(id, _) in g.members.iter().skip(1) {
-                let Some(i) = s.iter().position(|sc| sc.id == id) else { continue };
-                let is_dup = matches!(lookup(displays, &ks[i], &s[i]), Some(Mode::Duplicate(_)) | None);
-                if is_dup && lookup(flips, &ks[i], &s[i]).copied().unwrap_or(false) {
+                let Some(r) = regions.iter().find(|r| r.info.id == id) else { continue };
+                let default_dup = !r.split.is_active();
+                let is_dup = match r.lookup_in(displays) {
+                    Some(Mode::Duplicate(_)) => true,
+                    None => default_dup,
+                    _ => false,
+                };
+                if is_dup && r.lookup_in(flips).copied().unwrap_or(false) {
                     set.insert(id);
                 }
             }
@@ -123,33 +338,56 @@ pub fn resolve_flips(
         .collect()
 }
 
+#[cfg(test)]
+pub fn resolve_flips(
+    s: &[ScreenInfo],
+    displays: &HashMap<String, Mode>,
+    flips: &HashMap<String, bool>,
+    groups: &[Group],
+) -> Vec<HashSet<u32>> {
+    let regions = expand_splits(s, &HashMap::new(), &mut |id, _| id);
+    resolve_flips_regions(&regions, displays, flips, groups)
+}
+
 /// Validates that `name` refers to a connected `duplicate` (clone) display and not a source/anchor display.
-/// Returns `(screen_key, duplicate_target_key)`.
-pub fn validate_flip(
-    infos: &[ScreenInfo],
+/// Returns `(region_key, duplicate_target_key)`.
+pub fn validate_flip_regions(
+    regions: &[Region],
     displays: &HashMap<String, Mode>,
     groups: &[Group],
     name: &str,
 ) -> Result<(String, String), String> {
-    let Some(idx) = infos.iter().position(|s| s.name == name) else {
-        let names: Vec<_> = infos.iter().map(|s| s.name.as_str()).collect();
+    let Some(r) = regions.iter().find(|r| r.info.name == name) else {
+        let names: Vec<_> = regions.iter().map(|r| r.info.name.as_str()).collect();
         return Err(format!("screen {name} not connected (have {names:?})"));
     };
-    let id = infos[idx].id;
+    let id = r.info.id;
     let Some(g) = groups.iter().find(|g| g.members.iter().any(|m| m.0 == id)) else {
         return Err("no screens connected".into());
     };
     if g.members[0].0 == id {
         return Err(FLIP_LIMITATION_MSG.into());
     }
-    let ks = keys(infos);
-    let f = first(infos).ok_or("no screens connected")?;
-    match lookup(displays, &ks[idx], &infos[idx]) {
-        Some(Mode::Duplicate(of)) => Ok((ks[idx].clone(), of.clone())),
-        None => Ok((ks[idx].clone(), ks[f].clone())),
+    let infos: Vec<ScreenInfo> = regions.iter().map(|r| r.info.clone()).collect();
+    let f = first(&infos).ok_or("no screens connected")?;
+    match r.lookup_in(displays) {
+        Some(Mode::Duplicate(of)) => Ok((r.key.clone(), of.clone())),
+        None if r.split.is_active() => Err(FLIP_LIMITATION_MSG.into()),
+        None => Ok((r.key.clone(), regions[f].key.clone())),
         Some(Mode::Own) => Err(FLIP_LIMITATION_MSG.into()),
         Some(Mode::Extend(_)) => Err("only a duplicate (clone) display can be flipped".into()),
     }
+}
+
+#[cfg(test)]
+pub fn validate_flip(
+    infos: &[ScreenInfo],
+    displays: &HashMap<String, Mode>,
+    groups: &[Group],
+    name: &str,
+) -> Result<(String, String), String> {
+    let regions = expand_splits(infos, &HashMap::new(), &mut |id, _| id);
+    validate_flip_regions(&regions, displays, groups, name)
 }
 
 /// Copy `src_key`'s wallpaper and playlist assignments to `dst_key`.
@@ -248,14 +486,26 @@ fn fill(src: [f32; 4], dst: [i32; 2]) -> [f32; 4] {
     }
 }
 
-pub fn resolve(s: &[ScreenInfo], displays: &HashMap<String, Mode>) -> Vec<Group> {
-    let Some(f) = first(s) else { return Vec::new() };
-    let keys = keys(s);
-    let plain: Vec<String> = s.iter().map(plain_key).collect();
-    let mode: Vec<Mode> = (0..s.len())
-        .map(|i| lookup(displays, &keys[i], &s[i]).cloned().unwrap_or(if i == f { Mode::Own } else { Mode::Duplicate(keys[f].clone()) }))
+pub fn resolve_regions(regions: &[Region], displays: &HashMap<String, Mode>) -> Vec<Group> {
+    let infos: Vec<ScreenInfo> = regions.iter().map(|r| r.info.clone()).collect();
+    let Some(f) = first(&infos) else { return Vec::new() };
+    let plain: Vec<String> = regions.iter().map(Region::plain_key).collect();
+    let mode: Vec<Mode> = (0..regions.len())
+        .map(|i| {
+            regions[i].lookup_in(displays).cloned().unwrap_or_else(|| {
+                if i == f || regions[i].split.is_active() {
+                    Mode::Own
+                } else {
+                    Mode::Duplicate(regions[f].key.clone())
+                }
+            })
+        })
         .collect();
-    let target = |of: &str| (0..s.len()).find(|&j| keys[j] == of).or_else(|| (0..s.len()).find(|&j| plain[j] == of));
+    let target = |of: &str| {
+        (0..regions.len())
+            .find(|&j| regions[j].key == of)
+            .or_else(|| (0..regions.len()).find(|&j| plain[j] == of))
+    };
     let link = |i: usize| match &mode[i] {
         Mode::Own => None,
         Mode::Duplicate(o) | Mode::Extend(o) => Some(target(o).unwrap_or(f)),
@@ -271,32 +521,48 @@ pub fn resolve(s: &[ScreenInfo], displays: &HashMap<String, Mode>) -> Vec<Group>
             cur = next;
         }
     };
-    let anchors: Vec<usize> = (0..s.len()).map(anchor).collect();
+    let anchors: Vec<usize> = (0..regions.len()).map(anchor).collect();
     let extends = |i: usize| anchors[i] != i && matches!(mode[i], Mode::Extend(_));
-    let rect = |i: usize| [s[i].pos[0] as f32, s[i].pos[1] as f32, s[i].size[0] as f32, s[i].size[1] as f32];
+    let rect = |i: usize| {
+        let s = &regions[i].info;
+        [s.pos[0] as f32, s.pos[1] as f32, s.size[0] as f32, s.size[1] as f32]
+    };
     let mut out = Vec::new();
-    for a in (0..s.len()).filter(|&i| anchors[i] == i) {
-        let wide: Vec<usize> = std::iter::once(a).chain((0..s.len()).filter(|&i| anchors[i] == a && extends(i))).collect();
-        let x0 = wide.iter().map(|&i| s[i].pos[0]).min().unwrap_or(0);
-        let y0 = wide.iter().map(|&i| s[i].pos[1]).min().unwrap_or(0);
-        let x1 = wide.iter().map(|&i| s[i].pos[0] + s[i].size[0]).max().unwrap_or(0);
-        let y1 = wide.iter().map(|&i| s[i].pos[1] + s[i].size[1]).max().unwrap_or(0);
+    for a in (0..regions.len()).filter(|&i| anchors[i] == i) {
+        let wide: Vec<usize> = std::iter::once(a)
+            .chain((0..regions.len()).filter(|&i| anchors[i] == a && extends(i)))
+            .collect();
+        let x0 = wide.iter().map(|&i| regions[i].info.pos[0]).min().unwrap_or(0);
+        let y0 = wide.iter().map(|&i| regions[i].info.pos[1]).min().unwrap_or(0);
+        let x1 = wide.iter().map(|&i| regions[i].info.pos[0] + regions[i].info.size[0]).max().unwrap_or(0);
+        let y1 = wide.iter().map(|&i| regions[i].info.pos[1] + regions[i].info.size[1]).max().unwrap_or(0);
         let slice = |i: usize| {
             let r = rect(i);
             [r[0] - x0 as f32, r[1] - y0 as f32, r[2], r[3]]
         };
-        let mut members = vec![(s[a].id, slice(a))];
-        for i in (0..s.len()).filter(|&i| i != a && anchors[i] == a) {
+        let mut members = vec![(regions[a].info.id, slice(a))];
+        for i in (0..regions.len()).filter(|&i| i != a && anchors[i] == a) {
             let src = match link(i) {
                 _ if extends(i) => slice(i),
-                Some(j) if wide.contains(&j) => fill(slice(j), s[i].size),
-                _ => fill(slice(a), s[i].size),
+                Some(j) if wide.contains(&j) => fill(slice(j), regions[i].info.size),
+                _ => fill(slice(a), regions[i].info.size),
             };
-            members.push((s[i].id, src));
+            members.push((regions[i].info.id, src));
         }
-        out.push(Group { anchor_key: keys[a].clone(), shared: members.len() > 1, members, picture: [(x1 - x0).max(1) as u32, (y1 - y0).max(1) as u32] });
+        out.push(Group {
+            anchor_key: regions[a].key.clone(),
+            shared: members.len() > 1,
+            members,
+            picture: [(x1 - x0).max(1) as u32, (y1 - y0).max(1) as u32],
+        });
     }
     out
+}
+
+#[cfg(test)]
+pub fn resolve(s: &[ScreenInfo], displays: &HashMap<String, Mode>) -> Vec<Group> {
+    let regions = expand_splits(s, &HashMap::new(), &mut |id, _| id);
+    resolve_regions(&regions, displays)
 }
 
 #[cfg(test)]
@@ -557,5 +823,131 @@ mod tests {
         assert!(!saved.contains_key("B"));
         assert_eq!(playlists.get("A").map(String::as_str), Some("Day"));
         assert!(!playlists.contains_key("B"));
+    }
+
+    #[test]
+    fn split_parses_bounds_and_tiles_without_gaps_or_overlaps() {
+        assert_eq!(Split::parse("off"), Some(Split::unsplit()));
+        assert_eq!(Split::parse("NONE"), Some(Split::unsplit()));
+        assert_eq!(Split::parse("1x1"), Some(Split::unsplit()));
+        assert_eq!(Split::parse("2x1"), Some(Split { cols: 2, rows: 1 }));
+        assert_eq!(Split::parse("3X2"), Some(Split { cols: 3, rows: 2 }));
+        assert_eq!(Split::parse("2×2"), Some(Split { cols: 2, rows: 2 }));
+        assert_eq!(Split::parse("4x4"), Some(Split { cols: 4, rows: 4 }));
+        for bad in ["", "0x1", "1x0", "5x1", "1x5", "2", "axb", "2x-1"] {
+            assert_eq!(Split::parse(bad), None, "expected None for {bad:?}");
+        }
+        assert!(!Split::unsplit().is_active());
+        assert_eq!(Split::unsplit().format_short(), "off");
+        assert!(Split { cols: 2, rows: 1 }.is_active());
+        assert_eq!(Split { cols: 2, rows: 3 }.format_short(), "2x3");
+
+        // Non-divisible extent (1920x1080 split 3x3) tiles exact edges with zero gaps/overlaps.
+        let s3 = Split { cols: 3, rows: 3 };
+        let mut area = 0u64;
+        for row in 0..3 {
+            let mut x_cursor = 0u32;
+            for col in 0..3 {
+                let [x, y, w, h] = s3.cell_rect_u32(col, row, [1920, 1080]);
+                assert_eq!(x, x_cursor);
+                x_cursor += w;
+                assert!(y + h <= 1080);
+                area += u64::from(w) * u64::from(h);
+            }
+            assert_eq!(x_cursor, 1920);
+        }
+        assert_eq!(area, 1920 * 1080);
+
+        let s2 = Split { cols: 3, rows: 1 };
+        let ([x0, y0], [w0, h0]) = s2.cell_rect_i32(0, 0, [100, 50], [1000, 600]);
+        let ([x1, _], [w1, _]) = s2.cell_rect_i32(1, 0, [100, 50], [1000, 600]);
+        let ([x2, _], [w2, _]) = s2.cell_rect_i32(2, 0, [100, 50], [1000, 600]);
+        assert_eq!((x0, y0, h0), (100, 50, 600));
+        assert_eq!(x1, x0 + w0);
+        assert_eq!(x2, x1 + w1);
+        assert_eq!(x2 + w2, 1100);
+    }
+
+    #[test]
+    fn parse_splits_and_write_helpers_preserve_existing_fields() {
+        let raw = json!({
+            "Acme W": {"mode": "own", "split": {"cols": 2, "rows": 1}, "muted": true},
+            "Acme One": {"mode": "own", "split": {"cols": 1, "rows": 1}},
+            "Acme Bad1": {"mode": "own", "split": {"cols": 5, "rows": 1}},
+            "Acme Bad2": {"mode": "own", "split": {"cols": 0, "rows": 2}},
+            "Acme Bad3": {"mode": "own", "split": "2x1"},
+            "Acme Bad4": {"mode": "own", "split": {"cols": 2}}
+        });
+        let splits = parse_splits(&raw);
+        assert_eq!(splits, HashMap::from([("Acme W".to_string(), Split { cols: 2, rows: 1 })]));
+
+        let mut d = json!({"Acme W": {"mode": "own", "muted": true}});
+        write_display_split(&mut d, "Acme W", Split { cols: 2, rows: 1 });
+        assert_eq!(d["Acme W"], json!({"mode": "own", "muted": true, "split": {"cols": 2, "rows": 1}}));
+
+        // write_display_entry preserves split on that key.
+        write_display_entry(&mut d, "Acme W", &Mode::Own, false, false);
+        assert_eq!(d["Acme W"], json!({"mode": "own", "split": {"cols": 2, "rows": 1}}));
+
+        // Clearing split removes only the split field.
+        write_display_split(&mut d, "Acme W", Split::unsplit());
+        assert_eq!(d["Acme W"], json!({"mode": "own"}));
+
+        // Setting split on a new key creates mode=own alongside split.
+        write_display_split(&mut d, "Acme New", Split { cols: 2, rows: 2 });
+        assert_eq!(d["Acme New"], json!({"mode": "own", "split": {"cols": 2, "rows": 2}}));
+    }
+
+    #[test]
+    fn expand_splits_and_resolve_regions_default_split_cells_to_own() {
+        let physical = [scr(1, "DP-1", "UW", [0, 0], [3840, 1080])];
+        let splits = HashMap::from([("Acme UW".to_string(), Split { cols: 2, rows: 1 })]);
+        let mut next_id = 100u32;
+        let regions = expand_splits(&physical, &splits, &mut |_, _| {
+            let id = next_id;
+            next_id += 1;
+            id
+        });
+        assert_eq!(regions.len(), 2);
+        assert_eq!((regions[0].info.name.as_str(), regions[0].key.as_str(), regions[0].info.pos, regions[0].info.size), ("DP-1#1", "Acme UW#1", [0, 0], [1920, 1080]));
+        assert_eq!((regions[1].info.name.as_str(), regions[1].key.as_str(), regions[1].info.pos, regions[1].info.size), ("DP-1#2", "Acme UW#2", [1920, 0], [1920, 1080]));
+
+        // Both regions default to Mode::Own (two independent groups) rather than duplicating #1.
+        let groups = resolve_regions(&regions, &HashMap::new());
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].anchor_key, "Acme UW#1");
+        assert_eq!(groups[1].anchor_key, "Acme UW#2");
+        assert!(!groups[0].shared && !groups[1].shared);
+
+        // Explicit duplicate on #2 shares #1's picture and allows flipping #2.
+        let displays = modes(json!({"Acme UW#2": {"mode": "duplicate", "of": "Acme UW#1"}}));
+        let groups_dup = resolve_regions(&regions, &displays);
+        assert_eq!(groups_dup.len(), 1);
+        assert!(groups_dup[0].shared);
+        assert_eq!(validate_flip_regions(&regions, &displays, &groups_dup, "DP-1#2"), Ok(("Acme UW#2".into(), "Acme UW#1".into())));
+        assert_eq!(validate_flip_regions(&regions, &displays, &groups_dup, "DP-1#1"), Err(FLIP_LIMITATION_MSG.into()));
+        let flips = HashMap::from([("Acme UW#2".to_string(), true)]);
+        assert_eq!(resolve_flips_regions(&regions, &displays, &flips, &groups_dup), vec![HashSet::from([101])]);
+    }
+
+    #[test]
+    fn twin_monitor_split_region_keys_disambiguate_and_fallback_cleanly() {
+        let physical = [
+            scr(1, "DP-1", "UW", [0, 0], [3440, 1440]),
+            scr(2, "DP-2", "UW", [3440, 0], [3440, 1440]),
+        ];
+        let splits = HashMap::from([("Acme UW (DP-2)".to_string(), Split { cols: 2, rows: 1 })]);
+        let mut next_id = 200u32;
+        let regions = expand_splits(&physical, &splits, &mut |_, _| {
+            let id = next_id;
+            next_id += 1;
+            id
+        });
+        assert_eq!(regions.len(), 3);
+        assert_eq!(regions[0].key, "Acme UW (DP-1)");
+        assert_eq!(regions[1].key, "Acme UW (DP-2)#1");
+        assert_eq!(regions[2].key, "Acme UW (DP-2)#2");
+        let saved = HashMap::from([("Acme UW#2".to_string(), "777".to_string())]);
+        assert_eq!(regions[2].lookup_in(&saved).map(String::as_str), Some("777"));
     }
 }
