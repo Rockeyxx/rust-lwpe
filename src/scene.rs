@@ -175,7 +175,14 @@ pub fn material_in(a: &Assets, subdir: Option<&str>, path: &str, props: &HashMap
     apply_user_props(&mut j, props);
     let pass = j.get("passes")?.get(0)?;
     let combos = parse_combos(pass.get("combos"));
-    let constants = parse_constants(pass.get("constantshadervalues"));
+    let mut constants = parse_constants(pass.get("constantshadervalues"));
+    // {"option name": "material key"}: the wallpaper's option value replaces the material's saved one
+    for (prop, key) in pass.get("usershadervalues").and_then(Value::as_object).into_iter().flatten() {
+        if let (Some(key), Some(v)) = (key.as_str(), props.get(prop)) {
+            constants.retain(|(k, _)| !k.trim().eq_ignore_ascii_case(key.trim()));
+            constants.push((key.into(), v.clone()));
+        }
+    }
     Some(Material {
         shader: pass.get("shader").and_then(Value::as_str).unwrap_or("").into(),
         refract: combos.iter().any(|(k, v)| k == "REFRACT" && *v != 0),
@@ -548,10 +555,19 @@ fn clip_planes(g: &Value) -> (f32, f32) {
     (near, far)
 }
 
-/// A static mesh drawn with WE's perspective camera, and its material's depth and cull state.
+/// Where a model layer's geometry comes from.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ModelMesh {
+    /// A .mdl file.
+    File(String),
+    /// The `script::ModelData` with this id.
+    Script(i64),
+}
+
+/// A mesh drawn with WE's perspective camera, and its material's depth and cull state.
 #[derive(Clone, Debug)]
 pub struct Model {
-    pub path: String,
+    pub mesh: ModelMesh,
     pub depth_test: bool,
     pub depth_write: bool,
     pub cull: bool,
@@ -616,6 +632,16 @@ pub enum Layer {
     Image(Image),
     Text(TextLayer),
     Particles(Particles),
+}
+
+impl Layer {
+    pub fn id(&self) -> i64 {
+        match self {
+            Layer::Image(l) => l.id,
+            Layer::Text(l) => l.id,
+            Layer::Particles(l) => l.id,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -1318,7 +1344,7 @@ pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>, level: Po
                 effects: vec![],
                 puppet: None,
                 anim_layers: vec![],
-                model: Some(Model { path: path.into(), depth_test: on("depthtest"), depth_write: on("depthwrite"), cull: pass.get("cullmode").and_then(Value::as_str) != Some("nocull"), cast_shadow: b(o.get("castshadow"), false) }),
+                model: Some(Model { mesh: ModelMesh::File(path.into()), depth_test: on("depthtest"), depth_write: on("depthwrite"), cull: pass.get("cullmode").and_then(Value::as_str) != Some("nocull"), cast_shadow: b(o.get("castshadow"), false) }),
                 shape_quad: false,
                 perspective: true,
             }));
@@ -1426,7 +1452,7 @@ mod tests {
         let sc = load(&Assets::open(&dir, None).unwrap()).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         let [Layer::Image(img)] = &sc.layers[..] else { panic!("one model layer expected") };
-        assert_eq!((img.name.as_str(), img.model.as_ref().map(|m| m.path.as_str()), img.material.shader.as_str()), ("ball", Some("models/m.mdl"), "chroma4"));
+        assert_eq!((img.name.as_str(), img.model.as_ref().map(|m| &m.mesh), img.material.shader.as_str()), ("ball", Some(&ModelMesh::File("models/m.mdl".into())), "chroma4"));
         assert_eq!(img.xform.origin, [1.0, 2.0, -3.0]);
         let m = img.model.as_ref().unwrap();
         assert_eq!((m.depth_test, m.depth_write, m.cull), (true, false, true));
@@ -1788,6 +1814,22 @@ mod tests {
         ov.insert("weather".into(), json!("1"));
         apply_user_props(&mut sc, &ov);
         assert!(!b(sc.get("conditional"), true));
+    }
+
+    #[test]
+    fn user_shader_values_take_the_option_over_the_saved_constant() {
+        let dir = std::env::temp_dir().join(format!("rust_lwpe_user_shader_values_{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("materials")).unwrap();
+        std::fs::write(
+            dir.join("materials/m.json"),
+            r#"{"passes":[{"shader":"clock","constantshadervalues":{"Paint":"0 0 0","size":2},"usershadervalues":{"clockcolor":"paint","missing":"size","broken":3}}]}"#,
+        )
+        .unwrap();
+        let a = Assets::open(&dir, None).unwrap();
+        let props = HashMap::from([("clockcolor".to_string(), json!("1 0.99 0.96")), ("broken".to_string(), json!(1))]);
+        let consts = material(&a, "materials/m.json", &props).unwrap().constants;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(consts, [("size".to_string(), json!(2)), ("paint".to_string(), json!("1 0.99 0.96"))]);
     }
 
     #[test]
