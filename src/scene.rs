@@ -1060,7 +1060,9 @@ pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>, level: Po
             solid: b(o.get("solid"), true),
         });
 
-        let vis_track = Track::parse(ScriptTarget::Visible(id), o.get("visible"), &[vis as u8 as f32]);
+        // Keep sound and light objects on existing visibility semantics until their runtimes gate on `visible`.
+        let is_sound_or_light = o.get("sound").is_some() || o.get("light").is_some();
+        let vis_track = if is_sound_or_light { None } else { Track::parse(ScriptTarget::Visible(id), o.get("visible"), &[vis as u8 as f32]) };
         let has_vis_anim = script_of(o.get("visible")).is_some() || vis_track.is_some();
         if !vis && !has_vis_anim && !referenced.contains(&name) {
             continue;

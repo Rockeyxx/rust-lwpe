@@ -63,7 +63,7 @@ pub struct Clock {
 fn handle(k: &Value, side: &str) -> [f32; 2] {
     let h = &k[side];
     if h["enabled"].as_bool() == Some(true) {
-        [h["x"].as_f64().unwrap_or(0.0) as f32, h["y"].as_f64().unwrap_or(0.0) as f32]
+        [finite_f32(&h["x"], 0.0), finite_f32(&h["y"], 0.0)]
     } else {
         [0.0; 2]
     }
