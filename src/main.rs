@@ -359,13 +359,90 @@ fn profile_cmd(args: &[String]) -> Result<String, String> {
     Ok(format!("profile {name}"))
 }
 
+struct TempPropsFile(std::path::PathBuf);
+
+impl Drop for TempPropsFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn write_temp_props(id: &str, overrides: &std::collections::HashMap<String, serde_json::Value>) -> R<Option<TempPropsFile>> {
+    use std::os::unix::fs::OpenOptionsExt;
+    if overrides.is_empty() {
+        return Ok(None);
+    }
+    let safe_id: String = id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .take(64)
+        .collect();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let path = std::env::temp_dir().join(format!("rust-lwpe-web-props-{safe_id}-{}-{nanos}.json", std::process::id()));
+    let bytes = serde_json::to_vec(overrides)?;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)?;
+    let tmp = TempPropsFile(path);
+    std::io::Write::write_all(&mut file, &bytes)?;
+    Ok(Some(tmp))
+}
+
+fn resolve_web_html(dir: &std::path::Path) -> R<std::path::PathBuf> {
+    let (_, file, _) = ctl::project_meta(dir);
+    let content = ctl::content_dir(dir);
+    let path = content.join(&file);
+    if file.is_empty() || !path.is_file() {
+        return Err(format!("web file missing: {}", path.display()).into());
+    }
+    Ok(path)
+}
+
+fn run_web_window(id: &str, dir: &std::path::Path, sound: &ctl::Settings, size: (u32, u32)) -> R<()> {
+    let content = ctl::content_dir(dir);
+    let html = resolve_web_html(dir)?;
+    let overrides = ctl::load_wallpaper_props(dir);
+    let volume = ctl::volume(&overrides);
+    let grade = ctl::grade(&overrides, ctl::assets().as_deref());
+    let dirs = web::dir_props(&content, &overrides);
+    let props_file = write_temp_props(id, &overrides)?;
+    let mut child = web::spawn_window(
+        &html,
+        size,
+        props_file.as_ref().map(|p| p.0.as_path()),
+        volume,
+        &grade,
+        &dirs,
+        sound.audio_output_device.as_deref(),
+    )?;
+    if sound.muted {
+        web::set_muted(&mut child, true);
+    }
+    let res = match child.wait() {
+        Ok(status) if status.success() => Ok(()),
+        Ok(status) => Err(format!("web helper exited with {status}").into()),
+        Err(e) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            Err(format!("web helper wait: {e}").into())
+        }
+    };
+    drop(props_file);
+    res
+}
+
 fn run(id: &str, output: Option<&str>, fps: f32, layer: wl::LayerLevel, sound: &ctl::Settings, opts: RunOpts) -> R<()> {
     let dir = ctl::resolve(id)?;
     sound.process_priority.apply();
+    if opts.window && ctl::project_meta(&dir).0 == "web" {
+        return run_web_window(id, &dir, sound, opts.size);
+    }
     let (mut eng, rules) = if opts.window {
-        if ctl::project_meta(&dir).0 == "web" {
-            return Err("--window is not supported for web wallpapers".into());
-        }
         let title = window_title(id, &dir);
         let rules = ctl::Rules {
             focused: ctl::Action::Run,
@@ -542,6 +619,39 @@ mod tests {
         assert!(reject_daemon_window_flags(&s(&["daemon", "--output", "--window"])).is_ok());
         assert!(reject_daemon_window_flags(&s(&["daemon", "--window"])).is_err());
         assert!(reject_daemon_window_flags(&s(&["daemon", "--size", "1280x720"])).is_err());
+    }
+
+    #[test]
+    fn resolve_web_html_checks_project_file() {
+        let dir = std::env::temp_dir().join(format!("rust_lwpe_web_html_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("project.json"), r#"{"type":"web","file":"index.html"}"#).unwrap();
+        assert!(resolve_web_html(&dir).is_err());
+        std::fs::write(dir.join("index.html"), "<!doctype html>").unwrap();
+        assert_eq!(resolve_web_html(&dir).unwrap(), dir.join("index.html"));
+        std::fs::write(dir.join("project.json"), r#"{"type":"web","file":""}"#).unwrap();
+        assert!(resolve_web_html(&dir).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_temp_props_skips_empty_and_cleans_up_on_drop() {
+        let mut overrides = std::collections::HashMap::new();
+        assert!(write_temp_props("42", &overrides).unwrap().is_none());
+        overrides.insert("accent".to_string(), serde_json::json!("blue"));
+        overrides.insert("_volume".to_string(), serde_json::json!(75));
+        let path = {
+            let tmp = write_temp_props("../my/web item", &overrides).unwrap().unwrap();
+            let p = tmp.0.clone();
+            assert!(p.is_file());
+            let name = p.file_name().unwrap().to_string_lossy();
+            assert!(name.starts_with("rust-lwpe-web-props-___my_web_item-"));
+            let written: serde_json::Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+            assert_eq!(written, serde_json::json!({"accent": "blue", "_volume": 75}));
+            p
+        };
+        assert!(!path.exists());
     }
 
     #[test]
