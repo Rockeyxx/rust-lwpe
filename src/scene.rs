@@ -654,6 +654,8 @@ pub struct Scene {
     pub fov: f32,
     /// The fov perspective objects use in a 2D scene: perspectiveoverridefov, as wallpaper64.exe picks it.
     pub persp_fov: f32,
+    /// True when `general.orthogonalprojection` is present as an object (2D orthographic scene).
+    pub ortho: bool,
     pub clear: [f32; 3],
     pub layers: Vec<Layer>,
     pub all_layers: Vec<LayerMeta>,
@@ -669,7 +671,7 @@ pub struct Scene {
     pub ambient: [f32; 3],
     pub skylight: [f32; 3],
     pub bloom: Option<Bloom>,
-    /// Orthographic scenes only: [speed, amplitude, roughness].
+    /// Camera shake parameters: [speed, amplitude, roughness].
     pub camera_shake: Option<[f32; 3]>,
     pub zoom: f32,
 }
@@ -1017,10 +1019,11 @@ pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>, level: Po
     let scene_src = j.to_string();
     let g = j.get("general").cloned().unwrap_or(Value::Null);
     let ortho = g.get("orthogonalprojection");
+    let is_ortho = ortho.is_some_and(Value::is_object);
     let width = f(ortho.and_then(|o| o.get("width")), 1920.0);
     let height = f(ortho.and_then(|o| o.get("height")), 1080.0);
     let fov = f(g.get("fov"), 50.0);
-    let persp_fov = f(g.get("perspectiveoverridefov"), if ortho.is_some_and(Value::is_object) { 95.0 } else { fov });
+    let persp_fov = f(g.get("perspectiveoverridefov"), if is_ortho { 95.0 } else { fov });
     let clear = if b(g.get("clearenabled"), true) { vec(g.get("clearcolor"), [0.0; 3]) } else { [0.0; 3] };
     let empty = vec![];
     let objs = j.get("objects").and_then(Value::as_array).unwrap_or(&empty);
@@ -1323,7 +1326,7 @@ pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>, level: Po
     lights.iter_mut().for_each(|l| l.shadow &= casters);
     lights.sort_by_key(|l| !l.shadow);
     let (ambient, skylight) = (vec(g.get("ambientcolor"), [0.3; 3]), vec(g.get("skylightcolor"), [0.3; 3]));
-    Ok(Scene { width, height, fov, persp_fov, clear, layers, all_layers, scripts, timelines, user_props, skipped, sounds, parallax: parallax(&g), lights, ambient, skylight, bloom: bloom(&g, level), camera_shake: camera_shake(&g).filter(|_| ortho.is_some_and(Value::is_object)), zoom: ortho_zoom(&g) })
+    Ok(Scene { width, height, fov, persp_fov, ortho: is_ortho, clear, layers, all_layers, scripts, timelines, user_props, skipped, sounds, parallax: parallax(&g), lights, ambient, skylight, bloom: bloom(&g, level), camera_shake: camera_shake(&g), zoom: ortho_zoom(&g) })
 }
 
 #[cfg(test)]
@@ -1512,6 +1515,22 @@ mod tests {
         assert_eq!(camera_shake(&Value::Null), None);
         assert_eq!(ortho_zoom(&json!({"zoom": 1.013, "orthogonalprojection": {"width": 3840, "height": 2160}})), 1.013);
         assert_eq!(ortho_zoom(&json!({"zoom": 2.0})), 1.0);
+    }
+
+    #[test]
+    fn perspective_scenes_retain_camera_shake_and_mark_ortho_false() {
+        let dir = std::env::temp_dir().join(format!("rust_lwpe_shake_persp_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let load_general = |general: &str| {
+            std::fs::write(dir.join("scene.json"), format!(r#"{{"general":{general},"objects":[]}}"#)).unwrap();
+            let sc = load(&Assets::open(&dir, None).unwrap()).unwrap();
+            (sc.ortho, sc.camera_shake, sc.zoom)
+        };
+        assert_eq!(load_general(r#"{"camerashake":true,"camerashakespeed":1.5,"camerashakeamplitude":0.7,"camerashakeroughness":1.2}"#), (false, Some([1.5, 0.7, 1.2]), 1.0));
+        assert_eq!(load_general(r#"{"camerashake":false,"camerashakespeed":1.5}"#), (false, None, 1.0));
+        assert_eq!(load_general(r#"{"camerashake":true,"zoom":1.05,"orthogonalprojection":{"width":1920,"height":1080}}"#), (true, Some([3.0, 0.5, 1.0]), 1.05));
+        assert_eq!(load_general(r#"{"camerashake":true,"zoom":2.0}"#), (false, Some([3.0, 0.5, 1.0]), 1.0));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

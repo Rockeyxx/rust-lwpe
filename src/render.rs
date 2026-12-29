@@ -631,10 +631,11 @@ fn particle_cursor_local(
     flags: u32,
     xform: Xform,
     event_frame: Option<(bool, Xform, [f32; 3])>,
+    persp_shake: [f32; 3],
 ) -> Option<[f32; 3]> {
     let ndc = [uv[0] * 2.0 - 1.0, uv[1] * 2.0 - 1.0];
     if flags & 4 != 0 {
-        let mut mvp = place_n * persp_mvp(scene, out, fov, xform);
+        let mut mvp = place_n * persp_mvp_shaken(scene, out, fov, persp_shake, xform);
         if let Some((false, cxf, anchor)) = event_frame {
             let off = [anchor[0] + cxf.origin[0], anchor[1] + cxf.origin[1], anchor[2] + cxf.origin[2]];
             mvp *= xform_2d_mat(off, cxf.angle, cxf.scale);
@@ -721,6 +722,36 @@ fn shake_offset([speed, amplitude, roughness]: [f32; 3], height: f32, time: f32)
     let (r, len) = (roughness.powi(3), v[0].hypot(v[1]));
     let k = if r > 0.001 && r != 1.0 && len > 0.0 { len.powf(r) / len } else { 1.0 };
     v.map(|c| c * k * amplitude * 0.1 * height * 0.1)
+}
+
+/// WE's camera shake offset (wallpaper64.exe 0x140199580, WE 2.9.23 0x1401704de):
+/// - orthographic (`ortho == true`): `(cos(t), sin(1.333*t), 0)` scaled by `amplitude * 0.1 * height * 0.1` scene pixels.
+/// - perspective (`ortho == false`): `(cos(t), sin(1.333*t), sin(t))` scaled by `amplitude * 0.1` world units.
+/// Both reshape length to `|v|^(roughness^3)` when `roughness^3 > 0.001 && roughness^3 != 1.0`.
+fn shake_offset_3d(params: [f32; 3], ortho: bool, height: f32, time: f32) -> [f32; 3] {
+    if ortho {
+        let [x, y] = shake_offset(params, height, time);
+        return [x, y, 0.0];
+    }
+    let [speed, amplitude, roughness] = params;
+    if !speed.is_finite() || !amplitude.is_finite() || !time.is_finite() || amplitude == 0.0 {
+        return [0.0; 3];
+    }
+    let t = speed * speed * time;
+    if !t.is_finite() {
+        return [0.0; 3];
+    }
+    let v = [t.cos(), (t * 1.333).sin(), t.sin()];
+    let r = roughness.powi(3);
+    let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    let k = if r.is_finite() && r > 0.001 && r != 1.0 && len > 0.0 {
+        let p = len.powf(r) / len;
+        if p.is_finite() { p } else { 1.0 }
+    } else {
+        1.0
+    };
+    let scale = amplitude * 0.1;
+    v.map(|c| c * k * scale)
 }
 
 /// `_rt_4FrameBuffer`, `_rt_8FrameBuffer` and `_rt_Bloom`: WE's standard bloom targets.
@@ -818,6 +849,7 @@ struct LastView {
     out_sz: [f32; 2],
     place_n: Mat4,
     view_proj: Mat4,
+    persp_shake: [f32; 3],
 }
 
 pub struct Renderer {
@@ -892,6 +924,7 @@ pub struct Renderer {
     pointer_last: [f32; 2],
     last_view: Option<LastView>,
     parallax: Option<[f32; 3]>,
+    ortho: bool,
     shake: Option<[f32; 3]>,
     zoom: f32,
     parallax_cam: [f32; 2],
@@ -1122,6 +1155,7 @@ impl Renderer {
                 pointer_last: [0.5, 0.5],
                 last_view: None,
                 parallax: None,
+                ortho: true,
                 shake: None,
                 zoom: 1.0,
                 parallax_cam: [960.0, 540.0],
@@ -1396,6 +1430,7 @@ impl Renderer {
         self.clear = sc.clear;
         self.scene_size = [sc.width, sc.height];
         self.fov = sc.fov;
+        self.ortho = sc.ortho;
         (self.shake, self.zoom) = (sc.camera_shake, sc.zoom);
         self.persp_fov = sc.persp_fov;
         self.animated = self.shake.is_some();
@@ -3148,7 +3183,7 @@ impl Renderer {
                 ParticleState::Single(sim) => {
                     if sim.uses_cursor() {
                         let local = ptr_view.zip(cursor_vp).and_then(|((uv, lv), vp)| {
-                            particle_cursor_local(uv, self.scene_size, lv.out_sz, lv.place_n, vp, self.fov, *flags, *xform, None)
+                            particle_cursor_local(uv, self.scene_size, lv.out_sz, lv.place_n, vp, self.fov, *flags, *xform, None, lv.persp_shake)
                         });
                         sim.set_cursor(local);
                     }
@@ -3214,7 +3249,7 @@ impl Renderer {
                     for ch in &mut ev.active {
                         if ev.uses_cursor {
                             let local = ptr_view.zip(cursor_vp).and_then(|((uv, lv), vp)| {
-                                particle_cursor_local(uv, self.scene_size, lv.out_sz, lv.place_n, vp, self.fov, *flags, *xform, Some((is_ws, child_xf, ch.anchor)))
+                                particle_cursor_local(uv, self.scene_size, lv.out_sz, lv.place_n, vp, self.fov, *flags, *xform, Some((is_ws, child_xf, ch.anchor)), lv.persp_shake)
                             });
                             ch.sim.set_cursor(local);
                         }
@@ -3345,8 +3380,10 @@ impl Renderer {
             (Some(p), Some(v)) => p.patch(v),
             _ => ScriptPatch::default(),
         };
-        let shake = self.shake.map_or([0.0; 2], |s| shake_offset(s, self.scene_size[1], time));
-        let (model_cam, eye) = model_view_proj(self.scene_size, out_sz, self.persp_fov, self.zoom, shake);
+        let shake = self.shake.map_or([0.0; 3], |s| shake_offset_3d(s, self.ortho, self.scene_size[1], time));
+        let shake_xy = [shake[0], shake[1]];
+        let persp_shake = if self.ortho { [0.0; 3] } else { shake };
+        let (model_cam, eye) = model_view_proj_3d(self.scene_size, out_sz, self.persp_fov, self.zoom, shake);
         if let Some(mut rt) = self.scripts.take() {
             if let (Some(p), Some(v)) = (&self.timelines, &tl_vals) {
                 rt.sync_timelines(p, v, &mut tl_patch);
@@ -3410,8 +3447,8 @@ impl Renderer {
         let strip = self.strip(gpu, full, rect);
         self.update_video_texs(gpu, cb);
         let d = &gpu.device;
-        let view_proj = place_n * cover(self.scene_size, out_sz) * scene_camera(self.scene_size, self.zoom, shake);
-        self.last_view = Some(LastView { rect, out_sz, place_n, view_proj });
+        let view_proj = place_n * cover(self.scene_size, out_sz) * scene_camera(self.scene_size, self.zoom, shake_xy);
+        self.last_view = Some(LastView { rect, out_sz, place_n, view_proj, persp_shake });
         let (scene_img, scene_view) = self.scene_fb.as_ref().map_or((swap_image, swap_view), |t| (t.image, t.view));
         let (draw_img, draw_view) = self.msaa_color_fb.as_ref().filter(|_| msaa_active).map_or((scene_img, scene_view), |t| (t.image, t.view));
         let res_dim = |w: u32, h: u32| ((if w == 0 { extent.width } else { w }).max(1), (if h == 0 { extent.height } else { h }).max(1));
@@ -3768,7 +3805,7 @@ impl Renderer {
                                 }
                             }
                             begin_scene(d, &mut scene_cleared, &mut in_scene_rp, &mut msaa_dirty);
-                            let m = particle_mvp(self.scene_size, out_sz, place_n, vp, self.fov, *flags, *xform);
+                            let m = particle_mvp(self.scene_size, out_sz, place_n, vp, self.fov, *flags, *xform, persp_shake);
                             let t0 = &self.texs[*tex];
                             let tn = &self.texs[*ni];
                             let push = Push { mvp: m.to_cols_array(), uv: t0.uv, color: [light, light, light, 1.0], size: [1.0, 1.0], extra: [*refract_amount, tn.fmt_code as f32] };
@@ -3780,7 +3817,7 @@ impl Renderer {
                             d.cmd_draw(cb, 6, *count, 0, 0);
                         } else {
                             begin_scene(d, &mut scene_cleared, &mut in_scene_rp, &mut msaa_dirty);
-                            let m = particle_mvp(self.scene_size, out_sz, place_n, vp, self.fov, *flags, *xform);
+                            let m = particle_mvp(self.scene_size, out_sz, place_n, vp, self.fov, *flags, *xform, persp_shake);
                             let t = &self.texs[*tex];
                             let push = Push { mvp: m.to_cols_array(), uv: t.uv, color: [light, light, light, 1.0], size: [1.0, 1.0], extra: [0.0; 2] };
                             let bi = match blend { Blend::Opaque => 0, Blend::Translucent => 1, Blend::Additive => 2 };
@@ -4047,9 +4084,10 @@ fn write_static_uniforms(
     apply_consts(ov_c, buf);
 }
 
-fn particle_mvp(scene: [f32; 2], out: [f32; 2], n: Mat4, view_proj: Mat4, fov: f32, flags: u32, x: Xform) -> Mat4 {
+#[allow(clippy::too_many_arguments)]
+fn particle_mvp(scene: [f32; 2], out: [f32; 2], n: Mat4, view_proj: Mat4, fov: f32, flags: u32, x: Xform, persp_shake: [f32; 3]) -> Mat4 {
     if flags & 4 != 0 {
-        n * persp_mvp(scene, out, fov, x)
+        n * persp_mvp_shaken(scene, out, fov, persp_shake, x)
     } else {
         let model = Mat4::from_translation(Vec3::from(x.origin)) * Mat4::from_rotation_z(x.angle) * Mat4::from_scale(Vec3::from(x.scale));
         view_proj * Mat4::from_scale(Vec3::new(1.0, 1.0, 0.0)) * model
@@ -4070,6 +4108,11 @@ pub fn cover(scene: [f32; 2], out: [f32; 2]) -> Mat4 {
 
 /// Perspective projection (`flags & 4`) matching CParticle's `eye = (0,0,1000)` camera.
 pub fn persp_mvp(scene: [f32; 2], out: [f32; 2], fov_deg: f32, x: Xform) -> Mat4 {
+    persp_mvp_shaken(scene, out, fov_deg, [0.0; 3], x)
+}
+
+/// Like `persp_mvp`, shifting the eye (and target) by WE's 3D camera shake offset `(dx, dy, dz)`.
+pub fn persp_mvp_shaken(scene: [f32; 2], out: [f32; 2], fov_deg: f32, shake: [f32; 3], x: Xform) -> Mat4 {
     let s = cover_scale(scene, out);
     let (vw, vh) = (out[0] / s, out[1] / s);
     let clip = Mat4::from_scale(Vec3::new(scene[0] / vw, -scene[1] / vh, 1.0));
@@ -4080,7 +4123,7 @@ pub fn persp_mvp(scene: [f32; 2], out: [f32; 2], fov_deg: f32, x: Xform) -> Mat4
         Vec4::new(0.0, 0.0, f / (n - f), -1.0),
         Vec4::new(0.0, 0.0, (n * f) / (n - f), 0.0),
     );
-    let view = Mat4::from_translation(Vec3::new(0.0, 0.0, -1000.0));
+    let view = Mat4::from_translation(Vec3::new(0.0, 0.0, -1000.0) - Vec3::from(shake));
     let centered = Mat4::from_translation(Vec3::new(-scene[0] * 0.5, -scene[1] * 0.5, 0.0)) * x.matrix();
     clip * proj * view * centered
 }
@@ -4089,10 +4132,15 @@ pub fn persp_mvp(scene: [f32; 2], out: [f32; 2], fov_deg: f32, x: Xform) -> Mat4
 /// the eye looks down -z from where the fov exactly fills the visible region, so z = 0 matches the 2D camera,
 /// zoom and shake included.
 pub fn model_view_proj(scene: [f32; 2], out: [f32; 2], fov_deg: f32, zoom: f32, shake: [f32; 2]) -> (Mat4, Vec3) {
+    model_view_proj_3d(scene, out, fov_deg, zoom, [shake[0], shake[1], 0.0])
+}
+
+/// Like `model_view_proj`, shifting the eye (and target) by WE's 3D camera shake offset `(dx, dy, dz)`.
+pub fn model_view_proj_3d(scene: [f32; 2], out: [f32; 2], fov_deg: f32, zoom: f32, shake: [f32; 3]) -> (Mat4, Vec3) {
     let s = cover_scale(scene, out);
     let (vw, vh) = (out[0] / s, out[1] / s);
     let fov = fov_deg.clamp(0.1, 179.9).to_radians();
-    let eye = Vec3::new(scene[0] * 0.5 + shake[0], scene[1] * 0.5 + shake[1], vh / zoom * 0.5 / (fov * 0.5).tan());
+    let eye = Vec3::new(scene[0] * 0.5 + shake[0], scene[1] * 0.5 + shake[1], vh / zoom * 0.5 / (fov * 0.5).tan() + shake[2]);
     let (g, n, f) = (1.0 / (fov * 0.5).tan(), 5.0, 15000f32.max(eye.z + 1000.0));
     let proj = Mat4::from_cols(
         Vec4::new(g * vh / vw, 0.0, 0.0, 0.0),
@@ -4482,7 +4530,7 @@ fn check_mip_sizes(fmt: vk::Format, mips: &[tex::Mip]) -> R<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{event_to_parent, image_model, is_morph_slot, keep_full_texture_path, layer_brightness, layer_color, layer_local_persp, layer_writes, normal_matrix, particle_cursor_local, particle_mvp, pass0_blend, passthrough_blend, persp_front_face, resolve_shape_quad_points, scene_auto_projection, shadow_atlas_size, shadow_caster_vp, shape_quad_verts, texture_uv_and_res, Align, bloom_sizes, hdr_bloom_sizes, hdr_passes, hdr_threshold, front_face, model_view_proj, scene_camera, shake_offset, anchor_offset, scene_insets, EffectFailed, PosTex, Scaling, image_rect, cover, edge_blits, strip_layout, frame_uv, is_render_target, mip_count, scene_scratch, PassDst, TexRef, rgba_mips, screen_footprint, Cursor, cursor_events, cursor_world, layer_local, parallax_offset, parallax_step, persp_mvp, place, pointer_uv, refit, retry_without_failing_effects, write_field_slice};
+    use super::{event_to_parent, image_model, is_morph_slot, keep_full_texture_path, layer_brightness, layer_color, layer_local_persp, layer_writes, normal_matrix, particle_cursor_local, particle_mvp, pass0_blend, passthrough_blend, persp_front_face, persp_mvp_shaken, resolve_shape_quad_points, scene_auto_projection, shadow_atlas_size, shadow_caster_vp, shape_quad_verts, texture_uv_and_res, Align, bloom_sizes, hdr_bloom_sizes, hdr_passes, hdr_threshold, front_face, model_view_proj, model_view_proj_3d, scene_camera, shake_offset, shake_offset_3d, anchor_offset, scene_insets, EffectFailed, PosTex, Scaling, image_rect, cover, edge_blits, strip_layout, frame_uv, is_render_target, mip_count, scene_scratch, PassDst, TexRef, rgba_mips, screen_footprint, Cursor, cursor_events, cursor_world, layer_local, parallax_offset, parallax_step, persp_mvp, place, pointer_uv, refit, retry_without_failing_effects, write_field_slice};
     use crate::scene::{Blend, HdrBloom};
     use crate::tex::TextureResolution;
     use ash::vk;
@@ -4534,6 +4582,73 @@ mod tests {
         let len = v[0].hypot(v[1]);
         let o = shake_offset([2.0, 0.5, 1.1], 1000.0, 0.25);
         assert!((o[0] - 5.0 * v[0] / len * len.powf(r)).abs() < 1e-4 && (o[1] - 5.0 * v[1] / len * len.powf(r)).abs() < 1e-4, "{o:?}");
+    }
+
+    #[test]
+    fn camera_shake_3d_follows_wallpaper_engine_path_and_scale() {
+        // Orthographic output through shake_offset_3d is bit-for-bit identical to shake_offset with z = 0.
+        let ortho2 = shake_offset([2.0, 0.5, 1.1], 1080.0, 0.25);
+        let ortho3 = shake_offset_3d([2.0, 0.5, 1.1], true, 1080.0, 0.25);
+        assert_eq!(ortho3.map(f32::to_bits), [ortho2[0].to_bits(), ortho2[1].to_bits(), 0.0f32.to_bits()]);
+
+        // Perspective: t = 2^2 * 0.25 = 1.0, roughness 1 -> k = 1, scale = 0.5 * 0.1 = 0.05 world units, independent of height.
+        let p1 = shake_offset_3d([2.0, 0.5, 1.0], false, 1080.0, 0.25);
+        let p2 = shake_offset_3d([2.0, 0.5, 1.0], false, 4320.0, 0.25);
+        assert_eq!(p1.map(f32::to_bits), p2.map(f32::to_bits));
+        assert!(p1.iter().all(|c| c.is_finite() && *c != 0.0), "{p1:?}");
+        assert!((p1[0] - 0.05 * 1.0f32.cos()).abs() < 1e-6);
+        assert!((p1[1] - 0.05 * 1.333f32.sin()).abs() < 1e-6);
+        assert!((p1[2] - 0.05 * 1.0f32.sin()).abs() < 1e-6);
+
+        // Perspective roughness 1.1 reshapes the 3D vector length |v| to |v|^(1.1^3).
+        let v = [1.0f32.cos(), 1.333f32.sin(), 1.0f32.sin()];
+        let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+        let k = len.powf(1.1f32.powi(3)) / len;
+        let pr = shake_offset_3d([2.0, 0.5, 1.1], false, 1080.0, 0.25);
+        for i in 0..3 {
+            assert!((pr[i] - v[i] * k * 0.05).abs() < 1e-6, "axis {i}: {pr:?}");
+        }
+
+        // Zero amplitude yields exact zero, including when time is NaN.
+        assert_eq!(shake_offset_3d([2.0, 0.0, 1.0], false, 1080.0, 0.25), [0.0; 3]);
+        assert_eq!(shake_offset_3d([2.0, 0.0, 1.0], false, 1080.0, f32::NAN), [0.0; 3]);
+
+        // NaN / zero / overflow inputs stay finite and safe; roughness <= 0.001^cbrt or NaN skips reshaping (k = 1).
+        assert_eq!(shake_offset_3d([0.0, 0.5, 1.0], false, 1080.0, 0.25), [0.05, 0.0, 0.0]);
+        assert_eq!(shake_offset_3d([2.0, 0.5, 0.0], false, 1080.0, 0.25).map(f32::to_bits), p1.map(f32::to_bits));
+        assert_eq!(shake_offset_3d([2.0, 0.5, -1.0], false, 1080.0, 0.25).map(f32::to_bits), p1.map(f32::to_bits));
+        assert_eq!(shake_offset_3d([2.0, 0.5, f32::NAN], false, 1080.0, 0.25).map(f32::to_bits), p1.map(f32::to_bits));
+        assert_eq!(shake_offset_3d([2.0, 0.5, 100.0], false, 1080.0, 0.25).map(f32::to_bits), p1.map(f32::to_bits));
+        assert_eq!(shake_offset_3d([f32::NAN, 0.5, 1.0], false, 1080.0, 0.25), [0.0; 3]);
+        assert_eq!(shake_offset_3d([2.0, f32::NAN, 1.0], false, 1080.0, 0.25), [0.0; 3]);
+        assert_eq!(shake_offset_3d([1e20, 0.5, 1.0], false, 1080.0, 1.0), [0.0; 3]);
+        assert_eq!(shake_offset_3d([2.0, 0.5, 1.0], false, 1080.0, f32::INFINITY), [0.0; 3]);
+    }
+
+    #[test]
+    fn perspective_cameras_apply_3d_shake_offset_to_eye_and_target() {
+        let scene = [1920.0, 1080.0];
+        let out = [1920.0, 1080.0];
+        let shake = [0.03, -0.04, 0.05];
+
+        let (vp0, eye0) = model_view_proj(scene, out, 50.0, 1.0, [0.0; 2]);
+        let (vp0_3d, eye0_3d) = model_view_proj_3d(scene, out, 50.0, 1.0, [0.0; 3]);
+        assert_eq!(vp0, vp0_3d);
+        assert_eq!(eye0, eye0_3d);
+
+        let (vp_s, eye_s) = model_view_proj_3d(scene, out, 50.0, 1.0, shake);
+        assert!((eye_s - (eye0 + Vec3::from(shake))).length() < 1e-5, "{eye_s:?} vs {eye0:?}");
+        let base_c = vp0 * Vec4::new(960.0, 540.0, 0.0, 1.0);
+        let shifted_c = vp_s * Vec4::new(960.0 + shake[0], 540.0 + shake[1], shake[2], 1.0);
+        assert!((shifted_c.x / shifted_c.w).abs() < 1e-5 && (shifted_c.y / shifted_c.w).abs() < 1e-5);
+        assert!((shifted_c.z / shifted_c.w - base_c.z / base_c.w).abs() < 1e-5);
+
+        let x0 = Xform { origin: [960.0, 540.0, 0.0], scale: [1.0; 3], angle: 0.0, angles: [0.0; 3] };
+        let xs = Xform { origin: [960.0 + shake[0], 540.0 + shake[1], shake[2]], scale: [1.0; 3], angle: 0.0, angles: [0.0; 3] };
+        assert_eq!(persp_mvp(scene, out, 50.0, x0), persp_mvp_shaken(scene, out, 50.0, [0.0; 3], x0));
+        let p0 = persp_mvp(scene, out, 50.0, x0) * Vec4::new(10.0, -20.0, 30.0, 1.0);
+        let ps = persp_mvp_shaken(scene, out, 50.0, shake, xs) * Vec4::new(10.0, -20.0, 30.0, 1.0);
+        assert!((p0.x / p0.w - ps.x / ps.w).abs() < 1e-5 && (p0.y / p0.w - ps.y / ps.w).abs() < 1e-5 && (p0.z / p0.w - ps.z / ps.w).abs() < 1e-5, "{p0:?} vs {ps:?}");
     }
 
     #[test]
@@ -5041,8 +5156,8 @@ mod tests {
 
         // Top-level local-space system with rotation and scale.
         let xf = Xform { origin: [1000.0, 500.0, 0.0], scale: [2.0, 2.0, 1.0], angle: std::f32::consts::FRAC_PI_2, angles: [0.0, 0.0, std::f32::consts::FRAC_PI_2] };
-        let uv = to_uv(particle_mvp(scene, out, place_n, vp, 50.0, 0, xf), [10.0, 20.0, 0.0]);
-        let local = particle_cursor_local(uv, scene, out, place_n, vp, 50.0, 0, xf, None).expect("local cursor");
+        let uv = to_uv(particle_mvp(scene, out, place_n, vp, 50.0, 0, xf, [0.0; 3]), [10.0, 20.0, 0.0]);
+        let local = particle_cursor_local(uv, scene, out, place_n, vp, 50.0, 0, xf, None, [0.0; 3]).expect("local cursor");
         assert!((local[0] - 10.0).abs() < 0.05 && (local[1] - 20.0).abs() < 0.05, "{local:?}");
 
         // Rotated EventState local-space child (like 3566437475 matrix_trail_copy1 under matrix_code_copy1).
@@ -5051,32 +5166,36 @@ mod tests {
         let anchor = [12.0, 140.0, 0.0];
         let pt = [17.0, -9.0, 0.0];
         let in_parent = event_to_parent(false, child_xf, anchor, pt);
-        let ev_uv = to_uv(particle_mvp(scene, out, place_n, vp, 50.0, 0, spawner), in_parent);
-        let ev_local = particle_cursor_local(ev_uv, scene, out, place_n, vp, 50.0, 0, spawner, Some((false, child_xf, anchor))).expect("event local cursor");
+        let ev_uv = to_uv(particle_mvp(scene, out, place_n, vp, 50.0, 0, spawner, [0.0; 3]), in_parent);
+        let ev_local = particle_cursor_local(ev_uv, scene, out, place_n, vp, 50.0, 0, spawner, Some((false, child_xf, anchor)), [0.0; 3]).expect("event local cursor");
         assert!((ev_local[0] - pt[0]).abs() < 0.05 && (ev_local[1] - pt[1]).abs() < 0.05, "{ev_local:?}");
 
         // World-space EventState child ignores anchor/child_xf offset (already baked into origin_offset).
-        let ws_uv = to_uv(particle_mvp(scene, out, place_n, vp, 50.0, 1, spawner), pt);
-        let ws_local = particle_cursor_local(ws_uv, scene, out, place_n, vp, 50.0, 1, spawner, Some((true, child_xf, anchor))).expect("event ws cursor");
+        let ws_uv = to_uv(particle_mvp(scene, out, place_n, vp, 50.0, 1, spawner, [0.0; 3]), pt);
+        let ws_local = particle_cursor_local(ws_uv, scene, out, place_n, vp, 50.0, 1, spawner, Some((true, child_xf, anchor)), [0.0; 3]).expect("event ws cursor");
         assert!((ws_local[0] - pt[0]).abs() < 0.05 && (ws_local[1] - pt[1]).abs() < 0.05, "{ws_local:?}");
 
         // Zero Z scale remains invertible; zero X scale returns None instead of NaN.
         let flat_z = Xform { origin: [960.0, 540.0, 0.0], scale: [2.0, 2.0, 0.0], angle: 0.0, angles: [0.0; 3] };
-        assert!(particle_cursor_local([0.5, 0.5], scene, out, place_n, vp, 50.0, 0, flat_z, None).is_some());
+        assert!(particle_cursor_local([0.5, 0.5], scene, out, place_n, vp, 50.0, 0, flat_z, None, [0.0; 3]).is_some());
         let zero_x = Xform { origin: [960.0, 540.0, 0.0], scale: [0.0, 2.0, 1.0], angle: 0.0, angles: [0.0; 3] };
-        assert_eq!(particle_cursor_local([0.5, 0.5], scene, out, place_n, vp, 50.0, 0, zero_x, None), None);
+        assert_eq!(particle_cursor_local([0.5, 0.5], scene, out, place_n, vp, 50.0, 0, zero_x, None, [0.0; 3]), None);
 
-        // Perspective particle system (flags & 4) intersects z = 0 plane.
+        // Perspective particle system (flags & 4) intersects z = 0 plane, including under 3D camera shake.
         let pxf = Xform { origin: [200.0, -100.0, 0.0], scale: [1.5, 1.5, 1.0], angle: 0.5, angles: [0.0, 0.0, 0.5] };
-        let puv = to_uv(particle_mvp(scene, out, place_n, vp, 50.0, 4, pxf), [40.0, -25.0, 0.0]);
-        let plocal = particle_cursor_local(puv, scene, out, place_n, vp, 50.0, 4, pxf, None).expect("persp cursor");
+        let puv = to_uv(particle_mvp(scene, out, place_n, vp, 50.0, 4, pxf, [0.0; 3]), [40.0, -25.0, 0.0]);
+        let plocal = particle_cursor_local(puv, scene, out, place_n, vp, 50.0, 4, pxf, None, [0.0; 3]).expect("persp cursor");
         assert!((plocal[0] - 40.0).abs() < 0.1 && (plocal[1] - -25.0).abs() < 0.1, "{plocal:?}");
+        let pshake = [0.05, -0.04, 0.03];
+        let psuv = to_uv(particle_mvp(scene, out, place_n, vp, 50.0, 4, pxf, pshake), [40.0, -25.0, 0.0]);
+        let pslocal = particle_cursor_local(psuv, scene, out, place_n, vp, 50.0, 4, pxf, None, pshake).expect("shaken persp cursor");
+        assert!((pslocal[0] - 40.0).abs() < 0.1 && (pslocal[1] - -25.0).abs() < 0.1, "{pslocal:?}");
 
         // Flipped output maps un-flipped screen UV back to exact particle local coordinate.
         let flip_n = Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0));
         let flip_vp = flip_n * cover(scene, out);
-        let fuv = to_uv(particle_mvp(scene, out, flip_n, flip_vp, 50.0, 0, xf), [10.0, 20.0, 0.0]);
-        let flocal = particle_cursor_local(fuv, scene, out, flip_n, flip_vp, 50.0, 0, xf, None).expect("flipped cursor");
+        let fuv = to_uv(particle_mvp(scene, out, flip_n, flip_vp, 50.0, 0, xf, [0.0; 3]), [10.0, 20.0, 0.0]);
+        let flocal = particle_cursor_local(fuv, scene, out, flip_n, flip_vp, 50.0, 0, xf, None, [0.0; 3]).expect("flipped cursor");
         assert!((flocal[0] - 10.0).abs() < 0.05 && (flocal[1] - 20.0).abs() < 0.05, "{flocal:?}");
     }
 
