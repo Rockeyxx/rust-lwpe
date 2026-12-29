@@ -673,7 +673,7 @@ impl Engine {
     pub fn set_sound(&mut self, muted: bool, rules: Rules) {
         (self.muted, self.rules) = (muted, rules);
         let listen = rules.audio > Action::Mute || (rules.audio == Action::Mute && !muted);
-        self.listener = listen.then(crate::sound::Listener::start);
+        self.listener = listen.then(|| crate::sound::Listener::start_with(true));
     }
 
     pub fn physical_infos(&self) -> Vec<ScreenInfo> {
@@ -1360,7 +1360,7 @@ impl Engine {
         }
         if !self.muted {
             if self.rules.audio >= Action::Mute && self.listener.is_none() {
-                self.listener = Some(crate::sound::Listener::start());
+                self.listener = Some(crate::sound::Listener::start_with(true));
             }
             for i in 0..self.groups.len() {
                 if !self.groups[i].w.muted {
@@ -1887,8 +1887,12 @@ impl Engine {
             }
             self.vram_check = Some(Instant::now());
         }
+        let need_loud = self.rules.audio > Action::Mute || (self.rules.audio == Action::Mute && !self.muted);
         if self.listener.is_none() && self.application_rules.iter().any(|r| r.condition == crate::ctl::AppCondition::Audio) {
-            self.listener = Some(crate::sound::Listener::start());
+            self.listener = Some(crate::sound::Listener::start_with(need_loud));
+        }
+        if let Some(l) = &self.listener {
+            l.set_sample_loudness(need_loud);
         }
         let audio_apps = self.listener.as_ref().map(crate::sound::Listener::playing_apps).unwrap_or_default();
         let loud = self.listener.as_ref().and_then(|l| l.loud());

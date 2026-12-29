@@ -2,7 +2,7 @@
 
 This list compares rust-lwpe with Wallpaper Engine 2.8.42 (its settings, its SceneScript API and the scenes in one Workshop library). It was last counted for v1.14.0.
 
-In v1.14.0: 58 features, 39 done, 10 partly done and 9 missing, so 76% is done and 24% is still to do. Most of the missing features are app settings; the scene features that installed wallpapers use are mostly done.
+In v1.14.0 (plus unreleased changes): 58 features, 40 done, 9 partly done and 9 missing, so 77% is done and 23% is still to do. Most of the missing features are app settings; the scene features that installed wallpapers use are mostly done.
 
 Each feature counts as 1 when it is done, as 0.5 when only part of it is done, and as 0 when it is missing. Not counted: Windows-only settings, the editor, browsing the Workshop (Steam does that), application wallpapers, Take screenshot and the wallpaper and lock screen image.
 
@@ -20,10 +20,10 @@ Each feature counts as 1 when it is done, as 0.5 when only part of it is done, a
 | Video in scenes | done | |
 | Mouse input and camera parallax | done | |
 | User options of a wallpaper | done | |
-| SceneScript | partly | 374 of the 626 API members exist (`getCameraTransforms`, `setCameraTransforms` added) |
+| SceneScript | partly | 395 of the 626 API members exist (`localStorage` matches `scenescript64.dll`, `applyGeneralSettings`, bloom and camera properties added) |
 | Keyframe animation (timelines) | done | |
 | Bloom (standard, and HDR at Post-processing Ultra) | done | |
-| Camera shake and zoom | partly | custom 3D `scene.json` cameras (`eye`/`center`/`up`, `nearz`/`farz`) and WE 3D shake math (`0x140199580`) are built; non-ortho scenes without a valid camera keep the pixel-distance fallback, and visual 3D shake is not yet tested on a shaking 3D scene |
+| Camera shake and zoom | partly | custom 3D `scene.json` cameras (`eye`/`center`/`up`, `nearz`/`farz`) and WE 3D shake math (`0x140199580`) are built; synthetic 3D shake shifted geometry (not yet checked side-by-side in WE), and non-ortho scenes without a valid camera keep the pixel-distance fallback |
 | Lights on image layers | done | |
 | PBR mask maps (metallic, roughness, reflection, emissive) | done | |
 | 3D models | partly | static 3D meshes (`vflags = 0xf`, plus `MDLV0004` format `9` pos+UV); animated (skinned) models and orthographic models not built |
@@ -56,7 +56,7 @@ Each feature counts as 1 when it is done, as 0.5 when only part of it is done, a
 | Feature | Status | Not done yet |
 |---|---|---|
 | Library with previews and search | done | |
-| Playlists | partly | transitions (`daynight` supports `user` times, Linux portal `theme`, and manual-coordinate NOAA `location` without GeoClue/network) |
+| Playlists | done | |
 | Playback rules (focused, maximized, fullscreen, audio, battery) | done | |
 | Display asleep rule | done | |
 | Application rules | partly | `play`/`mute`/`pause`/`stop` actions matching window `app_id` (`running`, `focused`, `maximized`, `fullscreen`, including unfocused `maximized`/`fullscreen` while keeping global rules focus-gated) or uncorked, unmuted `pactl` stream names (`audio`, works without a window; `play` does not exempt from the global `audio` rule); no non-audio headless processes or load wallpaper/playlist/profile actions |

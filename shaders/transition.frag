@@ -93,7 +93,7 @@ vec4 transition(int mode, vec2 uv, float t, float aspect, float seed) {
     case 0: // Fade
         return mix(P(uv), N(uv), t);
     case 1: { // Mosaic: square tiles turn over in random order
-        vec2 cells = vec2(floor(16.0 * aspect + 0.5), 16.0);
+        vec2 cells = vec2(max(1.0, floor(16.0 * aspect + 0.5)), 16.0);
         vec2 c = floor(uv * cells);
         float m = reveal(hash12(c + seed * 97.0), t, 0.06);
         vec2 f = fract(uv * cells) - 0.5;

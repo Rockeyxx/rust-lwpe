@@ -175,20 +175,29 @@ pub struct Listener {
     loud: Arc<AtomicU8>,
     apps: Arc<Mutex<Vec<String>>>,
     sample_loudness: Arc<AtomicBool>,
+    sample_gen: Arc<std::sync::atomic::AtomicU64>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Listener {
-    /// No poll thread: `loud()` is `None`, no app is playing and loudness sampling is on.
+    /// No poll thread: `loud()` is `None`, no app is playing and loudness sampling follows `sample_loudness`.
     fn idle() -> Listener {
-        Listener { loud: Arc::default(), apps: Arc::default(), sample_loudness: Arc::new(AtomicBool::new(true)), stop: Arc::default(), thread: None }
+        Listener {
+            loud: Arc::default(),
+            apps: Arc::default(),
+            sample_loudness: Arc::new(AtomicBool::new(true)),
+            sample_gen: Arc::default(),
+            stop: Arc::default(),
+            thread: None,
+        }
     }
 
-    pub fn start() -> Listener {
+    pub fn start_with(sample_loudness: bool) -> Listener {
         let mut listener = Listener::idle();
+        listener.sample_loudness.store(sample_loudness, Ordering::Relaxed);
         let (l, st, ap) = (Arc::clone(&listener.loud), Arc::clone(&listener.stop), Arc::clone(&listener.apps));
-        let sample = Arc::clone(&listener.sample_loudness);
+        let (sample, sgen) = (Arc::clone(&listener.sample_loudness), Arc::clone(&listener.sample_gen));
         listener.thread = Some(thread::spawn(move || {
             let mut last_loud: Option<Instant> = None;
             let mut seen_apps = HashMap::new();
@@ -198,7 +207,19 @@ impl Listener {
                 if let Ok(mut a) = ap.lock() {
                     *a = apps;
                 }
-                l.store(poll_loud(sample.load(Ordering::Relaxed), &mut last_loud, || others_loud(&json)), Ordering::Relaxed);
+                let epoch = sgen.load(Ordering::Acquire);
+                let on = sample.load(Ordering::Relaxed);
+                let code = poll_loud(on, &mut last_loud, || others_loud(&json, || sample.load(Ordering::Relaxed) && sgen.load(Ordering::Acquire) == epoch));
+                if sgen.load(Ordering::Acquire) == epoch {
+                    if sample.load(Ordering::Relaxed) {
+                        l.store(code, Ordering::Relaxed);
+                    } else {
+                        last_loud = None;
+                        l.store(1, Ordering::Relaxed);
+                    }
+                } else if !sample.load(Ordering::Relaxed) {
+                    last_loud = None;
+                }
                 sleep_unless(&st, Duration::from_secs(2));
             }
         }));
@@ -207,8 +228,18 @@ impl Listener {
 
     /// Loudness sampling, on by default, records every other stream for 300 ms per poll. Turn it
     /// off when nothing reads [`Listener::loud`]; `playing_apps()` is unaffected.
+    /// Turning sampling back on resets `loud()` to `None` until the next poll finishes so callers
+    /// that mute on unknown loudness stay muted instead of trusting an old `Some(false)`.
     pub fn set_sample_loudness(&self, on: bool) {
-        self.sample_loudness.store(on, Ordering::Relaxed);
+        let prev = self.sample_loudness.swap(on, Ordering::AcqRel);
+        if prev != on {
+            self.sample_gen.fetch_add(1, Ordering::AcqRel);
+            if on {
+                self.loud.store(0, Ordering::Relaxed);
+            } else {
+                self.loud.store(1, Ordering::Relaxed);
+            }
+        }
     }
 
     /// `None` before the first poll. `Some(true)` when another app was heard in the last 5 seconds.
@@ -315,8 +346,8 @@ fn poll_loud(sample: bool, last_loud: &mut Option<Instant>, hear: impl FnOnce() 
     1 + last_loud.is_some_and(|t| t.elapsed() < Duration::from_secs(5)) as u8
 }
 
-fn others_loud(json: &str) -> bool {
-    other_streams(json).into_iter().any(|i| is_loud(&sample(i)))
+fn others_loud(json: &str, still_on: impl Fn() -> bool) -> bool {
+    other_streams(json).into_iter().take_while(|_| still_on()).any(|i| is_loud(&sample(i)))
 }
 
 fn other_streams(json: &str) -> Vec<u64> {
@@ -644,8 +675,10 @@ mod tests {
         assert_eq!(l.loud(), None);
         l.set_sample_loudness(false);
         assert!(!l.sample_loudness.load(Ordering::Relaxed));
+        assert_eq!(l.loud(), Some(false));
         l.set_sample_loudness(true);
         assert!(l.sample_loudness.load(Ordering::Relaxed));
+        assert_eq!(l.loud(), None);
     }
 
     #[test]

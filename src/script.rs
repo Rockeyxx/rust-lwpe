@@ -115,7 +115,12 @@ globalThis.localStorage = globalThis.localstorage = (function() {
     let n = 0;
     for (let i = 0; i < s.length && n <= LIMIT; i++) {
       const c = s.charCodeAt(i);
-      n += c < 0x80 ? 1 : c < 0x800 || (c >= 0xd800 && c <= 0xdfff) ? 2 : 3;
+      if (c >= 0xd800 && c <= 0xdbff && i + 1 < s.length && (s.charCodeAt(i + 1) & 0xfc00) === 0xdc00) {
+        n += 4;
+        i++;
+      } else {
+        n += c < 0x80 ? 1 : c < 0x800 ? 2 : 3;
+      }
     }
     return n;
   };
@@ -743,7 +748,7 @@ fn we_language(locale: &str) -> &'static str {
     let tag = locale.split(['.', '@']).next().unwrap_or("").replace('_', "-").to_ascii_lowercase();
     let (lang, region) = tag.split_once('-').unwrap_or((tag.as_str(), ""));
     let want = match (lang, region) {
-        ("zh", "tw" | "hk" | "mo") => "zh-cht",
+        ("zh", r) if r.split('-').any(|s| matches!(s, "hant" | "tw" | "hk" | "mo")) => "zh-cht",
         ("zh", _) => "zh-chs",
         ("es", "es" | "") => "es-es",
         ("es", _) => "es-419",
@@ -764,40 +769,41 @@ fn system_language() -> &'static str {
 /// The `ISceneProperties` the scene carries; colors and tints are arrays. What the scene does not keep
 /// (the strengths of a switched-off effect) stays undefined.
 fn scene_properties(sc: &Scene) -> serde_json::Value {
-    // a color like "inf 0 0" in scene.json must still give numbers
-    let color = |v: [f32; 3]| v.map(|c| if c.is_finite() { c } else { 0.0 });
+    // a color like "inf 0 0" or scalar like "nan" in scene.json must still give numbers
+    let num = |n: f32| if n.is_finite() { n } else { 0.0 };
+    let color = |v: [f32; 3]| v.map(num);
     let mut p = serde_json::json!({
         "clearcolor": color(sc.clear), "ambientcolor": color(sc.ambient), "skylightcolor": color(sc.skylight),
-        "nearz": sc.nearz, "farz": sc.farz,
+        "nearz": num(sc.nearz), "farz": num(sc.farz),
         "camerashake": sc.camera_shake.is_some(), "cameraparallax": sc.parallax.is_some(),
     });
     if sc.ortho {
-        p["perspectiveoverridefov"] = sc.persp_fov.into();
+        p["perspectiveoverridefov"] = num(sc.persp_fov).into();
     }
     if let Some([speed, amplitude, roughness]) = sc.camera_shake {
-        p["camerashakespeed"] = speed.into();
-        p["camerashakeamplitude"] = amplitude.into();
-        p["camerashakeroughness"] = roughness.into();
+        p["camerashakespeed"] = num(speed).into();
+        p["camerashakeamplitude"] = num(amplitude).into();
+        p["camerashakeroughness"] = num(roughness).into();
     }
     if let Some([amount, delay, mouse]) = sc.parallax {
-        p["cameraparallaxamount"] = amount.into();
-        p["cameraparallaxdelay"] = delay.into();
-        p["cameraparallaxmouseinfluence"] = mouse.into();
+        p["cameraparallaxamount"] = num(amount).into();
+        p["cameraparallaxdelay"] = num(delay).into();
+        p["cameraparallaxmouseinfluence"] = num(mouse).into();
     }
     // no bloom here can also mean Post-processing is off, so `bloom` is left undefined rather than false
     match sc.bloom {
         Some(scene::Bloom::Standard { strength, threshold, tint }) => {
             p["bloom"] = true.into();
-            p["bloomstrength"] = strength.into();
-            p["bloomthreshold"] = threshold.into();
+            p["bloomstrength"] = num(strength).into();
+            p["bloomthreshold"] = num(threshold).into();
             p["bloomtint"] = serde_json::json!(color(tint));
         }
         Some(scene::Bloom::Hdr(h)) => {
             p["bloom"] = true.into();
-            p["bloomhdrstrength"] = h.strength.into();
-            p["bloomhdrthreshold"] = h.threshold.into();
-            p["bloomhdrfeather"] = h.feather.into();
-            p["bloomhdrscatter"] = h.scatter.into();
+            p["bloomhdrstrength"] = num(h.strength).into();
+            p["bloomhdrthreshold"] = num(h.threshold).into();
+            p["bloomhdrfeather"] = num(h.feather).into();
+            p["bloomhdrscatter"] = num(h.scatter).into();
             p["bloomhdriterations"] = h.iterations.into();
             p["bloomtint"] = serde_json::json!(color(h.tint));
         }
