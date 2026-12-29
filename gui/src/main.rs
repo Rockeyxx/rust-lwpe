@@ -1193,6 +1193,12 @@ impl App {
                     s["updateonpause"] = update_on_pause.into();
                 }
             }
+            let was_vs = s["videosequence"].as_bool().unwrap_or(false);
+            let mut video_sequence = was_vs;
+            ui.checkbox(&mut video_sequence, "Change when video ends");
+            if video_sequence != was_vs {
+                s["videosequence"] = video_sequence.into();
+            }
             ui.separator();
             let mut st = model::starts(pl);
             let n = st.len();
