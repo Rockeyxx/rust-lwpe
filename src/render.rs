@@ -1628,13 +1628,21 @@ impl Renderer {
     }
 
     pub fn load_video(&mut self, gpu: &Gpu, path: &Path, fps: f32, rate: f32) -> R<()> {
+        self.load_video_with_loop(gpu, path, fps, rate, true)
+    }
+
+    pub fn load_video_with_loop(&mut self, gpu: &Gpu, path: &Path, fps: f32, rate: f32, loop_video: bool) -> R<()> {
         self.unload(gpu);
-        let player = VideoPlayer::open(path, fps, rate)?;
+        let player = VideoPlayer::open_with_loop(path, fps, rate, loop_video)?;
         let sizes = [vk::DescriptorPoolSize { ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER, descriptor_count: FX_SLOTS as u32 }];
         self.pool = unsafe { gpu.device.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(2).pool_sizes(&sizes), None)? };
         self.video = Some(self.video_state(gpu, player)?);
         self.animated = true;
         Ok(())
+    }
+
+    pub fn video_ended(&self) -> bool {
+        self.video.as_ref().is_some_and(|v| v.player.ended())
     }
 
     fn post(&self) -> bool {

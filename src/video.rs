@@ -21,10 +21,35 @@ pub struct VideoPlayer {
     pub width: u32,
     pub height: u32,
     pub drawn: Arc<AtomicU64>,
+    ended: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     child: Arc<Mutex<Option<Child>>>,
     slot: Arc<Mutex<VideoFrameSlot>>,
     thread: Option<JoinHandle<()>>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum FrameRead {
+    Frame,
+    Eof,
+    Err,
+}
+
+fn read_frame(r: &mut impl Read, buf: &mut [u8]) -> FrameRead {
+    let mut filled = 0;
+    while filled < buf.len() {
+        match r.read(&mut buf[filled..]) {
+            Ok(0) => return if filled == 0 { FrameRead::Eof } else { FrameRead::Err },
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return FrameRead::Err,
+        }
+    }
+    FrameRead::Frame
+}
+
+fn should_mark_ended(loop_video: bool, stop_requested: bool, clean_eof: bool, child_ok: bool) -> bool {
+    !loop_video && !stop_requested && clean_eof && child_ok
 }
 
 pub fn available() -> bool {
@@ -93,11 +118,18 @@ pub fn wallpaper_vf([w, h]: [u32; 2], fps: f32, rate: f32) -> String {
     vf
 }
 
-pub fn wallpaper_args(path: &Path, vf: &str) -> Vec<String> {
-    let mut a: Vec<String> = ["-nostdin", "-loglevel", "error", "-threads", "1", "-filter_threads", "1", "-stream_loop", "-1", "-i"].map(String::from).into();
-    a.push(path.display().to_string());
+pub fn wallpaper_args_with_loop(path: &Path, vf: &str, loop_video: bool) -> Vec<String> {
+    let mut a: Vec<String> = ["-nostdin", "-loglevel", "error", "-threads", "1", "-filter_threads", "1"].map(String::from).into();
+    if loop_video {
+        a.extend(["-stream_loop", "-1"].map(String::from));
+    }
+    a.extend(["-i".into(), path.display().to_string()]);
     a.extend(["-an", "-vf", vf, "-pix_fmt", "nv12", "-f", "rawvideo", "pipe:1"].map(String::from));
     a
+}
+
+pub fn wallpaper_args(path: &Path, vf: &str) -> Vec<String> {
+    wallpaper_args_with_loop(path, vf, true)
 }
 
 pub fn convert_args(input: &str, size: [u32; 2], out: &Path) -> Vec<String> {
@@ -188,17 +220,31 @@ impl VideoPlayer {
         self.child.lock().ok()?.as_ref().map(|c| c.id() as i32)
     }
 
+    pub fn ended(&self) -> bool {
+        self.ended.load(Ordering::Acquire)
+    }
+
     pub fn open(path: &Path, fps: f32, rate: f32) -> R<Self> {
+        Self::open_with_loop(path, fps, rate, true)
+    }
+
+    pub fn open_with_loop(path: &Path, fps: f32, rate: f32, loop_video: bool) -> R<Self> {
         let (w, h) = probe_size(path)?;
         let fps_cap = fps.clamp(1.0, 60.0);
-        Self::start(&wallpaper_args(path, &wallpaper_vf([w, h], fps_cap, rate)), w + (w & 1), h + (h & 1), fps_cap)
+        Self::start(
+            &wallpaper_args_with_loop(path, &wallpaper_vf([w, h], fps_cap, rate), loop_video),
+            w + (w & 1),
+            h + (h & 1),
+            fps_cap,
+            loop_video,
+        )
     }
 
     pub fn open_texture(args: &[String], size: [u32; 2], fps: f32) -> R<Self> {
-        Self::start(args, size[0], size[1], fps)
+        Self::start(args, size[0], size[1], fps, true)
     }
 
-    fn start(args: &[String], w: u32, h: u32, fps: f32) -> R<Self> {
+    fn start(args: &[String], w: u32, h: u32, fps: f32, loop_video: bool) -> R<Self> {
         let mut cmd = Command::new("ffmpeg");
         cmd.args(args);
         let (y_sz, uv_sz) = nv12_plane_sizes(w, h);
@@ -217,11 +263,13 @@ impl VideoPlayer {
         };
 
         let stop = Arc::new(AtomicBool::new(false));
+        let ended = Arc::new(AtomicBool::new(false));
         let child = Arc::new(Mutex::new(Some(proc)));
         let slot = Arc::new(Mutex::new(VideoFrameSlot { seq: 0, bytes: vec![0u8; frame_sz] }));
 
         let drawn = Arc::new(AtomicU64::new(now_ms()));
         let drawn_t = Arc::clone(&drawn);
+        let ended_t = Arc::clone(&ended);
         let stop_t = Arc::clone(&stop);
         let child_t = Arc::clone(&child);
         let slot_t = Arc::clone(&slot);
@@ -230,7 +278,8 @@ impl VideoPlayer {
             let mut local = vec![0u8; frame_sz];
             let mut seq = 1u64;
             let mut next = Instant::now();
-            while !stop_t.load(Ordering::Relaxed) {
+            let mut clean_eof = false;
+            while !stop_t.load(Ordering::Acquire) {
                 if now_ms().saturating_sub(drawn_t.load(Ordering::Relaxed)) as f32 > 30_000.0 / fps {
                     thread::sleep(Duration::from_millis(50));
                     continue;
@@ -238,8 +287,13 @@ impl VideoPlayer {
                 next = next.max(Instant::now());
                 thread::sleep(next - Instant::now().min(next));
                 next += Duration::from_secs_f32(1.0 / fps);
-                if out.read_exact(&mut local).is_err() {
-                    break;
+                match read_frame(&mut out, &mut local) {
+                    FrameRead::Frame => {}
+                    FrameRead::Eof => {
+                        clean_eof = true;
+                        break;
+                    }
+                    FrameRead::Err => break,
                 }
                 if let Ok(mut g) = slot_t.lock() {
                     std::mem::swap(&mut g.bytes, &mut local);
@@ -247,15 +301,25 @@ impl VideoPlayer {
                     seq += 1;
                 }
             }
-            if let Ok(mut g) = child_t.lock()
+            let child_ok = if let Ok(mut g) = child_t.lock()
                 && let Some(mut c) = g.take()
             {
-                let _ = c.kill();
-                let _ = c.wait();
+                if clean_eof && !loop_video && !stop_t.load(Ordering::Acquire) {
+                    c.wait().is_ok_and(|s| s.success())
+                } else {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                    false
+                }
+            } else {
+                false
+            };
+            if should_mark_ended(loop_video, stop_t.load(Ordering::Acquire), clean_eof, child_ok) {
+                ended_t.store(true, Ordering::Release);
             }
         });
 
-        Ok(Self { width: w, height: h, drawn, stop, child, slot, thread: Some(thread) })
+        Ok(Self { width: w, height: h, drawn, ended, stop, child, slot, thread: Some(thread) })
     }
 
     pub fn try_copy_if_newer(&self, last_seq: &mut u64, dst: &mut [u8]) -> bool {
@@ -271,7 +335,7 @@ impl VideoPlayer {
 
 impl Drop for VideoPlayer {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
         if let Ok(mut g) = self.child.lock()
             && let Some(mut c) = g.take()
         {
@@ -374,6 +438,63 @@ mod tests {
         assert!(!has_audio(&make("s.mp4", false)));
         assert!(!has_audio(&dir.join("missing.mp4")));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wallpaper_args_with_loop_controls_stream_loop() {
+        let p = Path::new("/w/v.mp4");
+        let looping = wallpaper_args_with_loop(p, "fps=30", true);
+        assert_eq!(looping, wallpaper_args(p, "fps=30"));
+        assert!(looping.windows(2).any(|w| w == ["-stream_loop", "-1"]));
+
+        let once = wallpaper_args_with_loop(p, "fps=30", false);
+        assert!(!once.contains(&"-stream_loop".to_string()));
+        assert!(!once.contains(&"-1".to_string()));
+        assert!(once.windows(2).any(|w| w == ["-i", "/w/v.mp4"]) && once.windows(2).any(|w| w == ["-vf", "fps=30"]));
+    }
+
+    #[test]
+    fn read_frame_distinguishes_full_frame_clean_eof_and_truncated_frame() {
+        let mut buf = [0u8; 4];
+        let mut exact = std::io::Cursor::new([1u8, 2, 3, 4]);
+        assert_eq!(read_frame(&mut exact, &mut buf), FrameRead::Frame);
+        assert_eq!(buf, [1, 2, 3, 4]);
+        assert_eq!(read_frame(&mut exact, &mut buf), FrameRead::Eof);
+
+        let mut short = std::io::Cursor::new([5u8, 6]);
+        assert_eq!(read_frame(&mut short, &mut buf), FrameRead::Err);
+    }
+
+    #[test]
+    fn ended_flag_requires_non_loop_clean_eof_and_no_stop() {
+        assert!(should_mark_ended(false, false, true, true));
+        assert!(!should_mark_ended(true, false, true, true));
+        assert!(!should_mark_ended(false, true, true, true));
+        assert!(!should_mark_ended(false, false, false, true));
+        assert!(!should_mark_ended(false, false, true, false));
+    }
+
+    #[test]
+    fn ended_stays_false_when_dropped_early() {
+        if !available() {
+            return;
+        }
+        let dir = std::env::temp_dir().join("rust_lwpe_video_eof");
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("long.mp4");
+        let status = Command::new("ffmpeg")
+            .args(["-nostdin", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=c=black:s=16x16:d=10:r=1"])
+            .arg(&out)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let player = VideoPlayer::open_with_loop(&out, 1.0, 1.0, false).unwrap();
+        let ended = Arc::clone(&player.ended);
+        let initial = player.ended();
+        drop(player);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!initial);
+        assert!(!ended.load(Ordering::Acquire));
     }
 
     #[test]
