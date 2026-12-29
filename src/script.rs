@@ -1570,7 +1570,7 @@ mod tests {
         std::fs::write(dir.join("materials/m.json"), r#"{"passes":[{"shader":"generic4"}]}"#).unwrap();
         std::fs::write(
             dir.join("scene.json"),
-            r#"{"objects":[{"id":1,"name":"ball","model":"models/m.mdl","perspective":true,"alpha":{"script":"export function update(v){ return v; }","value":1.0},"visible":{"value":true,"animation":{"options":{"fps":10,"length":10,"mode":"loop"},"c0":[{"frame":0,"value":true,"step":true},{"frame":5,"value":false,"step":true}]}}}]}"#,
+            r#"{"objects":[{"id":1,"name":"ball","model":"models/m.mdl","perspective":true,"angles":{"script":"export function update(v){ return v; }","value":"0 0 0"},"visible":{"value":true,"animation":{"options":{"fps":10,"length":10,"mode":"loop"},"c0":[{"frame":0,"value":true,"step":true},{"frame":5,"value":false,"step":true}]}}}]}"#,
         )
         .unwrap();
         let a = Assets::open(&dir, Some(global)).unwrap();
