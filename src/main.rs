@@ -394,35 +394,64 @@ fn write_temp_props(id: &str, overrides: &std::collections::HashMap<String, serd
 }
 
 fn resolve_web_html(dir: &std::path::Path) -> R<std::path::PathBuf> {
+    use std::path::{Component, Path};
     let (_, file, _) = ctl::project_meta(dir);
-    let content = ctl::content_dir(dir);
-    let path = content.join(&file);
-    if file.is_empty() || !path.is_file() {
-        return Err(format!("web file missing: {}", path.display()).into());
+    if file.is_empty() {
+        return Err("web file missing: project.json has empty file".into());
     }
-    Ok(path)
+    let rel = Path::new(&file);
+    if rel.is_absolute()
+        || rel.components().any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
+    {
+        return Err(format!("web file escapes wallpaper directory: {file}").into());
+    }
+    let content = ctl::content_dir(dir);
+    let canon_content = content
+        .canonicalize()
+        .map_err(|e| format!("wallpaper directory missing ({}): {e}", content.display()))?;
+    let path = content.join(rel);
+    let canon_path = path
+        .canonicalize()
+        .map_err(|e| format!("web file missing ({}): {e}", path.display()))?;
+    if !canon_path.starts_with(&canon_content) {
+        return Err(format!("web file escapes wallpaper directory: {file}").into());
+    }
+    if !canon_path.is_file() {
+        return Err(format!("web file missing: {}", canon_path.display()).into());
+    }
+    Ok(canon_path)
 }
 
-fn run_web_window(id: &str, dir: &std::path::Path, sound: &ctl::Settings, size: (u32, u32)) -> R<()> {
+fn run_web_window(id: &str, dir: &std::path::Path, sound_cfg: &ctl::Settings, size: (u32, u32)) -> R<()> {
     let content = ctl::content_dir(dir);
     let html = resolve_web_html(dir)?;
     let overrides = ctl::load_wallpaper_props(dir);
     let volume = ctl::volume(&overrides);
     let grade = ctl::grade(&overrides, ctl::assets().as_deref());
+    let custom_sound = ctl::custom_sound(&overrides);
     let dirs = web::dir_props(&content, &overrides);
     let props_file = write_temp_props(id, &overrides)?;
+    let web_volume = if custom_sound.is_some() { 0.0 } else { volume };
     let mut child = web::spawn_window(
         &html,
         size,
         props_file.as_ref().map(|p| p.0.as_path()),
-        volume,
+        web_volume,
         &grade,
         &dirs,
-        sound.audio_output_device.as_deref(),
+        sound_cfg.audio_output_device.as_deref(),
     )?;
-    if sound.muted {
+    if sound_cfg.muted || custom_sound.is_some() {
         web::set_muted(&mut child, true);
     }
+    let mut custom_player = if !sound_cfg.muted {
+        custom_sound.and_then(|path| {
+            let tracks = sound::video_track(&path);
+            sound::Player::start(&tracks, volume, &std::collections::HashMap::new(), sound_cfg.audio_output_device.as_deref())
+        })
+    } else {
+        None
+    };
     let res = match child.wait() {
         Ok(status) if status.success() => Ok(()),
         Ok(status) => Err(format!("web helper exited with {status}").into()),
@@ -432,6 +461,9 @@ fn run_web_window(id: &str, dir: &std::path::Path, sound: &ctl::Settings, size: 
             Err(format!("web helper wait: {e}").into())
         }
     };
+    if let Some(p) = custom_player.as_mut() {
+        p.stop(-1);
+    }
     drop(props_file);
     res
 }
@@ -629,7 +661,22 @@ mod tests {
         std::fs::write(dir.join("project.json"), r#"{"type":"web","file":"index.html"}"#).unwrap();
         assert!(resolve_web_html(&dir).is_err());
         std::fs::write(dir.join("index.html"), "<!doctype html>").unwrap();
-        assert_eq!(resolve_web_html(&dir).unwrap(), dir.join("index.html"));
+        assert_eq!(resolve_web_html(&dir).unwrap(), dir.canonicalize().unwrap().join("index.html"));
+        // Reject traversal, absolute paths, and symlinks escaping the wallpaper directory.
+        let outside = std::env::temp_dir().join(format!("rust_lwpe_web_outside_{}.html", std::process::id()));
+        std::fs::write(&outside, "<!doctype html>").unwrap();
+        std::fs::write(dir.join("project.json"), serde_json::json!({"type": "web", "file": outside}).to_string()).unwrap();
+        assert!(resolve_web_html(&dir).is_err());
+        std::fs::write(dir.join("project.json"), r#"{"type":"web","file":"../outside.html"}"#).unwrap();
+        assert!(resolve_web_html(&dir).is_err());
+        #[cfg(unix)]
+        {
+            let link = dir.join("escape.html");
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            std::fs::write(dir.join("project.json"), r#"{"type":"web","file":"escape.html"}"#).unwrap();
+            assert!(resolve_web_html(&dir).is_err());
+        }
+        let _ = std::fs::remove_file(&outside);
         std::fs::write(dir.join("project.json"), r#"{"type":"web","file":""}"#).unwrap();
         assert!(resolve_web_html(&dir).is_err());
         let _ = std::fs::remove_dir_all(&dir);

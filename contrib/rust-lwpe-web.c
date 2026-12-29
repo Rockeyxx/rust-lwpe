@@ -17,8 +17,9 @@ static int parse_side(const char **p, int *out) {
     int v = 0;
     if (*s < '0' || *s > '9') return 0;
     while (*s >= '0' && *s <= '9') {
-        v = v * 10 + (*s - '0');
-        if (v > MAX_WINDOW_SIZE) return 0;
+        int d = *s - '0';
+        if (v > (MAX_WINDOW_SIZE - d) / 10) return 0;
+        v = v * 10 + d;
         s++;
     }
     if (v < MIN_WINDOW_SIZE) return 0;
