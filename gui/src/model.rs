@@ -360,12 +360,12 @@ pub const MAX_APPLICATION_RULES: usize = 64;
 pub const MAX_APPLICATION_RULE_APP_LEN: usize = 256;
 
 /// Application rule conditions supported by the daemon (settings value and UI label).
-/// `"audio"` is intentionally omitted because per-app audio attribution is not wired yet.
-pub const APP_CONDITIONS: [(&str, &str); 4] = [
+pub const APP_CONDITIONS: [(&str, &str); 5] = [
     ("running", "Is running"),
     ("focused", "Is focused"),
     ("maximized", "Is maximized"),
     ("fullscreen", "Is fullscreen"),
+    ("audio", "Is playing audio"),
 ];
 
 pub const APP_ACTIONS: [&str; 4] = ["play", "mute", "pause", "stop"];
@@ -1330,6 +1330,7 @@ mod tests {
             {"app": overlong, "condition": "running", "action": "stop"},
             {"app": max_valid, "condition": "running", "action": "mute"},
             {"app": "vlc", "condition": "audio", "action": "pause"},
+            {"app": "vlc", "condition": "Audio", "action": "pause"},
             {"app": "vlc", "condition": "focused", "action": "bogus"},
             {"app": "blender", "condition": "running", "action": "stop"},
         ]});
@@ -1337,12 +1338,14 @@ mod tests {
         assert_eq!(loaded.application_rules, vec![
             ApplicationRule { app: "Firefox".into(), condition: "maximized".into(), action: "play".into() },
             ApplicationRule { app: max_valid.clone(), condition: "running".into(), action: "mute".into() },
+            ApplicationRule { app: "vlc".into(), condition: "audio".into(), action: "pause".into() },
             ApplicationRule { app: "blender".into(), condition: "running".into(), action: "stop".into() },
         ]);
         let j = loaded.to_json();
         assert_eq!(j["application_rules"], json!([
             {"app": "Firefox", "condition": "maximized", "action": "play"},
             {"app": max_valid, "condition": "running", "action": "mute"},
+            {"app": "vlc", "condition": "audio", "action": "pause"},
             {"app": "blender", "condition": "running", "action": "stop"},
         ]));
         assert_eq!(Settings::from_json(&j), loaded);

@@ -20,13 +20,13 @@ Each feature counts as 1 when it is done, as 0.5 when only part of it is done, a
 | Video in scenes | done | |
 | Mouse input and camera parallax | done | |
 | User options of a wallpaper | done | |
-| SceneScript | partly | 372 of the 626 API members exist |
+| SceneScript | partly | 374 of the 626 API members exist (`getCameraTransforms`, `setCameraTransforms` added) |
 | Keyframe animation (timelines) | done | |
 | Bloom (standard, and HDR at Post-processing Ultra) | done | |
-| Camera shake and zoom | partly | 3D shake math matches WE (`0x140199580`), but scenes without a custom 3D camera still use the pixel-distance fallback camera |
+| Camera shake and zoom | partly | custom 3D `scene.json` cameras (`eye`/`center`/`up`, `nearz`/`farz`) and WE 3D shake math (`0x140199580`) are built; non-ortho scenes without a valid camera keep the pixel-distance fallback, and visual 3D shake is not yet tested on a shaking 3D scene |
 | Lights on image layers | done | |
 | PBR mask maps (metallic, roughness, reflection, emissive) | done | |
-| 3D models | partly | animated (skinned) models, models without perspective |
+| 3D models | partly | static 3D meshes (`vflags = 0xf`, plus `MDLV0004` format `9` pos+UV); animated (skinned) models and orthographic models not built |
 | Shadows | partly | point and directional lights, image layers as casters |
 | Light cookies | missing | |
 | Lit particles | missing | |
@@ -56,10 +56,10 @@ Each feature counts as 1 when it is done, as 0.5 when only part of it is done, a
 | Feature | Status | Not done yet |
 |---|---|---|
 | Library with previews and search | done | |
-| Playlists | partly | day and night, transitions |
+| Playlists | partly | transitions (`daynight` supports `user` times, Linux portal `theme`, and manual-coordinate NOAA `location` without GeoClue/network) |
 | Playback rules (focused, maximized, fullscreen, audio, battery) | done | |
 | Display asleep rule | done | |
-| Application rules | partly | `play`/`mute`/`pause`/`stop` actions on mapped windows matching `app_id` (`running`, `focused`, `maximized`, `fullscreen`, including unfocused `maximized`/`fullscreen` while keeping global playback rules focus-gated); no `audio` condition, background processes without a window, or load wallpaper/playlist/profile actions |
+| Application rules | partly | `play`/`mute`/`pause`/`stop` actions matching window `app_id` (`running`, `focused`, `maximized`, `fullscreen`, including unfocused `maximized`/`fullscreen` while keeping global rules focus-gated) or uncorked, unmuted `pactl` stream names (`audio`, works without a window; `play` does not exempt from the global `audio` rule); no non-audio headless processes or load wallpaper/playlist/profile actions |
 | Multiple monitors (own wallpaper, duplicate, extend) | done | |
 | Monitor splits | partly | equal `cols×rows` grid splits (1..=4 per axis); no arbitrary split lines or web wallpapers in split regions |
 | More display actions (mute one display, copy, swap, flip a clone) | done | |

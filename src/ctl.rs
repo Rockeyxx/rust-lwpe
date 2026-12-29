@@ -230,6 +230,7 @@ pub enum AppCondition {
     Focused,
     Maximized,
     Fullscreen,
+    Audio,
 }
 
 impl AppCondition {
@@ -239,7 +240,19 @@ impl AppCondition {
             "focused" => Some(Self::Focused),
             "maximized" => Some(Self::Maximized),
             "fullscreen" => Some(Self::Fullscreen),
+            "audio" => Some(Self::Audio),
             _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Focused => "focused",
+            Self::Maximized => "maximized",
+            Self::Fullscreen => "fullscreen",
+            Self::Audio => "audio",
         }
     }
 }
@@ -403,12 +416,29 @@ impl Settings {
 ///     flag is set (even if unfocused). Without a matching application rule, global `rules.maximized` and
 ///     `rules.fullscreen` only apply while `state.focused` is true.
 /// - The first matching `"running"` rule for each window adds its action on top.
+/// - The first matching `"audio"` rule for each name in `audio_apps` adds its action on top, whether
+///   or not that app has a window. Like `"running"`, it never lowers another result: `"play"` does
+///   not exempt an app from the global `audio` rule, because `loud` does not say which app it heard.
 /// - System-wide rules (`audio`, `battery`, `sleep`) fold in with `Action::max`.
 /// - Across all windows and conditions, the strongest action wins (`Run < Mute < Pause < Stop`).
+#[cfg(test)]
 pub fn action_with_apps<'a>(
     rules: Rules,
     app_rules: &[ApplicationRule],
     windows: impl IntoIterator<Item = (&'a str, WinState)>,
+    loud: Option<bool>,
+    battery: bool,
+    asleep: bool,
+) -> Action {
+    action_with_apps_and_audio(rules, app_rules, windows, &[], loud, battery, asleep)
+}
+
+/// [`action_with_apps`], with the names of the apps playing audio for `"audio"` rules.
+pub fn action_with_apps_and_audio<'a>(
+    rules: Rules,
+    app_rules: &[ApplicationRule],
+    windows: impl IntoIterator<Item = (&'a str, WinState)>,
+    audio_apps: &[String],
     loud: Option<bool>,
     battery: bool,
     asleep: bool,
@@ -441,6 +471,11 @@ pub fn action_with_apps<'a>(
             win_action = win_action.max(r.action);
         }
         best = best.max(win_action);
+    }
+    for name in audio_apps {
+        if let Some(r) = app_rules.iter().find(|r| r.condition == AppCondition::Audio && app_matches(&r.app, name)) {
+            best = best.max(r.action);
+        }
     }
     best
 }
@@ -1605,7 +1640,7 @@ mod tests {
             {"app": "bad\0app", "condition": "running", "action": "stop"},
             {"app": overlong, "condition": "running", "action": "stop"},
             {"app": max_valid, "condition": "running", "action": "mute"},
-            {"app": "vlc", "condition": "audio", "action": "pause"},
+            {"app": "vlc", "condition": "Audio", "action": "pause"},
             {"app": "vlc", "condition": "bogus", "action": "pause"},
             {"app": "vlc", "condition": "focused", "action": "bogus"},
             {"app": 42, "condition": "focused", "action": "pause"},
@@ -1693,6 +1728,64 @@ mod tests {
 
         // Empty app_id never matches an application rule, so global defaults still apply.
         assert_eq!(action_with_apps(r, &rules_ff, [("", ws(true, true, false))], Some(false), false, false), Action::Pause);
+    }
+
+    #[test]
+    fn audio_condition_parses_from_settings_json() {
+        let parsed = parse_application_rules(Some(&json!([{"app": "vlc", "condition": "audio", "action": "pause"}])));
+        assert_eq!(parsed, vec![ApplicationRule { app: "vlc".into(), condition: AppCondition::Audio, action: Action::Pause }]);
+        for c in [AppCondition::Running, AppCondition::Focused, AppCondition::Maximized, AppCondition::Fullscreen, AppCondition::Audio] {
+            assert_eq!(AppCondition::parse(c.as_str()), Some(c));
+        }
+    }
+
+    #[test]
+    fn audio_rules_match_apps_playing_audio_and_the_strongest_action_wins() {
+        let r = Rules::default();
+        let rule = |app: &str, condition: AppCondition, action: Action| ApplicationRule { app: app.into(), condition, action };
+        let ws = |focused, maximized, fullscreen| WinState { focused, maximized, fullscreen };
+        let playing = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        let act = |rules: &[ApplicationRule], windows: &[(&str, WinState)], audio: &[&str], loud| {
+            action_with_apps_and_audio(r, rules, windows.iter().copied(), &playing(audio), loud, false, false)
+        };
+        let spotify = [rule("spotify", AppCondition::Audio, Action::Pause)];
+
+        // No window is needed, and matching is a case-insensitive substring of any name.
+        assert_eq!(act(&spotify, &[], &["Spotify"], Some(false)), Action::Pause);
+        assert_eq!(act(&spotify, &[], &["audio", "com.SPOTIFY.Client"], Some(false)), Action::Pause);
+        assert_eq!(act(&spotify, &[], &["firefox"], Some(false)), Action::Run);
+        assert_eq!(act(&spotify, &[], &[], Some(false)), Action::Run);
+
+        // A window alone does not meet the audio condition.
+        assert_eq!(act(&spotify, &[("spotify", ws(true, false, false))], &[], Some(false)), Action::Run);
+
+        // The first matching audio rule wins for a name.
+        let ordered = [rule("mpv-music", AppCondition::Audio, Action::Run), rule("mpv", AppCondition::Audio, Action::Stop)];
+        assert_eq!(act(&ordered, &[], &["mpv-music"], Some(false)), Action::Run);
+        assert_eq!(act(&ordered, &[], &["mpv"], Some(false)), Action::Stop);
+
+        // Against each window condition and "running", the stronger action wins either way round.
+        for (condition, window) in [
+            (AppCondition::Focused, ws(true, false, false)),
+            (AppCondition::Maximized, ws(false, true, false)),
+            (AppCondition::Fullscreen, ws(false, false, true)),
+            (AppCondition::Running, ws(false, false, false)),
+        ] {
+            for (on_window, on_audio) in [(Action::Stop, Action::Mute), (Action::Mute, Action::Stop), (Action::Run, Action::Pause)] {
+                let both = [rule("game", condition, on_window), rule("game", AppCondition::Audio, on_audio)];
+                assert_eq!(act(&both, &[("game", window)], &["game"], Some(false)), on_window.max(on_audio), "{condition:?}");
+            }
+        }
+
+        // "play" does not exempt an app from the global audio rule.
+        let exempt = [rule("spotify", AppCondition::Audio, Action::Run)];
+        assert_eq!(act(&exempt, &[], &["spotify"], Some(true)), Action::Mute);
+
+        // With no apps playing, the result is that of action_with_apps.
+        let windows = [("spotify", ws(true, true, false))];
+        for loud in [None, Some(false), Some(true)] {
+            assert_eq!(act(&spotify, &windows, &[], loud), action_with_apps(r, &spotify, windows, loud, false, false));
+        }
     }
 
     #[test]

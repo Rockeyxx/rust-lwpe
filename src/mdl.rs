@@ -16,7 +16,8 @@ pub struct Vertex {
 #[derive(Clone, Debug)]
 pub struct Mesh {
     pub verts: Vec<Vertex>,
-    /// A static mesh's vertices as stored (format 0xf: position, normal, tangent4, uv; 48 bytes each).
+    /// A static mesh's vertices: position, normal, tangent4, uv; 48 bytes each. Format 0xf is stored
+    /// this way; `MDLV0004` format 9 has only position and uv, so its normal and tangent are zero.
     pub static_verts: Vec<u8>,
     pub indices: Vec<u16>,
     pub material: String,
@@ -135,17 +136,40 @@ fn parse_magic_ver(s: &str, prefix: &str) -> Result<u32, String> {
         .ok_or_else(|| format!("bad magic '{s}' (expected {prefix}xxxx)"))
 }
 
+/// Widen format 9 vertices (position, uv; 20 bytes) to the 48-byte static mesh layout.
+fn widen_pos_uv(raw: &[u8]) -> Result<Vec<u8>, String> {
+    if raw.is_empty() {
+        return Err("empty vertex buffer".into());
+    }
+    let (verts, rest) = raw.as_chunks::<20>();
+    if !rest.is_empty() {
+        return Err(format!("vertex byte count {} is not a multiple of 20", raw.len()));
+    }
+    let out_len = verts.len().checked_mul(48).ok_or("vertex buffer too large")?;
+    let mut out = vec![0; out_len];
+    for (src, dst) in verts.iter().zip(out.as_chunks_mut::<48>().0) {
+        dst[..12].copy_from_slice(&src[..12]);
+        dst[40..].copy_from_slice(&src[12..]);
+    }
+    Ok(out)
+}
+
 pub fn parse(data: &[u8]) -> Result<Mdl, String> {
     let mut c = Cur { b: data, p: 0 };
     let magic = c.cstr()?;
     let ver = parse_magic_ver(&magic, "MDLV")?;
-    let _vfmt = c.u32()?;
+    let vfmt = c.u32()?;
+    // MDLV0004 names the vertex format once, in the header, not before each mesh's vertices
+    if ver == 4 && vfmt != 9 {
+        return Err(format!("unsupported MDLV0004 vertex format 0x{vfmt:x}"));
+    }
     let mat_count = c.u32()? as usize;
     let mesh_count = c.u32()? as usize;
 
-    let mut meshes = Vec::with_capacity(mesh_count);
+    // counts are untrusted, so nothing is reserved from them
+    let mut meshes = Vec::new();
     for _ in 0..mesh_count {
-        let mut materials = Vec::with_capacity(mat_count);
+        let mut materials = Vec::new();
         for _ in 0..mat_count {
             materials.push(c.cstr()?);
         }
@@ -158,10 +182,14 @@ pub fn parse(data: &[u8]) -> Result<Mdl, String> {
         if ver >= 17 {
             c.skip(24)?;
         }
-        let vflags = c.u32()?;
+        let vflags = if ver == 4 { vfmt } else { c.u32()? };
         let vbytes_len = c.u32()? as usize;
         let vraw = c.bytes(vbytes_len)?;
-        let static_verts = if vflags == 0xf && vbytes_len.is_multiple_of(48) { vraw.to_vec() } else { vec![] };
+        let static_verts = match vflags {
+            9 if ver == 4 => widen_pos_uv(vraw)?,
+            0xf if vbytes_len.is_multiple_of(48) => vraw.to_vec(),
+            _ => vec![],
+        };
         if static_verts.is_empty() && (vflags != 0x180_000f || vbytes_len % 80 != 0) {
             return Err(format!("unsupported vflags 0x{vflags:x} (bytes={vbytes_len})"));
         }
@@ -187,6 +215,12 @@ pub fn parse(data: &[u8]) -> Result<Mdl, String> {
         let mut ic = Cur { b: iraw, p: 0 };
         for _ in 0..nidx {
             indices.push(ic.u16()?);
+        }
+        if ver == 4 {
+            let n = static_verts.len() / 48;
+            if let Some(i) = indices.iter().find(|&&i| usize::from(i) >= n) {
+                return Err(format!("index {i} out of range ({n} vertices)"));
+            }
         }
         if ver > 20 {
             if c.u8()? != 0 {
@@ -214,6 +248,11 @@ pub fn parse(data: &[u8]) -> Result<Mdl, String> {
         meshes.push(Mesh { verts, static_verts, indices, material: materials.into_iter().next().unwrap_or_default() });
     }
 
+    // a position and uv mesh has no skeleton, so nothing may follow it
+    if ver == 4 && c.rem() > 0 {
+        return Err(format!("{} trailing bytes", c.rem()));
+    }
+
     let mut bones: Vec<Bone> = Vec::new();
     let mut anims = Vec::new();
     let mut has_alpha_tracks = false;
@@ -224,10 +263,12 @@ pub fn parse(data: &[u8]) -> Result<Mdl, String> {
             break;
         }
         let end_off = (c.u32()? as usize).min(data.len());
+        if end_off < c.p {
+            return Err(format!("section '{cm}' ends before it starts"));
+        }
         if cm.starts_with("MDLS") {
             let mut sc = Cur { b: &data[c.p..end_off], p: 0 };
             let nbones = sc.u32()? as usize;
-            bones.reserve(nbones);
             for _ in 0..nbones {
                 let _name = sc.cstr()?;
                 let _flags = sc.u32()?;
@@ -268,7 +309,6 @@ pub fn parse(data: &[u8]) -> Result<Mdl, String> {
             let aver = parse_magic_ver(&cm, "MDLA")?;
             let mut ac = Cur { b: &data[c.p..end_off], p: 0 };
             let nanim = ac.u32()? as usize;
-            anims.reserve(nanim);
             let skel_bones = bones.len();
             for _ in 0..nanim {
                 let id = ac.u64()?;
@@ -282,7 +322,7 @@ pub fn parse(data: &[u8]) -> Result<Mdl, String> {
                 let nframes = ac.u32()?;
                 let _flags = ac.u32()?;
                 let nbf = ac.u32()? as usize;
-                let mut tracks = Vec::with_capacity(nbf);
+                let mut tracks = Vec::new();
                 for _ in 0..nbf {
                     let _bflags = ac.u32()?;
                     let blen = ac.u32()? as usize;
@@ -613,6 +653,78 @@ mod tests {
         assert_eq!(&m.meshes[0].static_verts[48..], &vert[..]);
         assert_eq!(m.meshes[0].indices, [0, 1, 0]);
         assert_eq!(m.meshes[0].material, "m.json");
+    }
+
+    /// One-mesh `MDLV0004` with vertex format 9.
+    fn mdl4_bytes(verts: &[u8], indices: &[u16]) -> Vec<u8> {
+        let mut b = b"MDLV0004\0".to_vec();
+        for v in [9u32, 1, 1] {
+            b.extend(v.to_le_bytes());
+        }
+        b.extend(b"m.json\0");
+        b.extend(0u32.to_le_bytes());
+        b.extend((verts.len() as u32).to_le_bytes());
+        b.extend(verts);
+        b.extend((indices.len() as u32 * 2).to_le_bytes());
+        for i in indices {
+            b.extend(i.to_le_bytes());
+        }
+        b
+    }
+
+    fn floats(v: impl IntoIterator<Item = f32>) -> Vec<u8> {
+        v.into_iter().flat_map(f32::to_le_bytes).collect()
+    }
+
+    #[test]
+    fn mdlv0004_position_uv_vertices_take_the_static_layout() {
+        let verts = floats([1.0, 2.0, 3.0, 0.25, 0.5, 4.0, 5.0, 6.0, 0.75, 1.0]);
+        let m = parse(&mdl4_bytes(&verts, &[0, 1, 0])).unwrap();
+        // position, zero normal and tangent, uv
+        let want = floats([
+            1.0, 2.0, 3.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.25, 0.5, //
+            4.0, 5.0, 6.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.75, 1.0,
+        ]);
+        assert_eq!(m.meshes.len(), 1);
+        assert_eq!(m.meshes[0].static_verts, want);
+        assert!(m.meshes[0].verts.is_empty());
+        assert_eq!(m.meshes[0].indices, [0, 1, 0]);
+        assert_eq!(m.meshes[0].material, "m.json");
+        assert!(m.bones.is_empty() && m.anims.is_empty());
+    }
+
+    #[test]
+    fn mdlv0004_rejects_malformed_input() {
+        let verts = [0u8; 60];
+        let good = mdl4_bytes(&verts, &[0, 1, 2]);
+        assert!(parse(&good).is_ok());
+        let err = |b: &[u8]| parse(b).unwrap_err();
+        let patch = |at: usize, v: u32| {
+            let mut b = good.clone();
+            b[at..at + 4].copy_from_slice(&v.to_le_bytes());
+            b
+        };
+        // header: format at 9, material count at 13, mesh count at 17; vertex bytes at 32, index bytes at 96
+        assert!(err(&patch(9, 0xf)).contains("vertex format"));
+        assert!(err(&mdl4_bytes(&verts[..59], &[0, 1, 0])).contains("multiple of 20"));
+        assert!(err(&patch(96, 5)).contains("odd index"));
+        assert!(err(&mdl4_bytes(&verts, &[0, 1, 3])).contains("out of range"));
+        assert!(err(&[good.as_slice(), &[0]].concat()).contains("trailing"));
+        for at in [13, 17, 32, 96] {
+            assert!(parse(&patch(at, u32::MAX)).is_err(), "huge count at {at}");
+        }
+        for n in 0..good.len() {
+            assert!(parse(&good[..n]).is_err(), "truncated to {n} bytes");
+        }
+    }
+
+    #[test]
+    fn rejects_a_section_that_ends_before_it_starts() {
+        let mut b = static_mdl_bytes("m.json");
+        b.pop(); // the empty section name that ends the file
+        b.extend(b"MDLS0004\0");
+        b.extend(0u32.to_le_bytes());
+        assert!(parse(&b).unwrap_err().contains("ends before it starts"));
     }
 
     #[test]

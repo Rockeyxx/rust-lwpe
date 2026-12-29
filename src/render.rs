@@ -243,6 +243,9 @@ struct DynUbo {
     model: Option<UboField>,
     eye: Option<UboField>,
     normal: Option<UboField>,
+    /// g_ViewUp and g_ViewRight: the perspective camera's axes in world space, for billboards
+    view_up: Option<UboField>,
+    view_right: Option<UboField>,
 }
 
 impl DynUbo {
@@ -927,6 +930,11 @@ pub struct Renderer {
     ortho: bool,
     shake: Option<[f32; 3]>,
     zoom: f32,
+    /// A 3D scene's camera, as scene.json sets it and scripts move it; None in a 2D scene.
+    camera: Option<scene::Camera>,
+    /// The 3D camera's vertical fov (`thisScene.fov`) and its near and far planes.
+    cam_fov: f32,
+    clip: [f32; 2],
     parallax_cam: [f32; 2],
     depth: HashMap<i64, [f32; 2]>,
     draw_root: Vec<i64>,
@@ -1158,6 +1166,9 @@ impl Renderer {
                 ortho: true,
                 shake: None,
                 zoom: 1.0,
+                camera: None,
+                cam_fov: 50.0,
+                clip: [0.01, 10000.0],
                 parallax_cam: [960.0, 540.0],
                 depth: HashMap::new(),
                 draw_root: vec![],
@@ -1433,6 +1444,9 @@ impl Renderer {
         self.ortho = sc.ortho;
         (self.shake, self.zoom) = (sc.camera_shake, sc.zoom);
         self.persp_fov = sc.persp_fov;
+        // a 2D scene keeps drawing through its 2D camera, even when scene.json also saves a `camera`
+        self.camera = if sc.ortho { None } else { sc.camera };
+        (self.cam_fov, self.clip) = (sc.fov, [sc.nearz, sc.farz]);
         self.animated = self.shake.is_some();
         self.uses_pointer = false;
         self.last_view = None;
@@ -1442,7 +1456,7 @@ impl Renderer {
         self.scripts = if sc.scripts.is_empty() { None } else { self.animated = true; ScriptRuntime::new(sc, assets).ok() };
         self.timelines = Player::new(&sc.timelines, &sc.all_layers);
         self.animated |= self.timelines.is_some();
-        self.uses_pointer = self.scripts.as_ref().is_some_and(|rt| !rt.cursor_ids.is_empty());
+        self.uses_pointer = self.scripts.as_ref().is_some_and(|rt| !rt.cursor_ids.is_empty() || rt.reads_input);
         self.cursor = Cursor::default();
         let init_patch = self.scripts.as_mut().map(|rt| rt.tick(0.0, 0.0));
         self.meta_state.clear();
@@ -1861,7 +1875,7 @@ impl Renderer {
                     Some(i) => Some(i),
                     None => return Err(format!("texture {n} not loadable").into()),
                 }
-            } else if img.material.textures.first().map(String::as_str) == Some("_rt_FullFrameBuffer") || img.passthrough || img.solidlayer {
+            } else if img.material.textures.first().map(String::as_str) == Some("_rt_FullFrameBuffer") || img.passthrough || img.solidlayer || (img.model.is_some() && img.material.textures.is_empty()) {
                 None
             } else {
                 return Err(format!("has no texture (shader {})", img.material.shader).into());
@@ -2276,6 +2290,8 @@ impl Renderer {
                 model: find_f("g_ModelMatrix").filter(|_| lit || is_mesh),
                 eye: find_f("g_EyePosition").filter(|_| is_mesh || (img.perspective && matches!(dst, PassDst::Scene))),
                 normal: find_f("g_NormalModelMatrix").filter(|_| is_mesh || (img.perspective && matches!(dst, PassDst::Scene))),
+                view_up: find_f("g_ViewUp").filter(|_| is_mesh || (img.perspective && matches!(dst, PassDst::Scene))),
+                view_right: find_f("g_ViewRight").filter(|_| is_mesh || (img.perspective && matches!(dst, PassDst::Scene))),
             };
             if dyn_f.time.is_some() {
                 self.animated = true;
@@ -2631,6 +2647,22 @@ impl Renderer {
         self.notes.clear();
     }
 
+    /// The camera perspective draws go through: a 3D scene's own camera, filling the render area `px` at its
+    /// aspect, or WE's camera for perspective objects in a 2D scene, placed like the 2D scene.
+    fn persp_view(&self, out_sz: [f32; 2], place_n: Mat4, flip: Mat4, px: [f32; 2], shake: [f32; 3]) -> PerspView {
+        match self.camera {
+            Some(cam) => {
+                let v = custom_view_proj_3d(&cam, px[0] / px[1], self.cam_fov, self.clip[0], self.clip[1], shake);
+                PerspView { vp: flip * v.vp, face: flip * v.face, ..v }
+            }
+            None => {
+                let (cam, eye) = model_view_proj_3d(self.scene_size, out_sz, self.persp_fov, self.zoom, shake);
+                let vp = place_n * cam;
+                PerspView { vp, face: vp, eye, right: Vec3::X, up: Vec3::Y }
+            }
+        }
+    }
+
     fn par_shift(&self, di: usize) -> Mat4 {
         let r = self.draw_root.get(di).unwrap_or(&-1);
         match (self.parallax, self.meta_state.get(r), self.depth.get(r)) {
@@ -2692,6 +2724,15 @@ impl Renderer {
 
     fn apply_patch(&mut self, gpu: &Gpu, patch: &ScriptPatch) {
         self.sound_cmds.extend_from_slice(&patch.sounds);
+        // only a scene drawn in 3D has a camera for scripts to move; a 2D scene keeps its 2D camera
+        if self.camera.is_some() {
+            if let Some(c) = patch.camera {
+                self.camera = Some(c);
+            }
+            if let Some(f) = patch.fov {
+                self.cam_fov = f;
+            }
+        }
         let mut dirty_ids: Vec<i64> = Vec::with_capacity(patch.layers.len());
         let mut lights_dirty = false;
         for lp in &patch.layers {
@@ -3375,7 +3416,8 @@ impl Renderer {
         let (out_sz, rect, place_n) = place(self.scaling, self.align, self.scene_size, [full.width as f32, full.height as f32]);
         // shortcut: insets and cursor hits ignore `zoom` and the camera shake (off by up to 1.3%, about 12 px, at zoom 1.013); fold `scene_camera` in when a zoomed scene uses cursor scripts or anchors.
         self.insets = scene_insets(self.scene_size, out_sz, place_n);
-        let place_n = place_n * Mat4::from_scale(Vec3::new(if self.grade.flip { -1.0 } else { 1.0 }, 1.0, 1.0));
+        let flip = Mat4::from_scale(Vec3::new(if self.grade.flip { -1.0 } else { 1.0 }, 1.0, 1.0));
+        let place_n = place_n * flip;
         let extent = rect.extent;
         let px = [extent.width as f32, extent.height as f32];
         let screen_pointer = self.pointer.map_or([0.5, 0.5], |p| pointer_uv(p, rect));
@@ -3391,7 +3433,6 @@ impl Renderer {
         let shake = self.shake.map_or([0.0; 3], |s| shake_offset_3d(s, self.ortho, self.scene_size[1], time));
         let shake_xy = [shake[0], shake[1]];
         let persp_shake = if self.ortho { [0.0; 3] } else { shake };
-        let (model_cam, eye) = model_view_proj_3d(self.scene_size, out_sz, self.persp_fov, self.zoom, shake);
         if let Some(mut rt) = self.scripts.take() {
             if let (Some(p), Some(v)) = (&self.timelines, &tl_vals) {
                 rt.sync_timelines(p, v, &mut tl_patch);
@@ -3402,10 +3443,16 @@ impl Renderer {
             if let Some(ref sp) = audio_sp {
                 rt.set_audio(sp);
             }
+            if !self.ortho {
+                rt.set_screen(px);
+            }
+            let screen_px = [pointer[0] * px[0], pointer[1] * px[1]];
+            let mut cursor_sent = false;
             if !rt.cursor_ids.is_empty() {
                 let world = cursor_world(screen_pointer, self.scene_size, out_sz, place_n);
                 let ndc = [screen_pointer[0] * 2.0 - 1.0, screen_pointer[1] * 2.0 - 1.0];
-                let persp_vp = place_n * model_cam;
+                // cursor hits see last frame's camera; drawing below sees the one scripts set this frame
+                let persp_vp = self.persp_view(out_sz, place_n, flip, px, shake).vp;
                 let mut cursor = std::mem::take(&mut self.cursor);
                 let local = |id: i64, size: Option<[f32; 2]>| {
                     self.draws_by_id.get(&id)?.iter().find_map(|&di| self.hit_box(di)).and_then(|(m, s, persp)| {
@@ -3424,8 +3471,13 @@ impl Renderer {
                     .collect();
                 self.cursor = cursor;
                 if !evs.is_empty() {
-                    rt.cursor(world, [pointer[0] * px[0], pointer[1] * px[1]], self.pointer_down, &evs);
+                    rt.cursor(world, screen_px, self.pointer_down, &evs);
+                    cursor_sent = true;
                 }
+            }
+            // scripts that read `input` in update() see the cursor every frame, cursor events or not
+            if rt.reads_input && !cursor_sent {
+                rt.cursor(cursor_world(screen_pointer, self.scene_size, out_sz, place_n), screen_px, self.pointer_down, &[]);
             }
             let patch = rt.tick(time, dt);
             if let Some(p) = self.timelines.as_mut() {
@@ -3439,11 +3491,13 @@ impl Renderer {
             tl_patch.anims = patch.anims;
             tl_patch.sounds = patch.sounds;
             tl_patch.fx_vis = patch.fx_vis;
+            (tl_patch.camera, tl_patch.fov) = (patch.camera, patch.fov);
             self.scripts = Some(rt);
         }
         if self.scripts.is_some() || self.timelines.is_some() {
             self.apply_patch(gpu, &tl_patch);
         }
+        let persp = self.persp_view(out_sz, place_n, flip, px, shake);
         let _ = self.ensure_targets(gpu, full, extent);
         let msaa_active = self.msaa_samples != vk::SampleCountFlags::TYPE_1;
         if (self.hdr.is_some() && (self.scene_fb.is_none() || self.bloom_rts.is_empty() || self.post_set == vk::DescriptorSet::null()))
@@ -3468,8 +3522,6 @@ impl Renderer {
             let mut depth_cleared = false;
             let mut msaa_dirty = msaa_active;
             let mut scene_dst_layout = vk::ImageLayout::UNDEFINED;
-            // models see the 2D camera's parallax shift through the perspective camera
-            let model_vp = place_n * model_cam * view_proj.inverse();
 
             let begin_scene = |d: &ash::Device, cleared: &mut bool, in_rp: &mut bool, dirty: &mut bool| {
                 if *in_rp {
@@ -3513,7 +3565,9 @@ impl Renderer {
                 }
             };
 
-            let par_vp: Vec<Mat4> = (0..self.draws.len()).map(|di| view_proj * self.par_shift(di)).collect();
+            // perspective draws see the 2D camera's parallax shift through the perspective camera
+            let pars: Vec<Mat4> = (0..self.draws.len()).map(|di| self.par_shift(di)).collect();
+            let par_vp: Vec<Mat4> = pars.iter().map(|s| view_proj * *s).collect();
             let anchors: Vec<Mat4> = (0..self.draws.len()).map(|di| self.anchor_shift(di)).collect();
             if let Some(sh) = &self.shadow {
                 self.shadow_pass(d, cb, sh, &anchors);
@@ -3616,7 +3670,8 @@ impl Renderer {
                                     vk::Extent2D { width: rw, height: rh }
                                 }
                             };
-                            let vp = if *perspective || p.mesh.is_some() { model_vp * vp } else { vp };
+                            let par = pars.get(di).copied().unwrap_or(Mat4::IDENTITY);
+                            let (vp, face_vp) = if *perspective || p.mesh.is_some() { (persp.vp * par, persp.face) } else { (vp, vp) };
                             let world = p.model * anchors[di] * Mat4::from_scale(Vec3::new(p.size[0], p.size[1], 1.0));
                             let scene_mvp = if p.fullscreen_passthrough { Mat4::IDENTITY } else { vp * world };
                             let mvp = match &p.dst {
@@ -3647,7 +3702,9 @@ impl Renderer {
                                     wr(dst_slice, &p.dyn_f.model, &world.to_cols_array());
                                     wr(dst_slice, &p.dyn_f.vp, &(mvp * world.inverse()).to_cols_array());
                                 }
-                                wr(dst_slice, &p.dyn_f.eye, &eye.to_array());
+                                wr(dst_slice, &p.dyn_f.eye, &persp.eye.to_array());
+                                wr(dst_slice, &p.dyn_f.view_up, &persp.up.to_array());
+                                wr(dst_slice, &p.dyn_f.view_right, &persp.right.to_array());
                                 wr(dst_slice, &p.dyn_f.normal, &normal_matrix(world).to_cols_array());
                                 wr(dst_slice, &p.dyn_f.time, &[time]);
                                 wr(dst_slice, &p.dyn_f.daytime, &[0.5]);
@@ -3735,7 +3792,7 @@ impl Renderer {
                                     d.cmd_begin_rendering(cb, &if depth_fb.is_some() { info.depth_attachment(&datt) } else { info });
                                     d.cmd_set_viewport(cb, 0, &[viewport(rect)]);
                                     d.cmd_set_scissor(cb, 0, &[rect]);
-                                    d.cmd_set_front_face(cb, persp_front_face(vp, world, p.mesh.is_some()));
+                                    d.cmd_set_front_face(cb, persp_front_face(face_vp, world, p.mesh.is_some()));
                                     if msaa_active {
                                         msaa_dirty = true;
                                     }
@@ -4161,6 +4218,49 @@ pub fn model_view_proj_3d(scene: [f32; 2], out: [f32; 2], fov_deg: f32, zoom: f3
     (proj * Mat4::from_translation(-eye), eye)
 }
 
+/// A perspective camera for one frame: what perspective draws multiply by, and what their shaders read.
+#[derive(Clone, Copy, Debug)]
+struct PerspView {
+    /// World to clip space, output placement and mirroring included.
+    vp: Mat4,
+    /// `vp` without the view's rotation, so the world XY plane faces the camera: `front_face` reads the mirroring from it.
+    face: Mat4,
+    eye: Vec3,
+    right: Vec3,
+    up: Vec3,
+}
+
+/// Vertical `fov_deg` over `aspect`, clip depth 0 at `near` and 1 at `far`, y down for Vulkan, as in `model_view_proj_3d`.
+fn proj_3d(aspect: f32, fov_deg: f32, near: f32, far: f32) -> Mat4 {
+    let aspect = if aspect.is_finite() && aspect > 0.0 { aspect } else { 1.0 };
+    let fov = if fov_deg.is_finite() { fov_deg.clamp(0.1, 179.9) } else { 50.0 };
+    let g = 1.0 / (fov.to_radians() * 0.5).tan();
+    Mat4::from_cols(
+        Vec4::new(g / aspect, 0.0, 0.0, 0.0),
+        Vec4::new(0.0, -g, 0.0, 0.0),
+        Vec4::new(0.0, 0.0, far / (near - far), -1.0),
+        Vec4::new(0.0, 0.0, near * far / (near - far), 0.0),
+    )
+}
+
+/// WE's camera in a 3D scene: a right-handed look-at from `eye` to `center` (view space x right, y up, -z ahead)
+/// with `up` (`scene::Camera::new` keeps it off the view direction), through `proj_3d`.
+/// The shake moves eye and center together, so the view direction stays.
+fn custom_view_proj_3d(cam: &scene::Camera, aspect: f32, fov_deg: f32, near: f32, far: f32, shake: [f32; 3]) -> PerspView {
+    let eye = Vec3::from(cam.eye) + Vec3::from(shake);
+    let f = (Vec3::from(cam.center) - Vec3::from(cam.eye)).normalize();
+    let r = f.cross(Vec3::from(cam.up)).normalize();
+    let u = r.cross(f);
+    let view = Mat4::from_cols(
+        Vec4::new(r.x, u.x, -f.x, 0.0),
+        Vec4::new(r.y, u.y, -f.y, 0.0),
+        Vec4::new(r.z, u.z, -f.z, 0.0),
+        Vec4::new(-eye.dot(r), -eye.dot(u), eye.dot(f), 1.0),
+    );
+    let proj = proj_3d(aspect, fov_deg, near, far);
+    PerspView { vp: proj * view, face: proj, eye, right: r, up: u }
+}
+
 /// The front face that keeps triangles wound counter-clockwise towards the camera, after any mirroring in `vp`.
 fn front_face(vp: Mat4) -> vk::FrontFace {
     let p = vp.inverse().project_point3(Vec3::new(0.0, 0.0, 0.5));
@@ -4540,7 +4640,7 @@ fn check_mip_sizes(fmt: vk::Format, mips: &[tex::Mip]) -> R<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{event_to_parent, image_model, is_morph_slot, keep_full_texture_path, layer_brightness, layer_color, layer_local_persp, layer_writes, normal_matrix, particle_cursor_local, particle_mvp, pass0_blend, passthrough_blend, persp_front_face, persp_mvp_shaken, resolve_shape_quad_points, scene_auto_projection, shadow_atlas_size, shadow_caster_vp, shape_quad_verts, texture_uv_and_res, Align, bloom_sizes, hdr_bloom_sizes, hdr_passes, hdr_threshold, front_face, model_view_proj, model_view_proj_3d, scene_camera, shake_offset, shake_offset_3d, anchor_offset, scene_insets, EffectFailed, PosTex, Scaling, image_rect, cover, edge_blits, strip_layout, frame_uv, is_render_target, mip_count, scene_scratch, PassDst, TexRef, rgba_mips, screen_footprint, Cursor, cursor_events, cursor_world, layer_local, parallax_offset, parallax_step, persp_mvp, place, pointer_uv, refit, retry_without_failing_effects, write_field_slice};
+    use super::{custom_view_proj_3d, proj_3d, event_to_parent, image_model, is_morph_slot, keep_full_texture_path, layer_brightness, layer_color, layer_local_persp, layer_writes, normal_matrix, particle_cursor_local, particle_mvp, pass0_blend, passthrough_blend, persp_front_face, persp_mvp_shaken, resolve_shape_quad_points, scene_auto_projection, shadow_atlas_size, shadow_caster_vp, shape_quad_verts, texture_uv_and_res, Align, bloom_sizes, hdr_bloom_sizes, hdr_passes, hdr_threshold, front_face, model_view_proj, model_view_proj_3d, scene_camera, shake_offset, shake_offset_3d, anchor_offset, scene_insets, EffectFailed, PosTex, Scaling, image_rect, cover, edge_blits, strip_layout, frame_uv, is_render_target, mip_count, scene_scratch, PassDst, TexRef, rgba_mips, screen_footprint, Cursor, cursor_events, cursor_world, layer_local, parallax_offset, parallax_step, persp_mvp, place, pointer_uv, refit, retry_without_failing_effects, write_field_slice};
     use crate::scene::{Blend, HdrBloom};
     use crate::tex::TextureResolution;
     use ash::vk;
@@ -4633,6 +4733,89 @@ mod tests {
         assert_eq!(shake_offset_3d([2.0, f32::NAN, 1.0], false, 1080.0, 0.25), [0.0; 3]);
         assert_eq!(shake_offset_3d([1e20, 0.5, 1.0], false, 1080.0, 1.0), [0.0; 3]);
         assert_eq!(shake_offset_3d([2.0, 0.5, 1.0], false, 1080.0, f32::INFINITY), [0.0; 3]);
+    }
+
+    #[test]
+    fn scene_3d_camera_looks_from_eye_to_center_with_vulkan_clip_conventions() {
+        // 3860990311's saved camera and clip planes
+        let cam = crate::scene::Camera { eye: [0.0; 3], center: [0.0, 0.0, -1.0], up: [0.0, 1.0, 0.0] };
+        let (aspect, fov) = (16.0 / 9.0, 73.650589f32);
+        let v = custom_view_proj_3d(&cam, aspect, fov, 0.05, 5000.0, [0.0; 3]);
+        let ndc = |p: Vec3| {
+            let c = v.vp * p.extend(1.0);
+            (c.truncate() / c.w, c.w)
+        };
+        let (ahead, w) = ndc(Vec3::new(0.0, 0.0, -10.0));
+        assert!(w > 0.0 && ahead.x.abs() < 1e-6 && ahead.y.abs() < 1e-6 && ahead.z > 0.0 && ahead.z < 1.0, "{ahead:?}");
+        assert!(ndc(Vec3::new(0.0, 0.0, -0.05)).0.z.abs() < 1e-5, "near plane at depth 0");
+        assert!((ndc(Vec3::new(0.0, 0.0, -5000.0)).0.z - 1.0).abs() < 1e-5, "far plane at depth 1");
+        assert!(ndc(Vec3::new(0.0, 0.0, 10.0)).1 <= 0.0, "behind the eye is clipped");
+        // world up is screen up (Vulkan's y points down), world right is screen right
+        let half = (fov.to_radians() * 0.5).tan() * 10.0;
+        assert!((ndc(Vec3::new(0.0, half, -10.0)).0.y + 1.0).abs() < 1e-4, "fov is vertical: the top edge");
+        assert!((ndc(Vec3::new(half * aspect, 0.0, -10.0)).0.x - 1.0).abs() < 1e-4, "aspect widens x: the right edge");
+        assert!((v.eye - Vec3::ZERO).length() < 1e-6 && (v.right - Vec3::X).length() < 1e-6 && (v.up - Vec3::Y).length() < 1e-6);
+
+        // a camera turned to look along +x, rolled about its view by its own up
+        let cam = crate::scene::Camera { eye: [1.0, 2.0, 3.0], center: [11.0, 2.0, 3.0], up: [0.0, 1.0, 0.0] };
+        let v = custom_view_proj_3d(&cam, aspect, fov, 0.05, 5000.0, [0.0; 3]);
+        let c = v.vp * Vec4::new(6.0, 2.0, 3.0, 1.0);
+        assert!(c.w > 0.0 && (c.x / c.w).abs() < 1e-5 && (c.y / c.w).abs() < 1e-5);
+        assert!((v.right - Vec3::Z).length() < 1e-6 && (v.up - Vec3::Y).length() < 1e-6, "{:?} {:?}", v.right, v.up);
+        // broken aspect or fov stay finite
+        assert!(proj_3d(f32::NAN, f32::INFINITY, 0.05, 5000.0).to_cols_array().iter().all(|x| x.is_finite()));
+        assert!(proj_3d(1.0, f32::NAN, 0.05, 5000.0).to_cols_array().iter().all(|x| x.is_finite()));
+    }
+
+    #[test]
+    fn scene_3d_camera_shake_moves_eye_and_center_together() {
+        let cam = crate::scene::Camera { eye: [0.4, 1.1, 9.0], center: [0.3, 1.0, -1.0], up: [0.02, 1.0, 0.0] };
+        let shake = [0.03, -0.04, 0.05];
+        let v0 = custom_view_proj_3d(&cam, 1.5, 60.0, 0.05, 5000.0, [0.0; 3]);
+        let vs = custom_view_proj_3d(&cam, 1.5, 60.0, 0.05, 5000.0, shake);
+        assert!((vs.eye - (v0.eye + Vec3::from(shake))).length() < 1e-6);
+        // the whole view slides: every point moved with the shake lands where it was, so the look direction stays
+        for p in [Vec3::new(0.3, 1.0, -1.0), Vec3::new(-2.0, 0.5, -30.0), Vec3::new(4.0, 3.0, 2.0)] {
+            let a = v0.vp.project_point3(p);
+            let b = vs.vp.project_point3(p + Vec3::from(shake));
+            assert!((a - b).length() < 1e-4, "{a:?} vs {b:?}");
+        }
+        assert!((vs.right - v0.right).length() < 1e-6 && (vs.up - v0.up).length() < 1e-6);
+    }
+
+    #[test]
+    fn scene_3d_camera_front_face_ignores_where_the_camera_turns() {
+        let area = |vp: Mat4, a: Vec3, b: Vec3, c: Vec3| {
+            let [a, b, c] = [a, b, c].map(|q| vp.project_point3(q));
+            (b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y)
+        };
+        let (eye, center) = (Vec3::new(1.0, 2.0, 3.0), Vec3::new(11.0, 2.5, 1.0));
+        let cam = crate::scene::Camera { eye: eye.to_array(), center: center.to_array(), up: [0.0, 1.0, 0.0] };
+        let v = custom_view_proj_3d(&cam, 16.0 / 9.0, 70.0, 0.05, 5000.0, [0.0; 3]);
+        // a triangle facing the eye winds on screen as the XY plane does in front of the unturned camera
+        let p0 = eye + (center - eye).normalize() * 5.0;
+        let turned = area(v.vp, p0, p0 + v.right, p0 + v.up);
+        let flat = area(v.face, Vec3::new(0.0, 0.0, -5.0), Vec3::new(1.0, 0.0, -5.0), Vec3::new(0.0, 1.0, -5.0));
+        assert!(turned != 0.0 && turned.signum() == flat.signum(), "{turned} {flat}");
+        // so the 3D camera keeps the 2D-scene perspective camera's winding, and a mirrored output flips it
+        let (cam_2d, _) = model_view_proj_3d([1920.0, 1080.0], [1920.0, 1080.0], 50.0, 1.0, [0.0; 3]);
+        assert_eq!(front_face(v.face), front_face(cam_2d));
+        let mirror = Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0));
+        assert_ne!(front_face(mirror * v.face), front_face(v.face));
+        assert_eq!(persp_front_face(v.face, Mat4::IDENTITY, true), persp_front_face(cam_2d, Mat4::IDENTITY, true));
+    }
+
+    #[test]
+    fn scene_3d_projection_shares_the_2d_scene_perspective_camera_conventions() {
+        // model_view_proj_3d (2D scenes like 3437487219) is proj_3d over the visible region, near 5, behind a translation to the eye
+        let (scene, out, fov) = ([1920.0, 1080.0], [2560.0, 1080.0], 50.0);
+        let (cam, eye) = model_view_proj_3d(scene, out, fov, 1.0, [0.0; 3]);
+        let s = (out[0] / scene[0]).max(out[1] / scene[1]);
+        let (vw, vh) = (out[0] / s, out[1] / s);
+        let want = proj_3d(vw / vh, fov, 5.0, 15000f32.max(eye.z + 1000.0)) * Mat4::from_translation(-eye);
+        for (a, b) in cam.to_cols_array().iter().zip(want.to_cols_array()) {
+            assert!((a - b).abs() <= 1e-6 * b.abs().max(1.0), "{cam:?} vs {want:?}");
+        }
     }
 
     #[test]

@@ -49,6 +49,10 @@ The static 3D models in item `3437487219` (`Earth.mdl` and `Cloud_Cover.mdl`, bo
 
 After all meshes, trailing chunks start with `(cstr chunk_magic, u32 end_offset)` up to an empty magic string (`""`) at EOF, where `end_offset` is the absolute byte offset of the end of that chunk.
 
+### Legacy static format (`MDLV0004`, header `vfmt = 9`)
+
+Older 3D scenes (such as Workshop item `3860990311`) store static meshes as `MDLV0004`: the vertex format `9` appears once in the header (no per-mesh `vflags` or bounding box) and there are no trailing sections. Each mesh contains `mat_count` material paths, `u32 mesh_flags` (skipping one extra `u32` if `mesh_flags & 2 != 0`), `u32 vbytes_len` of 20-byte vertices (`pos: f32x3`, `uv: f32x2`), and `u32 ibytes_len` of `u16` triangle indices. `src/mdl.rs` widens each 20-byte vertex into the 48-byte static layout above (zero normal and tangent, UV at offset `40`).
+
 ## Skeleton (`MDLS`)
 
 After `magic` (`"MDLS0002"`..`"MDLS0004"`) and `u32 end_offset`:
