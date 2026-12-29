@@ -7,7 +7,7 @@ use crate::render::{Align, Grade, Scaling};
 use crate::scene::PostProcessing;
 use crate::tex::TextureResolution;
 use crate::vk::{Msaa, R};
-use crate::wl::LayerLevel;
+use crate::wl::{LayerLevel, WinState};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -397,17 +397,18 @@ impl Settings {
 /// Resolve the effective playback action for a set of mapped windows and system states.
 ///
 /// Precedence:
-/// - For each window, each active condition (`focused`, `maximized`, `fullscreen`) starts
-///   at its global default from `rules`; the first matching `application_rules` entry for
-///   that window and condition overrides it (so `"play"` can exempt an app from global
-///   `"pause"` or `"stop"`).
+/// - For each window, `state` carries raw protocol flags (`focused`, `maximized`, `fullscreen`).
+///   - `focused` applies when `state.focused`; the first matching `application_rules` entry overrides `rules.focused`.
+///   - `maximized` and `fullscreen` match the first applicable `application_rules` entry whenever the raw
+///     flag is set (even if unfocused). Without a matching application rule, global `rules.maximized` and
+///     `rules.fullscreen` only apply while `state.focused` is true.
 /// - The first matching `"running"` rule for each window adds its action on top.
 /// - System-wide rules (`audio`, `battery`, `sleep`) fold in with `Action::max`.
 /// - Across all windows and conditions, the strongest action wins (`Run < Mute < Pause < Stop`).
 pub fn action_with_apps<'a>(
     rules: Rules,
     app_rules: &[ApplicationRule],
-    windows: impl IntoIterator<Item = (&'a str, [bool; 3])>,
+    windows: impl IntoIterator<Item = (&'a str, WinState)>,
     loud: Option<bool>,
     battery: bool,
     asleep: bool,
@@ -420,19 +421,20 @@ pub fn action_with_apps<'a>(
     let mut best = [(battery, rules.battery), (asleep, rules.sleep)].into_iter().filter(|w| w.0).map(|w| w.1).fold(audio, Action::max);
     for (app_id, state) in windows {
         let mut win_action = Action::Run;
-        let active = [
-            (AppCondition::Focused, state[0], rules.focused),
-            (AppCondition::Maximized, state[1], rules.maximized),
-            (AppCondition::Fullscreen, state[2], rules.fullscreen),
+        let conditions = [
+            (AppCondition::Focused, state.focused, state.focused, rules.focused),
+            (AppCondition::Maximized, state.maximized, state.focused, rules.maximized),
+            (AppCondition::Fullscreen, state.fullscreen, state.focused, rules.fullscreen),
         ];
-        for (cond, on, default) in active {
+        for (cond, on, global_on, default) in conditions {
             if !on {
                 continue;
             }
-            let a = app_rules
-                .iter()
-                .find(|r| r.condition == cond && app_matches(&r.app, app_id))
-                .map_or(default, |r| r.action);
+            let a = match app_rules.iter().find(|r| r.condition == cond && app_matches(&r.app, app_id)) {
+                Some(r) => r.action,
+                None if global_on => default,
+                None => Action::Run,
+            };
             win_action = win_action.max(a);
         }
         if let Some(r) = app_rules.iter().find(|r| r.condition == AppCondition::Running && app_matches(&r.app, app_id)) {
@@ -444,7 +446,7 @@ pub fn action_with_apps<'a>(
 }
 
 #[cfg(test)]
-pub fn action(rules: Rules, window: [bool; 3], loud: Option<bool>, battery: bool, asleep: bool) -> Action {
+pub fn action(rules: Rules, window: WinState, loud: Option<bool>, battery: bool, asleep: bool) -> Action {
     action_with_apps(rules, &[], [("", window)], loud, battery, asleep)
 }
 
@@ -1650,70 +1652,110 @@ mod tests {
     fn application_rules_override_global_condition_per_window_and_respect_precedence() {
         let r = Rules::default();
         let rule = |app: &str, condition: AppCondition, action: Action| ApplicationRule { app: app.into(), condition, action };
+        let ws = |focused, maximized, fullscreen| WinState { focused, maximized, fullscreen };
 
         // Global maximized=Pause, Firefox maximized=Run -> Run when only Firefox is maximized.
         let rules_ff = [rule("firefox", AppCondition::Maximized, Action::Run)];
-        assert_eq!(action_with_apps(r, &rules_ff, [("org.mozilla.firefox", [true, true, false])], Some(false), false, false), Action::Run);
+        assert_eq!(action_with_apps(r, &rules_ff, [("org.mozilla.firefox", ws(true, true, false))], Some(false), false, false), Action::Run);
 
         // Firefox exempted, another window maximized -> global Pause wins across windows.
-        assert_eq!(action_with_apps(r, &rules_ff, [("org.mozilla.firefox", [true, true, false]), ("code", [true, true, false])], Some(false), false, false), Action::Pause);
+        assert_eq!(action_with_apps(r, &rules_ff, [("org.mozilla.firefox", ws(true, true, false)), ("code", ws(true, true, false))], Some(false), false, false), Action::Pause);
 
         // Global fullscreen=Stop, mpv fullscreen=Mute -> Mute overrides Stop for mpv.
         let rules_mpv = [rule("mpv", AppCondition::Fullscreen, Action::Mute)];
-        assert_eq!(action_with_apps(r, &rules_mpv, [("mpv", [true, false, true])], Some(false), false, false), Action::Mute);
+        assert_eq!(action_with_apps(r, &rules_mpv, [("mpv", ws(true, false, true))], Some(false), false, false), Action::Mute);
 
         // Running rule applies even when the window is unfocused.
         let rules_blender = [rule("blender", AppCondition::Running, Action::Stop)];
-        assert_eq!(action_with_apps(r, &rules_blender, [("blender", [false, false, false])], Some(false), false, false), Action::Stop);
-        assert_eq!(action_with_apps(r, &rules_blender, [("org.mozilla.firefox", [true, false, false])], Some(false), false, false), Action::Run);
+        assert_eq!(action_with_apps(r, &rules_blender, [("blender", ws(false, false, false))], Some(false), false, false), Action::Stop);
+        assert_eq!(action_with_apps(r, &rules_blender, [("org.mozilla.firefox", ws(true, false, false))], Some(false), false, false), Action::Run);
 
         // Running rule folds with global window rules rather than disabling them.
         let rules_obs = [rule("obs", AppCondition::Running, Action::Run)];
-        assert_eq!(action_with_apps(r, &rules_obs, [("com.obsproject.Studio", [true, false, true])], Some(false), false, false), Action::Stop);
+        assert_eq!(action_with_apps(r, &rules_obs, [("com.obsproject.Studio", ws(true, false, true))], Some(false), false, false), Action::Stop);
 
         // Focused override applies to focused condition.
         let rules_focus = [rule("godot", AppCondition::Focused, Action::Pause)];
-        assert_eq!(action_with_apps(r, &rules_focus, [("org.godotengine.Editor", [true, false, false])], Some(false), false, false), Action::Pause);
+        assert_eq!(action_with_apps(r, &rules_focus, [("org.godotengine.Editor", ws(true, false, false))], Some(false), false, false), Action::Pause);
 
         // First matching rule wins for the same (window, condition), enabling specific exceptions before broad rules.
         let rules_order = [
             rule("code-insiders", AppCondition::Maximized, Action::Run),
             rule("code", AppCondition::Maximized, Action::Pause),
         ];
-        assert_eq!(action_with_apps(r, &rules_order, [("code-insiders", [true, true, false])], Some(false), false, false), Action::Run);
-        assert_eq!(action_with_apps(r, &rules_order, [("code", [true, true, false])], Some(false), false, false), Action::Pause);
+        assert_eq!(action_with_apps(r, &rules_order, [("code-insiders", ws(true, true, false))], Some(false), false, false), Action::Run);
+        assert_eq!(action_with_apps(r, &rules_order, [("code", ws(true, true, false))], Some(false), false, false), Action::Pause);
 
         // System-wide rules (audio, battery, sleep) still apply alongside a "play" window override.
-        assert_eq!(action_with_apps(r, &rules_ff, [("org.mozilla.firefox", [true, true, false])], Some(true), false, false), Action::Mute);
-        assert_eq!(action_with_apps(Rules { battery: Action::Pause, ..r }, &rules_ff, [("org.mozilla.firefox", [true, true, false])], Some(false), true, false), Action::Pause);
-        assert_eq!(action_with_apps(r, &rules_ff, [("org.mozilla.firefox", [true, true, false])], Some(false), false, true), Action::Stop);
+        assert_eq!(action_with_apps(r, &rules_ff, [("org.mozilla.firefox", ws(true, true, false))], Some(true), false, false), Action::Mute);
+        assert_eq!(action_with_apps(Rules { battery: Action::Pause, ..r }, &rules_ff, [("org.mozilla.firefox", ws(true, true, false))], Some(false), true, false), Action::Pause);
+        assert_eq!(action_with_apps(r, &rules_ff, [("org.mozilla.firefox", ws(true, true, false))], Some(false), false, true), Action::Stop);
 
         // Empty app_id never matches an application rule, so global defaults still apply.
-        assert_eq!(action_with_apps(r, &rules_ff, [("", [true, true, false])], Some(false), false, false), Action::Pause);
+        assert_eq!(action_with_apps(r, &rules_ff, [("", ws(true, true, false))], Some(false), false, false), Action::Pause);
+    }
+
+    #[test]
+    fn unfocused_maximized_and_fullscreen_match_only_app_rules() {
+        let r = Rules::default();
+        let rule = |app: &str, condition: AppCondition, action: Action| ApplicationRule { app: app.into(), condition, action };
+        let ws = |focused, maximized, fullscreen| WinState { focused, maximized, fullscreen };
+
+        // Unfocused maximized/fullscreen with no matching app rule does not fire global rules.
+        assert_eq!(action_with_apps(r, &[], [("code", ws(false, true, false))], Some(false), false, false), Action::Run);
+        assert_eq!(action_with_apps(r, &[], [("mpv", ws(false, false, true))], Some(false), false, false), Action::Run);
+        assert_eq!(action_with_apps(r, &[], [("mpv", ws(false, true, true))], Some(false), false, false), Action::Run);
+
+        // Unfocused maximized/fullscreen with a matching app rule fires that app rule.
+        let max_pause = [rule("mpv", AppCondition::Maximized, Action::Pause)];
+        let fs_stop = [rule("mpv", AppCondition::Fullscreen, Action::Stop)];
+        let fs_mute = [rule("mpv", AppCondition::Fullscreen, Action::Mute)];
+        assert_eq!(action_with_apps(r, &max_pause, [("mpv", ws(false, true, false)), ("kitty", ws(true, false, false))], Some(false), false, false), Action::Pause);
+        assert_eq!(action_with_apps(r, &fs_stop, [("mpv", ws(false, false, true)), ("kitty", ws(true, false, false))], Some(false), false, false), Action::Stop);
+        assert_eq!(action_with_apps(r, &fs_mute, [("mpv", ws(false, false, true)), ("kitty", ws(true, false, false))], Some(false), false, false), Action::Mute);
+
+        // Unfocused window matching a maximized app rule does not leak global fullscreen=Stop.
+        assert_eq!(action_with_apps(r, &max_pause, [("mpv", ws(false, true, true))], Some(false), false, false), Action::Pause);
+
+        // First matching rule wins while unfocused too (specific Play exception before broader Pause).
+        let rules_order = [
+            rule("code-insiders", AppCondition::Maximized, Action::Run),
+            rule("code", AppCondition::Maximized, Action::Pause),
+        ];
+        assert_eq!(action_with_apps(r, &rules_order, [("code-insiders", ws(false, true, false))], Some(false), false, false), Action::Run);
+        assert_eq!(action_with_apps(r, &rules_order, [("code", ws(false, true, false))], Some(false), false, false), Action::Pause);
+
+        // Focused maximized with Play rule still exempts the app from global maximized=Pause.
+        let exempt_mpv = [rule("mpv", AppCondition::Maximized, Action::Run)];
+        assert_eq!(action_with_apps(r, &exempt_mpv, [("mpv", ws(true, true, false))], Some(false), false, false), Action::Run);
+        assert_eq!(action_with_apps(r, &exempt_mpv, [("mpv", ws(false, true, false))], Some(false), false, false), Action::Run);
     }
 
     #[test]
     fn the_strongest_matching_rule_wins() {
         let r = Rules::default();
-        assert_eq!(action(r, [false; 3], Some(false), false, false), Action::Run);
-        assert_eq!(action(r, [true, false, false], Some(false), false, false), Action::Run);
-        assert_eq!(action(r, [true, true, false], Some(false), false, false), Action::Pause);
-        assert_eq!(action(r, [true, true, true], Some(true), false, false), Action::Stop);
-        assert_eq!(action(r, [true, false, false], Some(true), false, false), Action::Mute);
-        assert_eq!(action(r, [false; 3], None, false, false), Action::Mute);
-        assert_eq!(action(Rules { audio: Action::Pause, ..r }, [false; 3], None, false, false), Action::Run);
-        assert_eq!(action(Rules { audio: Action::Pause, ..r }, [false; 3], Some(true), false, false), Action::Pause);
-        assert_eq!(action(r, [false; 3], Some(false), true, false), Action::Run);
-        assert_eq!(action(Rules { battery: Action::Pause, ..r }, [false; 3], Some(false), true, false), Action::Pause);
-        assert_eq!(action(Rules { battery: Action::Pause, ..r }, [true, true, true], Some(false), true, false), Action::Stop);
-        assert_eq!(action(Rules { battery: Action::Stop, ..r }, [false; 3], Some(false), false, false), Action::Run);
-        assert_eq!(action(r, [false; 3], Some(false), false, true), Action::Stop);
-        assert_eq!(action(Rules { sleep: Action::Run, ..r }, [false; 3], Some(false), false, true), Action::Run);
-        assert_eq!(action(Rules { sleep: Action::Mute, ..r }, [false; 3], Some(false), false, true), Action::Mute);
-        assert_eq!(action(Rules { sleep: Action::Pause, ..r }, [false; 3], Some(false), false, true), Action::Pause);
-        assert_eq!(action(Rules { sleep: Action::Pause, fullscreen: Action::Stop, ..r }, [true, true, true], Some(false), false, true), Action::Stop);
-        assert_eq!(action(Rules { sleep: Action::Mute, battery: Action::Pause, ..r }, [false; 3], Some(false), true, true), Action::Pause);
-        assert_eq!(action(Rules { sleep: Action::Stop, ..r }, [false; 3], Some(false), false, false), Action::Run);
+        let ws = |focused, maximized, fullscreen| WinState { focused, maximized, fullscreen };
+        assert_eq!(action(r, ws(false, false, false), Some(false), false, false), Action::Run);
+        assert_eq!(action(r, ws(false, true, false), Some(false), false, false), Action::Run);
+        assert_eq!(action(r, ws(false, false, true), Some(false), false, false), Action::Run);
+        assert_eq!(action(r, ws(true, false, false), Some(false), false, false), Action::Run);
+        assert_eq!(action(r, ws(true, true, false), Some(false), false, false), Action::Pause);
+        assert_eq!(action(r, ws(true, true, true), Some(true), false, false), Action::Stop);
+        assert_eq!(action(r, ws(true, false, false), Some(true), false, false), Action::Mute);
+        assert_eq!(action(r, ws(false, false, false), None, false, false), Action::Mute);
+        assert_eq!(action(Rules { audio: Action::Pause, ..r }, ws(false, false, false), None, false, false), Action::Run);
+        assert_eq!(action(Rules { audio: Action::Pause, ..r }, ws(false, false, false), Some(true), false, false), Action::Pause);
+        assert_eq!(action(r, ws(false, false, false), Some(false), true, false), Action::Run);
+        assert_eq!(action(Rules { battery: Action::Pause, ..r }, ws(false, false, false), Some(false), true, false), Action::Pause);
+        assert_eq!(action(Rules { battery: Action::Pause, ..r }, ws(true, true, true), Some(false), true, false), Action::Stop);
+        assert_eq!(action(Rules { battery: Action::Stop, ..r }, ws(false, false, false), Some(false), false, false), Action::Run);
+        assert_eq!(action(r, ws(false, false, false), Some(false), false, true), Action::Stop);
+        assert_eq!(action(Rules { sleep: Action::Run, ..r }, ws(false, false, false), Some(false), false, true), Action::Run);
+        assert_eq!(action(Rules { sleep: Action::Mute, ..r }, ws(false, false, false), Some(false), false, true), Action::Mute);
+        assert_eq!(action(Rules { sleep: Action::Pause, ..r }, ws(false, false, false), Some(false), false, true), Action::Pause);
+        assert_eq!(action(Rules { sleep: Action::Pause, fullscreen: Action::Stop, ..r }, ws(true, true, true), Some(false), false, true), Action::Stop);
+        assert_eq!(action(Rules { sleep: Action::Mute, battery: Action::Pause, ..r }, ws(false, false, false), Some(false), true, true), Action::Pause);
+        assert_eq!(action(Rules { sleep: Action::Stop, ..r }, ws(false, false, false), Some(false), false, false), Action::Run);
     }
 
     #[test]
