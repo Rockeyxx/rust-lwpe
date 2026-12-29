@@ -5,8 +5,42 @@
 #include <gtk-layer-shell/gtk-layer-shell.h>
 #include <webkit2/webkit2.h>
 #include <glib-unix.h>
+#include <stdio.h>
 #include <string.h>
 #include <unistd.h>
+
+#define MIN_WINDOW_SIZE 64
+#define MAX_WINDOW_SIZE 8192
+
+static int parse_side(const char **p, int *out) {
+    const char *s = *p;
+    int v = 0;
+    if (*s < '0' || *s > '9') return 0;
+    while (*s >= '0' && *s <= '9') {
+        int d = *s - '0';
+        if (v > (MAX_WINDOW_SIZE - d) / 10) return 0;
+        v = v * 10 + d;
+        s++;
+    }
+    if (v < MIN_WINDOW_SIZE) return 0;
+    *p = s;
+    *out = v;
+    return 1;
+}
+
+static int parse_window_size(const char *s, int *out_w, int *out_h) {
+    if (!s || !s[0]) return 0;
+    int w = 0, h = 0;
+    const char *p = s;
+    if (!parse_side(&p, &w)) return 0;
+    if (*p != 'x' && *p != 'X') return 0;
+    p++;
+    if (!parse_side(&p, &h)) return 0;
+    if (*p != '\0') return 0;
+    *out_w = w;
+    *out_h = h;
+    return 1;
+}
 
 static gboolean on_stdin(gint fd, GIOCondition cond, gpointer wv) {
     char c;
@@ -170,6 +204,8 @@ int main(int argc, char **argv) {
     const char *html_path = NULL;
     const char *props_path = NULL;
     const char *extra_js = NULL;
+    int window_mode = 0;
+    int win_w = 0, win_h = 0;
     GtkLayerShellLayer layer = GTK_LAYER_SHELL_LAYER_BACKGROUND;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--output") == 0 && i + 1 < argc) {
@@ -181,6 +217,17 @@ int main(int argc, char **argv) {
             } else if (strcmp(lvl, "background") == 0) {
                 layer = GTK_LAYER_SHELL_LAYER_BACKGROUND;
             }
+        } else if (strcmp(argv[i], "--window") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "rust-lwpe-web: --window requires WxH (%d..=%d)\n", MIN_WINDOW_SIZE, MAX_WINDOW_SIZE);
+                return 2;
+            }
+            const char *val = argv[++i];
+            if (!parse_window_size(val, &win_w, &win_h)) {
+                fprintf(stderr, "rust-lwpe-web: invalid --window size '%s' (expected WxH, %d..=%d)\n", val, MIN_WINDOW_SIZE, MAX_WINDOW_SIZE);
+                return 2;
+            }
+            window_mode = 1;
         } else if (strcmp(argv[i], "--script") == 0 && i + 1 < argc) {
             extra_js = argv[++i];
         } else if (strcmp(argv[i], "--props") == 0 && i + 1 < argc) {
@@ -208,13 +255,21 @@ int main(int argc, char **argv) {
     gtk_init(&argc, &argv);
 
     GtkWidget *win = gtk_window_new(GTK_WINDOW_TOPLEVEL);
-    gtk_layer_init_for_window(GTK_WINDOW(win));
-    gtk_layer_set_layer(GTK_WINDOW(win), layer);
-    gtk_layer_set_exclusive_zone(GTK_WINDOW(win), -1);
-    gtk_layer_set_keyboard_mode(GTK_WINDOW(win), GTK_LAYER_SHELL_KEYBOARD_MODE_NONE);
-    gtk_layer_set_namespace(GTK_WINDOW(win), "rust-lwpe-web");
-    for (int e = 0; e < 4; e++) gtk_layer_set_anchor(GTK_WINDOW(win), e, TRUE);
-    select_output(GTK_WINDOW(win), output);
+    if (window_mode) {
+        gtk_window_set_title(GTK_WINDOW(win), "rust-lwpe");
+        gtk_window_set_decorated(GTK_WINDOW(win), TRUE);
+        gtk_window_set_resizable(GTK_WINDOW(win), TRUE);
+        gtk_window_set_default_size(GTK_WINDOW(win), win_w, win_h);
+        g_signal_connect(win, "destroy", G_CALLBACK(gtk_main_quit), NULL);
+    } else {
+        gtk_layer_init_for_window(GTK_WINDOW(win));
+        gtk_layer_set_layer(GTK_WINDOW(win), layer);
+        gtk_layer_set_exclusive_zone(GTK_WINDOW(win), -1);
+        gtk_layer_set_keyboard_mode(GTK_WINDOW(win), GTK_LAYER_SHELL_KEYBOARD_MODE_NONE);
+        gtk_layer_set_namespace(GTK_WINDOW(win), "rust-lwpe-web");
+        for (int e = 0; e < 4; e++) gtk_layer_set_anchor(GTK_WINDOW(win), e, TRUE);
+        select_output(GTK_WINDOW(win), output);
+    }
 
     WebKitUserContentManager *ucm = webkit_user_content_manager_new();
     WebKitUserScript *script = webkit_user_script_new(

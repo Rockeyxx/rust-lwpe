@@ -2,7 +2,7 @@
 
 use crate::render::Grade;
 use crate::vk::R;
-use crate::wl::LayerLevel;
+use crate::wl::{LayerLevel, MAX_WINDOW_SIZE, MIN_WINDOW_SIZE, clamp_window_size};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::io::Write;
@@ -105,8 +105,7 @@ window.wallpaperRequestRandomFileForProperty=function(k,cb){{if(!R[k]){{(Q[k]=Q[
     )
 }
 
-pub fn build_args(html: &Path, output: Option<&str>, layer: LayerLevel, props: Option<&Path>, volume: f32, grade: &Grade, dirs: &[DirProp]) -> Vec<String> {
-    let mut args = vec!["--layer".to_string(), if layer == LayerLevel::Background { "background" } else { "bottom" }.to_string()];
+fn build_args_with(mut args: Vec<String>, output: Option<&str>, html: &Path, props: Option<&Path>, volume: f32, grade: &Grade, dirs: &[DirProp]) -> Vec<String> {
     let dir_js = (!dirs.is_empty()).then(|| dirs_js(dirs));
     let script = (volume < 1.0).then(|| volume_js(volume)).into_iter().chain(grade_js(grade)).chain(dir_js).collect::<String>();
     if !script.is_empty() {
@@ -128,20 +127,43 @@ pub fn build_args(html: &Path, output: Option<&str>, layer: LayerLevel, props: O
     args
 }
 
+pub fn build_args(html: &Path, output: Option<&str>, layer: LayerLevel, props: Option<&Path>, volume: f32, grade: &Grade, dirs: &[DirProp]) -> Vec<String> {
+    let mode = vec!["--layer".to_string(), if layer == LayerLevel::Background { "background" } else { "bottom" }.to_string()];
+    build_args_with(mode, output, html, props, volume, grade, dirs)
+}
+
+pub fn build_window_args(html: &Path, size: (u32, u32), props: Option<&Path>, volume: f32, grade: &Grade, dirs: &[DirProp]) -> Vec<String> {
+    let (w, h) = clamp_window_size(size.0, size.1);
+    let mode = vec!["--window".to_string(), format!("{w}x{h}")];
+    build_args_with(mode, None, html, props, volume, grade, dirs)
+}
+
 pub fn apply_output_device(cmd: &mut Command, device: Option<&str>) {
     if let Some(sink) = device.and_then(crate::sound::parse_output_device) {
         cmd.env("PULSE_SINK", sink);
     }
 }
 
-pub fn spawn(html: &Path, output: Option<&str>, layer: LayerLevel, props: Option<&Path>, volume: f32, grade: &Grade, dirs: &[DirProp], audio_output_device: Option<&str>) -> R<Child> {
+fn spawn_with_args(args: Vec<String>, audio_output_device: Option<&str>) -> R<Child> {
     let bin = helper_path().ok_or("rust-lwpe-web helper not built or found in PATH")?;
     let mut cmd = Command::new(bin);
-    cmd.args(build_args(html, output, layer, props, volume, grade, dirs)).stdin(Stdio::piped());
+    cmd.args(args).stdin(Stdio::piped());
     apply_output_device(&mut cmd, audio_output_device);
     crate::sound::die_with_parent(&mut cmd)
         .spawn()
         .map_err(|e| format!("web helper spawn: {e}").into())
+}
+
+pub fn spawn(html: &Path, output: Option<&str>, layer: LayerLevel, props: Option<&Path>, volume: f32, grade: &Grade, dirs: &[DirProp], audio_output_device: Option<&str>) -> R<Child> {
+    spawn_with_args(build_args(html, output, layer, props, volume, grade, dirs), audio_output_device)
+}
+
+pub fn spawn_window(html: &Path, size: (u32, u32), props: Option<&Path>, volume: f32, grade: &Grade, dirs: &[DirProp], audio_output_device: Option<&str>) -> R<Child> {
+    let (w, h) = size;
+    if !(MIN_WINDOW_SIZE..=MAX_WINDOW_SIZE).contains(&w) || !(MIN_WINDOW_SIZE..=MAX_WINDOW_SIZE).contains(&h) {
+        return Err(format!("invalid window size {w}x{h} (each side must be {MIN_WINDOW_SIZE}..={MAX_WINDOW_SIZE})").into());
+    }
+    spawn_with_args(build_window_args(html, size, props, volume, grade, dirs), audio_output_device)
 }
 
 pub fn set_muted(child: &mut Child, muted: bool) {
@@ -234,6 +256,34 @@ mod tests {
         assert_eq!(a[3], volume_js(0.5) + &grade_js(&flip).unwrap());
         let a = build_args(Path::new("/tmp/index.html"), None, LayerLevel::Above, None, 1.0, &none, &[]);
         assert_eq!(a[..2], ["--layer", "bottom"]);
+    }
+
+    #[test]
+    fn build_window_args_includes_window_and_omits_layer_and_output() {
+        let none = Grade::default();
+        let a = build_window_args(Path::new("/tmp/index.html"), (1280, 720), Some(Path::new("/tmp/p.json")), 1.0, &none, &[]);
+        assert_eq!(a, vec!["--window", "1280x720", "--props", "/tmp/p.json", "/tmp/index.html"]);
+        assert!(!a.iter().any(|x| x == "--layer" || x == "--output"));
+
+        let clamped = build_window_args(Path::new("/tmp/index.html"), (10, 20000), None, 1.0, &none, &[]);
+        assert_eq!(clamped, vec!["--window", "64x8192", "/tmp/index.html"]);
+
+        let flip = Grade { flip: true, ..Grade::default() };
+        let dirs = [DirProp { key: "all".into(), path: PathBuf::from("/pics"), exts: IMAGE_EXTS, fetchall: true }];
+        let a = build_window_args(Path::new("/tmp/index.html"), (800, 600), Some(Path::new("/tmp/p.json")), 0.5, &flip, &dirs);
+        assert_eq!(a[..3], ["--window", "800x600", "--script"]);
+        assert_eq!(a[3], volume_js(0.5) + &grade_js(&flip).unwrap() + &dirs_js(&dirs));
+        assert!(!a.iter().any(|x| x == "--layer" || x == "--output"));
+        assert!(a.windows(2).any(|w| w == ["--props", "/tmp/p.json"]));
+        assert!(a.windows(4).any(|w| w == ["--dir", "all", "/pics", IMAGE_EXTS]));
+        assert_eq!(a.last().map(String::as_str), Some("/tmp/index.html"));
+    }
+
+    #[test]
+    fn spawn_window_rejects_out_of_bounds_sizes() {
+        let none = Grade::default();
+        assert!(spawn_window(Path::new("/tmp/index.html"), (63, 720), None, 1.0, &none, &[], None).is_err());
+        assert!(spawn_window(Path::new("/tmp/index.html"), (1280, 8193), None, 1.0, &none, &[], None).is_err());
     }
 
     #[test]
