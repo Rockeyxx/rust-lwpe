@@ -289,6 +289,33 @@ fn info_tip(ui: &mut egui::Ui, text: &str) -> egui::Response {
     resp.on_hover_cursor(egui::CursorIcon::Help).on_hover_text(text)
 }
 
+fn wallpaper_label(item: &Item) -> String {
+    format!("{} ({})", item.title, item.id)
+}
+
+/// What a load rule's target list shows as chosen: a target that is gone keeps its saved name.
+fn rule_target_label(rule: &model::ApplicationRule, items: &[Item]) -> String {
+    if rule.file.is_empty() {
+        return "Choose…".into();
+    }
+    let item = items.iter().find(|i| rule.action == "loadwallpaper" && i.id == rule.file);
+    item.map_or_else(|| rule.file.clone(), wallpaper_label)
+}
+
+/// The targets a load rule can have, as `(file, label)`. A saved one that is gone comes first.
+fn rule_targets(rule: &model::ApplicationRule, items: &[Item], playlists: &[String], profiles: &[profiles::LocalProfile]) -> Vec<(String, String)> {
+    let named = |n: &String| (n.clone(), n.clone());
+    let mut out: Vec<(String, String)> = match rule.action.as_str() {
+        "loadwallpaper" => items.iter().filter(|i| i.supported).map(|i| (i.id.clone(), wallpaper_label(i))).collect(),
+        "loadplaylist" => playlists.iter().map(named).collect(),
+        _ => profiles.iter().map(|p| named(&p.name)).collect(),
+    };
+    if !rule.file.is_empty() && !out.iter().any(|t| t.0 == rule.file) {
+        out.insert(0, (rule.file.clone(), rule_target_label(rule, items)));
+    }
+    out
+}
+
 /// Adds a system font for the chars in `text` that egui's bundled fonts cannot draw, so they don't show as boxes.
 fn load_fallback_fonts(ctx: &egui::Context, text: &str, checked: &mut HashSet<char>, files: &mut Vec<(String, u32)>) {
     for chars in model::font_groups(&undrawable(text, checked)) {
@@ -2194,6 +2221,10 @@ impl App {
         self.capturing = None;
         self.settings = Settings::from_json(&model::read_json(&model::config_dir().join("settings.json")));
         self.media_blocklist_text = self.settings.media_blocklist.join(", ");
+        if show {
+            self.playlist_names = model::playlist_names(&self.playlists_dir);
+            self.profile_entries = profiles::list_profiles(&self.profiles_dir);
+        }
         self.sinks.clear();
         self.sinks_loaded = false;
         self.sinks_rx = show.then(|| spawn_sinks(ctx.clone()));
@@ -2209,12 +2240,12 @@ impl App {
         egui::CollapsingHeader::new(header).id_salt("application_rules").show(ui, |ui| {
             let mut remove = None;
             let conditions = model::APP_CONDITIONS;
-            let actions = [("play", "Keep running"), ("mute", "Mute"), ("pause", "Pause"), ("stop", "Stop (free memory)")];
+            let actions = model::APP_ACTIONS;
             if count == 0 {
                 ui.label(egui::RichText::new("No application rules.").small().weak());
             } else {
                 egui::ScrollArea::vertical().id_salt("app_rules_scroll").max_height(180.0).show(ui, |ui| {
-                    egui::Grid::new("application_rules_grid").num_columns(4).show(ui, |ui| {
+                    egui::Grid::new("application_rules_grid").num_columns(5).show(ui, |ui| {
                         for (i, rule) in self.settings.application_rules.iter_mut().enumerate() {
                             let r = ui.add(
                                 egui::TextEdit::singleline(&mut rule.app)
@@ -2243,9 +2274,24 @@ impl App {
                                 .width(120.0)
                                 .show_ui(ui, |ui| {
                                     for (v, n) in actions {
-                                        ui.selectable_value(&mut rule.action, v.to_string(), n);
+                                        if ui.selectable_value(&mut rule.action, v.to_string(), n).changed() {
+                                            rule.file.clear();
+                                        }
                                     }
                                 });
+                            if rule.loads() {
+                                egui::ComboBox::from_id_salt(("app_rule_file", i))
+                                    .selected_text(rule_target_label(rule, &self.items))
+                                    .width(150.0)
+                                    .truncate()
+                                    .show_ui(ui, |ui| {
+                                        for (file, label) in rule_targets(rule, &self.items, &self.playlist_names, &self.profile_entries) {
+                                            ui.selectable_value(&mut rule.file, file, label);
+                                        }
+                                    });
+                            } else {
+                                ui.label("");
+                            }
                             if ui.small_button("Remove").clicked() {
                                 remove = Some(i);
                             }
@@ -2262,7 +2308,7 @@ impl App {
                 if ui.add_enabled(can_add, egui::Button::new("Add rule")).clicked() {
                     self.settings.application_rules.push(model::ApplicationRule::default());
                 }
-                info_tip(ui, "Matches window app_id (or PulseAudio/PipeWire stream name, binary, or app id for audio rules) as a case-insensitive substring (max 64 rules). Maximized, fullscreen, and audio match even when unfocused; play does not override the global audio rule.");
+                info_tip(ui, "Matches window app_id (or PulseAudio/PipeWire stream name, binary, or app id for audio rules) as a case-insensitive substring (max 64 rules). Maximized, fullscreen, and audio match even when unfocused; play does not override the global audio rule. Load wallpaper, playlist, and profile last while the rule matches, then your own choice returns; the first matching load rule wins, a profile covers every screen, and a paused or stopped screen changes when it plays again. Rules without an app or a target are not saved.");
             });
         });
     }
@@ -2992,6 +3038,27 @@ esac
         assert_eq!(plays, ["play 42 --output DP-2", "play 42 --output eDP-1", "play 42 --output DP-2"]);
         app.stop().unwrap();
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn load_rule_targets_list_what_is_installed_and_keep_a_missing_one() {
+        let item = |id: &str, supported| Item { id: id.into(), kind: "scene".into(), title: format!("T{id}"), supported, path: PathBuf::new(), sound: false, mouse: false, particles: false, audio: false, aspect: None, align: true };
+        let items = [item("1", true), item("2", false)];
+        let playlists = ["Mix".to_string()];
+        let profile = profiles::LocalProfile { name: "Work".into(), displays: Default::default(), screens: Default::default(), playlists: Default::default(), options: Default::default() };
+        let rule = |action: &str, file: &str| model::ApplicationRule { action: action.into(), file: file.into(), ..Default::default() };
+        let targets = |rule: &model::ApplicationRule| rule_targets(rule, &items, &playlists, std::slice::from_ref(&profile));
+        let pair = |file: &str, label: &str| (file.to_string(), label.to_string());
+
+        assert_eq!(targets(&rule("loadwallpaper", "1")), [pair("1", "T1 (1)")]);
+        assert_eq!(targets(&rule("loadwallpaper", "/w/gone")), [pair("/w/gone", "/w/gone"), pair("1", "T1 (1)")]);
+        assert_eq!(targets(&rule("loadplaylist", "")), [pair("Mix", "Mix")]);
+        assert_eq!(targets(&rule("loadprofile", "Gone")), [pair("Gone", "Gone"), pair("Work", "Work")]);
+
+        assert_eq!(rule_target_label(&rule("loadwallpaper", ""), &items), "Choose…");
+        assert_eq!(rule_target_label(&rule("loadwallpaper", "1"), &items), "T1 (1)");
+        // A playlist may be named like a wallpaper id.
+        assert_eq!(rule_target_label(&rule("loadplaylist", "1"), &items), "1");
     }
 
     #[test]

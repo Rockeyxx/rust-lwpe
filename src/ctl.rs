@@ -223,6 +223,8 @@ pub fn config_dir() -> PathBuf {
 pub const MAX_APPLICATION_RULES: usize = 64;
 /// Maximum byte length of an application rule's `app` pattern.
 pub const MAX_APPLICATION_RULE_APP_LEN: usize = 256;
+/// Maximum byte length of the `file` a `load*` application rule names.
+pub const MAX_APPLICATION_RULE_FILE_LEN: usize = 512;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AppCondition {
@@ -257,11 +259,36 @@ impl AppCondition {
     }
 }
 
+/// What a `load*` application rule shows while it matches.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum LoadTarget {
+    /// A Workshop id or a wallpaper folder.
+    Wallpaper(String),
+    Playlist(String),
+    Profile(String),
+}
+
+impl std::fmt::Display for LoadTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Wallpaper(file) => write!(f, "wallpaper {file}"),
+            Self::Playlist(name) => write!(f, "playlist {name}"),
+            Self::Profile(name) => write!(f, "profile {name}"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RuleAction {
+    Playback(Action),
+    Load(LoadTarget),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ApplicationRule {
     pub app: String,
     pub condition: AppCondition,
-    pub action: Action,
+    pub action: RuleAction,
 }
 
 pub fn sanitize_app_name(raw: &str) -> Option<String> {
@@ -273,6 +300,25 @@ pub fn app_matches(pattern: &str, app_id: &str) -> bool {
     let Some(p) = sanitize_app_name(pattern) else { return false };
     let id = app_id.trim();
     !id.is_empty() && id.to_lowercase().contains(&p.to_lowercase())
+}
+
+/// A rule's `action`, with the `file` that the `load*` actions need. None when either is invalid.
+fn parse_rule_action(rule: &serde_json::Map<String, Value>) -> Option<RuleAction> {
+    let action = rule.get("action");
+    if let Some(a) = parse_action(action) {
+        return Some(RuleAction::Playback(a));
+    }
+    let file = rule.get("file")?.as_str()?;
+    if file.trim().is_empty() || file.len() > MAX_APPLICATION_RULE_FILE_LEN || file.chars().any(char::is_control) {
+        return None;
+    }
+    let target = match action?.as_str()? {
+        "loadwallpaper" => LoadTarget::Wallpaper(file.to_string()),
+        "loadplaylist" if crate::playlist::valid_name(file) => LoadTarget::Playlist(file.to_string()),
+        "loadprofile" if crate::profile::valid_name(file) => LoadTarget::Profile(file.to_string()),
+        _ => return None,
+    };
+    Some(RuleAction::Load(target))
 }
 
 pub fn parse_application_rules(v: Option<&Value>) -> Vec<ApplicationRule> {
@@ -287,7 +333,7 @@ pub fn parse_application_rules(v: Option<&Value>) -> Vec<ApplicationRule> {
         let Some(obj) = entry.as_object() else { continue };
         let Some(app) = obj.get("app").and_then(Value::as_str).and_then(sanitize_app_name) else { continue };
         let Some(condition) = obj.get("condition").and_then(Value::as_str).and_then(AppCondition::parse) else { continue };
-        let Some(action) = parse_action(obj.get("action")) else { continue };
+        let Some(action) = parse_rule_action(obj) else { continue };
         out.push(ApplicationRule { app, condition, action });
     }
     out
@@ -407,6 +453,44 @@ impl Settings {
     }
 }
 
+/// The playback action of the first rule for `condition` that matches `app`. `load*` rules are skipped.
+fn playback_rule(app_rules: &[ApplicationRule], condition: AppCondition, app: &str) -> Option<Action> {
+    app_rules.iter().find_map(|r| match r.action {
+        RuleAction::Playback(a) if r.condition == condition && app_matches(&r.app, app) => Some(a),
+        _ => None,
+    })
+}
+
+/// The first `load*` rule, in list order, that a window or an app playing audio meets.
+///
+/// `load*` rules choose what is shown and playback rules choose whether it runs, so neither hides
+/// the other: a `load*` rule does not exempt a window from the global maximized or fullscreen rule,
+/// and a wallpaper that a rule loaded is still muted, paused or stopped. As with playback rules,
+/// maximized and fullscreen windows match while unfocused.
+pub fn matching_load_rule<'r, 'a>(
+    app_rules: &'r [ApplicationRule],
+    windows: impl IntoIterator<Item = (&'a str, WinState)>,
+    audio_apps: &[String],
+) -> Option<&'r LoadTarget> {
+    let first = |app: &str, meets: &dyn Fn(AppCondition) -> bool| {
+        app_rules.iter().position(|r| matches!(r.action, RuleAction::Load(_)) && meets(r.condition) && app_matches(&r.app, app))
+    };
+    let on_window = windows.into_iter().filter_map(|(app_id, state)| {
+        first(app_id, &|c| match c {
+            AppCondition::Running => true,
+            AppCondition::Focused => state.focused,
+            AppCondition::Maximized => state.maximized,
+            AppCondition::Fullscreen => state.fullscreen,
+            AppCondition::Audio => false,
+        })
+    });
+    let on_audio = audio_apps.iter().filter_map(|name| first(name, &|c| c == AppCondition::Audio));
+    match &app_rules[on_window.chain(on_audio).min()?].action {
+        RuleAction::Load(target) => Some(target),
+        RuleAction::Playback(_) => None,
+    }
+}
+
 /// Resolve the effective playback action for a set of mapped windows and system states.
 ///
 /// Precedence:
@@ -421,6 +505,7 @@ impl Settings {
 ///   not exempt an app from the global `audio` rule, because `loud` does not say which app it heard.
 /// - System-wide rules (`audio`, `battery`, `sleep`) fold in with `Action::max`.
 /// - Across all windows and conditions, the strongest action wins (`Run < Mute < Pause < Stop`).
+/// - `load*` rules play no part here; see [`matching_load_rule`].
 #[cfg(test)]
 pub fn action_with_apps<'a>(
     rules: Rules,
@@ -460,21 +545,21 @@ pub fn action_with_apps_and_audio<'a>(
             if !on {
                 continue;
             }
-            let a = match app_rules.iter().find(|r| r.condition == cond && app_matches(&r.app, app_id)) {
-                Some(r) => r.action,
+            let a = match playback_rule(app_rules, cond, app_id) {
+                Some(a) => a,
                 None if global_on => default,
                 None => Action::Run,
             };
             win_action = win_action.max(a);
         }
-        if let Some(r) = app_rules.iter().find(|r| r.condition == AppCondition::Running && app_matches(&r.app, app_id)) {
-            win_action = win_action.max(r.action);
+        if let Some(a) = playback_rule(app_rules, AppCondition::Running, app_id) {
+            win_action = win_action.max(a);
         }
         best = best.max(win_action);
     }
     for name in audio_apps {
-        if let Some(r) = app_rules.iter().find(|r| r.condition == AppCondition::Audio && app_matches(&r.app, name)) {
-            best = best.max(r.action);
+        if let Some(a) = playback_rule(app_rules, AppCondition::Audio, name) {
+            best = best.max(a);
         }
     }
     best
@@ -703,6 +788,12 @@ pub fn wallpaper_props_file(dir: &Path) -> Option<PathBuf> {
 }
 
 pub fn load_wallpaper_props(dir: &Path) -> HashMap<String, Value> {
+    let saved = wallpaper_props_file(dir).and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+    wallpaper_props_with(dir, saved)
+}
+
+/// [`load_wallpaper_props`], with `saved` in place of the wallpaper's own options file.
+pub fn wallpaper_props_with(dir: &Path, saved: Option<Value>) -> HashMap<String, Value> {
     let mut out: HashMap<String, Value> = preset(dir)
         .map(|(_, p)| p.into_iter().filter(|(_, v)| !v.is_null()).map(|(k, v)| match v.as_str().map(|f| dir.join(f)).filter(|f| f.is_file()) {
             Some(f) => (k, Value::from(f.to_string_lossy().trim_start_matches('/'))),
@@ -711,7 +802,7 @@ pub fn load_wallpaper_props(dir: &Path) -> HashMap<String, Value> {
         .into_iter()
         .flatten()
         .collect();
-    if let Some(Value::Object(map)) = wallpaper_props_file(dir).and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice::<Value>(&b).ok()) {
+    if let Some(Value::Object(map)) = saved {
         out.extend(map);
     }
     out
@@ -1214,7 +1305,10 @@ fn handle(eng: &mut Engine, s: UnixStream, assets: Option<&Path>, output: Option
         },
         (Some("next"), name, None) => match eng.next(name) {
             Ok(id) => {
-                save_state(eng);
+                // Not set while an application rule's playlist or profile is what moved on.
+                if std::mem::take(&mut eng.changed) {
+                    save_state(eng);
+                }
                 json!({"ok": true, "playing": id})
             }
             Err(e) => json!({"error": e.to_string()}),
@@ -1649,10 +1743,10 @@ mod tests {
             {"app": "mpv", "condition": "fullscreen", "action": "pause"},
         ])));
         assert_eq!(parsed, vec![
-            ApplicationRule { app: "Firefox".into(), condition: AppCondition::Maximized, action: Action::Run },
-            ApplicationRule { app: max_valid, condition: AppCondition::Running, action: Action::Mute },
-            ApplicationRule { app: "blender".into(), condition: AppCondition::Running, action: Action::Stop },
-            ApplicationRule { app: "mpv".into(), condition: AppCondition::Fullscreen, action: Action::Pause },
+            ApplicationRule { app: "Firefox".into(), condition: AppCondition::Maximized, action: RuleAction::Playback(Action::Run) },
+            ApplicationRule { app: max_valid, condition: AppCondition::Running, action: RuleAction::Playback(Action::Mute) },
+            ApplicationRule { app: "blender".into(), condition: AppCondition::Running, action: RuleAction::Playback(Action::Stop) },
+            ApplicationRule { app: "mpv".into(), condition: AppCondition::Fullscreen, action: RuleAction::Playback(Action::Pause) },
         ]);
 
         let many: Vec<Value> = (0..MAX_APPLICATION_RULES + 10)
@@ -1664,8 +1758,99 @@ mod tests {
         std::fs::write(&p, r#"{"application_rules":[{"app":"steam_app_","condition":"fullscreen","action":"stop"}]}"#).unwrap();
         let s = load_settings_from(&p);
         let _ = std::fs::remove_file(&p);
-        assert_eq!(s.application_rules, vec![ApplicationRule { app: "steam_app_".into(), condition: AppCondition::Fullscreen, action: Action::Stop }]);
+        assert_eq!(s.application_rules, vec![ApplicationRule { app: "steam_app_".into(), condition: AppCondition::Fullscreen, action: RuleAction::Playback(Action::Stop) }]);
         assert!(Settings::default().application_rules.is_empty());
+    }
+
+    #[test]
+    fn load_rules_parse_their_target_and_drop_invalid_ones() {
+        let parse = |rule: Value| parse_application_rules(Some(&json!([rule]))).pop().map(|r| r.action);
+        let load = |action: &str, file: &str| parse(json!({"app": "obs", "condition": "running", "action": action, "file": file}));
+        let longest = "w".repeat(MAX_APPLICATION_RULE_FILE_LEN);
+        for file in ["3648491942", "/home/u/My wallpapers/rain", longest.as_str()] {
+            assert_eq!(load("loadwallpaper", file), Some(RuleAction::Load(LoadTarget::Wallpaper(file.into()))));
+        }
+        assert_eq!(load("loadplaylist", "Night mix"), Some(RuleAction::Load(LoadTarget::Playlist("Night mix".into()))));
+        assert_eq!(load("loadprofile", "Dual monitors"), Some(RuleAction::Load(LoadTarget::Profile("Dual monitors".into()))));
+
+        let overlong = "w".repeat(MAX_APPLICATION_RULE_FILE_LEN + 1);
+        for action in ["loadwallpaper", "loadplaylist", "loadprofile"] {
+            for bad in ["", "   ", "a\nb", "a\0b", overlong.as_str()] {
+                assert_eq!(load(action, bad), None, "{action} {bad:?}");
+            }
+            assert_eq!(parse(json!({"app": "obs", "condition": "running", "action": action})), None);
+            assert_eq!(parse(json!({"app": "obs", "condition": "running", "action": action, "file": 42})), None);
+        }
+        for action in ["loadplaylist", "loadprofile"] {
+            for bad in ["../evil", "a/b", "a\\b", ".hidden", ".."] {
+                assert_eq!(load(action, bad), None, "{action} {bad:?}");
+            }
+        }
+        assert_eq!(load("LoadWallpaper", "42"), None);
+
+        // `file` means nothing to the playback actions, even an invalid one.
+        assert_eq!(load("pause", "../evil"), Some(RuleAction::Playback(Action::Pause)));
+    }
+
+    fn load_rule(app: &str, condition: AppCondition, id: &str) -> ApplicationRule {
+        ApplicationRule { app: app.into(), condition, action: RuleAction::Load(LoadTarget::Wallpaper(id.into())) }
+    }
+
+    #[test]
+    fn load_rules_match_each_condition_and_the_first_in_the_list_wins() {
+        let ws = |focused, maximized, fullscreen| WinState { focused, maximized, fullscreen };
+        let (idle, focused, maximized, fullscreen) = (ws(false, false, false), ws(true, false, false), ws(false, true, false), ws(false, false, true));
+        let matched = |rules: &[ApplicationRule], windows: &[(&str, WinState)], audio: &[&str]| {
+            let audio: Vec<String> = audio.iter().map(|n| n.to_string()).collect();
+            matching_load_rule(rules, windows.iter().copied(), &audio).cloned()
+        };
+        let wallpaper = |id: &str| Some(LoadTarget::Wallpaper(id.into()));
+
+        for (condition, meets, misses) in [
+            (AppCondition::Focused, focused, maximized),
+            (AppCondition::Maximized, maximized, focused),
+            (AppCondition::Fullscreen, fullscreen, maximized),
+        ] {
+            let rules = [load_rule("mpv", condition, "1")];
+            assert_eq!(matched(&rules, &[("mpv", meets)], &[]), wallpaper("1"), "{condition:?}");
+            assert_eq!(matched(&rules, &[("mpv", misses)], &["mpv"]), None, "{condition:?}");
+            assert_eq!(matched(&rules, &[("kitty", meets)], &[]), None, "{condition:?}");
+        }
+        let running = [load_rule("mpv", AppCondition::Running, "1")];
+        assert_eq!(matched(&running, &[("io.MPV.Mpv", idle)], &[]), wallpaper("1"));
+        assert_eq!(matched(&running, &[], &["mpv"]), None);
+        let audio = [load_rule("spotify", AppCondition::Audio, "1")];
+        assert_eq!(matched(&audio, &[], &["Spotify"]), wallpaper("1"));
+        assert_eq!(matched(&audio, &[("spotify", focused)], &[]), None);
+
+        // List order decides, not window order, and a rule that does not match is passed over.
+        let ordered = [
+            ApplicationRule { app: "game".into(), condition: AppCondition::Audio, action: RuleAction::Load(LoadTarget::Profile("Play".into())) },
+            load_rule("code", AppCondition::Running, "2"),
+            load_rule("mpv", AppCondition::Focused, "3"),
+        ];
+        assert_eq!(matched(&ordered, &[("mpv", focused), ("code", idle)], &[]), wallpaper("2"));
+        assert_eq!(matched(&ordered, &[("mpv", focused), ("code", idle)], &["game"]), Some(LoadTarget::Profile("Play".into())));
+        assert_eq!(matched(&ordered, &[("mpv", focused)], &[]), wallpaper("3"));
+        assert_eq!(matched(&ordered, &[("mpv", idle)], &[]), None);
+        assert_eq!(matched(&[], &[("mpv", focused)], &["mpv"]), None);
+    }
+
+    #[test]
+    fn load_and_playback_rules_apply_independently() {
+        let r = Rules::default();
+        let on = WinState { focused: true, maximized: true, fullscreen: false };
+        let playback = |action| ApplicationRule { app: "mpv".into(), condition: AppCondition::Maximized, action: RuleAction::Playback(action) };
+        let load = load_rule("mpv", AppCondition::Maximized, "1");
+        let act = |rules: &[ApplicationRule]| action_with_apps(r, rules, [("mpv", on)], Some(false), false, false);
+
+        // A load rule neither exempts the window from the global rule nor hides a playback rule below it.
+        assert_eq!(act(std::slice::from_ref(&load)), r.maximized);
+        assert_eq!(act(&[load.clone(), playback(Action::Run)]), Action::Run);
+        assert_eq!(act(&[load.clone(), playback(Action::Mute)]), Action::Mute);
+        // Nor does a playback rule hide the load rule.
+        assert_eq!(matching_load_rule(&[playback(Action::Mute), load], [("mpv", on)], &[]), Some(&LoadTarget::Wallpaper("1".into())));
+        assert_eq!(matching_load_rule(&[playback(Action::Mute)], [("mpv", on)], &[]), None);
     }
 
     #[test]
@@ -1686,7 +1871,7 @@ mod tests {
     #[test]
     fn application_rules_override_global_condition_per_window_and_respect_precedence() {
         let r = Rules::default();
-        let rule = |app: &str, condition: AppCondition, action: Action| ApplicationRule { app: app.into(), condition, action };
+        let rule = |app: &str, condition: AppCondition, action: Action| ApplicationRule { app: app.into(), condition, action: RuleAction::Playback(action) };
         let ws = |focused, maximized, fullscreen| WinState { focused, maximized, fullscreen };
 
         // Global maximized=Pause, Firefox maximized=Run -> Run when only Firefox is maximized.
@@ -1733,7 +1918,7 @@ mod tests {
     #[test]
     fn audio_condition_parses_from_settings_json() {
         let parsed = parse_application_rules(Some(&json!([{"app": "vlc", "condition": "audio", "action": "pause"}])));
-        assert_eq!(parsed, vec![ApplicationRule { app: "vlc".into(), condition: AppCondition::Audio, action: Action::Pause }]);
+        assert_eq!(parsed, vec![ApplicationRule { app: "vlc".into(), condition: AppCondition::Audio, action: RuleAction::Playback(Action::Pause) }]);
         for c in [AppCondition::Running, AppCondition::Focused, AppCondition::Maximized, AppCondition::Fullscreen, AppCondition::Audio] {
             assert_eq!(AppCondition::parse(c.as_str()), Some(c));
         }
@@ -1742,7 +1927,7 @@ mod tests {
     #[test]
     fn audio_rules_match_apps_playing_audio_and_the_strongest_action_wins() {
         let r = Rules::default();
-        let rule = |app: &str, condition: AppCondition, action: Action| ApplicationRule { app: app.into(), condition, action };
+        let rule = |app: &str, condition: AppCondition, action: Action| ApplicationRule { app: app.into(), condition, action: RuleAction::Playback(action) };
         let ws = |focused, maximized, fullscreen| WinState { focused, maximized, fullscreen };
         let playing = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
         let act = |rules: &[ApplicationRule], windows: &[(&str, WinState)], audio: &[&str], loud| {
@@ -1791,7 +1976,7 @@ mod tests {
     #[test]
     fn unfocused_maximized_and_fullscreen_match_only_app_rules() {
         let r = Rules::default();
-        let rule = |app: &str, condition: AppCondition, action: Action| ApplicationRule { app: app.into(), condition, action };
+        let rule = |app: &str, condition: AppCondition, action: Action| ApplicationRule { app: app.into(), condition, action: RuleAction::Playback(action) };
         let ws = |focused, maximized, fullscreen| WinState { focused, maximized, fullscreen };
 
         // Unfocused maximized/fullscreen with no matching app rule does not fire global rules.

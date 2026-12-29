@@ -368,18 +368,31 @@ pub const APP_CONDITIONS: [(&str, &str); 5] = [
     ("audio", "Is playing audio"),
 ];
 
-pub const APP_ACTIONS: [&str; 4] = ["play", "mute", "pause", "stop"];
+/// Application rule actions (settings value and UI label). The `load*` ones need a `file`.
+pub const APP_ACTIONS: [(&str, &str); 7] = [
+    ("play", "Keep running"),
+    ("mute", "Mute"),
+    ("pause", "Pause"),
+    ("stop", "Stop (free memory)"),
+    ("loadwallpaper", "Load wallpaper"),
+    ("loadplaylist", "Load playlist"),
+    ("loadprofile", "Load profile"),
+];
+
+pub const MAX_APPLICATION_RULE_FILE_LEN: usize = 512;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ApplicationRule {
     pub app: String,
     pub condition: String,
     pub action: String,
+    /// What a `load*` action loads: a wallpaper id or folder, a playlist or a profile. Unused by the others.
+    pub file: String,
 }
 
 impl Default for ApplicationRule {
     fn default() -> Self {
-        Self { app: String::new(), condition: "running".into(), action: "pause".into() }
+        Self { app: String::new(), condition: "running".into(), action: "pause".into(), file: String::new() }
     }
 }
 
@@ -388,17 +401,39 @@ pub fn sanitize_app_name(raw: &str) -> Option<String> {
     (!s.is_empty() && s.len() <= MAX_APPLICATION_RULE_APP_LEN && !s.chars().any(char::is_control)).then(|| s.to_string())
 }
 
+/// The same check the daemon makes: whether `file` can be the target of the `load*` action `action`.
+fn valid_rule_file(action: &str, file: &str) -> bool {
+    !file.trim().is_empty()
+        && file.len() <= MAX_APPLICATION_RULE_FILE_LEN
+        && !file.chars().any(char::is_control)
+        && match action {
+            "loadplaylist" => valid_name(file),
+            "loadprofile" => crate::profiles::valid_profile_name(file),
+            _ => true,
+        }
+}
+
 impl ApplicationRule {
+    pub fn loads(&self) -> bool {
+        self.action.starts_with("load")
+    }
+
+    /// The rule as it is saved, or None when the daemon would skip it.
     pub fn normalized(&self) -> Option<Self> {
         let app = sanitize_app_name(&self.app)?;
         let condition = APP_CONDITIONS.iter().find(|c| c.0 == self.condition.as_str())?.0.to_string();
-        let action = APP_ACTIONS.iter().copied().find(|&a| a == self.action.as_str())?.to_string();
-        Some(Self { app, condition, action })
+        let action = APP_ACTIONS.iter().find(|a| a.0 == self.action.as_str())?.0.to_string();
+        let file = if self.loads() { self.file.clone() } else { String::new() };
+        (!self.loads() || valid_rule_file(&action, &file)).then_some(Self { app, condition, action, file })
     }
 
     pub fn to_json(&self) -> Option<Value> {
         let n = self.normalized()?;
-        Some(json!({ "app": n.app, "condition": n.condition, "action": n.action }))
+        let mut rule = json!({ "app": n.app, "condition": n.condition, "action": n.action });
+        if n.loads() {
+            rule["file"] = n.file.into();
+        }
+        Some(rule)
     }
 }
 
@@ -417,10 +452,9 @@ pub fn parse_application_rules_json(v: Option<&Value>) -> Vec<ApplicationRule> {
             break;
         }
         let Some(obj) = entry.as_object() else { continue };
-        let Some(app) = obj.get("app").and_then(Value::as_str).and_then(sanitize_app_name) else { continue };
-        let Some(condition) = obj.get("condition").and_then(Value::as_str).filter(|c| APP_CONDITIONS.iter().any(|k| k.0 == *c)) else { continue };
-        let Some(action) = obj.get("action").and_then(Value::as_str).filter(|a| APP_ACTIONS.contains(a)) else { continue };
-        out.push(ApplicationRule { app, condition: condition.to_string(), action: action.to_string() });
+        let text = |key: &str| obj.get(key).and_then(Value::as_str).unwrap_or_default().to_string();
+        let rule = ApplicationRule { app: text("app"), condition: text("condition"), action: text("action"), file: text("file") };
+        out.extend(rule.normalized());
     }
     out
 }
@@ -1336,10 +1370,10 @@ mod tests {
         ]});
         let loaded = Settings::from_json(&raw);
         assert_eq!(loaded.application_rules, vec![
-            ApplicationRule { app: "Firefox".into(), condition: "maximized".into(), action: "play".into() },
-            ApplicationRule { app: max_valid.clone(), condition: "running".into(), action: "mute".into() },
-            ApplicationRule { app: "vlc".into(), condition: "audio".into(), action: "pause".into() },
-            ApplicationRule { app: "blender".into(), condition: "running".into(), action: "stop".into() },
+            ApplicationRule { app: "Firefox".into(), condition: "maximized".into(), action: "play".into(), file: String::new() },
+            ApplicationRule { app: max_valid.clone(), condition: "running".into(), action: "mute".into(), file: String::new() },
+            ApplicationRule { app: "vlc".into(), condition: "audio".into(), action: "pause".into(), file: String::new() },
+            ApplicationRule { app: "blender".into(), condition: "running".into(), action: "stop".into(), file: String::new() },
         ]);
         let j = loaded.to_json();
         assert_eq!(j["application_rules"], json!([
@@ -1360,9 +1394,55 @@ mod tests {
             .collect();
         assert_eq!(Settings::from_json(&json!({"application_rules": many})).application_rules.len(), MAX_APPLICATION_RULES);
         let too_many: Vec<ApplicationRule> = (0..MAX_APPLICATION_RULES + 8)
-            .map(|i| ApplicationRule { app: format!("app{i}"), condition: "running".into(), action: "pause".into() })
+            .map(|i| ApplicationRule { app: format!("app{i}"), condition: "running".into(), action: "pause".into(), file: String::new() })
             .collect();
         assert_eq!(Settings { application_rules: too_many, ..d }.to_json()["application_rules"].as_array().unwrap().len(), MAX_APPLICATION_RULES);
+    }
+
+    #[test]
+    fn load_rules_round_trip_their_target_and_drop_invalid_ones() {
+        let rule = |action: &str, file: &str| ApplicationRule { app: "obs".into(), condition: "running".into(), action: action.into(), file: file.into() };
+        let with = |rules: &[ApplicationRule]| Settings { application_rules: rules.to_vec(), ..Settings::default() };
+        let longest = "w".repeat(MAX_APPLICATION_RULE_FILE_LEN);
+        let valid = with(&[
+            rule("loadwallpaper", "3648491942"),
+            rule("loadwallpaper", "/home/u/My wallpapers/rain"),
+            rule("loadwallpaper", &longest),
+            rule("loadplaylist", "Night mix"),
+            rule("loadprofile", "Dual monitors"),
+        ]);
+        let j = valid.to_json();
+        assert_eq!(j["application_rules"][0], json!({"app": "obs", "condition": "running", "action": "loadwallpaper", "file": "3648491942"}));
+        assert_eq!(Settings::from_json(&j), valid);
+
+        let overlong = "w".repeat(MAX_APPLICATION_RULE_FILE_LEN + 1);
+        let everywhere = ["", "   ", "a\nb", "a\0b", overlong.as_str()];
+        let names = ["../evil", "a/b", "a\\b", ".hidden", ".."];
+        let bad = ["loadwallpaper", "loadplaylist", "loadprofile"].iter().flat_map(|a| everywhere.iter().map(move |f| (*a, *f)));
+        for (action, file) in bad.chain(["loadplaylist", "loadprofile"].iter().flat_map(|a| names.iter().map(move |f| (*a, *f)))) {
+            let raw = json!({"application_rules": [{"app": "obs", "condition": "running", "action": action, "file": file}]});
+            assert!(Settings::from_json(&raw).application_rules.is_empty(), "{action} {file:?}");
+            assert_eq!(with(&[rule(action, file)]).to_json()["application_rules"], json!([]), "{action} {file:?}");
+        }
+        for raw in [json!({"app": "obs", "condition": "running", "action": "loadprofile"}), json!({"app": "obs", "condition": "running", "action": "loadprofile", "file": 42})] {
+            assert!(Settings::from_json(&json!({"application_rules": [raw]})).application_rules.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_rules_target_restarts_the_daemon_only_while_its_action_loads_it() {
+        let with = |action: &str, file: &str| Settings {
+            application_rules: vec![ApplicationRule { app: "obs".into(), condition: "running".into(), action: action.into(), file: file.into() }],
+            ..Settings::default()
+        };
+        assert!(needs_restart(&with("loadplaylist", "Day"), &with("loadplaylist", "Night")));
+        assert!(needs_restart(&with("loadplaylist", "Day"), &with("loadprofile", "Day")));
+        assert!(!needs_restart(&with("loadplaylist", "Day"), &with("loadplaylist", "Day")));
+        assert!(!needs_restart(&Settings::default(), &with("loadplaylist", "")), "a rule without a target is not saved");
+
+        // A target left over from a load action is neither saved nor a change.
+        assert!(!needs_restart(&with("pause", ""), &with("pause", "Day")));
+        assert_eq!(with("pause", "Day").to_json()["application_rules"], json!([{"app": "obs", "condition": "running", "action": "pause"}]));
     }
 
     #[test]
