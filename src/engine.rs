@@ -161,6 +161,8 @@ struct Wallpaper {
     paused_at: Option<Instant>,
     frozen: Vec<i32>,
     loaded: Option<(PathBuf, Option<PathBuf>)>,
+    /// Transient preset overrides for the active playlist entry (not written to disk).
+    preset_overrides: Option<HashMap<String, serde_json::Value>>,
     stopped: bool,
     tracks: Vec<crate::sound::Track>,
     sound: Option<crate::sound::Player>,
@@ -187,6 +189,7 @@ impl Wallpaper {
             paused_at: None,
             frozen: Vec::new(),
             loaded: None,
+            preset_overrides: None,
             stopped: false,
             tracks: Vec::new(),
             sound: None,
@@ -751,9 +754,11 @@ impl Engine {
                 self.restore(gi);
             } else if (resized || (web && (moved || flip_changed)))
                 && let Some((dir, assets)) = self.groups[gi].w.loaded.clone()
-                && let Err(e) = self.load_group(gi, &dir, assets.as_deref())
             {
-                eprintln!("rust-lwpe: could not reload {}: {e}", dir.display());
+                let preset = self.groups[gi].w.preset_overrides.clone();
+                if let Err(e) = self.load_group(gi, &dir, assets.as_deref(), preset.as_ref()) {
+                    eprintln!("rust-lwpe: could not reload {}: {e}", dir.display());
+                }
             }
         }
         let out_ids: Vec<u32> = self.screens.keys().copied().collect();
@@ -818,7 +823,7 @@ impl Engine {
         }
         let Some(id) = saved else { return };
         let assets = self.assets.clone();
-        if let Err(e) = crate::ctl::resolve(&id).and_then(|d| self.load_group(gi, &d, assets.as_deref())) {
+        if let Err(e) = crate::ctl::resolve(&id).and_then(|d| self.load_group(gi, &d, assets.as_deref(), None)) {
             eprintln!("rust-lwpe: could not restore {id}: {e}");
         }
     }
@@ -877,7 +882,7 @@ impl Engine {
         (mode, flip, muted)
     }
 
-    fn load_group(&mut self, gi: usize, dir: &Path, global_assets: Option<&Path>) -> R<()> {
+    fn load_group(&mut self, gi: usize, dir: &Path, global_assets: Option<&Path>, preset_overrides: Option<&HashMap<String, serde_json::Value>>) -> R<()> {
         let t0 = Instant::now();
         let out = self.out_size(gi);
         let (fps, level, post_processing, texture_resolution, msaa) = (self.fps, self.layer_level, self.post_processing, self.texture_resolution, self.msaa);
@@ -906,7 +911,7 @@ impl Engine {
             return Err("web wallpapers are not supported on split monitor regions yet".into());
         }
         let content = crate::ctl::content_dir(dir);
-        let overrides = crate::ctl::load_wallpaper_props(dir);
+        let overrides = playlist::merge_overrides(crate::ctl::load_wallpaper_props(dir), preset_overrides);
         w.volume = crate::ctl::volume(&overrides);
         w.rate = crate::ctl::rate(&overrides);
         (w.renderer.scaling, w.renderer.edge, w.renderer.align) = crate::ctl::scaling(&overrides);
@@ -934,9 +939,24 @@ impl Engine {
                 }
                 w.renderer.unload(gpu);
                 let id = dir.file_name().unwrap_or_default().to_string_lossy().into_owned();
-                let props_file = crate::shader::cache_dir("web").map(|d| d.join(format!("{id}.json"))).filter(|f| {
-                    !overrides.is_empty() && std::fs::create_dir_all(f.parent().unwrap_or(f)).is_ok() && std::fs::write(f, serde_json::to_vec(&overrides).unwrap_or_default()).is_ok()
-                });
+                let props_file = if overrides.is_empty() {
+                    None
+                } else {
+                    let mut keys: Vec<_> = overrides.iter().collect();
+                    keys.sort_by_key(|(k, _)| *k);
+                    let hash_bytes = serde_json::to_vec(&keys).unwrap_or_default();
+                    let json_bytes = serde_json::to_vec(&overrides).unwrap_or_default();
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    std::hash::Hasher::write(&mut h, &hash_bytes);
+                    let hash = std::hash::Hasher::finish(&h);
+                    crate::shader::cache_dir("web").map(|d| d.join(format!("{id}-{hash:016x}.json"))).filter(|f| {
+                        let parent = f.parent().unwrap_or(f);
+                        let tmp = parent.join(format!(".{id}-{hash:016x}-{}.tmp", std::process::id()));
+                        std::fs::create_dir_all(parent).is_ok()
+                            && std::fs::write(&tmp, &json_bytes).is_ok()
+                            && std::fs::rename(&tmp, f).is_ok()
+                    })
+                };
                 let dirs = crate::web::dir_props(&content, &overrides);
                 w.web_muted = false;
                 for (k, &(reg_id, out_id)) in member_outs.iter().enumerate() {
@@ -979,6 +999,7 @@ impl Engine {
         w.clock = 0.0;
         w.current = Some(dir.file_name().unwrap_or_default().to_string_lossy().into_owned());
         w.loaded = Some((dir.to_owned(), global_assets.map(Path::to_owned)));
+        w.preset_overrides = preset_overrides.cloned();
         w.stopped = false;
         run.pic_ready = false;
         let out_ids: HashSet<u32> = member_outs.into_iter().map(|(_, o)| o).collect();
@@ -995,7 +1016,11 @@ impl Engine {
         let n = list.items.len();
         let mut last = String::new();
         for i in (0..n).map(|k| (at + k) % n) {
-            match crate::ctl::resolve(&list.items[i]).and_then(|d| self.load_group(gi, &d, assets.as_deref())) {
+            match crate::ctl::resolve(&list.items[i]).and_then(|d| {
+                let id = d.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                let preset = list.entry_overrides_from(&playlist::presets_dir(), i, &id);
+                self.load_group(gi, &d, assets.as_deref(), preset.as_ref())
+            }) {
                 Ok(()) => return Ok(i),
                 Err(e) => {
                     eprintln!("rust-lwpe: playlist item {}: {e}", list.items[i]);
@@ -1143,7 +1168,7 @@ impl Engine {
         let Some((dir, global_assets)) = w.loaded.clone() else { return };
         let (kind, file, _) = crate::ctl::project_meta(&dir);
         let content = crate::ctl::content_dir(&dir);
-        let overrides = crate::ctl::load_wallpaper_props(&dir);
+        let overrides = playlist::merge_overrides(crate::ctl::load_wallpaper_props(&dir), w.preset_overrides.as_ref());
         let tracks = if let Some(path) = crate::ctl::custom_sound(&overrides) {
             crate::sound::video_track(&path)
         } else {
@@ -1184,7 +1209,8 @@ impl Engine {
         if !self.groups[gi].w.web.is_empty()
             && let Some((dir, assets)) = self.groups[gi].w.loaded.clone()
         {
-            self.load_group(gi, &dir, assets.as_deref())?;
+            let preset = self.groups[gi].w.preset_overrides.clone();
+            self.load_group(gi, &dir, assets.as_deref(), preset.as_ref())?;
         }
         Ok((next, key))
     }
@@ -1353,7 +1379,7 @@ impl Engine {
         let next_id = next_item(&ids, self.groups[gi].w.current.as_deref()).ok_or("no supported wallpapers found")?.to_string();
         let dir = crate::ctl::resolve(&next_id)?;
         let assets = self.assets.clone();
-        self.load_group(gi, &dir, assets.as_deref())?;
+        self.load_group(gi, &dir, assets.as_deref(), None)?;
         self.groups[gi].w.paused = false;
         self.remember(gi);
         self.changed = true;
@@ -1383,7 +1409,7 @@ impl Engine {
     /// Play a wallpaper folder on screen `name` (None: the first screen). Returns the monitor key it is saved under.
     pub fn load(&mut self, name: Option<&str>, dir: &Path, global_assets: Option<&Path>) -> R<String> {
         let gi = self.target(name)?;
-        self.load_group(gi, dir, global_assets)?;
+        self.load_group(gi, dir, global_assets, None)?;
         self.groups[gi].w.paused = false;
         self.groups[gi].playlist = None;
         Ok(self.remember(gi))
@@ -1399,7 +1425,7 @@ impl Engine {
         run.w.renderer.unload(gpu);
         run.w.mouse = false;
         run.pic_ready = false;
-        (run.w.current, run.w.loaded, run.w.stopped, run.w.dirty) = (None, None, false, true);
+        (run.w.current, run.w.loaded, run.w.preset_overrides, run.w.stopped, run.w.dirty) = (None, None, None, false, true);
         run.playlist = None;
         let outs: HashSet<u32> = self.groups[gi].group.members.iter().filter_map(|m| self.region_output_id(m.0)).collect();
         for out_id in outs {
@@ -1701,10 +1727,12 @@ impl Engine {
         let w = &mut self.groups[gi].w;
         if w.stopped
             && let Some((dir, assets)) = w.loaded.clone()
-            && let Err(e) = self.load_group(gi, &dir, assets.as_deref())
         {
-            eprintln!("rust-lwpe: could not restart {}: {e}", dir.display());
-            self.groups[gi].w.stopped = false;
+            let preset = w.preset_overrides.clone();
+            if let Err(e) = self.load_group(gi, &dir, assets.as_deref(), preset.as_ref()) {
+                eprintln!("rust-lwpe: could not restart {}: {e}", dir.display());
+                self.groups[gi].w.stopped = false;
+            }
         }
         let w = &mut self.groups[gi].w;
         if !w.web.is_empty() {
