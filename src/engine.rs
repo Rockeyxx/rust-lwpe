@@ -3,7 +3,7 @@
 use crate::render::Renderer;
 use crate::scene::{self, Assets};
 use crate::ctl::{Action, ApplicationRule, Rules};
-use crate::playlist::{self, Playlist};
+use crate::playlist::{self, DayNightPeriod, DayNightSource, Playlist};
 use crate::script::SoundCmd;
 use crate::screens::{self, Group, Mode, Region, ScreenInfo, Split};
 use crate::tex::TextureResolution;
@@ -12,6 +12,7 @@ use crate::wl::{LayerLevel, Surface, Wl};
 use ash::vk;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 const SIGCONT: i32 = 18;
@@ -22,6 +23,8 @@ const VRAM_PAUSE_USED_PCT: u64 = 95;
 const VRAM_RESUME_USED_PCT: u64 = 85;
 const VRAM_PAUSE_MIN_FREE_BYTES: u64 = 256 * MIB;
 const VRAM_RESUME_MIN_FREE_BYTES: u64 = 512 * MIB;
+const THEME_POLL_INTERVAL: Duration = Duration::from_secs(15);
+const DAYNIGHT_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 
 unsafe extern "C" {
     fn kill(pid: i32, sig: i32) -> i32;
@@ -39,6 +42,52 @@ struct Running {
     list: Playlist,
     at: usize,
     since: Instant,
+    /// The day or night group a `daynight` playlist is on.
+    period: DayNightPeriod,
+    /// When a `daynight` playlist last looked for a change between day and night.
+    checked: Instant,
+}
+
+/// The desktop's light or dark preference for `daynight` playlists that follow it.
+#[derive(Default)]
+struct Theme {
+    period: Option<DayNightPeriod>,
+    asked: Option<Instant>,
+    reply: Option<Receiver<Option<DayNightPeriod>>>,
+}
+
+impl Theme {
+    /// Ask and wait. For playlist starts, which stop to load a wallpaper anyway.
+    fn read_now(&mut self) {
+        self.period = playlist::system_theme_period();
+        self.asked = Some(Instant::now());
+        self.reply = None;
+    }
+
+    /// Take an answer that has arrived, or ask again when the last one is old. The portal is
+    /// asked on a thread so a slow one does not stall the screens.
+    fn poll(&mut self) {
+        if let Some(reply) = &self.reply {
+            match reply.try_recv() {
+                Ok(period) => (self.period, self.reply) = (period, None),
+                Err(TryRecvError::Disconnected) => self.reply = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        } else if self.asked.is_none_or(|t| t.elapsed() >= THEME_POLL_INTERVAL) {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || tx.send(playlist::system_theme_period()));
+            self.asked = Some(Instant::now());
+            self.reply = Some(rx);
+        }
+    }
+
+    /// Day or night for `list` right now.
+    fn period_for(&mut self, list: &Playlist) -> DayNightPeriod {
+        if list.daynight_source == DayNightSource::Theme {
+            self.poll();
+        }
+        list.period_now(self.period)
+    }
 }
 
 fn descendants(pid: i32) -> Vec<i32> {
@@ -302,6 +351,7 @@ pub struct Engine {
     pub playlists: HashMap<String, String>,
     /// `(region key, playlist name)` pairs whose `logon` startup advance already ran this session.
     logon_done: HashSet<(String, String)>,
+    theme: Theme,
     /// A playlist switched wallpaper: the state files need saving.
     pub changed: bool,
 }
@@ -533,6 +583,7 @@ impl Engine {
             saved: HashMap::new(),
             playlists: HashMap::new(),
             logon_done: HashSet::new(),
+            theme: Theme::default(),
             changed: false,
         };
         eng.wl.state.changed = false;
@@ -593,6 +644,7 @@ impl Engine {
             saved: HashMap::new(),
             playlists: HashMap::new(),
             logon_done: HashSet::new(),
+            theme: Theme::default(),
             changed: false,
         };
         eprintln!("rust-lwpe: window {}x{}", size.0, size.1);
@@ -836,7 +888,7 @@ impl Engine {
                     .as_deref()
                     .is_none_or(|sid| playlist::should_advance_logon(&marker_path, sid, &region_key, &name));
             match playlist::load(&name).and_then(|list| {
-                let is_logon = list.mode == playlist::Mode::Logon;
+                let is_logon = list.advances_at_logon();
                 let res = resume(&list);
                 let picked = self.start(gi, name.clone(), res, list, advance_logon)?;
                 Ok((is_logon && advance_logon, res, picked))
@@ -1048,15 +1100,15 @@ impl Engine {
     }
 
     /// Show playlist item `at`, or the next playable one after it. Returns the item shown.
-    fn show(&mut self, gi: usize, list: &Playlist, at: usize) -> R<usize> {
+    fn show(&mut self, gi: usize, list: &Playlist, at: usize, period: DayNightPeriod) -> R<usize> {
         let assets = self.assets.clone();
-        let n = list.items.len();
         let mut last = String::new();
-        for i in (0..n).map(|k| (at + k) % n) {
+        for i in list.load_order(at, period) {
             match crate::ctl::resolve(&list.items[i]).and_then(|d| {
                 let id = d.file_name().unwrap_or_default().to_string_lossy().into_owned();
                 let preset = list.entry_overrides_from(&playlist::presets_dir(), i, &id);
-                self.groups[gi].w.video_loop = !list.video_sequence;
+                // With nothing to change to, a video keeps looping instead of ending on its last frame.
+                self.groups[gi].w.video_loop = !(list.video_sequence && list.has_other_item(period));
                 self.load_group(gi, &d, assets.as_deref(), preset.as_ref())
             }) {
                 Ok(()) => return Ok(i),
@@ -1081,9 +1133,18 @@ impl Engine {
             playlist::Mode::DayOfWeek => (0.0, playlist::today_weekday()),
             _ => (0.0, 0),
         };
-        let at = list.start_index(resume, startup, day, weekday, playlist::random());
-        let at = self.show(gi, &list, at)?;
-        self.groups[gi].playlist = Some(Running { name, list, at, since: Instant::now() });
+        let (period, at) = if list.mode == playlist::Mode::DayNight {
+            if list.daynight_source == DayNightSource::Theme {
+                self.theme.read_now();
+            }
+            let period = self.theme.period_for(&list);
+            (period, list.start_in_period(resume, startup, period, playlist::random()))
+        } else {
+            (DayNightPeriod::default(), list.start_index(resume, startup, day, weekday, playlist::random()))
+        };
+        let at = self.show(gi, &list, at, period)?;
+        let now = Instant::now();
+        self.groups[gi].playlist = Some(Running { name, list, at, since: now, period, checked: now });
         Ok(at)
     }
 
@@ -1097,9 +1158,9 @@ impl Engine {
 
     fn advance(&mut self, gi: usize, day: f64, weekday: u8) {
         let Some(mut p) = self.groups[gi].playlist.take() else { return };
-        let next = p.list.pick_at(Some(p.at), day, weekday, playlist::random());
+        let next = p.list.next_index(p.at, day, weekday, p.period, playlist::random());
         if next != p.at {
-            match self.show(gi, &p.list, next) {
+            match self.show(gi, &p.list, next, p.period) {
                 Ok(i) => p.at = i,
                 Err(e) => eprintln!("rust-lwpe: playlist {}: {e}", p.name),
             }
@@ -1110,7 +1171,34 @@ impl Engine {
         self.changed = true;
     }
 
+    /// Move a `daynight` playlist to the other group when day has turned to night or back.
+    /// Returns whether the wallpaper had to change.
+    fn follow_daylight(&mut self, gi: usize, paused: bool) -> bool {
+        let Some(p) = &mut self.groups[gi].playlist else { return false };
+        if p.list.mode != playlist::Mode::DayNight || (paused && !p.list.update_on_pause) || p.checked.elapsed() < DAYNIGHT_CHECK_INTERVAL {
+            return false;
+        }
+        p.checked = Instant::now();
+        let period = self.theme.period_for(&p.list);
+        if period == p.period {
+            return false;
+        }
+        p.period = period;
+        // An empty group uses every item, so the one showing may already belong.
+        if playlist::group_indices(&p.list, period).contains(&p.at) {
+            return false;
+        }
+        self.advance(gi, 0.0, 0);
+        true
+    }
+
     fn tick_playlist(&mut self, gi: usize, paused: bool) {
+        if self.follow_daylight(gi, paused) {
+            if paused {
+                self.groups[gi].w.set_paused(true);
+            }
+            return;
+        }
         let Some(p) = &self.groups[gi].playlist else { return };
         let (day, weekday) = match p.list.mode {
             playlist::Mode::Daytime => (playlist::today(), 0),
@@ -1417,8 +1505,12 @@ impl Engine {
                 self.groups[gi].playlist = Some(p);
                 return Err(format!("playlist {pname} changes by {why}").into());
             }
-            let next = p.list.pick_at(Some(p.at), 0.0, 0, playlist::random());
-            match self.show(gi, &p.list, next) {
+            if p.list.mode == playlist::Mode::DayNight {
+                // Paused playback does not follow day and night, so look before choosing.
+                p.period = self.theme.period_for(&p.list);
+            }
+            let next = p.list.next_index(p.at, 0.0, 0, p.period, playlist::random());
+            match self.show(gi, &p.list, next, p.period) {
                 Ok(i) => {
                     p.at = i;
                     p.since = Instant::now();
@@ -2303,5 +2395,22 @@ mod tests {
         }));
         assert!(!playlist_should_tick(false, &logon, 0, 99999, 0.0, 0));
         assert!(!playlist_should_tick(true, &logon, 0, 99999, 0.0, 0));
+    }
+
+    #[test]
+    fn daynight_tick_follows_its_timing_and_pause_setting() {
+        let list = |timing: &str, on_pause: bool| {
+            playlist::parse(&serde_json::json!({
+                "settings": {"mode": "daynight", "daynighttiming": timing, "delay": 1, "updateonpause": on_pause},
+                "items": ["1", "2"]
+            }))
+        };
+        assert!(playlist_should_tick(false, &list("timer", false), 0, 60, 0.0, 0));
+        assert!(!playlist_should_tick(false, &list("timer", false), 0, 59, 0.0, 0));
+        assert!(!playlist_should_tick(true, &list("timer", false), 0, 60, 0.0, 0));
+        assert!(playlist_should_tick(true, &list("timer", true), 0, 60, 0.0, 0));
+        for timing in ["logon", "never"] {
+            assert!(!playlist_should_tick(false, &list(timing, true), 0, 99999, 0.0, 0), "{timing}");
+        }
     }
 }

@@ -378,13 +378,18 @@ enum ModalOutcome {
 const MAX_PLAYLIST_PRESET_NAME_BYTES: usize = 200;
 
 /// Wallpaper Engine playlist `settings.mode` values and labels.
-const PLAYLIST_MODES: [(&str, &str); 5] = [
+const PLAYLIST_MODES: [(&str, &str); 6] = [
     ("timer", "On a timer"),
     ("daytime", "Time of day"),
     ("dayofweek", "Day of week"),
+    ("daynight", "Day and night"),
     ("logon", "When logging in"),
     ("never", "Never"),
 ];
+
+/// Wallpaper Engine `daynighttiming` and `daynightsource` values and labels, the default first.
+const DAYNIGHT_TIMINGS: [(&str, &str); 3] = [("timer", "On a timer"), ("logon", "When logging in"), ("never", "Never")];
+const DAYNIGHT_SOURCES: [(&str, &str); 3] = [("user", "Times below"), ("theme", "System theme"), ("location", "Coordinates (manual)")];
 
 const WEEKDAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 
@@ -392,6 +397,7 @@ fn playlist_mode(raw: Option<&str>) -> &'static str {
     match raw {
         Some("daytime") => "daytime",
         Some("dayofweek") => "dayofweek",
+        Some("daynight") => "daynight",
         Some("logon") => "logon",
         Some("never") => "never",
         _ => "timer",
@@ -434,6 +440,7 @@ enum PlaylistOp {
     Move(usize, usize),
     Remove(usize),
     Preset(usize, Option<String>),
+    Night(usize, bool),
 }
 
 fn entry_preset(item: &Value) -> Option<&str> {
@@ -455,6 +462,129 @@ fn set_entry_preset(pl: &mut Value, index: usize, preset: Option<&str>) {
         }
     } else if let Some(obj) = item.as_object_mut() {
         obj.remove("preset");
+    }
+}
+
+fn entry_is_night(item: &Value) -> bool {
+    item.get("tag").and_then(Value::as_str) == Some("night")
+}
+
+/// Wallpaper Engine marks night entries with `"tag": "night"`; day entries have no tag.
+fn set_entry_night(pl: &mut Value, index: usize, night: bool) {
+    let Some(item) = pl.get_mut("items").and_then(Value::as_array_mut).and_then(|arr| arr.get_mut(index)) else {
+        return;
+    };
+    if !night {
+        if let Some(obj) = item.as_object_mut() {
+            obj.remove("tag");
+        }
+    } else if let Some(file) = item.as_str().map(str::to_string) {
+        *item = serde_json::json!({"file": file, "tag": "night"});
+    } else if let Some(obj) = item.as_object_mut() {
+        obj.insert("tag".into(), "night".into());
+    }
+}
+
+/// A drop-down over `options`; writes `settings[key]` when the choice changes and returns it.
+fn setting_combo(ui: &mut egui::Ui, s: &mut Value, key: &str, label: &str, options: &[(&'static str, &str)]) -> &'static str {
+    let prev = options.iter().find(|(v, _)| s[key].as_str() == Some(*v)).unwrap_or(&options[0]).0;
+    let mut value = prev;
+    let l = ui.label(label);
+    egui::ComboBox::from_id_salt(key)
+        .selected_text(options.iter().find(|(v, _)| *v == prev).map_or("", |(_, text)| *text))
+        .show_ui(ui, |ui| {
+            for &(v, text) in options {
+                ui.selectable_value(&mut value, v, text);
+            }
+        })
+        .response
+        .labelled_by(l.id);
+    if value != prev {
+        s[key] = value.into();
+    }
+    value
+}
+
+/// The timer delay as hours and minutes; writes `settings.delay` (minutes) when it changes.
+fn delay_editor(ui: &mut egui::Ui, s: &mut Value, label: egui::Id) {
+    let orig = s["delay"].as_u64().unwrap_or(60).max(1);
+    let (mut h, mut m) = (orig / 60, orig % 60);
+    ui.add(egui::DragValue::new(&mut h).range(0..=168).suffix(" h")).labelled_by(label);
+    ui.add(egui::DragValue::new(&mut m).range(0..=59).suffix(" min")).labelled_by(label);
+    let mins = (h * 60 + m).max(1);
+    if mins != orig {
+        s["delay"] = mins.into();
+    }
+}
+
+/// `HH:MM` for `settings[key]`, stored as minutes since midnight.
+fn clock_editor(ui: &mut egui::Ui, s: &mut Value, key: &str, label: &str, default: u64) {
+    let orig = s[key].as_u64().filter(|&m| m < 24 * 60).unwrap_or(default);
+    let (mut h, mut m) = (orig / 60, orig % 60);
+    ui.horizontal(|ui| {
+        let l = ui.label(label);
+        ui.add(egui::DragValue::new(&mut h).range(0..=23).custom_formatter(|v, _| format!("{:02}", v as u64))).labelled_by(l.id);
+        ui.label(":");
+        ui.add(egui::DragValue::new(&mut m).range(0..=59).custom_formatter(|v, _| format!("{:02}", v as u64))).labelled_by(l.id);
+    });
+    let mins = h * 60 + m;
+    if mins != orig {
+        s[key] = mins.into();
+    }
+}
+
+/// Optional `settings.latitude` and `settings.longitude`: both are saved, or neither.
+fn coordinates_editor(ui: &mut egui::Ui, s: &mut Value) {
+    let degrees = |key: &str, limit: f64| s[key].as_f64().filter(|d| (-limit..=limit).contains(d));
+    let saved = degrees("latitude", 90.0).zip(degrees("longitude", 180.0));
+    let mut on = saved.is_some();
+    ui.checkbox(&mut on, "Calculate from coordinates");
+    let orig = saved.unwrap_or_default();
+    let (mut lat, mut lon) = orig;
+    if on {
+        ui.horizontal(|ui| {
+            let l = ui.label("Latitude");
+            ui.add(egui::DragValue::new(&mut lat).speed(0.1).range(-90.0..=90.0).max_decimals(4)).labelled_by(l.id);
+            let l = ui.label("Longitude");
+            ui.add(egui::DragValue::new(&mut lon).speed(0.1).range(-180.0..=180.0).max_decimals(4)).labelled_by(l.id);
+        });
+        if saved.is_none() || (lat, lon) != orig {
+            s["latitude"] = lat.into();
+            s["longitude"] = lon.into();
+        }
+    } else if saved.is_some()
+        && let Some(settings) = s.as_object_mut()
+    {
+        settings.remove("latitude");
+        settings.remove("longitude");
+    }
+}
+
+/// The settings only a Day and night playlist has.
+fn daynight_settings(ui: &mut egui::Ui, s: &mut Value) {
+    ui.horizontal(|ui| {
+        if setting_combo(ui, s, "daynighttiming", "Change wallpaper within group", &DAYNIGHT_TIMINGS) == "timer" {
+            let l = ui.label("every");
+            delay_editor(ui, s, l.id);
+        }
+    });
+    let source = ui
+        .horizontal(|ui| {
+            let source = setting_combo(ui, s, "daynightsource", "Determine day and night by", &DAYNIGHT_SOURCES);
+            match source {
+                "theme" => _ = info_tip(ui, "Night while the system prefers a dark theme, day while it prefers light. The sunrise and sunset times of Times below apply when the system states no preference."),
+                "location" => _ = info_tip(ui, "Sunrise and sunset are calculated from the coordinates you enter here; your location is not asked from the system. The times below apply without coordinates, and on days when the sun does not rise or set."),
+                _ => {}
+            }
+            source
+        })
+        .inner;
+    if source == "location" {
+        coordinates_editor(ui, s);
+    }
+    if source != "theme" {
+        clock_editor(ui, s, "sunrise", "Sunrise", 7 * 60);
+        clock_editor(ui, s, "sunset", "Sunset", 20 * 60);
     }
 }
 
@@ -1157,23 +1287,16 @@ impl App {
                     .response
                     .labelled_by(l.id);
                 if mode == "timer" {
-                    let orig = s["delay"].as_u64().unwrap_or(60).max(1);
-                    let mut mins = orig;
-                    let (mut h, mut m) = (mins / 60, mins % 60);
-                    let lh = ui.add(egui::DragValue::new(&mut h).range(0..=168).suffix(" h"));
-                    let lm = ui.add(egui::DragValue::new(&mut m).range(0..=59).suffix(" min"));
-                    lh.labelled_by(l.id);
-                    lm.labelled_by(l.id);
-                    mins = (h * 60 + m).max(1);
-                    if mins != orig {
-                        s["delay"] = mins.into();
-                    }
+                    delay_editor(ui, s, l.id);
                 }
             });
             if mode != prev_mode {
                 s["mode"] = mode.into();
             }
-            if matches!(mode, "timer" | "logon" | "never") {
+            if mode == "daynight" {
+                daynight_settings(ui, s);
+            }
+            if matches!(mode, "timer" | "logon" | "never" | "daynight") {
                 let was_random = s["order"].as_str().unwrap_or("random") == "random";
                 let mut random = was_random;
                 ui.horizontal(|ui| {
@@ -1185,7 +1308,7 @@ impl App {
                     s["order"] = if random { "random" } else { "sorted" }.into();
                 }
             }
-            if matches!(mode, "timer" | "daytime" | "dayofweek") {
+            if matches!(mode, "timer" | "daytime" | "dayofweek" | "daynight") {
                 let was_uop = s["updateonpause"].as_bool().unwrap_or(false);
                 let mut update_on_pause = was_uop;
                 ui.checkbox(&mut update_on_pause, "Allow wallpaper to change while paused");
@@ -1266,6 +1389,20 @@ impl App {
                         "dayofweek" => {
                             ui.label(dayofweek_label(n, i));
                         }
+                        "daynight" => {
+                            let was_night = entry_is_night(&pl["items"][i]);
+                            let mut night = was_night;
+                            egui::ComboBox::from_id_salt(("pl_tag", i))
+                                .width(60.0)
+                                .selected_text(if night { "Night" } else { "Day" })
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut night, false, "Day");
+                                    ui.selectable_value(&mut night, true, "Night");
+                                });
+                            if night != was_night {
+                                op = Some(PlaylistOp::Night(i, night));
+                            }
+                        }
                         _ => {
                             ui.label("");
                         }
@@ -1289,6 +1426,7 @@ impl App {
                 Some(PlaylistOp::Remove(i)) => model::remove_entry(pl, i),
                 Some(PlaylistOp::Move(i, j)) => model::move_entry(pl, i, j),
                 Some(PlaylistOp::Preset(i, preset)) => set_entry_preset(pl, i, preset.as_deref()),
+                Some(PlaylistOp::Night(i, night)) => set_entry_night(pl, i, night),
                 None => {}
             }
             if n == 0 {
@@ -2800,6 +2938,50 @@ esac
         set_entry_preset(&mut pl, 1, None);
         assert_eq!(pl["items"][1]["daytimeend"], 0.5);
         assert_eq!(pl["items"][1].get("preset"), None);
+    }
+
+    #[test]
+    fn playlist_entry_day_night_tag_keeps_every_other_field() {
+        let mut pl = serde_json::json!({"items": [
+            "/w/111/project.json",
+            {"file": "/w/222/project.json", "daytimeend": 0.5, "preset": "Warm", "extra": 1}
+        ]});
+        let before = pl.clone();
+        set_entry_night(&mut pl, 0, false);
+        set_entry_night(&mut pl, 9, true);
+        assert_eq!(pl, before, "Day on a bare path, or no such entry, changes nothing");
+
+        set_entry_night(&mut pl, 0, true);
+        set_entry_night(&mut pl, 1, true);
+        assert_eq!(pl["items"][0], serde_json::json!({"file": "/w/111/project.json", "tag": "night"}));
+        assert_eq!(pl["items"][1], serde_json::json!({"file": "/w/222/project.json", "daytimeend": 0.5, "preset": "Warm", "extra": 1, "tag": "night"}));
+        assert!(entry_is_night(&pl["items"][1]));
+        set_entry_preset(&mut pl, 1, None);
+        assert!(entry_is_night(&pl["items"][1]), "changing the preset keeps the tag");
+        set_entry_night(&mut pl, 0, false);
+        model::move_entry(&mut pl, 0, 1);
+        assert!(entry_is_night(&pl["items"][0]) && !entry_is_night(&pl["items"][1]), "a moved entry takes its tag");
+
+        set_entry_night(&mut pl, 0, false);
+        assert!(pl["items"][0].get("tag").is_none());
+        assert_eq!(pl["items"][0]["extra"], 1);
+    }
+
+    #[test]
+    fn showing_day_and_night_settings_writes_nothing() {
+        for settings in [
+            serde_json::json!({"mode": "daynight"}),
+            serde_json::json!({"mode": "daynight", "daynightsource": "location"}),
+            serde_json::json!({"mode": "daynight", "daynightsource": "location", "latitude": 31.9539, "longitude": 35.9106, "sunrise": 0, "sunset": 1439}),
+            serde_json::json!({"mode": "daynight", "daynightsource": "theme", "daynighttiming": "never"}),
+        ] {
+            let mut s = settings.clone();
+            let ctx = egui::Context::default();
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| daynight_settings(ui, &mut s));
+            });
+            assert_eq!(s, settings);
+        }
     }
 
     #[test]
