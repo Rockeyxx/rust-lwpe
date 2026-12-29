@@ -223,7 +223,7 @@ impl Wallpaper {
     }
 
     fn update_sound(&mut self, mute: bool, device: Option<&str>) -> bool {
-        if self.sound.is_none() {
+        if self.sound.is_none() && self.paused_at.is_none() {
             self.sound = crate::sound::Player::start(&self.tracks, self.volume, &self.sound_on, device);
         }
         self.sound.as_ref().is_some_and(|p| !p.set_muted(mute) && mute)
@@ -759,7 +759,7 @@ impl Engine {
             self.groups[gi].w.dirty = true;
             self.mark_group_outputs_dirty(gi);
             if fresh {
-                self.restore(gi, false);
+                self.restore(gi, true);
             } else if (resized || (web && (moved || flip_changed)))
                 && let Some((dir, assets)) = self.groups[gi].w.loaded.clone()
             {
@@ -1760,8 +1760,11 @@ impl Engine {
                 (true, _) => {}
                 (_, Action::Stop) => self.stop_group(gi),
                 _ => {
+                    let vram_paused = self.vram_paused;
                     w.set_paused(true);
-                    self.tick_playlist(gi, true);
+                    if !vram_paused {
+                        self.tick_playlist(gi, true);
+                    }
                 }
             }
             return Ok(idle);

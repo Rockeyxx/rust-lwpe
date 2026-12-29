@@ -4107,6 +4107,7 @@ pub fn cover(scene: [f32; 2], out: [f32; 2]) -> Mat4 {
 }
 
 /// Perspective projection (`flags & 4`) matching CParticle's `eye = (0,0,1000)` camera.
+#[cfg(test)]
 pub fn persp_mvp(scene: [f32; 2], out: [f32; 2], fov_deg: f32, x: Xform) -> Mat4 {
     persp_mvp_shaken(scene, out, fov_deg, [0.0; 3], x)
 }
@@ -4131,6 +4132,7 @@ pub fn persp_mvp_shaken(scene: [f32; 2], out: [f32; 2], fov_deg: f32, shake: [f3
 /// Wallpaper Engine's camera for `perspective` objects in a 2D scene (wallpaper64.exe 0x1401e5b60):
 /// the eye looks down -z from where the fov exactly fills the visible region, so z = 0 matches the 2D camera,
 /// zoom and shake included.
+#[cfg(test)]
 pub fn model_view_proj(scene: [f32; 2], out: [f32; 2], fov_deg: f32, zoom: f32, shake: [f32; 2]) -> (Mat4, Vec3) {
     model_view_proj_3d(scene, out, fov_deg, zoom, [shake[0], shake[1], 0.0])
 }

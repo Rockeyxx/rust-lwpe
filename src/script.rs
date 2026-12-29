@@ -363,7 +363,7 @@ globalThis.__anim = function(i) {
     isPlaying() { return this._p; },
     getFrame() { return this._f; },
     setFrame(f) { f = Number(f); if (Number.isFinite(f)) { this._f = Math.max(0, Math.min(len, f)); cmd(3, this._f); } }
-  };
+  });
 };
 // By animation name, then property name; on one object (fx/pass -1 for the layer itself), or on any layer when obj is undefined.
 globalThis.__tlFind = function(n, obj, fx, pass) {
