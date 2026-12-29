@@ -93,6 +93,17 @@ fn segment(a: &Key, b: &Key, f: f32) -> f32 {
     bezier(y, 0.5 * (lo + hi))
 }
 
+fn finite_f32(v: &Value, default: f32) -> f32 {
+    v.as_f64().map(|x| x as f32).filter(|x| x.is_finite()).unwrap_or(default)
+}
+
+fn key_value(v: &Value) -> f32 {
+    match v {
+        Value::Bool(b) => *b as u8 as f32,
+        _ => finite_f32(v, 0.0),
+    }
+}
+
 impl Timeline {
     pub fn parse(v: &Value) -> Option<Timeline> {
         let a = v.get("animation")?;
@@ -101,9 +112,10 @@ impl Timeline {
             .map_while(|i| a.get(format!("c{i}"))?.as_array())
             .map(|ks| {
                 ks.iter()
+                    .filter(|k| k.is_object())
                     .map(|k| Key {
-                        frame: k["frame"].as_f64().unwrap_or(0.0) as f32,
-                        value: k["value"].as_f64().unwrap_or(0.0) as f32,
+                        frame: finite_f32(&k["frame"], 0.0),
+                        value: key_value(&k["value"]),
                         back: handle(k, "back"),
                         front: handle(k, "front"),
                         step: k["step"].as_bool() == Some(true),
@@ -113,7 +125,7 @@ impl Timeline {
             .collect();
         let fps = o["fps"].as_f64().unwrap_or(30.0) as f32;
         let len = o["length"].as_f64().unwrap_or(60.0) as f32;
-        if chans.iter().all(Vec::is_empty) || fps <= 0.0 || len <= 0.0 {
+        if chans.iter().all(Vec::is_empty) || !fps.is_finite() || fps <= 0.0 || !len.is_finite() || len <= 0.0 {
             return None;
         }
         Some(Timeline {
@@ -208,6 +220,7 @@ pub type Addr<'a> = (i64, Option<(usize, usize)>, &'a str);
 
 pub fn addr(t: &ScriptTarget) -> Option<Addr<'_>> {
     Some(match t {
+        ScriptTarget::Visible(id) => (*id, None, "visible"),
         ScriptTarget::Alpha(id) => (*id, None, "alpha"),
         ScriptTarget::Color(id) => (*id, None, "color"),
         ScriptTarget::Origin(id) => (*id, None, "origin"),
@@ -303,6 +316,7 @@ impl Player {
             let lp = &mut out.layers[k];
             let v3 = [v[0], v[1], v[2]];
             match prop {
+                "visible" => lp.visible = v[0] >= 0.5,
                 "alpha" => lp.alpha = v[0],
                 "color" => lp.color = v3,
                 "origin" => lp.origin = v3,
@@ -451,5 +465,106 @@ mod tests {
         assert!(near(l.origin[0], 6.0) && l.origin[1..] == [2.0, 3.0] && near(l.alpha, 0.5) && l.visible, "{l:?}");
         assert_eq!((patch.fx[0].name.as_str(), patch.fx[0].len), ("multiply", 1));
         assert!(near(patch.fx[0].vals[0], 3.0), "own clock at frame 2.5 plus 0.5: {:?}", patch.fx[0].vals);
+    }
+
+    #[test]
+    fn visible_timeline_parses_bool_and_numeric_step_keys() {
+        let bool_tl = tl(
+            json!({"fps": 10, "length": 30, "mode": "loop"}),
+            vec![
+                json!({"frame": 0, "value": false}),
+                json!({"frame": 10, "value": true, "step": true}),
+                json!({"frame": 20, "value": false, "step": true}),
+            ],
+        );
+        assert_eq!(at(&bool_tl, 0.0), 0.0);
+        assert_eq!(at(&bool_tl, 10.0), 0.0);
+        assert_eq!(at(&bool_tl, 11.0), 1.0);
+        assert_eq!(at(&bool_tl, 20.0), 1.0);
+        assert_eq!(at(&bool_tl, 21.0), 0.0);
+
+        let num_tl = tl(
+            json!({"fps": 10, "length": 20, "mode": "single"}),
+            vec![json!({"frame": 0, "value": 0}), json!({"frame": 10, "value": 1})],
+        );
+        assert_eq!(at(&num_tl, 0.0), 0.0);
+        assert!((at(&num_tl, 4.9) - 0.49).abs() < 1e-3);
+        assert!((at(&num_tl, 5.0) - 0.5).abs() < 1e-3);
+        assert_eq!(at(&num_tl, 10.0), 1.0);
+    }
+
+    #[test]
+    fn player_advance_and_patch_flips_visible_and_shares_owner_clock() {
+        let vis_anim = json!({
+            "animation": {
+                "c0": [
+                    {"frame": 0, "value": false},
+                    {"frame": 10, "value": true, "step": true},
+                    {"frame": 20, "value": false, "step": true}
+                ],
+                "options": {"fps": 10, "length": 30, "mode": "loop"}
+            },
+            "value": false
+        });
+        let alpha_anim = json!({
+            "animation": {
+                "c0": [key(0.0, 0.0, false), key(30.0, 1.0, false)],
+                "options": {"fps": 10, "length": 30, "mode": "loop", "parent": {"key": "visible"}}
+            },
+            "value": 0.0
+        });
+        let tracks = vec![
+            Track::parse(ScriptTarget::Visible(9), Some(&vis_anim), &[0.0]).unwrap(),
+            Track::parse(ScriptTarget::Alpha(9), Some(&alpha_anim), &[0.0]).unwrap(),
+        ];
+        assert_eq!(addr(&tracks[0].target), Some((9, None, "visible")));
+        assert_eq!(owners(&tracks), vec![0, 0]);
+        let meta = LayerMeta {
+            id: 9,
+            parent: None,
+            name: "blink".into(),
+            visible: false,
+            alpha: 0.0,
+            color: [1.0; 3],
+            xform: Xform { origin: [0.0; 3], scale: [1.0; 3], angle: 0.0, angles: [0.0; 3] },
+            size: [1.0; 2],
+            text: None,
+            depth: [0.0; 2],
+            solid: true,
+        };
+        let mut p = Player::new(&tracks, &[meta]).unwrap();
+        let vals = p.advance(0.5);
+        assert!(!p.patch(&vals).layers[0].visible);
+        let vals = p.advance(0.6);
+        let l = &p.patch(&vals).layers[0];
+        assert!(l.visible && (l.alpha - 11.0 / 30.0).abs() < 1e-3, "{l:?}");
+        let vals = p.advance(1.0);
+        assert!(!p.patch(&vals).layers[0].visible);
+    }
+
+    #[test]
+    fn malformed_visible_timelines_do_not_panic() {
+        for bad in [
+            json!(false),
+            json!(null),
+            json!({"animation": {}}),
+            json!({"animation": {"c0": "bad", "options": {"fps": 30, "length": 10}}}),
+            json!({"animation": {"c0": [null, "bad", 42], "options": {"fps": 30, "length": 10}}}),
+            json!({"animation": {"c0": [{"frame": 0, "value": true}], "options": {"fps": 1e300, "length": 10}}}),
+            json!({"animation": {"c0": [{"frame": 0, "value": true}], "options": {"fps": 30, "length": 1e300}}}),
+            json!({"animation": {"c0": [{"frame": 0, "value": true}], "options": {"fps": 0, "length": 10}}}),
+        ] {
+            assert!(Timeline::parse(&bad).is_none(), "expected None for {bad}");
+        }
+        let mixed = json!({
+            "animation": {
+                "c0": [null, {"frame": 1e300, "value": 1e300}, {"frame": 5, "value": true, "step": true}],
+                "options": {"fps": 10, "length": 10}
+            },
+            "value": false
+        });
+        let t = Timeline::parse(&mixed).unwrap();
+        assert_eq!(at(&t, 0.0), 0.0);
+        assert_eq!(at(&t, 6.0), 1.0);
     }
 }

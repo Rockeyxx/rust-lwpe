@@ -1060,12 +1060,14 @@ pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>, level: Po
             solid: b(o.get("solid"), true),
         });
 
-        let has_vis_script = script_of(o.get("visible")).is_some();
-        if !vis && !has_vis_script && !referenced.contains(&name) {
+        let vis_track = Track::parse(ScriptTarget::Visible(id), o.get("visible"), &[vis as u8 as f32]);
+        let has_vis_anim = script_of(o.get("visible")).is_some() || vis_track.is_some();
+        if !vis && !has_vis_anim && !referenced.contains(&name) {
             continue;
         }
         let world_xf = resolve(objs, o);
         let xf = &local_xf;
+        timelines.extend(vis_track);
         for (target, key, base) in [
             (ScriptTarget::Alpha(id), "alpha", &[alpha][..]),
             (ScriptTarget::Color(id), "color", &color[..]),
@@ -1688,6 +1690,62 @@ mod tests {
         assert_eq!(sc.timelines[0].tl.name, "spin");
         assert!(sc.timelines[1].tl.paused && sc.timelines[1].tl.mode == crate::timeline::Mode::Single);
         assert_eq!(crate::timeline::owners(&sc.timelines), vec![0, 1, 1, 3]);
+    }
+
+    #[test]
+    fn hidden_layer_with_visible_timeline_stays_loaded_and_collects_track() {
+        let dir = std::env::temp_dir().join(format!("rust_lwpe_visible_timelines_{}", std::process::id()));
+        for d in ["models", "materials", "particles"] {
+            std::fs::create_dir_all(dir.join(d)).unwrap();
+        }
+        let w = |p: &str, v: Value| std::fs::write(dir.join(p), v.to_string()).unwrap();
+        w("project.json", json!({"type": "scene", "file": "scene.json"}));
+        w("models/a.json", json!({"material": "materials/a.json", "width": 8, "height": 8}));
+        w("materials/a.json", json!({"passes": [{"shader": "genericimage2"}]}));
+        w("particles/p.json", json!({}));
+        let vis_bool = json!({
+            "animation": {
+                "c0": [{"frame": 0, "value": false}, {"frame": 10, "value": true, "step": true}],
+                "options": {"fps": 10, "length": 20, "mode": "loop"}
+            },
+            "value": false
+        });
+        let vis_num = json!({
+            "animation": {
+                "c0": [{"frame": 0, "value": 0}, {"frame": 5, "value": 1, "step": true}],
+                "options": {"fps": 10, "length": 10, "mode": "loop"}
+            },
+            "value": false
+        });
+        let vis_bad = json!({
+            "animation": {"c0": [null, "bad"], "options": {"fps": 10, "length": 10}},
+            "value": false
+        });
+        let scene = json!({"general": {}, "objects": [
+            {"id": 1, "name": "hidden_img", "image": "models/a.json", "visible": vis_bool},
+            {"id": 2, "name": "hidden_fx_p", "particle": "particles/p.json", "visible": vis_num},
+            {"id": 3, "name": "hidden_bad", "image": "models/a.json", "visible": vis_bad},
+            {"id": 4, "name": "hidden_plain", "image": "models/a.json", "visible": false},
+            {"id": 5, "name": "hidden_txt", "text": "hi", "visible": vis_num}
+        ]});
+        w("scene.json", scene);
+        let sc = load(&Assets::open(&dir, None).unwrap()).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let loaded_ids: Vec<i64> = sc.layers.iter().map(|l| match l {
+            Layer::Image(i) => i.id,
+            Layer::Text(t) => t.id,
+            Layer::Particles(p) => p.id,
+        }).collect();
+        assert_eq!(loaded_ids, vec![1, 2, 5]);
+        assert!(!sc.all_layers[0].visible && !sc.all_layers[1].visible && !sc.all_layers[4].visible);
+
+        let got: Vec<_> = sc.timelines.iter().map(|t| (crate::timeline::addr(&t.target).map(|(o, fx, p)| (o, fx, p.to_string())), t.n, t.base)).collect();
+        assert_eq!(got, vec![
+            (Some((1, None, "visible".into())), 1, [0.0; 4]),
+            (Some((2, None, "visible".into())), 1, [0.0; 4]),
+            (Some((5, None, "visible".into())), 1, [0.0; 4]),
+        ]);
     }
 
     #[test]
