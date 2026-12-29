@@ -292,7 +292,9 @@ globalThis.engine = {
   },
   openUserShortcut() {},
   // IAssetHandle is the registered path (lib.sceneScript.d.ts)
-  registerAsset(path) { return typeof path === 'string' && path !== '' && !path.includes('..') ? path : null; },
+  registerAsset(path) {
+    return typeof path === 'string' && path !== '' && !path.startsWith('/') && !path.includes('..') && !path.includes('\\') && !/[\x00-\x1f\x7f]/.test(path) ? path : null;
+  },
   registerAudioBuffers(res) {
     res = Number(res) || 16;
     if (!globalThis.__audioCache[res]) {
@@ -361,6 +363,7 @@ globalThis.thisScene = {
     const shapes = cfg !== null && typeof cfg === 'object' ? cfg.shapes : null;
     if (!Array.isArray(shapes) || shapes.length === 0) throw new Error('Shapes missing.');
     const s = shapes[0];
+    if (s === null || typeof s !== 'object') throw new Error('Shapes missing.');
     if (shapes.length > 1 || (s.indexBuffer !== undefined && s.indexBuffer !== null)) throw new Error('Only one shape without an index buffer is supported.');
     if (!Array.isArray(s.vertexFormat) || s.vertexFormat.length === 0) throw new Error('Vertex format missing.');
     if (String(s.vertexFormat) !== globalThis.__modelFormat) throw new Error('Only the vertex format POSITION, UV_VEC4 is supported.');
@@ -973,18 +976,24 @@ fn model_triangles(raw: &[u8]) -> Option<Vec<f32>> {
 
 /// Scripts may only name a material file of the wallpaper or of Wallpaper Engine.
 fn is_material_path(p: &str) -> bool {
-    p.len() <= 260 && p.starts_with("materials/") && p.ends_with(".json") && !p.contains("..") && !p.contains(['\\', '\0'])
+    p.len() <= 260
+        && p.starts_with("materials/")
+        && p.ends_with(".json")
+        && !p.contains("..")
+        && !p.contains(['\\', '\0'])
+        && !p.bytes().any(|b| b < 0x20 || b == 0x7f)
 }
 
 /// Moves the geometry scripts made or changed since the last tick into `out`; layers only on the first tick.
 fn take_models(ctx: &Ctx, loading: bool, out: &mut ScriptPatch) -> rquickjs::Result<()> {
+    let mut seen_models = std::collections::HashSet::new();
     for m in ctx.eval::<Array, _>("__takeModels()")?.iter::<Array>().flatten().take(2 * MAX_MODELS) {
         let (Ok(id), Ok(material), Ok(buf)) = (m.get::<i64>(0), m.get::<Option<String>>(1), m.get::<TypedArray<f32>>(2)) else { continue };
         // Safety: the bytes are copied before any more JavaScript runs.
         let Some(verts) = unsafe { buf.as_bytes() }.and_then(model_triangles) else { continue };
         match material {
             None => out.model_verts.push((id, verts)),
-            Some(material) if loading && is_material_path(&material) && out.models.len() < MAX_MODELS => out.models.push(ModelData { id, material, verts }),
+            Some(material) if loading && is_material_path(&material) && out.models.len() < MAX_MODELS && seen_models.insert(id) => out.models.push(ModelData { id, material, verts }),
             Some(_) => {}
         }
     }

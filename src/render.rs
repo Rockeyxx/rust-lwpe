@@ -1587,7 +1587,9 @@ impl Renderer {
         for m in init_patch.iter().flat_map(|p| &p.models) {
             match ScriptModel::new(gpu, &m.verts) {
                 Ok(sm) => {
-                    self.script_models.insert(m.id, sm);
+                    if let Some(old) = self.script_models.insert(m.id, sm) {
+                        old.destroy(&gpu.device);
+                    }
                 }
                 Err(e) => self.notes.push(format!("script model '{}': {e}", m.material)),
             }
@@ -1960,6 +1962,10 @@ impl Renderer {
     /// its `LayerPatch`, so it starts at the defaults.
     #[allow(clippy::too_many_arguments)]
     fn build_script_layer(&mut self, gpu: &Gpu, sc: &Scene, assets: &Assets, cache: &mut HashMap<String, usize>, ubo_bytes: &mut Vec<u8>, patch: &ScriptPatch, layer: &ModelLayer) {
+        if self.meta_state.contains_key(&layer.id) {
+            self.notes.push(format!("script layer '{}': id {} already exists", layer.name, layer.id));
+            return;
+        }
         let xform = Xform { origin: [0.0; 3], scale: [1.0; 3], angle: 0.0, angles: [0.0; 3] };
         self.meta_state.insert(layer.id, (None, true, xform));
         self.depth.insert(layer.id, [1.0, 1.0]); // parallaxDepth's default (lib.sceneScript.d.ts)

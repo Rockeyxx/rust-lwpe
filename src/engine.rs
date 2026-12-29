@@ -981,6 +981,7 @@ impl Engine {
             let session_id = playlist::login_session_id();
             let marker_path = playlist::logon_state_path();
             let advance_logon = startup
+                && self.profile_load.base.is_none()
                 && !self.logon_done.contains(&(region_key.clone(), name.clone()))
                 && session_id
                     .as_deref()
@@ -1489,16 +1490,23 @@ impl Engine {
     fn put_back(&mut self, gi: usize, base: Base) {
         self.groups[gi].playlist = None;
         self.groups[gi].w.video_loop = base.video_loop;
-        match &base.loaded {
-            Some((dir, assets)) => {
-                if let Err(e) = self.load_group(gi, dir, assets.as_deref(), base.preset_overrides.as_ref()) {
+        let restored = match &base.loaded {
+            Some((dir, assets)) => match self.load_group(gi, dir, assets.as_deref(), base.preset_overrides.as_ref()) {
+                Ok(()) => true,
+                Err(e) => {
                     eprintln!("rust-lwpe: could not restore {}: {e}", dir.display());
                     self.unload_group(gi);
+                    false
                 }
+            },
+            None => {
+                self.unload_group(gi);
+                false
             }
-            None => self.unload_group(gi),
+        };
+        if restored {
+            self.groups[gi].playlist = base.playlist;
         }
-        self.groups[gi].playlist = base.playlist;
     }
 
     /// Show a rule's wallpaper or playlist on group `gi`. A target that cannot be found fails before
