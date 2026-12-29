@@ -5,8 +5,8 @@ use crate::audio::{AudioInputSettings, AudioMonitor};
 use crate::mdl;
 use crate::media::{self, MediaEvent, MediaInfo};
 use crate::particles::{self, Inst, ParticleEvent, Sim};
-use crate::scene::{self, Assets, Blend, Bloom, HdrBloom, Layer, Light, LightKind, Material, ParticleChild, ParticleChildKind, Scene, Xform};
-use crate::script::{ScriptPatch, ScriptRuntime, SoundCmd};
+use crate::scene::{self, Assets, Blend, Bloom, HdrBloom, Layer, Light, LightKind, Material, ModelMesh, ParticleChild, ParticleChildKind, Scene, Xform};
+use crate::script::{MODEL_VERTEX_FLOATS, ModelLayer, ScriptPatch, ScriptRuntime, SoundCmd};
 use crate::shader::{self, CompiledShader, UboField};
 use crate::tex::{self, Format, TextureResolution};
 use crate::text;
@@ -309,6 +309,56 @@ struct StaticMesh {
     cast_shadow: bool,
 }
 
+/// The geometry a model pass draws.
+enum PassMesh {
+    Static(StaticMesh),
+    /// The `ScriptModel` with this id; layers can share one.
+    Script(i64),
+}
+
+/// The vertex buffer of a script's `createModelData`. It stays mapped and keeps its size, as `applyData` may not grow it.
+struct ScriptModel {
+    buf: vk::Buffer,
+    mem: vk::DeviceMemory,
+    ptr: *mut f32,
+    capacity: usize,
+    vertices: u32,
+}
+
+impl ScriptModel {
+    fn new(gpu: &Gpu, verts: &[f32]) -> R<Self> {
+        let d = &gpu.device;
+        let (buf, mem) = gpu.buffer(bytes(verts), vk::BufferUsageFlags::VERTEX_BUFFER)?;
+        match unsafe { d.map_memory(mem, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) } {
+            Ok(p) => Ok(ScriptModel { buf, mem, ptr: p as *mut f32, capacity: verts.len(), vertices: (verts.len() / MODEL_VERTEX_FLOATS) as u32 }),
+            Err(e) => {
+                unsafe {
+                    d.destroy_buffer(buf, None);
+                    d.free_memory(mem, None);
+                }
+                Err(e.into())
+            }
+        }
+    }
+
+    /// Call only while the GPU does not read the buffer: while loading, or while recording a frame, which starts after
+    /// the last frame's fence.
+    fn write(&mut self, verts: &[f32]) {
+        if verts.len() <= self.capacity {
+            // Safety: `ptr` maps `capacity` floats, coherent, until `destroy`.
+            unsafe { std::ptr::copy_nonoverlapping(verts.as_ptr(), self.ptr, verts.len()) };
+            self.vertices = (verts.len() / MODEL_VERTEX_FLOATS) as u32;
+        }
+    }
+
+    fn destroy(self, d: &ash::Device) {
+        unsafe {
+            d.destroy_buffer(self.buf, None);
+            d.free_memory(self.mem, None);
+        }
+    }
+}
+
 /// Spot shadow maps: `_rt_shadowAtlas` with one tile per shadowed light, its comparison sampler, and the depth-only
 /// caster pipeline with each light's clip matrix.
 struct Shadows {
@@ -337,7 +387,7 @@ struct ShaderPass {
     passthrough_final: bool,
     custom_vb: Option<(vk::Buffer, vk::DeviceMemory)>,
     rig: Option<PuppetRig>,
-    mesh: Option<StaticMesh>,
+    mesh: Option<PassMesh>,
     depth_cull: Option<(bool, bool, bool)>,
     fx_id: Option<(usize, usize)>,
     fx_fields: Vec<(String, UboField)>,
@@ -400,6 +450,15 @@ enum Draw {
     },
 }
 
+/// The vertices a pass reads: a layer's quad, a puppet, a .mdl model, or script geometry (`MODEL_VERTEX_FLOATS`).
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum VertexLayout {
+    Quad,
+    Skinned,
+    Mesh,
+    Script,
+}
+
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct PipeKey {
     format: vk::Format,
@@ -407,8 +466,7 @@ struct PipeKey {
     frag: Vec<u8>,
     blend: u8,
     offscreen: bool,
-    skinned: bool,
-    mesh_verts: bool,
+    verts: VertexLayout,
     /// depth test, depth write and back-face cull on the scene pass
     depth_cull: Option<(bool, bool, bool)>,
     samples: u32,
@@ -987,6 +1045,7 @@ pub struct Renderer {
     last_time: f32,
     meta_state: HashMap<i64, (Option<i64>, bool, Xform)>,
     draws_by_id: HashMap<i64, Vec<usize>>,
+    script_models: HashMap<i64, ScriptModel>,
     lights: Vec<scene::Light>,
     scratch: Vec<Inst>,
     pub notes: Vec<String>,
@@ -1222,6 +1281,7 @@ impl Renderer {
                 last_time: 0.0,
                 meta_state: HashMap::new(),
                 draws_by_id: HashMap::new(),
+                script_models: HashMap::new(),
                 lights: vec![],
                 scratch: vec![],
                 notes: vec![],
@@ -1326,15 +1386,14 @@ impl Renderer {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn fx_pipeline(&mut self, gpu: &Gpu, format: vk::Format, vspv: &[u8], fspv: &[u8], blend: Blend, offscreen: bool, skinned: bool, mesh_verts: bool, depth_cull: Option<(bool, bool, bool)>, samples: vk::SampleCountFlags) -> R<vk::Pipeline> {
+    fn fx_pipeline(&mut self, gpu: &Gpu, format: vk::Format, vspv: &[u8], fspv: &[u8], blend: Blend, offscreen: bool, verts: VertexLayout, depth_cull: Option<(bool, bool, bool)>, samples: vk::SampleCountFlags) -> R<vk::Pipeline> {
         let key = PipeKey {
             format,
             vert: vspv.to_vec(),
             frag: fspv.to_vec(),
             blend: match blend { Blend::Opaque => 0, Blend::Translucent => 1, Blend::Additive => 2 },
             offscreen,
-            skinned,
-            mesh_verts,
+            verts,
             depth_cull,
             samples: samples.as_raw(),
         };
@@ -1369,13 +1428,18 @@ impl Renderer {
                 vk::VertexInputAttributeDescription::default().location(2).format(vk::Format::R32G32B32_SFLOAT).offset(12),
                 vk::VertexInputAttributeDescription::default().location(3).format(vk::Format::R32G32B32A32_SFLOAT).offset(24),
             ];
-            let vi = if skinned {
-                vk::PipelineVertexInputStateCreateInfo::default().vertex_binding_descriptions(&vb_skin).vertex_attribute_descriptions(&va_skin)
-            } else if mesh_verts {
-                vk::PipelineVertexInputStateCreateInfo::default().vertex_binding_descriptions(&vb_mesh).vertex_attribute_descriptions(&va_mesh)
-            } else {
-                vk::PipelineVertexInputStateCreateInfo::default().vertex_binding_descriptions(&vb_quad).vertex_attribute_descriptions(&va_quad)
+            let vb_script = [vk::VertexInputBindingDescription::default().stride((MODEL_VERTEX_FLOATS * size_of::<f32>()) as u32).input_rate(vk::VertexInputRate::VERTEX)];
+            let va_script = [
+                vk::VertexInputAttributeDescription::default().location(0).format(vk::Format::R32G32B32_SFLOAT).offset(0),
+                vk::VertexInputAttributeDescription::default().location(1).format(vk::Format::R32G32B32A32_SFLOAT).offset(12),
+            ];
+            let (vb, va) = match verts {
+                VertexLayout::Quad => (&vb_quad, &va_quad[..]),
+                VertexLayout::Skinned => (&vb_skin, &va_skin[..]),
+                VertexLayout::Mesh => (&vb_mesh, &va_mesh[..]),
+                VertexLayout::Script => (&vb_script, &va_script[..]),
             };
+            let vi = vk::PipelineVertexInputStateCreateInfo::default().vertex_binding_descriptions(vb).vertex_attribute_descriptions(va);
             let ia = vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::TRIANGLE_LIST);
             let vp = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
             let cull = if depth_cull.is_some_and(|m| m.2) { vk::CullModeFlags::BACK } else { vk::CullModeFlags::NONE };
@@ -1425,13 +1489,17 @@ impl Renderer {
             }
             res => res.should_halve([sc.width, sc.height], out),
         };
+        // the first tick also says how many layers scripts add, which the descriptor pool has to hold
+        let mut scripts = if sc.scripts.is_empty() { None } else { ScriptRuntime::new(sc, assets).ok() };
+        let init_patch = scripts.as_mut().map(|rt| rt.tick(0.0, 0.0));
+        let script_layers = init_patch.as_ref().map_or(0, |p| p.model_layers.len());
         let d = &gpu.device;
         let pass_est: usize = sc.layers.iter().map(|l| match l {
             Layer::Image(im) => 2 + im.effects.iter().map(|e| e.passes.len()).sum::<usize>(),
             Layer::Text(tx) => 2 + tx.effects.iter().map(|e| e.passes.len()).sum::<usize>(),
             Layer::Particles(p) => 2 + p.children.len(),
-        }).sum::<usize>() + 16 + if sc.bloom.is_some() { HDR_LEVELS as usize + 1 } else { 0 };
-        let tex_est = sc.layers.len() * 4 + 32;
+        }).sum::<usize>() + 2 * script_layers + 16 + if sc.bloom.is_some() { HDR_LEVELS as usize + 1 } else { 0 };
+        let tex_est = (sc.layers.len() + script_layers) * 4 + 32;
         unsafe {
             let sizes = [
                 vk::DescriptorPoolSize { ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER, descriptor_count: (pass_est * FX_SLOTS + tex_est * 4) as u32 },
@@ -1492,12 +1560,12 @@ impl Renderer {
         self.needs_full_fb = false;
         self.needs_depth = false;
         self.last_time = 0.0;
-        self.scripts = if sc.scripts.is_empty() { None } else { self.animated = true; ScriptRuntime::new(sc, assets).ok() };
+        self.animated |= !sc.scripts.is_empty();
+        self.scripts = scripts;
         self.timelines = Player::new(&sc.timelines, &sc.all_layers);
         self.animated |= self.timelines.is_some();
         self.uses_pointer = self.scripts.as_ref().is_some_and(|rt| !rt.cursor_ids.is_empty() || rt.reads_input);
         self.cursor = Cursor::default();
-        let init_patch = self.scripts.as_mut().map(|rt| rt.tick(0.0, 0.0));
         self.meta_state.clear();
         for m in &sc.all_layers {
             self.meta_state.insert(m.id, (m.parent, m.visible, m.xform));
@@ -1516,7 +1584,23 @@ impl Renderer {
             self.notes.push(format!("not drawn yet: {kind} '{name}'"));
         }
 
+        for m in init_patch.iter().flat_map(|p| &p.models) {
+            match ScriptModel::new(gpu, &m.verts) {
+                Ok(sm) => {
+                    if let Some(old) = self.script_models.insert(m.id, sm) {
+                        old.destroy(&gpu.device);
+                    }
+                }
+                Err(e) => self.notes.push(format!("script model '{}': {e}", m.material)),
+            }
+        }
+        let mut added = init_patch.iter().flat_map(|p| p.model_layers.iter().map(move |l| (p, l))).peekable();
+        let mut pos = 0;
         for layer in &sc.layers {
+            pos += sc.all_layers[pos..].iter().position(|m| m.id == layer.id()).unwrap_or(0);
+            while let Some((p, l)) = added.next_if(|(_, l)| l.index <= pos) {
+                self.build_script_layer(gpu, sc, assets, &mut cache, &mut ubo_bytes, p, l);
+            }
             match layer {
                 Layer::Image(img) => {
                     let (r, skipped) = retry_without_failing_effects(&img.effects, |fx| {
@@ -1587,6 +1671,10 @@ impl Renderer {
                     self.build_particle_node(gpu, assets, &mut cache, p, &p.system, &p.material, p.xform, Xform { origin: [0.0; 3], scale: [1.0; 3], angle: 0.0, angles: [0.0; 3] }, None, None, &p.children, &mut seq)?;
                 }
             }
+        }
+
+        for (p, l) in added {
+            self.build_script_layer(gpu, sc, assets, &mut cache, &mut ubo_bytes, p, l);
         }
 
         let ubo_total = ubo_bytes.len().max(256);
@@ -1870,6 +1958,54 @@ impl Renderer {
         }
     }
 
+    /// Builds the draw of a layer a script made with `createLayer({ model })`. Its script sets everything else through
+    /// its `LayerPatch`, so it starts at the defaults.
+    #[allow(clippy::too_many_arguments)]
+    fn build_script_layer(&mut self, gpu: &Gpu, sc: &Scene, assets: &Assets, cache: &mut HashMap<String, usize>, ubo_bytes: &mut Vec<u8>, patch: &ScriptPatch, layer: &ModelLayer) {
+        if self.meta_state.contains_key(&layer.id) {
+            self.notes.push(format!("script layer '{}': id {} already exists", layer.name, layer.id));
+            return;
+        }
+        let xform = Xform { origin: [0.0; 3], scale: [1.0; 3], angle: 0.0, angles: [0.0; 3] };
+        self.meta_state.insert(layer.id, (None, true, xform));
+        self.depth.insert(layer.id, [1.0, 1.0]); // parallaxDepth's default (lib.sceneScript.d.ts)
+        let data = patch.models.iter().find(|m| m.id == layer.model && self.script_models.contains_key(&m.id));
+        let Some(material) = data.and_then(|m| scene::material(assets, &m.material, &sc.user_props)) else {
+            self.notes.push(format!("script layer '{}': no usable geometry or material", layer.name));
+            return;
+        };
+        let img = scene::Image {
+            id: layer.id,
+            parent: None,
+            name: layer.name.clone(),
+            visible: true,
+            xform,
+            local_xform: xform,
+            size: [1.0, 1.0],
+            fullscreen: false,
+            passthrough: false,
+            solidlayer: false,
+            copy_background: false,
+            alignment: "center".into(),
+            alpha: 1.0,
+            brightness: 1.0,
+            color: [1.0; 3],
+            color_blend: 0,
+            effects: vec![],
+            puppet: None,
+            anim_layers: vec![],
+            model: Some(scene::Model { mesh: ModelMesh::Script(layer.model), depth_test: material.depth_test, depth_write: material.depth_write, cull: material.cull, cast_shadow: false }),
+            material,
+            shape_quad: false,
+            perspective: true,
+        };
+        let before = ubo_bytes.len();
+        if let Err(e) = self.build_image_layer(gpu, sc, assets, cache, ubo_bytes, &img, None) {
+            ubo_bytes.truncate(before);
+            self.notes.push(format!("script layer '{}': {e}", layer.name));
+        }
+    }
+
     fn build_image_layer(
         &mut self,
         gpu: &Gpu,
@@ -1897,11 +2033,18 @@ impl Renderer {
         });
         let mesh_data = match &img.model {
             Some(m) => {
-                let mesh = assets.read(&m.path).and_then(|b| mdl::parse(&b).ok()).and_then(|p| p.meshes.into_iter().find(|x| !x.static_verts.is_empty() && !x.indices.is_empty()));
-                Some((m, mesh.ok_or_else(|| format!("model {} has no static mesh", m.path))?))
+                let mesh = match &m.mesh {
+                    ModelMesh::File(path) => {
+                        let mesh = assets.read(path).and_then(|b| mdl::parse(&b).ok()).and_then(|p| p.meshes.into_iter().find(|x| !x.static_verts.is_empty() && !x.indices.is_empty()));
+                        Some(mesh.ok_or_else(|| format!("model {path} has no static mesh"))?)
+                    }
+                    ModelMesh::Script(_) => None,
+                };
+                Some((m, mesh))
             }
             None => None,
         };
+        let script_mesh = matches!(img.model, Some(scene::Model { mesh: ModelMesh::Script(_), .. }));
 
         let tex0 = if img.shape_quad {
             None
@@ -2172,6 +2315,13 @@ impl Renderer {
                 }
             };
 
+            if is_mesh
+                && script_mesh
+                && let Some((_, input)) = sh.attrs.iter().find(|(_, n)| n != "a_Position" && n != "a_TexCoordVec4")
+            {
+                return Err(format!("the script's vertex format has no {input} for shader {}", sp.mat.shader).into());
+            }
+
             // Populate default textures when slot is not explicitly set
             for (di, dn) in &sh.default_textures {
                 slot_names.entry(*di).or_insert_with(|| dn.clone());
@@ -2208,7 +2358,13 @@ impl Renderer {
             };
             let format = if let PassDst::Named(.., f) = dst { f } else { self.scene_format };
             let samples = if offscreen { vk::SampleCountFlags::TYPE_1 } else { self.msaa_samples };
-            let pipe = self.fx_pipeline(gpu, format, &sh.vert_spv, &sh.frag_spv, sp.mat.blend, offscreen, skinned, is_mesh, depth_cull, samples)?;
+            let verts = match (skinned, is_mesh, script_mesh) {
+                (true, ..) => VertexLayout::Skinned,
+                (_, true, true) => VertexLayout::Script,
+                (_, true, false) => VertexLayout::Mesh,
+                (_, false, _) => VertexLayout::Quad,
+            };
+            let pipe = self.fx_pipeline(gpu, format, &sh.vert_spv, &sh.frag_spv, sp.mat.blend, offscreen, verts, depth_cull, samples)?;
 
             let align = gpu.ubo_align as usize;
             let aligned = sh.ubo_size.next_multiple_of(align);
@@ -2275,8 +2431,12 @@ impl Renderer {
             } else {
                 None
             };
+            if let Some((m, _)) = mesh_data.as_ref().filter(|_| is_mesh) {
+                self.needs_depth |= m.depth_test || m.depth_write;
+            }
             let mesh = match mesh_data.as_ref().filter(|_| is_mesh) {
-                Some((m, mesh)) => {
+                Some((scene::Model { mesh: ModelMesh::Script(id), .. }, _)) => Some(PassMesh::Script(*id)),
+                Some((m, Some(mesh))) => {
                     let mut verts = mesh.static_verts.clone();
                     if let Some(TexRef::Asset(t0)) = slots[0] {
                         // padded textures shrink the UVs, as for puppets
@@ -2292,10 +2452,9 @@ impl Renderer {
                     }
                     let vb = gpu.buffer(&verts, vk::BufferUsageFlags::VERTEX_BUFFER)?;
                     let ib = gpu.buffer(bytes(&mesh.indices), vk::BufferUsageFlags::INDEX_BUFFER)?;
-                    self.needs_depth |= m.depth_test || m.depth_write;
-                    Some(StaticMesh { vb, ib, index_count: mesh.indices.len() as u32, cast_shadow: m.cast_shadow })
+                    Some(PassMesh::Static(StaticMesh { vb, ib, index_count: mesh.indices.len() as u32, cast_shadow: m.cast_shadow }))
                 }
-                None => None,
+                _ => None,
             };
             ubo_bytes[ubo_off..ubo_off + sh.ubo_size].copy_from_slice(&ubo_init);
 
@@ -2454,7 +2613,7 @@ impl Renderer {
                 for (di, dr) in self.draws.iter().enumerate() {
                     let Draw::ImageLayer { world_visible: true, passes, .. } = dr else { continue };
                     for p in passes {
-                        let Some(m) = p.mesh.as_ref().filter(|m| m.cast_shadow) else { continue };
+                        let Some(PassMesh::Static(m @ StaticMesh { cast_shadow: true, .. })) = &p.mesh else { continue };
                         let world = p.model * anchors[di] * Mat4::from_scale(Vec3::new(p.size[0], p.size[1], 1.0));
                         d.cmd_push_constants(cb, sh.layout, vk::ShaderStageFlags::VERTEX, 0, bytes(&(*lvp * world).to_cols_array()));
                         d.cmd_bind_vertex_buffers(cb, 0, &[m.vb.0], &[0]);
@@ -2615,6 +2774,9 @@ impl Renderer {
                     }
                 }
             }
+            for (_, m) in self.script_models.drain() {
+                m.destroy(d);
+            }
             for (_, pipe) in self.fx_pipelines.drain() {
                 d.destroy_pipeline(pipe, None);
             }
@@ -2764,6 +2926,11 @@ impl Renderer {
 
     fn apply_patch(&mut self, gpu: &Gpu, patch: &ScriptPatch) {
         self.sound_cmds.extend_from_slice(&patch.sounds);
+        for (id, verts) in &patch.model_verts {
+            if let Some(m) = self.script_models.get_mut(id) {
+                m.write(verts);
+            }
+        }
         // only a scene drawn in 3D has a camera for scripts to move; a 2D scene keeps its 2D camera
         if self.camera.is_some() {
             if let Some(c) = patch.camera {
@@ -3668,6 +3835,7 @@ impl Renderer {
             tl_patch.sounds = patch.sounds;
             tl_patch.fx_vis = patch.fx_vis;
             (tl_patch.camera, tl_patch.fov) = (patch.camera, patch.fov);
+            tl_patch.model_verts = patch.model_verts;
             self.scripts = Some(rt);
         }
         if self.scripts.is_some() || self.timelines.is_some() {
@@ -3994,13 +4162,24 @@ impl Renderer {
                                 d.cmd_bind_vertex_buffers(cb, 0, &[rig.vb.0], &[0]);
                                 d.cmd_bind_index_buffer(cb, rig.ib.0, 0, vk::IndexType::UINT16);
                                 d.cmd_draw_indexed(cb, rig.index_count, 1, 0, 0, 0);
-                            } else if let Some(m) = &p.mesh {
-                                d.cmd_bind_vertex_buffers(cb, 0, &[m.vb.0], &[0]);
-                                d.cmd_bind_index_buffer(cb, m.ib.0, 0, vk::IndexType::UINT16);
-                                d.cmd_draw_indexed(cb, m.index_count, 1, 0, 0, 0);
                             } else {
-                                d.cmd_bind_vertex_buffers(cb, 0, &[vb], &[0]);
-                                d.cmd_draw(cb, 6, 1, 0, 0);
+                                match &p.mesh {
+                                    Some(PassMesh::Static(m)) => {
+                                        d.cmd_bind_vertex_buffers(cb, 0, &[m.vb.0], &[0]);
+                                        d.cmd_bind_index_buffer(cb, m.ib.0, 0, vk::IndexType::UINT16);
+                                        d.cmd_draw_indexed(cb, m.index_count, 1, 0, 0, 0);
+                                    }
+                                    Some(PassMesh::Script(id)) => {
+                                        if let Some(m) = self.script_models.get(id).filter(|m| m.vertices > 0) {
+                                            d.cmd_bind_vertex_buffers(cb, 0, &[m.buf], &[0]);
+                                            d.cmd_draw(cb, m.vertices, 1, 0, 0);
+                                        }
+                                    }
+                                    None => {
+                                        d.cmd_bind_vertex_buffers(cb, 0, &[vb], &[0]);
+                                        d.cmd_draw(cb, 6, 1, 0, 0);
+                                    }
+                                }
                             }
                             if matches!(p.dst, PassDst::Scene) && separate_rp {
                                 d.cmd_end_rendering(cb);
@@ -4653,7 +4832,7 @@ unsafe fn free_passes(d: &ash::Device, passes: Vec<ShaderPass>) {
                 d.destroy_buffer(rig.ib.0, None);
                 d.free_memory(rig.ib.1, None);
             }
-            if let Some(m) = p.mesh {
+            if let Some(PassMesh::Static(m)) = p.mesh {
                 for (b, mem) in [m.vb, m.ib] {
                     d.destroy_buffer(b, None);
                     d.free_memory(mem, None);

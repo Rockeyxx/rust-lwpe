@@ -20,7 +20,7 @@ Each feature counts as 1 when it is done, as 0.5 when only part of it is done, a
 | Video in scenes | done | |
 | Mouse input and camera parallax | done | |
 | User options of a wallpaper | done | |
-| SceneScript | partly | 395 of the 626 API members exist (`localStorage` matches `scenescript64.dll`, `applyGeneralSettings`, bloom and camera properties added) |
+| SceneScript | partly | 398 of the 626 API members exist (`createModelData`, `applyData`, `registerAsset` added; `createLayer` builds dynamic `POSITION + UV_VEC4` model layers) |
 | Keyframe animation (timelines) | done | |
 | Bloom (standard, and HDR at Post-processing Ultra) | done | |
 | Camera shake and zoom | partly | custom 3D `scene.json` cameras (`eye`/`center`/`up`, `nearz`/`farz`) and WE 3D shake math (`0x140199580`) are built; synthetic 3D shake shifted geometry (not yet checked side-by-side in WE), and non-ortho scenes without a valid camera keep the pixel-distance fallback |
@@ -59,7 +59,7 @@ Each feature counts as 1 when it is done, as 0.5 when only part of it is done, a
 | Playlists | done | |
 | Playback rules (focused, maximized, fullscreen, audio, battery) | done | |
 | Display asleep rule | done | |
-| Application rules | partly | `play`/`mute`/`pause`/`stop` actions matching window `app_id` (`running`, `focused`, `maximized`, `fullscreen`, including unfocused `maximized`/`fullscreen` while keeping global rules focus-gated) or uncorked, unmuted `pactl` stream names (`audio`, works without a window; `play` does not exempt from the global `audio` rule); no non-audio headless processes or load wallpaper/playlist/profile actions |
+| Application rules | partly | `play`/`mute`/`pause`/`stop`/`loadwallpaper`/`loadplaylist`/`loadprofile` matching window `app_id` (`running`, `focused`, `maximized`, `fullscreen`, including unfocused `maximized`/`fullscreen` while keeping global rules focus-gated) or uncorked, unmuted `pactl` stream names (`audio`, works without a window, 5 s hold, skips `parec` when global audio is `play`; `play` does not exempt from the global `audio` rule); no non-audio headless processes |
 | Multiple monitors (own wallpaper, duplicate, extend) | done | |
 | Monitor splits | partly | equal `cols×rows` grid splits (1..=4 per axis); no arbitrary split lines or web wallpapers in split regions |
 | More display actions (mute one display, copy, swap, flip a clone) | done | |

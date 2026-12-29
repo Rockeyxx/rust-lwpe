@@ -2,7 +2,7 @@
 
 use crate::render::Renderer;
 use crate::scene::{self, Assets};
-use crate::ctl::{Action, ApplicationRule, Rules};
+use crate::ctl::{Action, ApplicationRule, LoadTarget, RuleAction, Rules};
 use crate::playlist::{self, DayNightPeriod, DayNightSource, Playlist};
 use crate::script::SoundCmd;
 use crate::screens::{self, Group, Mode, Region, ScreenInfo, Split};
@@ -10,7 +10,7 @@ use crate::tex::TextureResolution;
 use crate::vk::{Gpu, Msaa, R, Swapchain, Texture};
 use crate::wl::{LayerLevel, Surface, Wl};
 use ash::vk;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
@@ -306,6 +306,75 @@ impl Wallpaper {
     }
 }
 
+/// How a `load*` application rule stands in one scope: every screen for `loadprofile` (`B` is
+/// `ProfileBase`), one group for `loadwallpaper` and `loadplaylist` (`B` is `Base`).
+///
+/// | `target` | `base` | |
+/// |---|---|---|
+/// | None | None | no rule matches |
+/// | Some | Some | the rule's target is on screen and `base` is what comes back when the rule ends |
+/// | Some | None | the target failed to load or a user command replaced it: left alone until the rule ends |
+///
+/// Nothing here is saved: screens.json, playlists.json and settings.json keep the user's own choice.
+struct LoadState<B> {
+    target: Option<LoadTarget>,
+    base: Option<B>,
+}
+
+impl<B> Default for LoadState<B> {
+    fn default() -> Self {
+        LoadState { target: None, base: None }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum LoadStep {
+    Keep,
+    Forget,
+    Restore,
+    Load,
+}
+
+impl<B> LoadState<B> {
+    /// What to do now that the rules want `want`. While `held` (paused or stopped) the screen keeps
+    /// what it has, so a wallpaper is never loaded only to stay unseen or be freed at once.
+    fn step(&self, want: Option<&LoadTarget>, held: impl Fn() -> bool) -> LoadStep {
+        match want {
+            _ if want == self.target.as_ref() => LoadStep::Keep,
+            None if self.base.is_none() => LoadStep::Forget,
+            _ if held() => LoadStep::Keep,
+            None => LoadStep::Restore,
+            Some(_) => LoadStep::Load,
+        }
+    }
+}
+
+/// What a group showed before a `load*` rule took it over.
+struct Base {
+    loaded: Option<(PathBuf, Option<PathBuf>)>,
+    preset_overrides: Option<HashMap<String, serde_json::Value>>,
+    video_loop: bool,
+    playlist: Option<Running>,
+}
+
+/// The part of the engine that a profile replaces.
+#[derive(Default)]
+struct Layout {
+    displays: HashMap<String, Mode>,
+    splits: HashMap<String, Split>,
+    flips: HashMap<String, bool>,
+    muted_screens: HashMap<String, bool>,
+    saved: HashMap<String, String>,
+    playlists: HashMap<String, String>,
+}
+
+/// What every screen showed before a `loadprofile` rule took over.
+struct ProfileBase {
+    layout: Layout,
+    /// By the group's anchor key.
+    groups: HashMap<String, Base>,
+}
+
 struct GroupRun {
     group: Group,
     flipped: HashSet<u32>,
@@ -313,6 +382,7 @@ struct GroupRun {
     picture: Option<Texture>,
     pic_ready: bool,
     playlist: Option<Running>,
+    load: LoadState<Base>,
 }
 
 pub struct Engine {
@@ -341,6 +411,13 @@ pub struct Engine {
     muted: bool,
     rules: Rules,
     pub application_rules: Vec<ApplicationRule>,
+    profile_load: LoadState<ProfileBase>,
+    /// Wallpaper options of the profile a rule loaded, in place of the saved ones.
+    profile_options: BTreeMap<String, serde_json::Value>,
+    /// Groups to put back as they were, by anchor key, while a rule's profile is being left.
+    returning: HashMap<String, Base>,
+    /// Rule targets whose failure was reported, so a rule that comes and goes reports it once.
+    load_warned: HashSet<LoadTarget>,
     listener: Option<crate::sound::Listener>,
     battery: (Option<Instant>, bool),
     sleep: (Option<Instant>, HashMap<String, bool>),
@@ -583,6 +660,10 @@ impl Engine {
             muted: true,
             rules: Rules { focused: Action::Run, maximized: Action::Run, fullscreen: Action::Run, audio: Action::Run, battery: Action::Run, sleep: Action::Run },
             application_rules: Vec::new(),
+            profile_load: LoadState::default(),
+            profile_options: BTreeMap::new(),
+            returning: HashMap::new(),
+            load_warned: HashSet::new(),
             listener: None,
             battery: (None, false),
             sleep: (None, HashMap::new()),
@@ -644,6 +725,10 @@ impl Engine {
             muted: true,
             rules: Rules { focused: Action::Run, maximized: Action::Run, fullscreen: Action::Run, audio: Action::Run, battery: Action::Run, sleep: Action::Run },
             application_rules: Vec::new(),
+            profile_load: LoadState::default(),
+            profile_options: BTreeMap::new(),
+            returning: HashMap::new(),
+            load_warned: HashSet::new(),
             listener: None,
             battery: (None, false),
             sleep: (None, HashMap::new()),
@@ -849,7 +934,7 @@ impl Engine {
             Some(i) => self.spare.swap_remove(i),
             None => Renderer::new(gpu, format)?,
         };
-        Ok(GroupRun { group, flipped: HashSet::new(), w: Wallpaper::new(renderer), picture: None, pic_ready: false, playlist: None })
+        Ok(GroupRun { group, flipped: HashSet::new(), w: Wallpaper::new(renderer), picture: None, pic_ready: false, playlist: None, load: LoadState::default() })
     }
 
     fn drop_group(&mut self, mut run: GroupRun) {
@@ -884,6 +969,9 @@ impl Engine {
     }
 
     fn restore(&mut self, gi: usize, startup: bool) {
+        if let Some(base) = self.returning.remove(&self.groups[gi].group.anchor_key) {
+            return self.put_back(gi, base);
+        }
         let g = &self.groups[gi].group;
         let Some(region) = self.region_by_id(g.members[0].0) else { return };
         let region_key = region.key.clone();
@@ -893,6 +981,7 @@ impl Engine {
             let session_id = playlist::login_session_id();
             let marker_path = playlist::logon_state_path();
             let advance_logon = startup
+                && self.profile_load.base.is_none()
                 && !self.logon_done.contains(&(region_key.clone(), name.clone()))
                 && session_id
                     .as_deref()
@@ -912,8 +1001,7 @@ impl Engine {
                         self.logon_done.insert((region_key, name));
                     }
                     if (did_logon || is_daynight) && res != Some(picked) {
-                        self.remember(gi);
-                        self.changed = true;
+                        self.save_shown(gi);
                     }
                     return;
                 }
@@ -988,6 +1076,7 @@ impl Engine {
         let (fps, level, post_processing, texture_resolution, msaa) = (self.fps, self.layer_level, self.post_processing, self.texture_resolution, self.msaa);
         let audio_output_device = self.audio_output_device.clone();
         let audio_input = self.audio_input.clone();
+        let props = self.wallpaper_props(dir);
         let muted = self.group_muted(&self.groups[gi]);
         let has_split = self.groups[gi].group.members.iter().any(|m| self.regions.iter().any(|r| r.info.id == m.0 && r.split.is_active()));
         let member_outs: Vec<(u32, u32)> = self.groups[gi]
@@ -1011,7 +1100,7 @@ impl Engine {
             return Err("web wallpapers are not supported on split monitor regions yet".into());
         }
         let content = crate::ctl::content_dir(dir);
-        let overrides = playlist::merge_overrides(crate::ctl::load_wallpaper_props(dir), preset_overrides);
+        let overrides = playlist::merge_overrides(props, preset_overrides);
         w.volume = crate::ctl::volume(&overrides);
         w.rate = crate::ctl::rate(&overrides);
         (w.renderer.scaling, w.renderer.edge, w.renderer.align) = crate::ctl::scaling(&overrides);
@@ -1108,6 +1197,14 @@ impl Engine {
         }
         trim();
         Ok(())
+    }
+
+    /// A wallpaper's options: those of the profile a rule loaded, else the saved ones.
+    fn wallpaper_props(&self, dir: &Path) -> HashMap<String, serde_json::Value> {
+        match dir.file_name().and_then(|id| self.profile_options.get(id.to_str()?)) {
+            Some(options) => crate::ctl::wallpaper_props_with(dir, Some(options.clone())),
+            None => crate::ctl::load_wallpaper_props(dir),
+        }
     }
 
     /// The size group `gi` draws at: its picture, or its screen's swapchain.
@@ -1210,8 +1307,10 @@ impl Engine {
     /// Play the saved playlist `pname` on screen `name` (None: the first screen).
     pub fn play_playlist(&mut self, name: Option<&str>, pname: &str) -> R<String> {
         let list = playlist::load(pname)?;
+        self.dismiss_profile()?;
         let gi = self.target(name)?;
         self.start(gi, pname.to_string(), None, list, false)?;
+        self.dismiss(gi);
         Ok(self.remember(gi))
     }
 
@@ -1231,8 +1330,7 @@ impl Engine {
         self.groups[gi].playlist = Some(p);
         // A wallpaper that stays needs no saving (a finished video under Time of day asks every frame).
         if moved {
-            self.remember(gi);
-            self.changed = true;
+            self.save_shown(gi);
         }
     }
 
@@ -1291,6 +1389,217 @@ impl Engine {
         key
     }
 
+    /// Save what a playlist moved a group to, unless an application rule put that playlist there.
+    fn save_shown(&mut self, gi: usize) {
+        if self.groups[gi].load.base.is_none() && self.profile_load.base.is_none() {
+            self.remember(gi);
+            self.changed = true;
+        }
+    }
+
+    fn audio_apps(&self) -> Vec<String> {
+        self.listener.as_ref().map(crate::sound::Listener::playing_apps).unwrap_or_default()
+    }
+
+    /// The profile the application rules want: the first `load*` rule matching on any screen, when
+    /// that is a `loadprofile` rule. A profile covers every screen, so **Apply to** does not limit it.
+    fn wanted_profile(&self, audio_apps: &[String]) -> Option<LoadTarget> {
+        let first = crate::ctl::matching_load_rule(&self.application_rules, self.wl.state.windows(None), audio_apps);
+        first.filter(|t| matches!(t, LoadTarget::Profile(_))).cloned()
+    }
+
+    /// The wallpaper or playlist the application rules want on group `gi`: the first `load*` rule
+    /// matching on one of its screens, or on any screen when **Apply to** is All screens.
+    fn wanted_on(&self, gi: usize, audio_apps: &[String]) -> Option<LoadTarget> {
+        if self.wanted_profile(audio_apps).is_some() {
+            return None;
+        }
+        let outputs = self.groups[gi].group.members.iter().filter_map(|m| self.region_output_id(m.0));
+        let windows = outputs.flat_map(|out| self.wl.state.windows(self.playback_each.then_some(out)));
+        let first = crate::ctl::matching_load_rule(&self.application_rules, windows, audio_apps);
+        first.filter(|t| !matches!(t, LoadTarget::Profile(_))).cloned()
+    }
+
+    /// Bring every screen in line with the `load*` application rules.
+    fn follow_load_rules(&mut self, audio_apps: &[String], loud: Option<bool>, battery: bool) -> R<()> {
+        let held = |eng: &Self, gi: usize| {
+            let action = eng.group_action(gi, audio_apps, loud, battery);
+            effective_action(action, eng.groups[gi].w.paused, eng.is_vram_paused()) >= Action::Pause
+        };
+        let want = self.wanted_profile(audio_apps);
+        let step = self.profile_load.step(want.as_ref(), || (0..self.groups.len()).all(|gi| held(self, gi)));
+        if step != LoadStep::Keep {
+            self.profile_load.target = want.clone();
+        }
+        match (step, want) {
+            (LoadStep::Restore, _) => self.leave_profile()?,
+            (LoadStep::Load, Some(LoadTarget::Profile(name))) => {
+                let res = crate::profile::load(&name).map_err(Into::into).and_then(|p| self.enter_profile(p));
+                let failed = res.is_err();
+                self.report_load(LoadTarget::Profile(name), res);
+                if failed {
+                    self.leave_profile()?;
+                }
+            }
+            _ => {}
+        }
+        for gi in 0..self.groups.len() {
+            let want = self.wanted_on(gi, audio_apps);
+            let step = self.groups[gi].load.step(want.as_ref(), || held(self, gi));
+            if step != LoadStep::Keep {
+                self.groups[gi].load.target = want.clone();
+            }
+            match (step, want) {
+                (LoadStep::Restore, _) => self.leave_target(gi),
+                (LoadStep::Load, Some(target)) => {
+                    let res = self.enter_target(gi, &target);
+                    if res.is_err() {
+                        self.leave_target(gi);
+                    }
+                    self.report_load(target, res);
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn report_load(&mut self, target: LoadTarget, res: R<()>) {
+        match res {
+            Ok(()) => _ = self.load_warned.remove(&target),
+            Err(e) => {
+                if !self.load_warned.contains(&target) {
+                    eprintln!("rust-lwpe: application rule could not load {target}: {e}");
+                    self.load_warned.insert(target);
+                }
+            }
+        }
+    }
+
+    /// Take what the user has on group `gi`: what a rule set aside, else what it shows.
+    fn take_base(&mut self, gi: usize) -> Base {
+        let run = &mut self.groups[gi];
+        run.load.base.take().unwrap_or_else(|| Base {
+            loaded: run.w.loaded.clone(),
+            preset_overrides: run.w.preset_overrides.clone(),
+            video_loop: run.w.video_loop,
+            playlist: run.playlist.take(),
+        })
+    }
+
+    fn put_back(&mut self, gi: usize, base: Base) {
+        self.groups[gi].playlist = None;
+        self.groups[gi].w.video_loop = base.video_loop;
+        let restored = match &base.loaded {
+            Some((dir, assets)) => match self.load_group(gi, dir, assets.as_deref(), base.preset_overrides.as_ref()) {
+                Ok(()) => true,
+                Err(e) => {
+                    eprintln!("rust-lwpe: could not restore {}: {e}", dir.display());
+                    self.unload_group(gi);
+                    false
+                }
+            },
+            None => {
+                self.unload_group(gi);
+                false
+            }
+        };
+        if restored {
+            self.groups[gi].playlist = base.playlist;
+        }
+    }
+
+    /// Show a rule's wallpaper or playlist on group `gi`. A target that cannot be found fails before
+    /// anything changes; after a later failure, `leave_target` brings the user's wallpaper back.
+    fn enter_target(&mut self, gi: usize, target: &LoadTarget) -> R<()> {
+        match target {
+            LoadTarget::Wallpaper(file) => {
+                let dir = crate::ctl::resolve(file)?;
+                let assets = self.assets.clone();
+                let base = self.take_base(gi);
+                let run = &mut self.groups[gi];
+                run.load.base = Some(base);
+                run.playlist = None;
+                run.w.video_loop = true;
+                self.load_group(gi, &dir, assets.as_deref(), None)
+            }
+            LoadTarget::Playlist(name) => {
+                let list = playlist::load(name)?;
+                if list.items.is_empty() {
+                    return Err("it is empty".into());
+                }
+                let base = self.take_base(gi);
+                self.groups[gi].load.base = Some(base);
+                self.start(gi, name.clone(), None, list, false).map(drop)
+            }
+            LoadTarget::Profile(_) => Err("a profile covers every screen".into()),
+        }
+    }
+
+    fn leave_target(&mut self, gi: usize) {
+        if let Some(base) = self.groups[gi].load.base.take() {
+            self.put_back(gi, base);
+        }
+    }
+
+    fn swap_layout(&mut self, with: &mut Layout) {
+        std::mem::swap(&mut self.displays, &mut with.displays);
+        std::mem::swap(&mut self.splits, &mut with.splits);
+        std::mem::swap(&mut self.flips, &mut with.flips);
+        std::mem::swap(&mut self.muted_screens, &mut with.muted_screens);
+        std::mem::swap(&mut self.saved, &mut with.saved);
+        std::mem::swap(&mut self.playlists, &mut with.playlists);
+    }
+
+    /// Drop every group and build them again from the current layout.
+    fn rebuild_groups(&mut self) -> R<()> {
+        for run in std::mem::take(&mut self.groups) {
+            self.drop_group(run);
+        }
+        self.regroup()
+    }
+
+    fn enter_profile(&mut self, profile: crate::profile::Profile) -> R<()> {
+        let mut layout = Layout {
+            displays: profile.displays,
+            splits: profile.splits,
+            saved: profile.screens,
+            playlists: profile.playlists,
+            ..Default::default()
+        };
+        self.swap_layout(&mut layout);
+        // From one rule's profile to another, the user's layout is already set aside.
+        if self.profile_load.base.is_none() {
+            let groups = (0..self.groups.len()).map(|gi| (self.groups[gi].group.anchor_key.clone(), self.take_base(gi))).collect();
+            self.profile_load.base = Some(ProfileBase { layout, groups });
+        }
+        self.profile_options = profile.options;
+        self.rebuild_groups()
+    }
+
+    fn leave_profile(&mut self) -> R<()> {
+        let Some(mut base) = self.profile_load.base.take() else { return Ok(()) };
+        self.swap_layout(&mut base.layout);
+        self.profile_options.clear();
+        self.returning = base.groups;
+        let res = self.rebuild_groups();
+        self.returning.clear();
+        res
+    }
+
+    /// A user command replaced what group `gi` shows: keep it, also after the rule that matches now ends.
+    fn dismiss(&mut self, gi: usize) {
+        let target = self.wanted_on(gi, &self.audio_apps());
+        self.groups[gi].load = LoadState { target, base: None };
+    }
+
+    /// Before a user command that saves screens, playlists or displays: go back to the user's own
+    /// layout, so the command changes and saves that, and leave the rule's profile until it matches anew.
+    fn dismiss_profile(&mut self) -> R<()> {
+        self.profile_load.target = self.wanted_profile(&self.audio_apps());
+        self.leave_profile()
+    }
+
     fn target(&self, name: Option<&str>) -> R<usize> {
         let groups: Vec<Group> = self.groups.iter().map(|g| g.group.clone()).collect();
         Ok(target(&self.infos(), &groups, name)?)
@@ -1326,6 +1635,9 @@ impl Engine {
     /// Returns `(new_muted_state, changed_display_keys)` where `changed_display_keys` is non-empty
     /// only when targeting a specific `--output` (so global `mute` stays runtime-only).
     pub fn set_muted(&mut self, name: Option<&str>, mode: crate::ctl::Switch) -> R<(bool, Vec<String>)> {
+        if name.is_some() {
+            self.dismiss_profile()?;
+        }
         let gi = match name {
             Some(_) => Some(self.target(name)?),
             None => None,
@@ -1380,7 +1692,7 @@ impl Engine {
         let Some((dir, global_assets)) = w.loaded.clone() else { return };
         let (kind, file, _) = crate::ctl::project_meta(&dir);
         let content = crate::ctl::content_dir(&dir);
-        let overrides = playlist::merge_overrides(crate::ctl::load_wallpaper_props(&dir), w.preset_overrides.as_ref());
+        let overrides = playlist::merge_overrides(self.wallpaper_props(&dir), w.preset_overrides.as_ref());
         let tracks = if let Some(path) = crate::ctl::custom_sound(&overrides) {
             crate::sound::video_track(&path)
         } else {
@@ -1396,6 +1708,7 @@ impl Engine {
     /// Toggle horizontal flip on a `duplicate` (clone) display.
     /// Rejects flipping an `own` / source display or an `extend` display.
     pub fn set_flip(&mut self, name: &str, mode: crate::ctl::Switch) -> R<(bool, String)> {
+        self.dismiss_profile()?;
         let groups: Vec<Group> = self.groups.iter().map(|g| g.group.clone()).collect();
         let (key, of) = screens::validate_flip_regions(&self.regions, &self.displays, &groups, name)?;
         let region = self.regions.iter().find(|r| r.info.name == name).ok_or("screen not connected")?.clone();
@@ -1428,6 +1741,7 @@ impl Engine {
     }
 
     fn reload_group_from_state(&mut self, gi: usize) {
+        self.dismiss(gi);
         let Some(region) = self.region_by_id(self.groups[gi].group.members[0].0) else { return };
         let has_wp = region.lookup_in(&self.saved).is_some();
         let has_pl = region.lookup_in(&self.playlists).is_some();
@@ -1443,6 +1757,7 @@ impl Engine {
     /// Copy `from`'s wallpaper and playlist assignments to `to`.
     /// Switches `to` to `own` (clearing any clone flip) and returns the updated display key to persist.
     pub fn copy(&mut self, from: &str, to: &str) -> R<Vec<String>> {
+        self.dismiss_profile()?;
         let find = |n: &str| {
             self.regions.iter().position(|r| r.info.name == n).ok_or_else(|| {
                 let names: Vec<_> = self.regions.iter().map(|r| r.info.name.as_str()).collect();
@@ -1500,6 +1815,7 @@ impl Engine {
         if a == b {
             return Err("cannot swap a display with itself".into());
         }
+        self.dismiss_profile()?;
         let gi_a = self.target(Some(a))?;
         let gi_b = self.target(Some(b))?;
         if gi_a == gi_b {
@@ -1528,6 +1844,7 @@ impl Engine {
     /// Split a physical monitor into an equal `cols x rows` grid, or unsplit it (`1x1`).
     /// Returns `(physical_key, split, state_changed)`.
     pub fn set_split(&mut self, output_name: &str, split: Split) -> R<(String, Split, bool)> {
+        self.dismiss_profile()?;
         let phys = self.physical_infos();
         let Some(idx) = phys.iter().position(|s| s.name == output_name) else {
             if let Some(r) = self.regions.iter().find(|r| r.info.name == output_name) {
@@ -1561,8 +1878,16 @@ impl Engine {
     }
 
     /// Advance to the next wallpaper in the active playlist, or in the supported Workshop library.
+    /// A playlist that an application rule put there moves on without being saved; a rule's wallpaper
+    /// makes way for the user's own playlist or wallpaper, which then moves on.
     pub fn next(&mut self, name: Option<&str>) -> R<String> {
-        let gi = self.target(name)?;
+        let mut gi = self.target(name)?;
+        if self.groups[gi].playlist.is_none() {
+            self.dismiss_profile()?;
+            gi = self.target(name)?;
+            self.leave_target(gi);
+            self.dismiss(gi);
+        }
         if let Some(mut p) = self.groups[gi].playlist.take() {
             if p.list.is_scheduled() {
                 let pname = p.name.clone();
@@ -1591,8 +1916,7 @@ impl Engine {
                     self.groups[gi].w.paused = false;
                     let id = self.groups[gi].w.current.clone().unwrap_or_default();
                     self.groups[gi].playlist = Some(p);
-                    self.remember(gi);
-                    self.changed = true;
+                    self.save_shown(gi);
                     return Ok(id);
                 }
                 Err(e) => {
@@ -1614,6 +1938,7 @@ impl Engine {
     }
 
     /// Apply a saved profile: replace display layout, splits, saved wallpapers, and playlists, then regroup and reload screens.
+    /// It replaces whatever an application rule loaded, and what that rule would have restored.
     pub fn apply_profile(
         &mut self,
         displays: HashMap<String, Mode>,
@@ -1621,25 +1946,26 @@ impl Engine {
         saved: HashMap<String, String>,
         playlists: HashMap<String, String>,
     ) -> R<()> {
-        self.displays = displays;
-        self.splits = splits;
-        self.flips.clear();
-        self.muted_screens.clear();
-        self.saved = saved;
-        self.playlists = playlists;
-        for run in std::mem::take(&mut self.groups) {
-            self.drop_group(run);
+        self.swap_layout(&mut Layout { displays, splits, saved, playlists, ..Default::default() });
+        self.profile_load = LoadState { target: self.wanted_profile(&self.audio_apps()), base: None };
+        self.profile_options.clear();
+        self.rebuild_groups()?;
+        for gi in 0..self.groups.len() {
+            self.dismiss(gi);
         }
-        self.regroup()
+        Ok(())
     }
 
     /// Play a wallpaper folder on screen `name` (None: the first screen). Returns the monitor key it is saved under.
     pub fn load(&mut self, name: Option<&str>, dir: &Path, global_assets: Option<&Path>) -> R<String> {
+        self.dismiss_profile()?;
+        self.assets = global_assets.map(Path::to_owned);
         let gi = self.target(name)?;
         self.groups[gi].w.video_loop = true;
         self.load_group(gi, dir, global_assets, None)?;
         self.groups[gi].w.paused = false;
         self.groups[gi].playlist = None;
+        self.dismiss(gi);
         Ok(self.remember(gi))
     }
 
@@ -1666,8 +1992,10 @@ impl Engine {
     }
 
     pub fn unload(&mut self, name: Option<&str>) -> R<String> {
+        self.dismiss_profile()?;
         let gi = self.target(name)?;
         self.unload_group(gi);
+        self.dismiss(gi);
         Ok(self.forget(gi))
     }
 
@@ -1894,27 +2222,14 @@ impl Engine {
         if let Some(l) = &self.listener {
             l.set_sample_loudness(need_loud);
         }
-        let audio_apps = self.listener.as_ref().map(crate::sound::Listener::playing_apps).unwrap_or_default();
+        let audio_apps = self.audio_apps();
         let loud = self.listener.as_ref().and_then(|l| l.loud());
+        if self.application_rules.iter().any(|r| matches!(r.action, RuleAction::Load(_))) {
+            self.follow_load_rules(&audio_apps, loud, battery)?;
+        }
         let mut sleep = Duration::from_millis(250);
         for gi in 0..self.groups.len() {
-            let action = self.groups[gi]
-                .group
-                .members
-                .iter()
-                .map(|m| {
-                    let Some(out_id) = self.region_output_id(m.0) else { return Action::Run };
-                    let asleep = self.rules.sleep != Action::Run
-                        && if self.wl.state.dpms_supported(out_id) {
-                            self.wl.state.asleep(out_id)
-                        } else {
-                            self.wl.state.outputs.get(&out_id).is_some_and(|o| self.sleep.1.get(&o.info.name).copied().unwrap_or(false))
-                        };
-                    let on = self.playback_each.then_some(out_id);
-                    crate::ctl::action_with_apps_and_audio(self.rules, &self.application_rules, self.wl.state.windows(on), &audio_apps, loud, battery, asleep)
-                })
-                .min()
-                .unwrap_or(Action::Run);
+            let action = self.group_action(gi, &audio_apps, loud, battery);
             sleep = sleep.min(self.tick_group(gi, action, fps)?);
         }
         let pic_outputs: Vec<u32> = self
@@ -1929,6 +2244,27 @@ impl Engine {
             }
         }
         Ok(sleep)
+    }
+
+    /// What the playback rules ask of group `gi`: the weakest action over its screens.
+    fn group_action(&self, gi: usize, audio_apps: &[String], loud: Option<bool>, battery: bool) -> Action {
+        self.groups[gi]
+            .group
+            .members
+            .iter()
+            .map(|m| {
+                let Some(out_id) = self.region_output_id(m.0) else { return Action::Run };
+                let asleep = self.rules.sleep != Action::Run
+                    && if self.wl.state.dpms_supported(out_id) {
+                        self.wl.state.asleep(out_id)
+                    } else {
+                        self.wl.state.outputs.get(&out_id).is_some_and(|o| self.sleep.1.get(&o.info.name).copied().unwrap_or(false))
+                    };
+                let on = self.playback_each.then_some(out_id);
+                crate::ctl::action_with_apps_and_audio(self.rules, &self.application_rules, self.wl.state.windows(on), audio_apps, loud, battery, asleep)
+            })
+            .min()
+            .unwrap_or(Action::Run)
     }
 
     fn tick_group(&mut self, gi: usize, action: Action, fps: f32) -> R<Duration> {
@@ -2519,5 +2855,74 @@ mod tests {
         for timing in ["logon", "never"] {
             assert!(!playlist_should_tick(false, &list(timing, true), 0, 99999, 0.0, 0), "{timing}");
         }
+    }
+
+    /// Drives a `LoadState` whose base is the wallpaper the user had. Returns the step taken.
+    fn follow(load: &mut LoadState<&'static str>, shown: &mut &'static str, want: Option<&LoadTarget>, loads_as: Option<&'static str>, held: bool) -> LoadStep {
+        let step = load.step(want, || held);
+        if step != LoadStep::Keep {
+            load.target = want.cloned();
+        }
+        if step == LoadStep::Load
+            && let Some(id) = loads_as
+        {
+            load.base.get_or_insert(*shown);
+            *shown = id;
+        } else if matches!(step, LoadStep::Load | LoadStep::Restore)
+            && let Some(base) = load.base.take()
+        {
+            *shown = base;
+        }
+        step
+    }
+
+    #[test]
+    fn a_load_rule_loads_once_and_the_users_wallpaper_returns_when_it_ends() {
+        let (x, y) = (LoadTarget::Wallpaper("x".into()), LoadTarget::Playlist("y".into()));
+        let (mut load, mut shown) = (LoadState::default(), "own");
+        assert_eq!(follow(&mut load, &mut shown, None, None, false), LoadStep::Keep);
+        assert_eq!((follow(&mut load, &mut shown, Some(&x), Some("x"), false), shown), (LoadStep::Load, "x"));
+        assert_eq!((follow(&mut load, &mut shown, Some(&x), Some("again"), false), shown), (LoadStep::Keep, "x"));
+        // From one rule to another, the wallpaper to return to stays the user's.
+        assert_eq!((follow(&mut load, &mut shown, Some(&y), Some("y"), false), shown), (LoadStep::Load, "y"));
+        assert_eq!((follow(&mut load, &mut shown, None, None, false), shown), (LoadStep::Restore, "own"));
+        assert_eq!(follow(&mut load, &mut shown, None, None, false), LoadStep::Keep);
+    }
+
+    #[test]
+    fn a_load_that_fails_is_not_retried_until_the_rule_matches_anew() {
+        let (x, gone) = (LoadTarget::Wallpaper("x".into()), LoadTarget::Profile("gone".into()));
+        let (mut load, mut shown) = (LoadState::default(), "own");
+        assert_eq!((follow(&mut load, &mut shown, Some(&gone), None, false), shown), (LoadStep::Load, "own"));
+        assert_eq!(follow(&mut load, &mut shown, Some(&gone), None, false), LoadStep::Keep);
+        assert_eq!((follow(&mut load, &mut shown, None, None, false), shown), (LoadStep::Forget, "own"));
+        assert_eq!(follow(&mut load, &mut shown, Some(&gone), None, false), LoadStep::Load);
+        // Failing over a rule that had loaded brings the user's wallpaper back.
+        follow(&mut load, &mut shown, Some(&x), Some("x"), false);
+        assert_eq!((follow(&mut load, &mut shown, Some(&gone), None, false), shown), (LoadStep::Load, "own"));
+    }
+
+    #[test]
+    fn a_paused_or_stopped_screen_changes_only_when_it_plays_again() {
+        let x = LoadTarget::Wallpaper("x".into());
+        let (mut load, mut shown) = (LoadState::default(), "own");
+        assert_eq!((follow(&mut load, &mut shown, Some(&x), Some("x"), true), shown), (LoadStep::Keep, "own"));
+        assert_eq!((follow(&mut load, &mut shown, Some(&x), Some("x"), false), shown), (LoadStep::Load, "x"));
+        assert_eq!((follow(&mut load, &mut shown, None, None, true), shown), (LoadStep::Keep, "x"));
+        assert_eq!((follow(&mut load, &mut shown, None, None, false), shown), (LoadStep::Restore, "own"));
+    }
+
+    #[test]
+    fn what_the_user_plays_over_a_load_rule_stays_after_the_rule_ends() {
+        let x = LoadTarget::Wallpaper("x".into());
+        let (mut load, mut shown) = (LoadState::default(), "own");
+        follow(&mut load, &mut shown, Some(&x), Some("x"), false);
+        // What `Engine::dismiss` leaves after `play`.
+        shown = "picked";
+        load = LoadState { target: Some(x.clone()), base: None };
+        assert_eq!((follow(&mut load, &mut shown, Some(&x), Some("x"), false), shown), (LoadStep::Keep, "picked"));
+        assert_eq!((follow(&mut load, &mut shown, None, None, false), shown), (LoadStep::Forget, "picked"));
+        assert_eq!((follow(&mut load, &mut shown, Some(&x), Some("x"), false), shown), (LoadStep::Load, "x"));
+        assert_eq!((follow(&mut load, &mut shown, None, None, false), shown), (LoadStep::Restore, "picked"));
     }
 }

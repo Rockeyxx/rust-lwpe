@@ -8,7 +8,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
-const CACHE_VER: u32 = 4;
+const CACHE_VER: u32 = 5;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UniformTy {
@@ -758,6 +758,8 @@ fn collect_attrs(attrs: &[Decl]) -> Vec<(u32, String)> {
             let loc = match a.name.as_str() {
                 "a_Position" | "a_PositionVec4" => 0,
                 "a_TexCoord" => 1,
+                // the same slot with four floats; a shader that declares both keeps a_TexCoord there
+                "a_TexCoordVec4" if !attrs.iter().any(|x| x.name == "a_TexCoord") => 1,
                 "a_Normal" => 2,
                 "a_Tangent4" => 3,
                 "a_BlendIndices" => 4,
@@ -1408,6 +1410,36 @@ mod tests {
     fn we_assets() -> Option<Assets> {
         let g = crate::ctl::assets().filter(|p| p.join("shaders/common.h").exists())?;
         Assets::open(&g, Some(g.clone())).ok()
+    }
+
+    #[test]
+    fn vec4_texcoords_take_the_texcoord_location() {
+        let attrs = |names: &[&str]| collect_attrs(&names.iter().map(|n| Decl { ty: "vec4".into(), name: (*n).into(), count: 0 }).collect::<Vec<_>>()).into_iter().map(|a| a.0).collect::<Vec<_>>();
+        assert_eq!(attrs(&["a_Position", "a_TexCoordVec4"]), [0, 1]);
+        assert_eq!(attrs(&["a_TexCoordVec4", "a_Position", "a_TexCoord"]), [8, 0, 1], "both declared: no two inputs share a location");
+    }
+
+    #[test]
+    fn script_geometry_shader_compiles_with_vec4_texcoords_and_its_color_option() {
+        let dir = std::env::temp_dir().join(format!("rust_lwpe_vec4_shader_{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("shaders")).unwrap();
+        std::fs::write(
+            dir.join("shaders/wallclock.vert"),
+            "attribute vec3 a_Position;\nattribute vec4 a_TexCoordVec4;\nuniform mat4 g_ModelViewProjectionMatrix;\nvarying vec4 v_TexCoord;\nvoid main() {\n\tgl_Position = mul(vec4(a_Position, 1.0), g_ModelViewProjectionMatrix);\n\tv_TexCoord = a_TexCoordVec4;\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("shaders/wallclock.frag"),
+            "varying vec4 v_TexCoord;\nuniform sampler2D g_Texture0; // {\"hidden\":true}\nuniform sampler2D g_Texture1; // {\"hidden\":true}\nuniform vec3 u_Paint; // {\"material\":\"paint\",\"type\":\"color\",\"default\":\"0.8 0.81 0.8\"}\nvoid main() {\n\tfloat ink = texSample2D(g_Texture0, v_TexCoord.xy).r;\n\tvec3 wall = texSample2D(g_Texture1, v_TexCoord.zw).rgb;\n\tgl_FragColor = vec4(u_Paint * clamp(wall.r * 2.0, 0.85, 1.12), smoothstep(0.35, 0.65, ink));\n}\n",
+        )
+        .unwrap();
+        let c = compile_shader(&Assets::open(&dir, None).unwrap(), None, "wallclock", &[], &[(0, 0), (1, 0)], 0, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+        let c = c.unwrap();
+        assert_eq!(c.attrs, [(0, "a_Position".to_string()), (1, "a_TexCoordVec4".to_string())]);
+        let paint = c.params.iter().find(|p| p.material_key == "paint").expect("paint option");
+        assert_eq!((paint.glsl_name.as_str(), &paint.default[..]), ("u_Paint", &[0.8, 0.81, 0.8][..]));
+        assert!(c.ubo_fields.iter().any(|f| f.name == "u_Paint" && f.ty == UniformTy::Vec3));
     }
 
     #[test]
