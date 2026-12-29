@@ -138,11 +138,15 @@ fn parse_magic_ver(s: &str, prefix: &str) -> Result<u32, String> {
 
 /// Widen format 9 vertices (position, uv; 20 bytes) to the 48-byte static mesh layout.
 fn widen_pos_uv(raw: &[u8]) -> Result<Vec<u8>, String> {
+    if raw.is_empty() {
+        return Err("empty vertex buffer".into());
+    }
     let (verts, rest) = raw.as_chunks::<20>();
     if !rest.is_empty() {
         return Err(format!("vertex byte count {} is not a multiple of 20", raw.len()));
     }
-    let mut out = vec![0; verts.len() * 48];
+    let out_len = verts.len().checked_mul(48).ok_or("vertex buffer too large")?;
+    let mut out = vec![0; out_len];
     for (src, dst) in verts.iter().zip(out.as_chunks_mut::<48>().0) {
         dst[..12].copy_from_slice(&src[..12]);
         dst[40..].copy_from_slice(&src[12..]);

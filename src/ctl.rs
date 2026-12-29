@@ -421,6 +421,7 @@ impl Settings {
 ///   not exempt an app from the global `audio` rule, because `loud` does not say which app it heard.
 /// - System-wide rules (`audio`, `battery`, `sleep`) fold in with `Action::max`.
 /// - Across all windows and conditions, the strongest action wins (`Run < Mute < Pause < Stop`).
+#[cfg(test)]
 pub fn action_with_apps<'a>(
     rules: Rules,
     app_rules: &[ApplicationRule],

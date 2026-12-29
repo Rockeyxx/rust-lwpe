@@ -2125,7 +2125,7 @@ impl App {
                 if ui.add_enabled(can_add, egui::Button::new("Add rule")).clicked() {
                     self.settings.application_rules.push(model::ApplicationRule::default());
                 }
-                info_tip(ui, "Matches window app_id (case-insensitive substring). The first matching rule overrides the global action for that condition on that window (max 64 rules). Maximized and fullscreen match only while focused.");
+                info_tip(ui, "Matches window app_id (or PulseAudio/PipeWire stream name, binary, or app id for audio rules) as a case-insensitive substring (max 64 rules). Maximized, fullscreen, and audio match even when unfocused; play does not override the global audio rule.");
             });
         });
     }

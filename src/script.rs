@@ -294,7 +294,7 @@ globalThis.thisScene = {
       const x = t !== null && typeof t === 'object' ? t[k] : null;
       if (x === null || typeof x !== 'object') return null;
       const a = [x.x, x.y, x.z];
-      return a.every(n => typeof n === 'number' && Number.isFinite(n) && Math.abs(n) <= 1e18) ? a : null;
+      return a.every(n => typeof n === 'number' && Number.isFinite(n) && Math.abs(n) <= 1e18) ? a.map(Math.fround) : null;
     };
     const eye = v('eye'), center = v('center'), up = v('up');
     if (!eye || !center || !up || !globalThis.__camOk(eye, center, up)) return false;
@@ -1788,6 +1788,7 @@ export function update(v) {
         let rt = ScriptRuntime::new(&sc, &a).unwrap();
         assert!(js::<bool>(&rt, "engine.canvasSize.x === 3840 && engine.canvasSize.y === 2160"));
         assert!(js::<bool>(&rt, "(() => { const t = thisScene.getCameraTransforms(); return t.eye.x === -783.5 && t.eye.y === -454.25 && t.center.z === -1; })()"));
+        let _ = std::fs::remove_dir_all(a.dir.clone());
     }
 
     #[test]

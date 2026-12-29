@@ -559,7 +559,11 @@ pub fn solar_sunrise_sunset(year: i32, month: u32, day: u32, lat_deg: f64, lon_d
 pub fn parse_portal_color_scheme(json: &str) -> Option<DayNightPeriod> {
     fn code(v: &Value) -> Option<u64> {
         match v {
-            Value::Object(o) => code(o.get("data")?),
+            Value::Object(o) => match o.get("type").and_then(Value::as_str) {
+                Some("u") => o.get("data")?.as_u64(),
+                Some("v") | None => code(o.get("data")?),
+                _ => None,
+            },
             Value::Array(a) => code(a.first()?),
             _ => v.as_u64(),
         }
@@ -571,9 +575,11 @@ pub fn parse_portal_color_scheme(json: &str) -> Option<DayNightPeriod> {
     }
 }
 
-/// The desktop's light or dark preference from the settings portal; `None` when it has none or
-/// cannot be asked. Blocks for up to 3 s when the portal hangs.
-pub fn system_theme_period() -> Option<DayNightPeriod> {
+/// The desktop's light or dark preference from the settings portal:
+/// `Some(Some(period))` when set, `Some(None)` when explicitly unpreferred (`0`),
+/// and `None` when the portal cannot be reached or returned invalid output.
+/// Blocks for up to 3 s when the portal hangs.
+pub fn system_theme_period() -> Option<Option<DayNightPeriod>> {
     const MAX_REPLY_BYTES: u64 = 4096;
     let mut child = Command::new("timeout")
         .args(["--kill-after=1s", "2s", "busctl", "--user", "--json=short", "--timeout=1", "call"])
@@ -588,7 +594,7 @@ pub fn system_theme_period() -> Option<DayNightPeriod> {
     let read = child.stdout.take().map(|out| out.take(MAX_REPLY_BYTES + 1).read_to_string(&mut reply));
     let status = child.wait().ok()?;
     let complete = matches!(read, Some(Ok(n)) if n as u64 <= MAX_REPLY_BYTES);
-    (status.success() && complete).then(|| parse_portal_color_scheme(&reply))?
+    (status.success() && complete).then(|| parse_portal_color_scheme(&reply))
 }
 
 /// The items of `period`'s group; every item when that group is empty.

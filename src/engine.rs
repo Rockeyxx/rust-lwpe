@@ -53,13 +53,15 @@ struct Running {
 struct Theme {
     period: Option<DayNightPeriod>,
     asked: Option<Instant>,
-    reply: Option<Receiver<Option<DayNightPeriod>>>,
+    reply: Option<Receiver<Option<Option<DayNightPeriod>>>>,
 }
 
 impl Theme {
     /// Ask and wait. For playlist starts, which stop to load a wallpaper anyway.
     fn read_now(&mut self) {
-        self.period = playlist::system_theme_period();
+        if let Some(period) = playlist::system_theme_period() {
+            self.period = period;
+        }
         self.asked = Some(Instant::now());
         self.reply = None;
     }
@@ -69,7 +71,8 @@ impl Theme {
     fn poll(&mut self) {
         if let Some(reply) = &self.reply {
             match reply.try_recv() {
-                Ok(period) => (self.period, self.reply) = (period, None),
+                Ok(Some(period)) => (self.period, self.reply) = (period, None),
+                Ok(None) => self.reply = None,
                 Err(TryRecvError::Disconnected) => self.reply = None,
                 Err(TryRecvError::Empty) => {}
             }
@@ -889,20 +892,21 @@ impl Engine {
                     .is_none_or(|sid| playlist::should_advance_logon(&marker_path, sid, &region_key, &name));
             match playlist::load(&name).and_then(|list| {
                 let is_logon = list.advances_at_logon();
+                let is_daynight = list.mode == playlist::Mode::DayNight;
                 let res = resume(&list);
                 let picked = self.start(gi, name.clone(), res, list, advance_logon)?;
-                Ok((is_logon && advance_logon, res, picked))
+                Ok((is_logon && advance_logon, is_daynight, res, picked))
             }) {
-                Ok((did_logon, res, picked)) => {
+                Ok((did_logon, is_daynight, res, picked)) => {
                     if did_logon {
                         if let Some(sid) = session_id.as_deref() {
                             playlist::mark_logon_done(&marker_path, sid, &region_key, &name);
                         }
                         self.logon_done.insert((region_key, name));
-                        if res != Some(picked) {
-                            self.remember(gi);
-                            self.changed = true;
-                        }
+                    }
+                    if (did_logon || is_daynight) && res != Some(picked) {
+                        self.remember(gi);
+                        self.changed = true;
                     }
                     return;
                 }
@@ -1507,9 +1511,18 @@ impl Engine {
             }
             if p.list.mode == playlist::Mode::DayNight {
                 // Paused playback does not follow day and night, so look before choosing.
+                if p.list.daynight_source == playlist::DayNightSource::Theme && self.groups[gi].w.paused {
+                    self.theme.read_now();
+                }
                 p.period = self.theme.period_for(&p.list);
+                p.checked = Instant::now();
             }
             let next = p.list.next_index(p.at, 0.0, 0, p.period, playlist::random());
+            if next == p.at && self.groups[gi].w.current.is_some() {
+                let id = self.groups[gi].w.current.clone().unwrap_or_default();
+                self.groups[gi].playlist = Some(p);
+                return Ok(id);
+            }
             match self.show(gi, &p.list, next, p.period) {
                 Ok(i) => {
                     p.at = i;
@@ -1813,6 +1826,10 @@ impl Engine {
             }
             self.vram_check = Some(Instant::now());
         }
+        if self.listener.is_none() && self.application_rules.iter().any(|r| r.condition == crate::ctl::AppCondition::Audio) {
+            self.listener = Some(crate::sound::Listener::start());
+        }
+        let audio_apps = self.listener.as_ref().map(crate::sound::Listener::playing_apps).unwrap_or_default();
         let loud = self.listener.as_ref().and_then(|l| l.loud());
         let mut sleep = Duration::from_millis(250);
         for gi in 0..self.groups.len() {
@@ -1829,7 +1846,7 @@ impl Engine {
                             self.wl.state.outputs.get(&out_id).is_some_and(|o| self.sleep.1.get(&o.info.name).copied().unwrap_or(false))
                         };
                     let on = self.playback_each.then_some(out_id);
-                    crate::ctl::action_with_apps(self.rules, &self.application_rules, self.wl.state.windows(on), loud, battery, asleep)
+                    crate::ctl::action_with_apps_and_audio(self.rules, &self.application_rules, self.wl.state.windows(on), &audio_apps, loud, battery, asleep)
                 })
                 .min()
                 .unwrap_or(Action::Run);

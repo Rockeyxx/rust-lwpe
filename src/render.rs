@@ -1875,7 +1875,7 @@ impl Renderer {
                     Some(i) => Some(i),
                     None => return Err(format!("texture {n} not loadable").into()),
                 }
-            } else if img.material.textures.first().map(String::as_str) == Some("_rt_FullFrameBuffer") || img.passthrough || img.solidlayer {
+            } else if img.material.textures.first().map(String::as_str) == Some("_rt_FullFrameBuffer") || img.passthrough || img.solidlayer || (img.model.is_some() && img.material.textures.is_empty()) {
                 None
             } else {
                 return Err(format!("has no texture (shader {})", img.material.shader).into());
@@ -3671,7 +3671,7 @@ impl Renderer {
                                 }
                             };
                             let par = pars.get(di).copied().unwrap_or(Mat4::IDENTITY);
-                            let (vp, face_vp) = if *perspective || p.mesh.is_some() { (persp.vp * par, persp.face * par) } else { (vp, vp) };
+                            let (vp, face_vp) = if *perspective || p.mesh.is_some() { (persp.vp * par, persp.face) } else { (vp, vp) };
                             let world = p.model * anchors[di] * Mat4::from_scale(Vec3::new(p.size[0], p.size[1], 1.0));
                             let scene_mvp = if p.fullscreen_passthrough { Mat4::IDENTITY } else { vp * world };
                             let mvp = match &p.dst {
@@ -4233,7 +4233,8 @@ struct PerspView {
 /// Vertical `fov_deg` over `aspect`, clip depth 0 at `near` and 1 at `far`, y down for Vulkan, as in `model_view_proj_3d`.
 fn proj_3d(aspect: f32, fov_deg: f32, near: f32, far: f32) -> Mat4 {
     let aspect = if aspect.is_finite() && aspect > 0.0 { aspect } else { 1.0 };
-    let g = 1.0 / (fov_deg.clamp(0.1, 179.9).to_radians() * 0.5).tan();
+    let fov = if fov_deg.is_finite() { fov_deg.clamp(0.1, 179.9) } else { 50.0 };
+    let g = 1.0 / (fov.to_radians() * 0.5).tan();
     Mat4::from_cols(
         Vec4::new(g / aspect, 0.0, 0.0, 0.0),
         Vec4::new(0.0, -g, 0.0, 0.0),
@@ -4763,6 +4764,7 @@ mod tests {
         assert!((v.right - Vec3::Z).length() < 1e-6 && (v.up - Vec3::Y).length() < 1e-6, "{:?} {:?}", v.right, v.up);
         // broken aspect or fov stay finite
         assert!(proj_3d(f32::NAN, f32::INFINITY, 0.05, 5000.0).to_cols_array().iter().all(|x| x.is_finite()));
+        assert!(proj_3d(1.0, f32::NAN, 0.05, 5000.0).to_cols_array().iter().all(|x| x.is_finite()));
     }
 
     #[test]

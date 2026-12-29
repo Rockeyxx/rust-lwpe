@@ -270,12 +270,6 @@ pub fn parse_playing_audio_apps(json: &str) -> Vec<String> {
         .collect()
 }
 
-/// One-shot [`parse_playing_audio_apps`] of the running system. Waits for `pactl` to finish, so
-/// keep it off the render loop; [`Listener::playing_apps`] is the cached form.
-pub fn apps_playing_audio() -> Vec<String> {
-    sink_inputs_json().map(|j| parse_playing_audio_apps(&j)).unwrap_or_default()
-}
-
 fn others_loud(json: &str) -> bool {
     other_streams(json).into_iter().any(|i| is_loud(&sample(i)))
 }
