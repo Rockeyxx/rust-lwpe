@@ -374,8 +374,8 @@ enum ModalOutcome {
     Apply(Map<String, Value>),
 }
 
-/// Matches `src/playlist.rs::MAX_PRESET_NAME_BYTES`.
-const MAX_PLAYLIST_PRESET_NAME_BYTES: usize = 128;
+/// Matches `src/playlist.rs::MAX_PRESET_NAME_BYTES` and `gui/src/presets.rs::MAX_NAME_BYTES`.
+const MAX_PLAYLIST_PRESET_NAME_BYTES: usize = 200;
 
 enum PlaylistOp {
     Starts,

@@ -939,9 +939,24 @@ impl Engine {
                 }
                 w.renderer.unload(gpu);
                 let id = dir.file_name().unwrap_or_default().to_string_lossy().into_owned();
-                let props_file = crate::shader::cache_dir("web").map(|d| d.join(format!("{id}.json"))).filter(|f| {
-                    !overrides.is_empty() && std::fs::create_dir_all(f.parent().unwrap_or(f)).is_ok() && std::fs::write(f, serde_json::to_vec(&overrides).unwrap_or_default()).is_ok()
-                });
+                let props_file = if overrides.is_empty() {
+                    None
+                } else {
+                    let mut keys: Vec<_> = overrides.iter().collect();
+                    keys.sort_by_key(|(k, _)| *k);
+                    let hash_bytes = serde_json::to_vec(&keys).unwrap_or_default();
+                    let json_bytes = serde_json::to_vec(&overrides).unwrap_or_default();
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    std::hash::Hasher::write(&mut h, &hash_bytes);
+                    let hash = std::hash::Hasher::finish(&h);
+                    crate::shader::cache_dir("web").map(|d| d.join(format!("{id}-{hash:016x}.json"))).filter(|f| {
+                        let parent = f.parent().unwrap_or(f);
+                        let tmp = parent.join(format!(".{id}-{hash:016x}-{}.tmp", std::process::id()));
+                        std::fs::create_dir_all(parent).is_ok()
+                            && std::fs::write(&tmp, &json_bytes).is_ok()
+                            && std::fs::rename(&tmp, f).is_ok()
+                    })
+                };
                 let dirs = crate::web::dir_props(&content, &overrides);
                 w.web_muted = false;
                 for (k, &(reg_id, out_id)) in member_outs.iter().enumerate() {

@@ -7,7 +7,8 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 /// Maximum UTF-8 byte length of a local preset name or wallpaper id used as a path component.
-pub const MAX_PRESET_NAME_BYTES: usize = 128;
+/// Matches `gui/src/presets.rs::MAX_NAME_BYTES`.
+pub const MAX_PRESET_NAME_BYTES: usize = 200;
 
 /// Maximum byte size of a local preset JSON file (matches `gui/src/presets.rs::MAX_IMPORT_BYTES`).
 pub const MAX_PRESET_FILE_BYTES: u64 = 256 * 1024;
@@ -41,7 +42,7 @@ pub fn valid_name(name: &str) -> bool {
 }
 
 /// Validates a plain preset name or wallpaper id used as a single path component.
-/// Rejects empty or untrimmed strings, `..`, `/`, `\`, leading `.`, control chars, and > 128 bytes.
+/// Rejects empty or untrimmed strings, `..`, `/`, `\`, leading `.`, control chars, and > 200 bytes.
 pub fn valid_preset_name(name: &str) -> bool {
     !name.is_empty()
         && name == name.trim()
@@ -97,6 +98,7 @@ pub fn load_local_preset(presets_dir: &Path, id: &str, name: &str) -> R<Map<Stri
     if !dir_meta.file_type().is_dir() {
         return Err(format!("preset dir {id}: not a regular directory").into());
     }
+    let canon_dir = dir.canonicalize().map_err(|e| format!("preset dir {id}: {e}"))?;
     let file_path = dir.join(format!("{name}.json"));
     let meta = std::fs::symlink_metadata(&file_path).map_err(|e| format!("preset {id}/{name}: {e}"))?;
     if !meta.file_type().is_file() {
@@ -110,10 +112,17 @@ pub fn load_local_preset(presets_dir: &Path, id: &str, name: &str) -> R<Map<Stri
     if !fmeta.file_type().is_file() {
         return Err(format!("preset {id}/{name}: not a regular file").into());
     }
+    let dir_after = std::fs::symlink_metadata(&dir).map_err(|e| format!("preset dir {id}: {e}"))?;
+    let canon_file = file_path.canonicalize().map_err(|e| format!("preset {id}/{name}: {e}"))?;
+    if !dir_after.file_type().is_dir() || !canon_file.starts_with(&canon_dir) {
+        return Err(format!("preset {id}/{name}: path changed while opening").into());
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if (meta.dev(), meta.ino()) != (fmeta.dev(), fmeta.ino()) {
+        if (dir_meta.dev(), dir_meta.ino()) != (dir_after.dev(), dir_after.ino())
+            || (meta.dev(), meta.ino()) != (fmeta.dev(), fmeta.ino())
+        {
             return Err(format!("preset {id}/{name}: changed while opening").into());
         }
     }

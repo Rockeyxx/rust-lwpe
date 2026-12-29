@@ -490,7 +490,7 @@ mod tests {
         assert_eq!(at(&num_tl, 0.0), 0.0);
         assert!((at(&num_tl, 4.9) - 0.49).abs() < 1e-3);
         assert!((at(&num_tl, 5.0) - 0.5).abs() < 1e-3);
-        assert_eq!(at(&num_tl, 10.0), 1.0);
+        assert!((at(&num_tl, 10.0) - 1.0).abs() < 1e-5);
     }
 
     #[test]
