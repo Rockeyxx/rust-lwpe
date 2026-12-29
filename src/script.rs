@@ -4,7 +4,7 @@ use crate::audio::Spectrum;
 use crate::media::MediaEvent;
 use crate::scene::{self, Assets, Image, Layer, Scene, ScriptTarget, ScriptVal};
 use crate::timeline::{self, Cmd, Player};
-use rquickjs::{Array, Context, Object, Runtime, Value};
+use rquickjs::{Array, Context, Ctx, Object, Runtime, TypedArray, Value};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
@@ -46,6 +46,32 @@ pub enum SoundCmd {
     Stop,
 }
 
+/// Floats per vertex of the one format script geometry may use: POSITION (3), then UV_VEC4 (4).
+pub const MODEL_VERTEX_FLOATS: usize = 7;
+/// Limits on what a scene's scripts may create; the vertex limit keeps one model under 2 MB.
+const MAX_MODEL_VERTS: usize = 65_536;
+const MAX_MODELS: usize = 32;
+const MAX_MODEL_LAYERS: usize = 64;
+
+/// Geometry a script made with `thisScene.createModelData`: whole triangles of finite floats.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModelData {
+    pub id: i64,
+    pub material: String,
+    pub verts: Vec<f32>,
+}
+
+/// A layer a script made with `thisScene.createLayer({ model })`. Its properties follow as a `LayerPatch`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModelLayer {
+    pub id: i64,
+    pub name: String,
+    /// The `ModelData` it draws.
+    pub model: i64,
+    /// How many of the scene's own layers come before it.
+    pub index: usize,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ScriptPatch {
     pub layers: Vec<LayerPatch>,
@@ -59,6 +85,11 @@ pub struct ScriptPatch {
     pub camera: Option<scene::Camera>,
     /// A new `thisScene.fov`, in degrees.
     pub fov: Option<f32>,
+    /// Only the first tick, which runs while the scene loads, creates models and their layers. Layers come in draw order.
+    pub models: Vec<ModelData>,
+    pub model_layers: Vec<ModelLayer>,
+    /// New vertices from `IModelData.applyData`, by model id.
+    pub model_verts: Vec<(i64, Vec<f32>)>,
 }
 
 pub struct ScriptRuntime {
@@ -78,6 +109,10 @@ pub struct ScriptRuntime {
     pub reads_input: bool,
     /// The `engine.screenResolution` JS holds.
     screen: [f32; 2],
+    /// Some script calls createModelData, so `tick` looks for models.
+    makes_models: bool,
+    /// No tick has run yet.
+    loading: bool,
 }
 
 const PRELUDE_JS: &str = r#"
@@ -256,6 +291,8 @@ globalThis.engine = {
     return object !== null && typeof object === 'object' && globalThis.__validObjects.has(object);
   },
   openUserShortcut() {},
+  // IAssetHandle is the registered path (lib.sceneScript.d.ts)
+  registerAsset(path) { return typeof path === 'string' && path !== '' && !path.includes('..') ? path : null; },
   registerAudioBuffers(res) {
     res = Number(res) || 16;
     if (!globalThis.__audioCache[res]) {
@@ -305,7 +342,10 @@ globalThis.thisScene = {
   getInitialLayerConfig(name) {
     return globalThis.__layersByName[name] || null;
   },
-  createLayer() {
+  // `self` is the calling script's layer, which its own thisScene fills in for BEFORE and AFTER
+  createLayer(cfg, where, self) {
+    const m = cfg !== null && typeof cfg === 'object' ? globalThis.__modelOf.get(cfg) || globalThis.__modelOf.get(cfg.model) : undefined;
+    if (m) return globalThis.__createModelLayer(m, cfg, where, self);
     return {
       visible: true, alpha: 1, color: new Vec3(1,1,1), origin: new Vec3(0,0,0),
       scale: new Vec3(1,1,1), angles: new Vec3(0,0,0), size: new Vec2(1,1), text: '',
@@ -313,6 +353,26 @@ globalThis.thisScene = {
       getTextureAnimation() { return { pause(){}, play(){}, stop(){}, setFrame(){}, getFrame(){ return 0; } }; },
       play(){}, stop(){}, isPlaying(){ return false; }
     };
+  },
+  createModelData(cfg) {
+    const limits = globalThis.__modelLimits;
+    if (!globalThis.__loading) throw new Error('createModelData only works while the scene loads.');
+    if (globalThis.__models.length >= limits.models) throw new Error('Too many models.');
+    const shapes = cfg !== null && typeof cfg === 'object' ? cfg.shapes : null;
+    if (!Array.isArray(shapes) || shapes.length === 0) throw new Error('Shapes missing.');
+    const s = shapes[0];
+    if (shapes.length > 1 || (s.indexBuffer !== undefined && s.indexBuffer !== null)) throw new Error('Only one shape without an index buffer is supported.');
+    if (!Array.isArray(s.vertexFormat) || s.vertexFormat.length === 0) throw new Error('Vertex format missing.');
+    if (String(s.vertexFormat) !== globalThis.__modelFormat) throw new Error('Only the vertex format POSITION, UV_VEC4 is supported.');
+    if (typeof s.material !== 'string' || s.material === '') throw new Error('Material missing.');
+    const first = globalThis.__modelVerts(s.vertexBuffer, limits.floats);
+    const m = { id: globalThis.__models.length + 1, material: s.material, size: first.length, dynamic: !!s.isVertexBufferDynamic, first, next: null };
+    const md = typeof IModelData === 'function' ? new IModelData() : {};
+    Object.defineProperty(md, 'id', { value: m.id, enumerable: true });
+    Object.defineProperty(md, 'applyData', { value: shapes => globalThis.__applyData(m, shapes) });
+    globalThis.__models.push(m);
+    globalThis.__modelOf.set(md, m);
+    return globalThis.__markValid(md);
   },
   // CameraTransforms (lib.sceneScript.d.ts): copies, so writing to one changes nothing until setCameraTransforms
   getCameraTransforms() {
@@ -335,6 +395,73 @@ globalThis.thisScene = {
     c.dirty = true;
     return true;
   }
+};
+// Script geometry (IModelData), with the errors scenescript64.dll throws. `first` and `next` are vertices the renderer
+// has not picked up yet; `tick` checks everything here again, as scripts can reach these objects.
+globalThis.__loading = true;
+globalThis.__models = [];
+globalThis.__modelOf = new WeakMap();
+globalThis.__modelLayers = new Map();
+globalThis.__modelFormat = 'position,uvVec4';
+globalThis.__modelVerts = function(buf, max) {
+  if (!(buf instanceof Float32Array) && !Array.isArray(buf)) throw new Error('Vertex buffer missing.');
+  if (buf.length === 0 || buf.length % 7 !== 0) throw new Error('Inconsistent vertex buffer size');
+  if (buf.length > max) throw new Error('Vertex buffer size cannot increase over ' + max + ' floats');
+  return new Float32Array(buf);
+};
+globalThis.__applyData = function(m, arg) {
+  const shapes = Array.isArray(arg) ? arg : arg !== null && typeof arg === 'object' && Array.isArray(arg.shapes) ? arg.shapes : [arg];
+  if (shapes.length > 1) throw new Error('Cannot add shapes in IModelData.applyData');
+  const s = shapes[0];
+  if (s === undefined) return;
+  if (s === null || s.vertexBuffer === null) throw new Error('Cannot delete shape or buffers in IModelData.applyData');
+  if (s.material !== undefined && s.material !== m.material) throw new Error('Material cannot be changed in IModelData.applyData');
+  if (s.vertexFormat !== undefined && String(s.vertexFormat) !== globalThis.__modelFormat) throw new Error('Vertex format cannot be changed in IModelData.applyData');
+  if (s.vertexBuffer === undefined) return;
+  if (!m.dynamic) throw new Error('Model data not created as dynamic');
+  m.next = globalThis.__modelVerts(s.vertexBuffer, m.size);
+};
+globalThis.__createModelLayer = function(m, cfg, where, self) {
+  const order = globalThis.__order;
+  if (!globalThis.__loading || globalThis.__modelLayers.size >= globalThis.__modelLimits.layers) return null;
+  let at = order.length;
+  if (where === 'before' || where === 'after') {
+    at = order.indexOf(self);
+    if (at < 0) return null;
+    if (where === 'after') at += 1;
+  } else if (typeof where === 'number' && where >= 0 && where < at) {
+    at = Math.floor(where);
+  }
+  let id = -2; // -1 stands for a scene object without an id
+  while (id in globalThis.__layers) id -= 1;
+  const v3 = (v, def) => { const r = __toVec3(v, new Vec3(def, def, def)); return [r.x, r.y, r.z]; };
+  const l = globalThis.__makeLayer(id, typeof cfg.name === 'string' ? cfg.name : '', cfg.visible === undefined || __toBool(cfg.visible),
+    typeof cfg.alpha === 'number' ? cfg.alpha : 1, v3(cfg.color, 1), v3(cfg.origin, 0), v3(cfg.scale, 1), v3(cfg.angles, 0), [0, 0], '', true, [1, 1]);
+  order.splice(at, 0, order.pop());
+  globalThis.__watchId(id);
+  globalThis.__modelLayers.set(l, m.id);
+  return l;
+};
+// [id, material or null, vertices] for each new model, then for each applyData.
+globalThis.__takeModels = function() {
+  const out = [];
+  for (const m of globalThis.__models) {
+    if (m.first) { out.push([m.id, m.material, m.first]); m.first = null; }
+    if (m.next) { out.push([m.id, null, m.next]); m.next = null; }
+  }
+  return out;
+};
+// Ends loading: [id, name, model id, scene layers before it] for each layer made, in draw order.
+globalThis.__takeModelLayers = function() {
+  globalThis.__loading = false;
+  const out = [];
+  let index = 0;
+  for (const l of globalThis.__order) {
+    const model = globalThis.__modelLayers.get(l);
+    if (model === undefined) index += 1;
+    else out.push([l.id, l.name, model, index]);
+  }
+  return out;
 };
 // The scene camera scripts see; `dirty` and `fovDirty` mark what the renderer has not picked up yet.
 globalThis.__cam = { eye: [0, 0, 0], center: [0, 0, -1], up: [0, 1, 0], zoom: 1, fov: 50, dirty: false, fovDirty: false };
@@ -825,6 +952,52 @@ fn prop_vec3<'a>(obj: &Object<'a>, k: &str, def: [f32; 3]) -> [f32; 3] {
     [prop_f32(&v, "x", def[0]), prop_f32(&v, "y", def[1]), prop_f32(&v, "z", def[2])]
 }
 
+/// A script's vertex buffer as whole triangles, or None when its size is wrong. A triangle with a value that is not
+/// finite collapses to a point, so it draws nothing.
+fn model_triangles(raw: &[u8]) -> Option<Vec<f32>> {
+    const FLOAT: usize = size_of::<f32>();
+    const TRIANGLE: usize = 3 * MODEL_VERTEX_FLOATS;
+    let vertex = MODEL_VERTEX_FLOATS * FLOAT;
+    if raw.is_empty() || !raw.len().is_multiple_of(vertex) || raw.len() > MAX_MODEL_VERTS * vertex {
+        return None;
+    }
+    let floats = raw.len() / FLOAT / TRIANGLE * TRIANGLE;
+    let mut verts: Vec<f32> = raw.as_chunks::<FLOAT>().0[..floats].iter().map(|b| f32::from_ne_bytes(*b)).collect();
+    for t in verts.as_chunks_mut::<TRIANGLE>().0 {
+        if !t.iter().all(|v| v.is_finite()) {
+            t.fill(0.0);
+        }
+    }
+    Some(verts)
+}
+
+/// Scripts may only name a material file of the wallpaper or of Wallpaper Engine.
+fn is_material_path(p: &str) -> bool {
+    p.len() <= 260 && p.starts_with("materials/") && p.ends_with(".json") && !p.contains("..") && !p.contains(['\\', '\0'])
+}
+
+/// Moves the geometry scripts made or changed since the last tick into `out`; layers only on the first tick.
+fn take_models(ctx: &Ctx, loading: bool, out: &mut ScriptPatch) -> rquickjs::Result<()> {
+    for m in ctx.eval::<Array, _>("__takeModels()")?.iter::<Array>().flatten().take(2 * MAX_MODELS) {
+        let (Ok(id), Ok(material), Ok(buf)) = (m.get::<i64>(0), m.get::<Option<String>>(1), m.get::<TypedArray<f32>>(2)) else { continue };
+        // Safety: the bytes are copied before any more JavaScript runs.
+        let Some(verts) = unsafe { buf.as_bytes() }.and_then(model_triangles) else { continue };
+        match material {
+            None => out.model_verts.push((id, verts)),
+            Some(material) if loading && is_material_path(&material) && out.models.len() < MAX_MODELS => out.models.push(ModelData { id, material, verts }),
+            Some(_) => {}
+        }
+    }
+    if loading {
+        for l in ctx.eval::<Array, _>("__takeModelLayers()")?.iter::<Array>().flatten().take(MAX_MODEL_LAYERS) {
+            if let (Ok(id), Ok(model), Ok(index)) = (l.get(0), l.get(2), l.get(3)) {
+                out.model_layers.push(ModelLayer { id, name: l.get(1).unwrap_or_default(), model, index });
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The values a script can read on an effect pass, a model's own material or a particle instance, as a JS object.
 fn fx_values(sc: &Scene, obj_id: i64, fx_idx: usize, pass_idx: usize) -> String {
     let mut vals: Vec<(&str, &serde_json::Value)> = vec![];
@@ -888,6 +1061,10 @@ impl ScriptRuntime {
             };
             eval_str(&base_js, "baseclasses.js")?;
             eval_str(PRELUDE_JS, "prelude")?;
+            eval_str(
+                &format!("globalThis.__modelLimits = Object.freeze({{ models: {MAX_MODELS}, layers: {MAX_MODEL_LAYERS}, floats: {} }});", MAX_MODEL_VERTS * MODEL_VERTEX_FLOATS),
+                "model limits",
+            )?;
             eval_str(&mod_math, "WEMath")?;
             eval_str(&mod_color, "WEColor")?;
             eval_str(&mod_vec, "WEVector")?;
@@ -1046,12 +1223,18 @@ impl ScriptRuntime {
                     }
                     _ => "__slot.fxv || __layer".into(),
                 };
+                // createLayer places BEFORE and AFTER by the script's own layer
+                let (scene_param, scene_arg) = if b.source.contains("createLayer") {
+                    (", thisScene", ", globalThis.__markValid(new Proxy(globalThis.thisScene, { get(t, k) { return k === 'createLayer' ? ((c, w) => t.createLayer(c, w, __layer)) : t[k]; } }))")
+                } else {
+                    ("", "")
+                };
                 let reg = format!(
                     "try {{
   globalThis.__seedProps = {seed_json};
   const __layer = __layers[{layer_id}] || thisScene.createLayer();
   const __slot = {{ {prop_setup} }};
-  const __mod = (function(thisLayer, thisObject, __sp) {{
+  const __mod = (function(thisLayer, thisObject, __sp{scene_param}) {{
 {body}
     return {{
       _init: (typeof init === 'function') ? init : null,
@@ -1067,7 +1250,7 @@ impl ScriptRuntime {
         mediaThumbnailChanged: typeof mediaThumbnailChanged === 'function' && mediaThumbnailChanged }},
       _sp: (typeof scriptProperties !== 'undefined') ? scriptProperties : (__sp || {{}})
     }};
-  }})(__layer, {this_obj}, globalThis.__seedProps);
+  }})(__layer, {this_obj}, globalThis.__seedProps{scene_arg});
   globalThis.__seedProps = null;
   globalThis.__scripts.push({{ kind: {kind}, layer: __layer, ...__slot, mod: __mod }});
   if (Object.values(__mod._on).some(Boolean)) __watchId(__layer.id);
@@ -1100,7 +1283,8 @@ impl ScriptRuntime {
             })
             .collect();
         let reads_input = sc.scripts.iter().any(|b| b.source.contains("input."));
-        Ok(ScriptRuntime { _rt: rt, ctx, has_audio, cursor_ids, not_solid, uses_media, watched, tl_dst, anims: vec![], reads_input, screen: [sc.width, sc.height] })
+        let makes_models = sc.scripts.iter().any(|b| b.source.contains("createModelData"));
+        Ok(ScriptRuntime { _rt: rt, ctx, has_audio, cursor_ids, not_solid, uses_media, watched, tl_dst, anims: vec![], reads_input, screen: [sc.width, sc.height], makes_models, loading: true })
     }
 
     /// `engine.screenResolution`: the pixel size of the area the wallpaper is drawn in.
@@ -1210,6 +1394,7 @@ impl ScriptRuntime {
 
     pub fn tick(&mut self, time: f32, dt: f32) -> ScriptPatch {
         let mut out = ScriptPatch::default();
+        let loading = std::mem::replace(&mut self.loading, false);
         let _ = self.ctx.with(|ctx| -> rquickjs::Result<()> {
             let code = format!("__tickAll({}, {});", time as f64, dt as f64);
             let _ = ctx.eval::<Value, _>(code);
@@ -1239,6 +1424,9 @@ impl ScriptRuntime {
                 && f.is_finite()
             {
                 out.fov = Some((f as f32).clamp(1.0, 179.0));
+            }
+            if self.makes_models {
+                let _ = take_models(&ctx, loading, &mut out);
             }
 
             let g = ctx.globals();
@@ -2126,5 +2314,177 @@ export function update(v) {
         assert!(!l.visible, "expected JS bool false from visible timeline");
         let is_bool: bool = rt.ctx.with(|ctx| ctx.eval("typeof __layers['1'].visible === 'boolean' && __layers['1'].visible === false")).unwrap();
         assert!(is_bool);
+    }
+
+    /// A script that paints a clock on a wall, as Workshop scenes do: geometry made in init, rewritten when the text changes.
+    const WALL_CLOCK: &str = "'use strict';
+        const mat = engine.registerAsset('materials/clock.json', true);
+        const V = new Float32Array(2 * 42);
+        let md = null, layer = null, before = -1;
+        function build(n) {
+            V.fill(0);
+            for (let i = 0; i < n * 42; i++) V[i] = n + i / 64;
+        }
+        function refresh() {
+            const n = shared.glyphs === undefined ? 1 : shared.glyphs;
+            if (n !== before) {
+                before = n;
+                build(n);
+                if (md) md.applyData({ vertexBuffer: V });
+            }
+            if (!md) {
+                md = thisScene.createModelData({
+                    shapes: [{ vertexBuffer: V, vertexFormat: [IModelData.POSITION, IModelData.UV_VEC4], material: mat, isVertexBufferDynamic: true }],
+                    boundingBoxMins: new Vec3(-20, -20, -20), boundingBoxMaxs: new Vec3(20, 20, 20)
+                });
+                layer = thisScene.createLayer({ model: md, name: 'clock on the wall' }, IScene.AFTER);
+                shared.md = md; shared.layer = layer;
+            }
+            layer.visible = !shared.off && n > 0;
+        }
+        export function init(v) { refresh(); return v; }
+        export function update(v) { refresh(); return v; }";
+
+    fn wall_clock_scene(tag: &str) -> (Scene, Assets) {
+        fixture(tag, serde_json::json!([
+            {"id": 7, "name": "wall", "text": {"value": "a"}},
+            {"id": 1000, "name": "clock (script)", "scale": {"script": WALL_CLOCK, "value": "1 1 1"}},
+            {"id": 8, "name": "front", "text": {"value": "b"}}
+        ]))
+    }
+
+    #[test]
+    fn script_geometry_reaches_the_renderer_and_follows_apply_data() {
+        let (sc, a) = wall_clock_scene("wall_clock");
+        let mut rt = ScriptRuntime::new(&sc, &a).unwrap();
+        let load = rt.tick(0.0, 0.0);
+        let _ = std::fs::remove_dir_all(&a.dir);
+
+        let [model] = &load.models[..] else { panic!("one model expected: {:?}", load.models) };
+        assert_eq!((model.material.as_str(), model.verts.len()), ("materials/clock.json", 84));
+        assert_eq!((model.verts[0], model.verts[41], model.verts[42]), (1.0, 1.0 + 41.0 / 64.0, 0.0));
+        let [layer] = &load.model_layers[..] else { panic!("one layer expected: {:?}", load.model_layers) };
+        assert_eq!((layer.name.as_str(), layer.model, layer.index), ("clock on the wall", model.id, 2), "right after the script's own layer");
+        assert!(sc.all_layers.iter().all(|m| m.id != layer.id));
+        let visible = |p: &ScriptPatch| p.layers.iter().find(|l| l.id == layer.id).map(|l| l.visible);
+        assert_eq!(visible(&load), Some(true));
+        assert!(js::<bool>(&rt, "engine.isObjectValid(shared.md) && engine.isObjectValid(shared.layer) && Number.isInteger(shared.md.id)"));
+        assert!(js::<bool>(&rt, "thisScene.getLayer('clock on the wall') === shared.layer && thisScene.enumerateLayers()[2] === shared.layer && thisScene.getLayerCount() === 4"));
+
+        let idle = rt.tick(0.1, 0.1);
+        assert!(idle.models.is_empty() && idle.model_layers.is_empty() && idle.model_verts.is_empty(), "nothing changed, nothing is uploaded");
+
+        js::<i32>(&rt, "shared.glyphs = 2");
+        let changed = rt.tick(0.2, 0.1);
+        let [(id, verts)] = &changed.model_verts[..] else { panic!("one update expected") };
+        assert_eq!((*id, verts.len(), verts[0], verts[83]), (model.id, 84, 2.0, 2.0 + 83.0 / 64.0));
+        assert!(changed.models.is_empty() && changed.model_layers.is_empty());
+
+        js::<bool>(&rt, "shared.off = true");
+        assert_eq!(visible(&rt.tick(0.3, 0.1)), Some(false));
+        js::<bool>(&rt, "shared.layer.origin = new Vec3(1, 2, 3); shared.layer.alpha = 0.5; true");
+        let moved = rt.tick(0.4, 0.1);
+        let l = moved.layers.iter().find(|l| l.id == layer.id).unwrap();
+        assert_eq!((l.origin, l.alpha), ([1.0, 2.0, 3.0], 0.5));
+    }
+
+    /// Runs `code` in a layer script's init with `make(shape)` and `layer(...)` helpers.
+    fn model_script(tag: &str, code: &str) -> (ScriptRuntime, ScriptPatch) {
+        let script = format!(
+            "const tri = n => new Float32Array(21 * n);
+             const make = shape => thisScene.createModelData({{ shapes: [Object.assign({{ vertexBuffer: tri(1), vertexFormat: [IModelData.POSITION, IModelData.UV_VEC4], material: 'materials/m.json', isVertexBufferDynamic: true }}, shape)] }});
+             const throws = f => {{ try {{ f(); }} catch (e) {{ return e.message; }} return 'no error'; }};
+             export function init(v) {{ {code}; return v; }}"
+        );
+        let (sc, a) = fixture(tag, serde_json::json!([
+            {"id": 1, "name": "first", "text": {"value": "a"}},
+            {"id": 2, "name": "own", "scale": {"script": script, "value": "1 1 1"}},
+            {"id": 3, "name": "last", "text": {"value": "b"}}
+        ]));
+        let mut rt = ScriptRuntime::new(&sc, &a).unwrap();
+        let patch = rt.tick(0.0, 0.0);
+        let _ = std::fs::remove_dir_all(&a.dir);
+        (rt, patch)
+    }
+
+    #[test]
+    fn bad_script_geometry_is_refused() {
+        for (i, (call, want)) in [
+            ("thisScene.createModelData()", "Shapes missing."),
+            ("thisScene.createModelData({ shapes: [] })", "Shapes missing."),
+            ("thisScene.createModelData({ shapes: [{}, {}] })", "Only one shape"),
+            ("make({ indexBuffer: new Uint16Array(3) })", "Only one shape"),
+            ("make({ vertexFormat: undefined })", "Vertex format missing."),
+            ("make({ vertexFormat: [IModelData.POSITION, IModelData.UV] })", "Only the vertex format"),
+            ("make({ vertexFormat: [IModelData.UV_VEC4, IModelData.POSITION] })", "Only the vertex format"),
+            ("make({ material: undefined })", "Material missing."),
+            ("make({ material: engine.registerAsset('../../etc/passwd') })", "Material missing."),
+            ("make({ vertexBuffer: undefined })", "Vertex buffer missing."),
+            ("make({ vertexBuffer: new Float32Array(0) })", "Inconsistent vertex buffer size"),
+            ("make({ vertexBuffer: new Float32Array(20) })", "Inconsistent vertex buffer size"),
+            ("make({ vertexBuffer: new Float32Array(7 * 65537) })", "Vertex buffer size cannot increase"),
+            ("make({}).applyData({ vertexBuffer: tri(2) })", "Vertex buffer size cannot increase"),
+            ("make({}).applyData({ vertexBuffer: null })", "Cannot delete shape"),
+            ("make({}).applyData([{}, {}])", "Cannot add shapes"),
+            ("make({}).applyData({ material: 'materials/other.json' })", "Material cannot be changed"),
+            ("make({ isVertexBufferDynamic: false }).applyData({ vertexBuffer: tri(1) })", "Model data not created as dynamic"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (rt, patch) = model_script(&format!("bad_geometry_{i}"), &format!("shared.error = throws(() => {call})"));
+            let got = js::<String>(&rt, "shared.error");
+            assert!(got.starts_with(want), "{call}: {got}");
+            assert!(patch.model_verts.is_empty(), "{call}");
+        }
+        // what the script side lets through is checked again on the way out
+        let (_, patch) = model_script("forged_geometry", "for (const material of ['/etc/passwd', 'materials/../../x.json', 'm.json']) make({ material }); make({}); __models[3].first = new Float32Array(20)");
+        assert!(patch.models.is_empty(), "{:?}", patch.models);
+    }
+
+    #[test]
+    fn script_geometry_and_its_layers_are_capped_and_made_only_while_loading() {
+        let (mut rt, patch) = model_script("geometry_caps", "
+            shared.models = 0;
+            shared.error = throws(() => { for (;;) { shared.md = make({}); shared.models++; } });
+            shared.layers = 0;
+            while (shared.layers < 1000 && thisScene.createLayer({ model: shared.md })) shared.layers++;");
+        assert_eq!((patch.models.len(), patch.model_layers.len()), (MAX_MODELS, MAX_MODEL_LAYERS));
+        assert_eq!((js::<usize>(&rt, "shared.models"), js::<usize>(&rt, "shared.layers")), (MAX_MODELS, MAX_MODEL_LAYERS));
+        assert_eq!(js::<String>(&rt, "shared.error"), "Too many models.");
+        let ids: HashSet<i64> = patch.model_layers.iter().map(|l| l.id).chain([1, 2, 3]).collect();
+        assert_eq!(ids.len(), MAX_MODEL_LAYERS + 3);
+        assert!(js::<bool>(&rt, "thisScene.createLayer({ model: shared.md }) === null"));
+        let later = rt.tick(0.1, 0.1);
+        assert!(later.models.is_empty() && later.model_layers.is_empty());
+    }
+
+    #[test]
+    fn script_layers_go_where_create_layer_says() {
+        let (rt, patch) = model_script("layer_places", "
+            const md = make({});
+            for (const [name, where] of [['end'], ['after', IScene.AFTER], ['before', IScene.BEFORE], ['start', 0], ['beyond', 99]]) thisScene.createLayer({ model: md, name }, where);
+            shared.direct = engine.isObjectValid(thisScene.createLayer(md));
+            shared.plain = thisScene.createLayer({ name: 'plain' }).visible === true");
+        let places: Vec<_> = patch.model_layers.iter().map(|l| (l.name.as_str(), l.index)).collect();
+        assert_eq!(places, [("start", 0), ("before", 1), ("after", 2), ("end", 3), ("beyond", 3), ("", 3)]);
+        assert!(js::<bool>(&rt, "shared.direct && shared.plain"));
+        assert!(js::<bool>(&rt, "engine.isObjectValid(thisScene)"));
+        // the shared scene object has no layer of its own to insert beside
+        let (rt, _) = model_script("layer_no_self", "shared.none = globalThis.thisScene.createLayer({ model: make({}) }, IScene.AFTER) === null");
+        assert!(js::<bool>(&rt, "shared.none"));
+    }
+
+    #[test]
+    fn script_vertices_become_whole_finite_triangles() {
+        let raw = |v: &[f32]| v.iter().flat_map(|f| f.to_ne_bytes()).collect::<Vec<u8>>();
+        assert_eq!(model_triangles(&[]), None);
+        assert_eq!(model_triangles(&raw(&[1.0; 22])), None);
+        assert_eq!(model_triangles(&raw(&vec![0.0; (MAX_MODEL_VERTS + 1) * MODEL_VERTEX_FLOATS])), None);
+        assert_eq!(model_triangles(&raw(&[1.0; 35])).unwrap().len(), 21, "two spare vertices draw nothing");
+        let mut v = [1.0; 63];
+        (v[25], v[62]) = (f32::NAN, f32::INFINITY);
+        let t = model_triangles(&raw(&v)).unwrap();
+        assert!(t[..21].iter().all(|f| *f == 1.0) && t[21..].iter().all(|f| *f == 0.0));
     }
 }
