@@ -18,7 +18,6 @@ use std::time::{Duration, Instant};
 
 const FILTERS: [&str; 4] = ["All", "Scene", "Video", "Web"];
 const WE_EXAMPLE: &str = "~/.local/share/Steam/steamapps/common/wallpaper_engine";
-const WEB_WINDOW_TOOLTIP: &str = "Web wallpapers cannot play in a window yet.";
 
 /// Tab order of the app's areas.
 const SEARCH: usize = 0;
@@ -51,7 +50,7 @@ fn profile_args(name: &str) -> Vec<String> {
 }
 
 fn can_play_in_window(kind: &str) -> bool {
-    matches!(kind, "scene" | "video")
+    matches!(kind, "scene" | "video" | "web")
 }
 
 fn play_in_window_args(id: &str) -> Vec<String> {
@@ -375,6 +374,38 @@ enum ModalOutcome {
     Apply(Map<String, Value>),
 }
 
+/// Matches `src/playlist.rs::MAX_PRESET_NAME_BYTES`.
+const MAX_PLAYLIST_PRESET_NAME_BYTES: usize = 128;
+
+enum PlaylistOp {
+    Starts,
+    Move(usize, usize),
+    Remove(usize),
+    Preset(usize, Option<String>),
+}
+
+fn entry_preset(item: &Value) -> Option<&str> {
+    item.get("preset")
+        .and_then(Value::as_str)
+        .filter(|s| presets::valid_preset_name(s) && s.len() <= MAX_PLAYLIST_PRESET_NAME_BYTES)
+}
+
+fn set_entry_preset(pl: &mut Value, index: usize, preset: Option<&str>) {
+    let Some(item) = pl.get_mut("items").and_then(Value::as_array_mut).and_then(|arr| arr.get_mut(index)) else {
+        return;
+    };
+    let next = preset.filter(|s| presets::valid_preset_name(s) && s.len() <= MAX_PLAYLIST_PRESET_NAME_BYTES);
+    if let Some(name) = next {
+        if let Some(file) = item.as_str().map(str::to_string) {
+            *item = serde_json::json!({"file": file, "preset": name});
+        } else if let Some(obj) = item.as_object_mut() {
+            obj.insert("preset".into(), Value::String(name.to_string()));
+        }
+    } else if let Some(obj) = item.as_object_mut() {
+        obj.remove("preset");
+    }
+}
+
 struct App {
     cli: PathBuf,
     pending: Option<Receiver<Result<(), String>>>,
@@ -614,11 +645,7 @@ impl App {
 
     fn play_in_window(&mut self, id: &str, kind: &str) -> Result<(), String> {
         if !can_play_in_window(kind) {
-            return Err(if kind == "web" {
-                WEB_WINDOW_TOOLTIP.to_string()
-            } else {
-                format!("{kind} wallpapers cannot play in a window.")
-            });
+            return Err(format!("{kind} wallpapers cannot play in a window."));
         }
         let bin = match std::env::var_os("APPIMAGE") {
             Some(a) => PathBuf::from(a),
@@ -1026,7 +1053,7 @@ impl App {
         let mut open = true;
         let mut action: Option<Result<(), String>> = None;
         let mut first = None;
-        let win = egui::Window::new("Playlists").open(&mut open).anchor(egui::Align2::RIGHT_TOP, [-8.0, 8.0]).default_width(380.0).show(ctx, |ui| {
+        let win = egui::Window::new("Playlists").open(&mut open).anchor(egui::Align2::RIGHT_TOP, [-8.0, 8.0]).default_width(490.0).show(ctx, |ui| {
             ui.horizontal(|ui| {
                 let l = ui.label("Playlist");
                 let current = self.editing.as_ref().map(|e| e.0.clone());
@@ -1060,6 +1087,7 @@ impl App {
             });
             let selected = self.selected.as_ref().and_then(|id| self.items.iter().find(|i| &i.id == id)).map(|i| (i.path.clone(), i.supported));
             let titles: HashMap<String, String> = self.items.iter().map(|i| (i.id.clone(), i.title.clone())).collect();
+            let presets_dir = self.presets_dir.clone();
             let Some((_, pl)) = &mut self.editing else { return };
             ui.separator();
             let s = &mut pl["settings"];
@@ -1098,14 +1126,44 @@ impl App {
             ui.separator();
             let mut st = model::starts(pl);
             let n = st.len();
-            let mut op = None;
-            egui::Grid::new("pl_items").num_columns(3).striped(true).show(ui, |ui| {
+            let mut op: Option<PlaylistOp> = None;
+            egui::Grid::new("pl_items").num_columns(4).striped(true).show(ui, |ui| {
                 for i in 0..n {
                     let id = model::entry_id(&pl["items"][i]);
                     ui.horizontal(|ui| {
-                        ui.set_width(170.0);
+                        ui.set_width(150.0);
                         ui.add(egui::Label::new(titles.get(&id).unwrap_or(&id)).truncate());
                     });
+                    let cur_preset = entry_preset(&pl["items"][i]).map(str::to_string);
+                    let available: Vec<String> = presets::list_presets(&presets_dir, &id)
+                        .into_iter()
+                        .map(|p| p.name)
+                        .filter(|name| name.len() <= MAX_PLAYLIST_PRESET_NAME_BYTES)
+                        .collect();
+                    let label = match &cur_preset {
+                        Some(name) if available.contains(name) => name.clone(),
+                        Some(name) => format!("{name} (missing)"),
+                        None => "Default".into(),
+                    };
+                    let mut picked: Option<Option<String>> = None;
+                    egui::ComboBox::from_id_salt(("pl_preset", i))
+                        .width(105.0)
+                        .selected_text(label)
+                        .show_ui(ui, |ui| {
+                            if ui.selectable_label(cur_preset.is_none(), "Default").clicked() {
+                                picked = Some(None);
+                            }
+                            for name in &available {
+                                if ui.selectable_label(cur_preset.as_deref() == Some(name.as_str()), name).clicked() {
+                                    picked = Some(Some(name.clone()));
+                                }
+                            }
+                        });
+                    if let Some(next) = picked
+                        && next != cur_preset
+                    {
+                        op = Some(PlaylistOp::Preset(i, next));
+                    }
                     if daytime {
                         if i == 0 {
                             ui.label("From 00:00");
@@ -1124,7 +1182,7 @@ impl App {
                             let m = (m as u32) / 5 * 5;
                             if m != st[i] {
                                 st[i] = m;
-                                op = Some(None);
+                                op = Some(PlaylistOp::Starts);
                             }
                         }
                     } else {
@@ -1132,22 +1190,23 @@ impl App {
                     }
                     ui.horizontal(|ui| {
                         if ui.add_enabled(i > 0, egui::Button::new("Up")).clicked() {
-                            op = Some(Some((i, i - 1, false)));
+                            op = Some(PlaylistOp::Move(i, i - 1));
                         }
                         if ui.add_enabled(i + 1 < n, egui::Button::new("Down")).clicked() {
-                            op = Some(Some((i, i + 1, false)));
+                            op = Some(PlaylistOp::Move(i, i + 1));
                         }
                         if ui.button("Remove").clicked() {
-                            op = Some(Some((i, i, true)));
+                            op = Some(PlaylistOp::Remove(i));
                         }
                     });
                     ui.end_row();
                 }
             });
             match op {
-                Some(None) => model::set_starts(pl, &st),
-                Some(Some((i, _, true))) => model::remove_entry(pl, i),
-                Some(Some((i, j, false))) => model::move_entry(pl, i, j),
+                Some(PlaylistOp::Starts) => model::set_starts(pl, &st),
+                Some(PlaylistOp::Remove(i)) => model::remove_entry(pl, i),
+                Some(PlaylistOp::Move(i, j)) => model::move_entry(pl, i, j),
+                Some(PlaylistOp::Preset(i, preset)) => set_entry_preset(pl, i, preset.as_deref()),
                 None => {}
             }
             if n == 0 {
@@ -2184,11 +2243,7 @@ impl App {
                     if r.clicked() {
                         action = Some(self.play(ctx, &item.id));
                     }
-                    let mut w = ui.add_enabled(can_window, egui::Button::new("Play in Window"));
-                    if item.supported && item.kind == "web" {
-                        w = w.on_disabled_hover_text(WEB_WINDOW_TOOLTIP);
-                        info_tip(ui, WEB_WINDOW_TOOLTIP);
-                    }
+                    let w = ui.add_enabled(can_window, egui::Button::new("Play in Window"));
                     if can_window {
                         first = first.or(Some(w.id));
                     }
@@ -2623,6 +2678,45 @@ esac
     }
 
     #[test]
+    fn playlist_entry_presets_promote_preserve_and_clear_cleanly() {
+        let mut pl = serde_json::json!({
+            "name": "Mix",
+            "settings": {"delay": 60, "mode": "daytime", "order": "sorted"},
+            "items": [
+                "C:/Steam/workshop/content/431960/111/project.json",
+                {"file": "/w/222/project.json", "daytimeend": 0.5}
+            ]
+        });
+        // Keeping Default on a string item leaves it as a bare string.
+        set_entry_preset(&mut pl, 0, None);
+        assert!(pl["items"][0].is_string());
+        assert_eq!(entry_preset(&pl["items"][0]), None);
+
+        // Selecting a valid preset promotes a string item to an object.
+        set_entry_preset(&mut pl, 0, Some("Night"));
+        assert_eq!(pl["items"][0], serde_json::json!({
+            "file": "C:/Steam/workshop/content/431960/111/project.json",
+            "preset": "Night"
+        }));
+        assert_eq!(entry_preset(&pl["items"][0]), Some("Night"));
+
+        // Invalid or oversized preset names are ignored.
+        set_entry_preset(&mut pl, 0, Some("../evil"));
+        assert_eq!(pl["items"][0].get("preset"), None);
+        let too_long = "x".repeat(MAX_PLAYLIST_PRESET_NAME_BYTES + 1);
+        set_entry_preset(&mut pl, 0, Some(&too_long));
+        assert_eq!(pl["items"][0].get("preset"), None);
+
+        // Object items preserve daytimeend when setting or clearing preset.
+        set_entry_preset(&mut pl, 1, Some("Warm"));
+        assert_eq!(pl["items"][1]["daytimeend"], 0.5);
+        assert_eq!(entry_preset(&pl["items"][1]), Some("Warm"));
+        set_entry_preset(&mut pl, 1, None);
+        assert_eq!(pl["items"][1]["daytimeend"], 0.5);
+        assert_eq!(pl["items"][1].get("preset"), None);
+    }
+
+    #[test]
     fn scaling_options_show_for_scenes_and_videos_but_not_web() {
         let mut app = App::with_cli(PathBuf::from("/nonexistent"));
         let item = |id: &str, kind: &str| Item { id: id.into(), kind: kind.into(), title: "T".into(), supported: true, path: "/nonexistent".into(), sound: true, mouse: true, particles: false, audio: false, aspect: None, align: true };
@@ -2726,10 +2820,10 @@ esac
     }
 
     #[test]
-    fn play_in_window_allows_only_scene_and_video() {
+    fn play_in_window_allows_scene_video_and_web() {
         assert!(can_play_in_window("scene"));
         assert!(can_play_in_window("video"));
-        assert!(!can_play_in_window("web"));
+        assert!(can_play_in_window("web"));
         assert!(!can_play_in_window("application"));
         assert!(!can_play_in_window(""));
     }
@@ -2759,11 +2853,14 @@ esac
     }
 
     #[test]
-    fn play_in_window_rejects_web_and_reports_spawn_errors() {
+    fn play_in_window_rejects_unsupported_and_reports_spawn_errors() {
         let mut app = App::with_cli(PathBuf::from("/nonexistent/rust-lwpe"));
-        assert_eq!(app.play_in_window("42", "web"), Err(WEB_WINDOW_TOOLTIP.to_string()));
+        assert_eq!(app.play_in_window("42", "application"), Err("application wallpapers cannot play in a window.".to_string()));
         assert!(app.children.is_empty());
         let err = app.play_in_window("42", "scene").unwrap_err();
+        assert!(err.starts_with("cannot play in window:"), "{err}");
+        assert!(app.children.is_empty());
+        let err = app.play_in_window("42", "web").unwrap_err();
         assert!(err.starts_with("cannot play in window:"), "{err}");
         assert!(app.children.is_empty());
     }
@@ -2776,8 +2873,12 @@ esac
         assert_eq!(app.children.len(), 1);
         let status = app.children.pop().unwrap().wait().unwrap();
         assert!(status.success());
+        assert_eq!(app.play_in_window("100", "web"), Ok(()));
+        assert_eq!(app.children.len(), 1);
+        let status = app.children.pop().unwrap().wait().unwrap();
+        assert!(status.success());
         let log = std::fs::read_to_string(dir.join("log")).unwrap();
-        assert_eq!(log.lines().collect::<Vec<_>>(), ["run 99 --window"]);
+        assert_eq!(log.lines().collect::<Vec<_>>(), ["run 99 --window", "run 100 --window"]);
         let _ = std::fs::remove_dir_all(dir);
     }
 

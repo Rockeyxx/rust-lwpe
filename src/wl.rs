@@ -111,16 +111,31 @@ impl WindowState {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WinState {
+    pub focused: bool,
+    pub maximized: bool,
+    pub fullscreen: bool,
+}
+
+impl WinState {
+    /// Focus-gated flags for global playback rules: maximized and fullscreen only count while focused.
+    #[cfg(test)]
+    pub fn focused_flags(self) -> [bool; 3] {
+        [self.focused, self.focused && self.maximized, self.focused && self.fullscreen]
+    }
+}
+
 struct Toplevel {
     handle: top::ZwlrForeignToplevelHandleV1,
-    state: [bool; 3],
+    state: WinState,
     outputs: Vec<wl_output::WlOutput>,
     app_id: String,
 }
 
 struct PlasmaWindow {
     handle: pwin::OrgKdePlasmaWindow,
-    state: [bool; 3],
+    state: WinState,
     geometry: [i32; 4],
     app_id: String,
 }
@@ -151,9 +166,9 @@ fn overlaps(r: [i32; 4], s: &ScreenInfo) -> bool {
 }
 
 impl State {
-    /// Mapped windows as `(app_id, [focused, maximized, fullscreen])` from every output (`None`)
+    /// Mapped windows as `(app_id, WinState)` with raw protocol state from every output (`None`)
     /// or only the windows on one output (`Some(id)`).
-    pub fn windows(&self, on: Option<u32>) -> impl Iterator<Item = (&str, [bool; 3])> {
+    pub fn windows(&self, on: Option<u32>) -> impl Iterator<Item = (&str, WinState)> {
         let out = on.map(|id| self.outputs.get(&id));
         let wlr = self.toplevels.iter().filter(move |t| match out {
             None => true,
@@ -197,10 +212,13 @@ impl State {
     }
 }
 
-fn window_state(states: &[u8]) -> [bool; 3] {
+fn window_state(states: &[u8]) -> WinState {
     let has = |v: top::State| states.as_chunks::<4>().0.iter().any(|b| u32::from_ne_bytes(*b) == v as u32);
-    let focused = has(top::State::Activated);
-    [focused, focused && has(top::State::Maximized), focused && has(top::State::Fullscreen)]
+    WinState {
+        focused: has(top::State::Activated),
+        maximized: has(top::State::Maximized),
+        fullscreen: has(top::State::Fullscreen),
+    }
 }
 
 fn dpms_mode_asleep(mode: u32) -> bool {
@@ -211,9 +229,12 @@ fn apply_dpms_done(supported: bool, pending_asleep: bool) -> bool {
     supported && pending_asleep
 }
 
-fn plasma_state(flags: u32) -> [bool; 3] {
-    let focused = flags & 0x1 != 0;
-    [focused, focused && flags & 0x4 != 0, focused && flags & 0x8 != 0]
+fn plasma_state(flags: u32) -> WinState {
+    WinState {
+        focused: flags & 0x1 != 0,
+        maximized: flags & 0x4 != 0,
+        fullscreen: flags & 0x8 != 0,
+    }
 }
 
 enum SurfaceRole {
@@ -625,7 +646,7 @@ impl Dispatch<wl_surface::WlSurface, u32> for State {
 impl Dispatch<tops::ZwlrForeignToplevelManagerV1, ()> for State {
     fn event(s: &mut Self, _: &tops::ZwlrForeignToplevelManagerV1, e: tops::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
         if let tops::Event::Toplevel { toplevel } = e {
-            s.toplevels.push(Toplevel { handle: toplevel, state: [false; 3], outputs: Vec::new(), app_id: String::new() });
+            s.toplevels.push(Toplevel { handle: toplevel, state: WinState::default(), outputs: Vec::new(), app_id: String::new() });
         }
     }
 
@@ -657,7 +678,7 @@ impl Dispatch<pwins::OrgKdePlasmaWindowManagement, ()> for State {
             pwins::Event::WindowWithUuid { uuid, .. } => m.get_window_by_uuid(uuid, qh, ()),
             _ => return,
         };
-        s.plasma.push(PlasmaWindow { handle: w, state: [false; 3], geometry: [0; 4], app_id: String::new() });
+        s.plasma.push(PlasmaWindow { handle: w, state: WinState::default(), geometry: [0; 4], app_id: String::new() });
     }
 }
 
@@ -735,10 +756,10 @@ mod tests {
     #[test]
     fn only_the_focused_window_counts() {
         let st = |v: &[u32]| v.iter().flat_map(|x| x.to_ne_bytes()).collect::<Vec<u8>>();
-        assert_eq!(window_state(&st(&[2, 3])), [true, false, true]);
-        assert_eq!(window_state(&st(&[3])), [false; 3]);
-        assert_eq!(window_state(&st(&[0, 2])), [true, true, false]);
-        assert_eq!(window_state(&[]), [false; 3]);
+        assert_eq!(window_state(&st(&[2, 3])).focused_flags(), [true, false, true]);
+        assert_eq!(window_state(&st(&[3])).focused_flags(), [false; 3]);
+        assert_eq!(window_state(&st(&[0, 2])).focused_flags(), [true, true, false]);
+        assert_eq!(window_state(&[]).focused_flags(), [false; 3]);
     }
 
     #[test]
@@ -753,10 +774,28 @@ mod tests {
 
     #[test]
     fn only_the_active_plasma_window_counts() {
-        assert_eq!(plasma_state(0x1 | 0x8), [true, false, true]);
-        assert_eq!(plasma_state(0x8 | 0x4), [false; 3]);
-        assert_eq!(plasma_state(0x1 | 0x4 | 0x100), [true, true, false]);
-        assert_eq!(plasma_state(0), [false; 3]);
+        assert_eq!(plasma_state(0x1 | 0x8).focused_flags(), [true, false, true]);
+        assert_eq!(plasma_state(0x8 | 0x4).focused_flags(), [false; 3]);
+        assert_eq!(plasma_state(0x1 | 0x4 | 0x100).focused_flags(), [true, true, false]);
+        assert_eq!(plasma_state(0).focused_flags(), [false; 3]);
+    }
+
+    #[test]
+    fn unfocused_maximized_and_fullscreen_flags_are_preserved() {
+        let st = |v: &[u32]| v.iter().flat_map(|x| x.to_ne_bytes()).collect::<Vec<u8>>();
+        let wlr_max = window_state(&st(&[0]));
+        assert_eq!(wlr_max, WinState { focused: false, maximized: true, fullscreen: false });
+        assert_eq!(wlr_max.focused_flags(), [false; 3]);
+        assert_eq!(window_state(&st(&[3])), WinState { focused: false, maximized: false, fullscreen: true });
+        assert_eq!(window_state(&st(&[0, 3])), WinState { focused: false, maximized: true, fullscreen: true });
+        assert_eq!(window_state(&st(&[0, 2, 3])), WinState { focused: true, maximized: true, fullscreen: true });
+
+        let plasma_max = plasma_state(0x4);
+        assert_eq!(plasma_max, WinState { focused: false, maximized: true, fullscreen: false });
+        assert_eq!(plasma_max.focused_flags(), [false; 3]);
+        assert_eq!(plasma_state(0x8), WinState { focused: false, maximized: false, fullscreen: true });
+        assert_eq!(plasma_state(0x4 | 0x8), WinState { focused: false, maximized: true, fullscreen: true });
+        assert_eq!(plasma_state(0x1 | 0x4 | 0x8), WinState { focused: true, maximized: true, fullscreen: true });
     }
 
     #[test]
