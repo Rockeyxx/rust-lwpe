@@ -20,10 +20,10 @@ Each feature counts as 1 when it is done, as 0.5 when only part of it is done, a
 | Video in scenes | done | |
 | Mouse input and camera parallax | done | |
 | User options of a wallpaper | done | |
-| SceneScript | partly | 359 of the 626 API members exist |
+| SceneScript | partly | 372 of the 626 API members exist |
 | Keyframe animation (timelines) | done | |
 | Bloom (standard, and HDR at Post-processing Ultra) | done | |
-| Camera shake and zoom | partly | shake in 3D scenes |
+| Camera shake and zoom | partly | 3D shake math matches WE (`0x140199580`), but scenes without a custom 3D camera still use the pixel-distance fallback camera |
 | Lights on image layers | done | |
 | PBR mask maps (metallic, roughness, reflection, emissive) | done | |
 | 3D models | partly | animated (skinned) models, models without perspective |
@@ -56,7 +56,7 @@ Each feature counts as 1 when it is done, as 0.5 when only part of it is done, a
 | Feature | Status | Not done yet |
 |---|---|---|
 | Library with previews and search | done | |
-| Playlists | partly | day of week, day and night, change at login or when a video ends, change while paused, transitions |
+| Playlists | partly | day and night, change when a video ends, transitions |
 | Playback rules (focused, maximized, fullscreen, audio, battery) | done | |
 | Display asleep rule | done | |
 | Application rules | partly | `play`/`mute`/`pause`/`stop` actions on mapped windows matching `app_id` (`running`, `focused`, `maximized`, `fullscreen`, including unfocused `maximized`/`fullscreen` while keeping global playback rules focus-gated); no `audio` condition, background processes without a window, or load wallpaper/playlist/profile actions |

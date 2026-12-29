@@ -92,15 +92,34 @@ if (typeof Vec4 !== 'undefined') {
   }
 }
 globalThis.localStorage = globalThis.localstorage = {
-  __d: Object.create(null),
-  get(k) {
+  __stores: { screen: Object.create(null), global: Object.create(null) },
+  __bucket(loc) { return loc === 'global' ? 'global' : 'screen'; },
+  get(k, loc) {
+    const s = this.__stores[this.__bucket(loc)];
     k = String(k);
-    return Object.prototype.hasOwnProperty.call(this.__d, k) ? this.__d[k] : null;
+    return Object.prototype.hasOwnProperty.call(s, k) ? s[k] : null;
   },
-  set(k, v) { this.__d[String(k)] = (v === null || v === undefined) ? '' : (typeof v === 'object' && v.toConfigString ? v.toConfigString() : String(v)); },
-  remove(k) { delete this.__d[String(k)]; },
-  clear() { this.__d = Object.create(null); }
+  set(k, v, loc) {
+    const s = this.__stores[this.__bucket(loc)];
+    s[String(k)] = (v === null || v === undefined) ? '' : (typeof v === 'object' && v.toConfigString ? v.toConfigString() : String(v));
+  },
+  delete(k, loc) {
+    const s = this.__stores[this.__bucket(loc)];
+    k = String(k);
+    if (!Object.prototype.hasOwnProperty.call(s, k)) return false;
+    delete s[k];
+    return true;
+  },
+  remove(k, loc) { return this.delete(k, loc); },
+  clear(loc) {
+    this.__stores[this.__bucket(loc)] = Object.create(null);
+    return true;
+  }
 };
+Object.defineProperties(globalThis.localStorage, {
+  LOCATION_GLOBAL: { value: 'global', writable: false, enumerable: true, configurable: false },
+  LOCATION_SCREEN: { value: 'screen', writable: false, enumerable: true, configurable: false }
+});
 globalThis.MediaPlaybackEvent = globalThis.MediaPlaybackEvent || { PLAYBACK_STOPPED: 0, PLAYBACK_PLAYING: 1, PLAYBACK_PAUSED: 2 };
 globalThis.console = globalThis.console || { log() {}, info() {}, warn() {}, error() {}, debug() {} };
 globalThis.shared = globalThis.shared || Object.create(null);
@@ -110,6 +129,11 @@ globalThis.__order = [];
 globalThis.__layersByName = Object.create(null);
 globalThis.__watchedSet = new Set();
 globalThis.__watchedIds = [];
+globalThis.__validObjects = new WeakSet();
+globalThis.__markValid = function(o) {
+  if (o !== null && typeof o === 'object') globalThis.__validObjects.add(o);
+  return o;
+};
 globalThis.__watchId = function(id) {
   if (!globalThis.__watchedSet.has(id)) {
     globalThis.__watchedSet.add(id);
@@ -148,7 +172,7 @@ globalThis.__fxSlot = function(objId, fxIdx, passIdx, name, val) {
 globalThis.__fxObject = function(objId, fxIdx, passIdx, vals, bound) {
   for (const n in vals) __fxSlot(objId, fxIdx, passIdx, n, vals[n]);
   const own = { getAnimation(n) { return globalThis.__tlFind(n === undefined ? bound : n, objId, fxIdx, passIdx); } };
-  return new Proxy(own, {
+  return globalThis.__markValid(new Proxy(own, {
     get(t, n) {
       if (n in t || typeof n !== 'string') return t[n];
       const s = __fxSlots[__fxKey(objId, fxIdx, passIdx, n)];
@@ -158,14 +182,14 @@ globalThis.__fxObject = function(objId, fxIdx, passIdx, vals, bound) {
       if (v !== undefined && v !== null) __writeFx(__fxSlot(objId, fxIdx, passIdx, String(n), typeof v === 'object' ? new Vec3(0, 0, 0) : 0), v);
       return true;
     }
-  });
+  }));
 };
 globalThis.__fxvList = [];
 globalThis.__fxByName = {};
 globalThis.__fxvByKey = {};
-globalThis.__fxVis = (objId, fxIdx, v) => globalThis.__fxvByKey[objId + ':' + fxIdx] || (globalThis.__fxvByKey[objId + ':' + fxIdx] = globalThis.__fxvList[globalThis.__fxvList.push({ objId, fxIdx, _v: v, dirty: false,
+globalThis.__fxVis = (objId, fxIdx, v) => globalThis.__fxvByKey[objId + ':' + fxIdx] || (globalThis.__fxvByKey[objId + ':' + fxIdx] = globalThis.__fxvList[globalThis.__fxvList.push(globalThis.__markValid({ objId, fxIdx, _v: v, dirty: false,
   get visible() { return this._v; }, set visible(x) { if (typeof x === 'boolean' && x !== this._v) { this._v = x; this.dirty = true; } },
-  setShaderConstantValue() {}, getShaderConstantValue() { return 0; } }) - 1]);
+  setShaderConstantValue() {}, getShaderConstantValue() { return 0; } })) - 1]);
 globalThis.__animSlots = Object.create(null);
 globalThis.__animList = [];
 globalThis.__scripts = [];
@@ -175,12 +199,23 @@ globalThis.__audioCache = Object.create(null);
 globalThis.engine = {
   runtime: 0,
   frametime: 0.016,
+  // ScriptRuntime::new does not receive the real output resolution, so this defaults to scene resolution.
+  screenResolution: new Vec2(1920, 1080),
   canvasSize: new Vec2(1920, 1080),
   userProperties: Object.create(null),
   AUDIO_RESOLUTION_16: 16,
   AUDIO_RESOLUTION_32: 32,
   AUDIO_RESOLUTION_64: 64,
+  isRunningInEditor() { return false; },
+  isWallpaper() { return true; },
+  isDesktopDevice() { return true; },
+  isMobileDevice() { return false; },
+  isPortrait() { return globalThis.engine.screenResolution.y > globalThis.engine.screenResolution.x; },
+  isLandscape() { return globalThis.engine.screenResolution.x >= globalThis.engine.screenResolution.y; },
   isScreensaver() { return false; },
+  isObjectValid(object) {
+    return object !== null && typeof object === 'object' && globalThis.__validObjects.has(object);
+  },
   openUserShortcut() {},
   registerAudioBuffers(res) {
     res = Number(res) || 16;
@@ -221,6 +256,9 @@ globalThis.thisScene = {
     if (l) { globalThis.__watchId(l.id); return l; }
     return null;
   },
+  getLayerCount() {
+    return globalThis.__order.length;
+  },
   enumerateLayers() {
     return globalThis.__order.map(l => globalThis.__watchOnWrite(l));
   },
@@ -242,6 +280,7 @@ globalThis.thisScene = {
   skylightcolor: new Vec3(0.3,0.3,0.3),
   fov: 50
 };
+globalThis.__markValid(globalThis.thisScene);
 globalThis.createScriptProperties = function() {
   const vars = {};
   const seed = globalThis.__seedProps || null;
@@ -268,7 +307,7 @@ globalThis.createScriptProperties = function() {
 };
 globalThis.__solidDirty = false;
 globalThis.__notSolid = () => __scripts.filter(s => s.layer.solid === false && Object.values(s.mod._on).some(Boolean)).map(s => s.layer.id);
-globalThis.__makeLayer = function(id, name, visible, alpha, c, o, s, a, sz, text, solid) {
+globalThis.__makeLayer = function(id, name, visible, alpha, c, o, s, a, sz, text, solid, pd) {
   const l = {
     id, name, visible, alpha,
     color: new Vec3(c[0], c[1], c[2]),
@@ -293,7 +332,10 @@ globalThis.__makeLayer = function(id, name, visible, alpha, c, o, s, a, sz, text
     stop() { l.__playing = false; globalThis.__soundCmds.push([l.id, 2, 0]); },
     isPlaying() { return !!l.__playing; }
   };
+  const parallaxDepth = Object.freeze(new Vec2(pd[0], pd[1]));
+  Object.defineProperty(l, 'parallaxDepth', { value: parallaxDepth, writable: false, enumerable: true, configurable: false });
   Object.defineProperty(l, 'solid', { get() { return solid; }, set(v) { solid = !!v; globalThis.__solidDirty = true; }, enumerable: true });
+  globalThis.__markValid(l);
   globalThis.__layers[id] = l;
   globalThis.__order.push(l);
   if (name && !globalThis.__layersByName[name]) globalThis.__layersByName[name] = l;
@@ -311,7 +353,7 @@ globalThis.__anim = function(i) {
   const [, , , , name, fps, len, , paused] = __tl[i];
   const cmd = (c, v) => { __animCmds.push(i, c, v); };
   __animNew.push(i);
-  return __animObjs[i] = {
+  return globalThis.__markValid(__animObjs[i] = {
     _f: 0, _p: !paused, _r: 1, fps, name: name || '', frameCount: len, duration: len / fps,
     get rate() { return this._r; },
     set rate(v) { v = Number(v); if (Number.isFinite(v)) { this._r = v; cmd(4, v); } },
@@ -321,7 +363,7 @@ globalThis.__anim = function(i) {
     isPlaying() { return this._p; },
     getFrame() { return this._f; },
     setFrame(f) { f = Number(f); if (Number.isFinite(f)) { this._f = Math.max(0, Math.min(len, f)); cmd(3, this._f); } }
-  };
+  });
 };
 // By animation name, then property name; on one object (fx/pass -1 for the layer itself), or on any layer when obj is undefined.
 globalThis.__tlFind = function(n, obj, fx, pass) {
@@ -374,7 +416,7 @@ globalThis.__texAnim = function(l) {
       globalThis.__texOwn = globalThis.__texOwn.filter(x => x !== this);
     }
   };
-  return ta;
+  return globalThis.__markValid(ta);
 };
 function __toBool(v) {
   if (typeof v === 'boolean') return v;
@@ -701,7 +743,7 @@ impl ScriptRuntime {
             eval_str(&format!("globalThis.__fxByName = {};", serde_json::to_string(&fx_names).unwrap_or_else(|_| "{}".into())), "fx names")?;
             eval_str(
                 &format!(
-                    "engine.userProperties = Object.assign(Object.create(null), {uprops_json}); engine.canvasSize = new Vec2({}, {}); thisScene.fov = {}; thisScene.clearcolor = new Vec3({}, {}, {});",
+                    "engine.userProperties = Object.assign(Object.create(null), {uprops_json}); engine.canvasSize = new Vec2({0}, {1}); engine.screenResolution = new Vec2({0}, {1}); thisScene.fov = {2}; thisScene.clearcolor = new Vec3({3}, {4}, {5});",
                     sc.width, sc.height, sc.fov, sc.clear[0], sc.clear[1], sc.clear[2]
                 ),
                 "scene init",
@@ -714,7 +756,7 @@ impl ScriptRuntime {
                 let nj = serde_json::to_string(&m.name).unwrap_or_else(|_| "\"\"".into());
                 let tj = serde_json::to_string(m.text.as_deref().unwrap_or("")).unwrap_or_else(|_| "\"\"".into());
                 let call = format!(
-                    "__makeLayer({}, {nj}, {}, {}, [{},{},{}], [{},{},{}], [{},{},{}], [{},{},{}], [{},{}], {tj}, {});",
+                    "__makeLayer({}, {nj}, {}, {}, [{},{},{}], [{},{},{}], [{},{},{}], [{},{},{}], [{},{}], {tj}, {}, [{},{}]);",
                     m.id,
                     m.visible,
                     m.alpha,
@@ -723,7 +765,8 @@ impl ScriptRuntime {
                     m.xform.scale[0], m.xform.scale[1], m.xform.scale[2],
                     m.xform.angles[0].to_degrees(), m.xform.angles[1].to_degrees(), m.xform.angles[2].to_degrees(),
                     m.size[0], m.size[1],
-                    m.solid
+                    m.solid,
+                    m.depth[0], m.depth[1]
                 );
                 let _ = eval_str(&call, "layer reg");
             }
@@ -831,7 +874,7 @@ impl ScriptRuntime {
                     (_, Some((obj, fx, prop))) if b.source.contains("getAnimation") => {
                         let (f, p) = fx.map_or((-1, -1), |(f, p)| (f as i64, p as i64));
                         let pj = serde_json::to_string(prop).unwrap_or_default();
-                        format!("new Proxy(__layer, {{ get(t, k) {{ return k === 'getAnimation' ? (n => __tlFind(n === undefined ? {pj} : n, {obj}, {f}, {p})) : t[k]; }} }})")
+                        format!("globalThis.__markValid(new Proxy(__layer, {{ get(t, k) {{ return k === 'getAnimation' ? (n => __tlFind(n === undefined ? {pj} : n, {obj}, {f}, {p})) : t[k]; }} }}))")
                     }
                     _ => "__slot.fxv || __layer".into(),
                 };
@@ -1555,6 +1598,80 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let l = patch.layers.iter().find(|l| l.id == 1).expect("angles patch");
         assert!((l.angles[1] - std::f32::consts::PI).abs() < 1e-4 && (l.angles[2] - std::f32::consts::FRAC_PI_2).abs() < 1e-4, "{:?}", l.angles);
+    }
+
+    #[test]
+    fn engine_environment_and_resolution_helpers() {
+        let anim = serde_json::json!({"c0": [{"frame": 0, "value": 0}, {"frame": 10, "value": 1}], "options": {"fps": 10, "length": 10}});
+        let (mut sc, a) = fixture("engine_core", serde_json::json!([
+            {
+                "id": 1,
+                "name": "probe",
+                "alpha": {"value": 1.0, "animation": anim, "script": "
+                    export function init(v) {
+                        shared.thisLayerValid = engine.isObjectValid(thisLayer);
+                        shared.thisObjValid = engine.isObjectValid(thisObject);
+                        shared.animValid = engine.isObjectValid(thisObject.getAnimation());
+                        shared.texAnimValid = engine.isObjectValid(thisLayer.getTextureAnimation());
+                        return v;
+                    }"
+                },
+                "text": {"value": "x"}
+            }
+        ]));
+        sc.width = 1920.0;
+        sc.height = 1080.0;
+        let rt = ScriptRuntime::new(&sc, &a).unwrap();
+        assert!(js::<bool>(&rt, "engine.isRunningInEditor() === false"));
+        assert!(js::<bool>(&rt, "engine.isWallpaper() === true"));
+        assert!(js::<bool>(&rt, "engine.isDesktopDevice() === true"));
+        assert!(js::<bool>(&rt, "engine.isMobileDevice() === false"));
+        assert!(js::<bool>(&rt, "engine.screenResolution instanceof Vec2 && engine.screenResolution.x === 1920 && engine.screenResolution.y === 1080"));
+        assert!(js::<bool>(&rt, "engine.isLandscape() === true && engine.isPortrait() === false"));
+        assert!(js::<bool>(&rt, "shared.thisLayerValid && shared.thisObjValid && shared.animValid && shared.texAnimValid"));
+        assert!(js::<bool>(&rt, "engine.isObjectValid(thisScene) && engine.isObjectValid(thisScene.getLayer('probe')) && engine.isObjectValid(thisScene.enumerateLayers()[0])"));
+        assert!(js::<bool>(&rt, "!engine.isObjectValid(null) && !engine.isObjectValid(undefined) && !engine.isObjectValid(42) && !engine.isObjectValid('probe')"));
+        assert!(js::<bool>(&rt, "!engine.isObjectValid({}) && !engine.isObjectValid({ id: 1 }) && !engine.isObjectValid(new Vec3(1, 2, 3))"));
+        assert!(js::<bool>(&rt, "!engine.isObjectValid(thisScene.createLayer()) && !engine.isObjectValid(thisScene.getLayer('probe').getEffect('missing'))"));
+
+        sc.width = 1080.0;
+        sc.height = 1920.0;
+        let rt = ScriptRuntime::new(&sc, &a).unwrap();
+        assert!(js::<bool>(&rt, "engine.screenResolution.x === 1080 && engine.screenResolution.y === 1920"));
+        assert!(js::<bool>(&rt, "engine.isPortrait() === true && engine.isLandscape() === false"));
+
+        sc.width = 1080.0;
+        sc.height = 1080.0;
+        let rt = ScriptRuntime::new(&sc, &a).unwrap();
+        assert!(js::<bool>(&rt, "engine.isPortrait() === false && engine.isLandscape() === true"));
+    }
+
+    #[test]
+    fn local_storage_locations_and_delete() {
+        let (sc, a) = fixture("storage_core", serde_json::json!([{"id": 1, "name": "s", "text": {"value": "x"}}]));
+        let rt = ScriptRuntime::new(&sc, &a).unwrap();
+        assert!(js::<bool>(&rt, "localStorage.LOCATION_GLOBAL === 'global' && localStorage.LOCATION_SCREEN === 'screen'"));
+        assert!(js::<bool>(&rt, "(() => { 'use strict'; try { localStorage.LOCATION_GLOBAL = 'x'; return false; } catch (_) { return localStorage.LOCATION_GLOBAL === 'global'; } })()"));
+        assert!(js::<bool>(&rt, "localStorage.set('k', 'screen_val'); localStorage.get('k') === 'screen_val' && localStorage.get('k', localStorage.LOCATION_SCREEN) === 'screen_val' && localStorage.get('k', localStorage.LOCATION_GLOBAL) === null"));
+        assert!(js::<bool>(&rt, "localStorage.set('k', 'global_val', localStorage.LOCATION_GLOBAL); localStorage.get('k', localStorage.LOCATION_SCREEN) === 'screen_val' && localStorage.get('k', localStorage.LOCATION_GLOBAL) === 'global_val'"));
+        assert!(js::<bool>(&rt, "localStorage.delete('k', localStorage.LOCATION_SCREEN) === true && localStorage.get('k') === null && localStorage.get('k', localStorage.LOCATION_GLOBAL) === 'global_val'"));
+        assert!(js::<bool>(&rt, "localStorage.delete('missing') === false && localStorage.delete('k', localStorage.LOCATION_SCREEN) === false"));
+        assert!(js::<bool>(&rt, "localStorage.delete('k', localStorage.LOCATION_GLOBAL) === true && localStorage.get('k', localStorage.LOCATION_GLOBAL) === null"));
+        assert!(js::<bool>(&rt, "localStorage.set('a', '1'); localStorage.set('b', '2', localStorage.LOCATION_GLOBAL); localStorage.clear() === true && localStorage.get('a') === null && localStorage.get('b', localStorage.LOCATION_GLOBAL) === '2'"));
+        assert!(js::<bool>(&rt, "localStorage.clear(localStorage.LOCATION_GLOBAL) === true && localStorage.get('b', localStorage.LOCATION_GLOBAL) === null"));
+    }
+
+    #[test]
+    fn scene_layer_count_and_parallax_depth() {
+        let (sc, a) = fixture("scene_layer_core", serde_json::json!([
+            {"id": 1, "name": "bg", "parallaxDepth": "0.25 0.5", "text": {"value": "a"}},
+            {"id": 2, "name": "fg", "text": {"value": "b"}}
+        ]));
+        let rt = ScriptRuntime::new(&sc, &a).unwrap();
+        assert_eq!(js::<i32>(&rt, "thisScene.getLayerCount()"), 2);
+        assert!(js::<bool>(&rt, "(() => { const d = thisScene.getLayer('bg').parallaxDepth; return d instanceof Vec2 && d.x === 0.25 && d.y === 0.5; })()"));
+        assert!(js::<bool>(&rt, "(() => { const d = thisScene.getLayer('fg').parallaxDepth; return d instanceof Vec2 && d.x === 0 && d.y === 0; })()"));
+        assert!(js::<bool>(&rt, "(() => { 'use strict'; const l = thisScene.getLayer('bg'); let a = false, b = false; try { l.parallaxDepth = new Vec2(9, 9); } catch (_) { a = true; } try { l.parallaxDepth.x = 9; } catch (_) { b = true; } return a && b && l.parallaxDepth.x === 0.25 && l.parallaxDepth.y === 0.5; })()"));
     }
 
     #[test]

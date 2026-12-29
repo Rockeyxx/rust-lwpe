@@ -223,7 +223,7 @@ impl Wallpaper {
     }
 
     fn update_sound(&mut self, mute: bool, device: Option<&str>) -> bool {
-        if self.sound.is_none() {
+        if self.sound.is_none() && self.paused_at.is_none() {
             self.sound = crate::sound::Player::start(&self.tracks, self.volume, &self.sound_on, device);
         }
         self.sound.as_ref().is_some_and(|p| !p.set_muted(mute) && mute)
@@ -297,6 +297,8 @@ pub struct Engine {
     pub saved: HashMap<String, String>,
     /// Monitor key -> playlist name, as saved in playlists.json.
     pub playlists: HashMap<String, String>,
+    /// `(region key, playlist name)` pairs whose `logon` startup advance already ran this session.
+    logon_done: HashSet<(String, String)>,
     /// A playlist switched wallpaper: the state files need saving.
     pub changed: bool,
 }
@@ -411,6 +413,10 @@ fn effective_action(action: Action, manual_paused: bool, vram_paused: bool) -> A
     if manual_paused || vram_paused { action.max(Action::Pause) } else { action }
 }
 
+fn playlist_should_tick(paused: bool, list: &Playlist, cur: usize, elapsed_secs: u64, day: f64, weekday: u8) -> bool {
+    (!paused || list.update_on_pause) && list.due_at(cur, elapsed_secs, day, weekday)
+}
+
 /// Hysteresis state machine for pausing playback under GPU memory pressure.
 ///
 /// - Ignores `None` or zero-budget readings (keeps current state unchanged).
@@ -523,6 +529,7 @@ impl Engine {
             assets: None,
             saved: HashMap::new(),
             playlists: HashMap::new(),
+            logon_done: HashSet::new(),
             changed: false,
         };
         eng.wl.state.changed = false;
@@ -582,6 +589,7 @@ impl Engine {
             assets: None,
             saved: HashMap::new(),
             playlists: HashMap::new(),
+            logon_done: HashSet::new(),
             changed: false,
         };
         eprintln!("rust-lwpe: window {}x{}", size.0, size.1);
@@ -751,7 +759,7 @@ impl Engine {
             self.groups[gi].w.dirty = true;
             self.mark_group_outputs_dirty(gi);
             if fresh {
-                self.restore(gi);
+                self.restore(gi, true);
             } else if (resized || (web && (moved || flip_changed)))
                 && let Some((dir, assets)) = self.groups[gi].w.loaded.clone()
             {
@@ -810,14 +818,30 @@ impl Engine {
         Ok(())
     }
 
-    fn restore(&mut self, gi: usize) {
+    fn restore(&mut self, gi: usize, startup: bool) {
         let g = &self.groups[gi].group;
         let Some(region) = self.region_by_id(g.members[0].0) else { return };
+        let region_key = region.key.clone();
         let saved = region.lookup_in(&self.saved).cloned();
         if let Some(name) = region.lookup_in(&self.playlists).cloned() {
             let resume = |list: &Playlist| saved.as_deref().and_then(|id| list.index_of(id));
-            match playlist::load(&name).and_then(|list| self.start(gi, name.clone(), resume(&list), list)) {
-                Ok(()) => return,
+            let advance_logon = startup && !self.logon_done.contains(&(region_key.clone(), name.clone()));
+            match playlist::load(&name).and_then(|list| {
+                let is_logon = list.mode == playlist::Mode::Logon;
+                let res = resume(&list);
+                let picked = self.start(gi, name.clone(), res, list, advance_logon)?;
+                Ok((is_logon && advance_logon, res, picked))
+            }) {
+                Ok((did_logon, res, picked)) => {
+                    if did_logon {
+                        self.logon_done.insert((region_key, name));
+                        if res != Some(picked) {
+                            self.remember(gi);
+                            self.changed = true;
+                        }
+                    }
+                    return;
+                }
                 Err(e) => eprintln!("rust-lwpe: could not restore playlist {name}: {e}"),
             }
         }
@@ -833,7 +857,7 @@ impl Engine {
         self.assets = assets.map(Path::to_owned);
         for gi in 0..self.groups.len() {
             if self.groups[gi].w.current.is_none() {
-                self.restore(gi);
+                self.restore(gi, true);
             }
         }
     }
@@ -1031,29 +1055,35 @@ impl Engine {
         Err(format!("nothing in the playlist plays ({last})").into())
     }
 
-    /// Run a playlist on a group, from item `resume` (timer mode) or from its first pick.
-    fn start(&mut self, gi: usize, name: String, resume: Option<usize>, list: Playlist) -> R<()> {
+    /// Run a playlist on a group, from item `resume` or from its initial pick.
+    /// `startup` is true only on initial daemon restore so `logon` advances once.
+    fn start(&mut self, gi: usize, name: String, resume: Option<usize>, list: Playlist, startup: bool) -> R<usize> {
         if list.items.is_empty() {
             return Err(format!("playlist {name} is empty").into());
         }
         self.groups[gi].playlist = None;
-        let at = resume.filter(|_| !list.daytime).unwrap_or_else(|| list.pick(None, playlist::today(), playlist::random()));
+        let (day, weekday) = match list.mode {
+            playlist::Mode::Daytime => (playlist::today(), 0),
+            playlist::Mode::DayOfWeek => (0.0, playlist::today_weekday()),
+            _ => (0.0, 0),
+        };
+        let at = list.start_index(resume, startup, day, weekday, playlist::random());
         let at = self.show(gi, &list, at)?;
         self.groups[gi].playlist = Some(Running { name, list, at, since: Instant::now() });
-        Ok(())
+        Ok(at)
     }
 
     /// Play the saved playlist `pname` on screen `name` (None: the first screen).
     pub fn play_playlist(&mut self, name: Option<&str>, pname: &str) -> R<String> {
         let list = playlist::load(pname)?;
         let gi = self.target(name)?;
-        self.start(gi, pname.to_string(), None, list)?;
+        self.start(gi, pname.to_string(), None, list, false)?;
         Ok(self.remember(gi))
     }
 
-    fn advance(&mut self, gi: usize, day: f64) {
+    fn advance(&mut self, gi: usize, day: f64, weekday: u8) {
         let Some(mut p) = self.groups[gi].playlist.take() else { return };
-        let next = p.list.pick(Some(p.at), day, playlist::random());
+        let next = p.list.pick_at(Some(p.at), day, weekday, playlist::random());
         if next != p.at {
             match self.show(gi, &p.list, next) {
                 Ok(i) => p.at = i,
@@ -1064,6 +1094,21 @@ impl Engine {
         self.groups[gi].playlist = Some(p);
         self.remember(gi);
         self.changed = true;
+    }
+
+    fn tick_playlist(&mut self, gi: usize, paused: bool) {
+        let Some(p) = &self.groups[gi].playlist else { return };
+        let (day, weekday) = match p.list.mode {
+            playlist::Mode::Daytime => (playlist::today(), 0),
+            playlist::Mode::DayOfWeek => (0.0, playlist::today_weekday()),
+            _ => (0.0, 0),
+        };
+        if playlist_should_tick(paused, &p.list, p.at, p.since.elapsed().as_secs(), day, weekday) {
+            self.advance(gi, day, weekday);
+            if paused {
+                self.groups[gi].w.set_paused(true);
+            }
+        }
     }
 
     /// Save what a group shows (and its playlist) under its monitor key.
@@ -1225,7 +1270,7 @@ impl Engine {
         }
         self.groups[gi].playlist = None;
         self.groups[gi].w.paused = false;
-        self.restore(gi);
+        self.restore(gi, false);
     }
 
     /// Copy `from`'s wallpaper and playlist assignments to `to`.
@@ -1352,12 +1397,13 @@ impl Engine {
     pub fn next(&mut self, name: Option<&str>) -> R<String> {
         let gi = self.target(name)?;
         if let Some(mut p) = self.groups[gi].playlist.take() {
-            if p.list.daytime {
+            if p.list.is_scheduled() {
                 let pname = p.name.clone();
+                let why = if p.list.mode == playlist::Mode::DayOfWeek { "day of week" } else { "time of day" };
                 self.groups[gi].playlist = Some(p);
-                return Err(format!("playlist {pname} changes by time of day").into());
+                return Err(format!("playlist {pname} changes by {why}").into());
             }
-            let next = p.list.pick(Some(p.at), 0.0, playlist::random());
+            let next = p.list.pick_at(Some(p.at), 0.0, 0, playlist::random());
             match self.show(gi, &p.list, next) {
                 Ok(i) => {
                     p.at = i;
@@ -1713,17 +1759,18 @@ impl Engine {
             match (fading, effective) {
                 (true, _) => {}
                 (_, Action::Stop) => self.stop_group(gi),
-                _ => w.set_paused(true),
+                _ => {
+                    let vram_paused = self.vram_paused;
+                    w.set_paused(true);
+                    if !vram_paused {
+                        self.tick_playlist(gi, true);
+                    }
+                }
             }
             return Ok(idle);
         }
         w.set_paused(false);
-        if let Some(p) = &self.groups[gi].playlist {
-            let day = if p.list.daytime { playlist::today() } else { 0.0 };
-            if p.list.due(p.at, p.since.elapsed().as_secs(), day) {
-                self.advance(gi, day);
-            }
-        }
+        self.tick_playlist(gi, false);
         let w = &mut self.groups[gi].w;
         if w.stopped
             && let Some((dir, assets)) = w.loaded.clone()
@@ -2200,5 +2247,33 @@ mod tests {
         assert!(should_render_picture(false, false));
         assert!(should_render_picture(true, true));
         assert!(!should_render_picture(true, false));
+    }
+
+    #[test]
+    fn playlist_tick_respects_update_on_pause_and_mode() {
+        let mut p = playlist::parse(&serde_json::json!({
+            "settings": {"mode": "timer", "delay": 1, "updateonpause": false},
+            "items": ["1", "2"]
+        }));
+        assert!(!playlist_should_tick(true, &p, 0, 120, 0.0, 0));
+        assert!(playlist_should_tick(false, &p, 0, 120, 0.0, 0));
+        assert!(!playlist_should_tick(false, &p, 0, 30, 0.0, 0));
+
+        p.update_on_pause = true;
+        assert!(playlist_should_tick(true, &p, 0, 120, 0.0, 0));
+
+        let dow = playlist::parse(&serde_json::json!({
+            "settings": {"mode": "dayofweek", "updateonpause": true},
+            "items": ["1", "2", "3", "4", "5", "6", "7"]
+        }));
+        assert!(playlist_should_tick(true, &dow, 6, 0, 0.0, 0));
+        assert!(!playlist_should_tick(true, &dow, 6, 99999, 0.0, 6));
+
+        let logon = playlist::parse(&serde_json::json!({
+            "settings": {"mode": "logon", "updateonpause": true},
+            "items": ["1", "2"]
+        }));
+        assert!(!playlist_should_tick(false, &logon, 0, 99999, 0.0, 0));
+        assert!(!playlist_should_tick(true, &logon, 0, 99999, 0.0, 0));
     }
 }
