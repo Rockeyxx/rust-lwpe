@@ -1,5 +1,5 @@
 use crate::scene::{Assets, Sound};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
@@ -173,6 +173,7 @@ impl Player {
 
 pub struct Listener {
     loud: Arc<AtomicU8>,
+    apps: Arc<Mutex<Vec<String>>>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -180,18 +181,23 @@ pub struct Listener {
 impl Listener {
     pub fn start() -> Listener {
         let (loud, stop) = (Arc::new(AtomicU8::new(0)), Arc::new(AtomicBool::new(false)));
-        let (l, st) = (Arc::clone(&loud), Arc::clone(&stop));
+        let apps: Arc<Mutex<Vec<String>>> = Arc::default();
+        let (l, st, ap) = (Arc::clone(&loud), Arc::clone(&stop), Arc::clone(&apps));
         let thread = thread::spawn(move || {
             let mut last_loud: Option<Instant> = None;
             while !st.load(Ordering::Relaxed) {
-                if others_loud() {
+                let json = sink_inputs_json().unwrap_or_default();
+                if let Ok(mut a) = ap.lock() {
+                    *a = parse_playing_audio_apps(&json);
+                }
+                if others_loud(&json) {
                     last_loud = Some(Instant::now());
                 }
                 l.store(1 + last_loud.is_some_and(|t| t.elapsed() < Duration::from_secs(5)) as u8, Ordering::Relaxed);
                 sleep_unless(&st, Duration::from_secs(2));
             }
         });
-        Listener { loud, stop, thread: Some(thread) }
+        Listener { loud, apps, stop, thread: Some(thread) }
     }
 
     pub fn loud(&self) -> Option<bool> {
@@ -199,6 +205,12 @@ impl Listener {
             0 => None,
             v => Some(v == 2),
         }
+    }
+
+    /// The [`parse_playing_audio_apps`] result of the last 2-second poll, without blocking on
+    /// `pactl`. Empty before the first poll.
+    pub fn playing_apps(&self) -> Vec<String> {
+        self.apps.lock().map(|a| a.clone()).unwrap_or_default()
     }
 }
 
@@ -211,9 +223,61 @@ impl Drop for Listener {
     }
 }
 
-fn others_loud() -> bool {
-    let Ok(out) = Command::new("pactl").args(["-f", "json", "list", "sink-inputs"]).process_group(0).stderr(Stdio::null()).output() else { return false };
-    other_streams(&String::from_utf8_lossy(&out.stdout)).into_iter().any(|i| is_loud(&sample(i)))
+const MAX_SINK_INPUTS_BYTES: usize = 2 * 1024 * 1024;
+const MAX_AUDIO_APP_LEN: usize = 256;
+const MAX_AUDIO_APPS: usize = 256;
+const AUDIO_APP_KEYS: [&str; 3] = ["application.name", "application.process.binary", "application.id"];
+
+fn read_capped(r: impl Read, cap: usize) -> Option<String> {
+    let mut buf = Vec::new();
+    r.take(cap as u64 + 1).read_to_end(&mut buf).ok()?;
+    (buf.len() <= cap).then(|| String::from_utf8_lossy(&buf).into_owned())
+}
+
+fn sink_inputs_json() -> Option<String> {
+    let mut pactl = Command::new("pactl")
+        .args(["-f", "json", "list", "sink-inputs"])
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let json = pactl.stdout.take().and_then(|out| read_capped(out, MAX_SINK_INPUTS_BYTES));
+    if json.is_none() {
+        let _ = pactl.kill();
+    }
+    let _ = pactl.wait();
+    json
+}
+
+/// Names of the other apps with an uncorked, unmuted PulseAudio / `pipewire-pulse` sink input,
+/// from `pactl -f json list sink-inputs`. Each stream contributes its application name, process
+/// binary and application id, without case-insensitive duplicates.
+///
+/// Stream levels are not sampled, so an open but silent stream counts.
+pub fn parse_playing_audio_apps(json: &str) -> Vec<String> {
+    let Ok(serde_json::Value::Array(streams)) = serde_json::from_str(json) else { return Vec::new() };
+    let mut seen = HashSet::new();
+    streams
+        .iter()
+        .filter(|s| s["corked"] == false && s["mute"] != true && s["properties"]["application.name"] != "rust-lwpe")
+        .flat_map(|s| AUDIO_APP_KEYS.iter().filter_map(move |k| s["properties"][*k].as_str()))
+        .map(str::trim)
+        .filter(|n| !n.is_empty() && n.len() <= MAX_AUDIO_APP_LEN && seen.insert(n.to_lowercase()))
+        .take(MAX_AUDIO_APPS)
+        .map(str::to_string)
+        .collect()
+}
+
+/// One-shot [`parse_playing_audio_apps`] of the running system. Waits for `pactl` to finish, so
+/// keep it off the render loop; [`Listener::playing_apps`] is the cached form.
+pub fn apps_playing_audio() -> Vec<String> {
+    sink_inputs_json().map(|j| parse_playing_audio_apps(&j)).unwrap_or_default()
+}
+
+fn others_loud(json: &str) -> bool {
+    other_streams(json).into_iter().any(|i| is_loud(&sample(i)))
 }
 
 fn other_streams(json: &str) -> Vec<u64> {
@@ -465,6 +529,41 @@ mod tests {
             {"index":700,"corked":true,"properties":{"application.name":"Firefox"}}]"#;
         assert_eq!(other_streams(j), vec![473]);
         assert!(other_streams("not json").is_empty());
+    }
+
+    #[test]
+    fn playing_apps_are_the_names_of_other_uncorked_unmuted_streams() {
+        let j = r#"[
+            {"corked":false,"mute":false,"properties":{"application.name":" Firefox ","application.process.binary":"firefox-bin","application.id":"org.mozilla.firefox"}},
+            {"corked":true,"mute":false,"properties":{"application.name":"Paused"}},
+            {"corked":false,"mute":true,"properties":{"application.name":"Muted"}},
+            {"corked":false,"mute":false,"properties":{"application.name":"rust-lwpe","application.process.binary":"pacat"}},
+            {"corked":false,"mute":false,"properties":{"application.name":"mpv","application.process.binary":"MPV","application.id":"  "}},
+            {"corked":false,"mute":false,"properties":{"application.name":"FIREFOX","application.process.binary":42}},
+            {"corked":false,"mute":false},
+            "not a stream"
+        ]"#;
+        assert_eq!(parse_playing_audio_apps(j), ["Firefox", "firefox-bin", "org.mozilla.firefox", "mpv"]);
+        for bad in ["", "not json", "{}", "null", r#"[{"corked":false"#] {
+            assert!(parse_playing_audio_apps(bad).is_empty(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn playing_apps_bound_name_length_and_count() {
+        let stream = |name: String| serde_json::json!({"corked": false, "mute": false, "properties": {"application.name": name}});
+        let longest = "a".repeat(MAX_AUDIO_APP_LEN);
+        let mut streams = vec![stream("b".repeat(MAX_AUDIO_APP_LEN + 1)), stream(longest.clone())];
+        streams.extend((0..MAX_AUDIO_APPS + 10).map(|i| stream(format!("app{i}"))));
+        let apps = parse_playing_audio_apps(&serde_json::Value::Array(streams).to_string());
+        assert_eq!(apps.len(), MAX_AUDIO_APPS);
+        assert_eq!(apps[0], longest);
+    }
+
+    #[test]
+    fn oversized_pactl_output_is_rejected() {
+        assert_eq!(read_capped(&b"abcd"[..], 4).as_deref(), Some("abcd"));
+        assert_eq!(read_capped(&b"abcde"[..], 4), None);
     }
 
     #[test]
