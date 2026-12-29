@@ -505,6 +505,49 @@ fn collect_layer_scripts(
     collect_script(scripts, ScriptTarget::Angles(id), o.get("angles"), ScriptVal::Vec3(local_xf.angles));
 }
 
+/// A 3D scene's camera, as scene.json's top-level `camera` and SceneScript's `CameraTransforms` hold it:
+/// the eye, the point it looks at and the up direction, in world units.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Camera {
+    pub eye: [f32; 3],
+    pub center: [f32; 3],
+    pub up: [f32; 3],
+}
+
+impl Camera {
+    /// None when a value is not finite, the eye sits on the center, or up is parallel to the view direction.
+    pub fn new(eye: [f32; 3], center: [f32; 3], up: [f32; 3]) -> Option<Camera> {
+        if !eye.iter().chain(&center).chain(&up).all(|v| v.is_finite()) {
+            return None;
+        }
+        let unit = |v: [f32; 3]| {
+            let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+            (len.is_finite() && len > 1e-6).then(|| v.map(|c| c / len))
+        };
+        let f = unit([center[0] - eye[0], center[1] - eye[1], center[2] - eye[2]])?;
+        let u = unit(up)?;
+        let c = [f[1] * u[2] - f[2] * u[1], f[2] * u[0] - f[0] * u[2], f[0] * u[1] - f[1] * u[0]];
+        ((c[0] * c[0] + c[1] * c[1] + c[2] * c[2]).sqrt() > 1e-4).then_some(Camera { eye, center, up })
+    }
+
+    fn parse(v: Option<&Value>) -> Option<Camera> {
+        let v = v?;
+        let get = |k: &str| vec(v.get(k), [f32::NAN; 3]);
+        Camera::new(get("eye"), get("center"), get("up"))
+    }
+}
+
+/// `general.nearz` and `general.farz` of a 3D scene. Missing or broken values take the 0.01 and 10000
+/// WE's editor saves in every installed scene.json; far stays above near and both stay finite in f32 math.
+fn clip_planes(g: &Value) -> (f32, f32) {
+    const MAX_FAR: f32 = 1.0e7;
+    let near = f(g.get("nearz"), 0.01);
+    let near = if near.is_finite() && near > 0.0 { near.clamp(1.0e-4, MAX_FAR / 2.0) } else { 0.01 };
+    let far = f(g.get("farz"), 10000.0);
+    let far = if far.is_finite() && far > near { far.min(MAX_FAR) } else { (near * 2.0).max(10000.0).min(MAX_FAR) };
+    (near, far)
+}
+
 /// A static mesh drawn with WE's perspective camera, and its material's depth and cull state.
 #[derive(Clone, Debug)]
 pub struct Model {
@@ -674,6 +717,11 @@ pub struct Scene {
     /// Camera shake parameters: [speed, amplitude, roughness].
     pub camera_shake: Option<[f32; 3]>,
     pub zoom: f32,
+    /// scene.json's top-level `camera`; the renderer draws a 3D scene (`!ortho`) through it.
+    pub camera: Option<Camera>,
+    /// The 3D camera's clip planes, `general.nearz` and `general.farz`.
+    pub nearz: f32,
+    pub farz: f32,
 }
 
 /// Wallpaper Engine's Post-processing setting.
@@ -1025,6 +1073,9 @@ pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>, level: Po
     let fov = f(g.get("fov"), 50.0);
     let persp_fov = f(g.get("perspectiveoverridefov"), if is_ortho { 95.0 } else { fov });
     let clear = if b(g.get("clearenabled"), true) { vec(g.get("clearcolor"), [0.0; 3]) } else { [0.0; 3] };
+    let camera = Camera::parse(j.get("camera"));
+    // a 3D scene draws everything through its camera; without a usable one the scene keeps the 2D rules
+    let scene_3d = !is_ortho && camera.is_some();
     let empty = vec![];
     let objs = j.get("objects").and_then(Value::as_array).unwrap_or(&empty);
     let mut referenced = HashSet::new();
@@ -1099,6 +1150,7 @@ pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>, level: Po
             collect_layer_scripts(&mut scripts, id, o, alpha, color, &local_xf);
             let effects = parse_effects_scripts(a, &user_props, o, id, &scene_src, Some((&mut scripts, &mut timelines)));
             let anim_layers = parse_anim_layers(o, id, &mut scripts);
+            let fullscreen = b(model.get("fullscreen"), false);
             layers.push(Layer::Image(Image {
                 id,
                 parent,
@@ -1107,7 +1159,7 @@ pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>, level: Po
                 xform: world_xf,
                 local_xform: local_xf,
                 size,
-                fullscreen: b(model.get("fullscreen"), false),
+                fullscreen,
                 passthrough: b(model.get("passthrough"), false),
                 solidlayer: b(model.get("solidlayer"), false),
                 copy_background: b(o.get("copybackground"), false),
@@ -1122,7 +1174,8 @@ pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>, level: Po
                 anim_layers,
                 model: None,
                 shape_quad: false,
-                perspective: b(o.get("perspective"), false),
+                // a 3D scene has no 2D canvas: its layers sit in world space, seen through the scene camera
+                perspective: b(o.get("perspective"), false) || (scene_3d && !fullscreen),
             }));
         } else if let Some(txt) = obj_text {
             collect_layer_scripts(&mut scripts, id, o, alpha, color, &local_xf);
@@ -1181,7 +1234,7 @@ pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>, level: Po
                 effects,
                 spec,
                 text: txt,
-                perspective: b(o.get("perspective"), false),
+                perspective: b(o.get("perspective"), false) || scene_3d,
             }));
         } else if let Some(p) = o.get("particle").and_then(Value::as_str) {
             if !particles {
@@ -1222,7 +1275,8 @@ pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>, level: Po
                 None => skipped.push(("light", name)),
             }
         } else if let Some(path) = o.get("model").and_then(Value::as_str) {
-            if !b(o.get("perspective"), false) {
+            // in a 3D scene every model is drawn through the scene camera, `perspective` or not
+            if !scene_3d && !b(o.get("perspective"), false) {
                 skipped.push(("model (orthographic)", name));
                 continue;
             }
@@ -1319,6 +1373,9 @@ pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>, level: Po
                 shape_quad: true,
                 perspective: b(o.get("perspective"), false),
             }));
+        } else if !["image", "model", "particle", "shape"].iter().any(|k| o.get(*k).is_some()) {
+            // a transform layer draws nothing, but its scripts run and move the layers parented to it
+            collect_layer_scripts(&mut scripts, id, o, alpha, color, &local_xf);
         }
     }
     // an empty shadow map lights every pixel, so without a caster the plain shader is the same picture
@@ -1326,7 +1383,8 @@ pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>, level: Po
     lights.iter_mut().for_each(|l| l.shadow &= casters);
     lights.sort_by_key(|l| !l.shadow);
     let (ambient, skylight) = (vec(g.get("ambientcolor"), [0.3; 3]), vec(g.get("skylightcolor"), [0.3; 3]));
-    Ok(Scene { width, height, fov, persp_fov, ortho: is_ortho, clear, layers, all_layers, scripts, timelines, user_props, skipped, sounds, parallax: parallax(&g), lights, ambient, skylight, bloom: bloom(&g, level), camera_shake: camera_shake(&g), zoom: ortho_zoom(&g) })
+    let (nearz, farz) = clip_planes(&g);
+    Ok(Scene { width, height, fov, persp_fov, ortho: is_ortho, clear, layers, all_layers, scripts, timelines, user_props, skipped, sounds, parallax: parallax(&g), lights, ambient, skylight, bloom: bloom(&g, level), camera_shake: camera_shake(&g), zoom: ortho_zoom(&g), camera, nearz, farz })
 }
 
 #[cfg(test)]
@@ -1360,7 +1418,7 @@ mod tests {
         std::fs::write(dir.join("materials/m.json"), r#"{"passes":[{"shader":"chroma4","depthtest":"enabled","constantshadervalues":{"tintback":{"script":"export function update(v){return v;}","value":"1 1 1"}}}]}"#).unwrap();
         std::fs::write(
             dir.join("scene.json"),
-            r#"{"objects":[
+            r#"{"general":{"orthogonalprojection":{"width":1920,"height":1080}},"objects":[
                 {"id":1,"name":"ball","model":"models/m.mdl","perspective":true,"origin":"1 2 -3","angles":{"script":"export function update(v){return v;}","value":"0 0 0"}},
                 {"id":2,"name":"flat","model":"models/m.mdl"}]}"#,
         )
@@ -1406,6 +1464,100 @@ mod tests {
         // without a caster the atlas would stay empty and every pixel lit, so the light keeps the plain shader
         assert_eq!(lights(false).iter().filter(|l| l.1).count(), 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scene_camera_parses_eye_center_up_and_rejects_broken_values() {
+        let cam = |v: Value| Camera::parse(Some(&v));
+        assert_eq!(cam(json!({"center": "0 0 -1", "eye": "0 0 0", "up": "0 1 0"})), Some(Camera { eye: [0.0; 3], center: [0.0, 0.0, -1.0], up: [0.0, 1.0, 0.0] }));
+        // user-property wrapped values resolve like every other scene value
+        assert_eq!(cam(json!({"center": {"value": "1 2 3"}, "eye": "1 2 4", "up": "0 1 0"})).map(|c| c.center), Some([1.0, 2.0, 3.0]));
+        assert_eq!(Camera::parse(None), None);
+        assert_eq!(cam(json!({"center": "0 0 -1", "eye": "0 0 0"})), None, "missing up");
+        assert_eq!(cam(json!({"center": "0 0", "eye": "0 0 0", "up": "0 1 0"})), None, "short vector");
+        assert_eq!(cam(json!({"center": "0 0 NaN", "eye": "0 0 0", "up": "0 1 0"})), None);
+        assert_eq!(cam(json!({"center": "0 0 -1", "eye": "0 0 inf", "up": "0 1 0"})), None);
+        assert_eq!(cam(json!({"center": "1 2 3", "eye": "1 2 3", "up": "0 1 0"})), None, "eye on the center");
+        assert_eq!(cam(json!({"center": "0 0 -1", "eye": "0 0 0", "up": "0 0 0"})), None, "zero up");
+        assert_eq!(cam(json!({"center": "0 0 -1", "eye": "0 0 0", "up": "0 0 5"})), None, "up along the view");
+        assert_eq!(cam(json!({"center": "0 0 -1", "eye": "0 0 0", "up": "0 0 -2"})), None, "up against the view");
+        assert_eq!(Camera::new([0.0; 3], [3e38, 0.0, 0.0], [0.0, 1.0, 0.0]), None, "length overflows f32");
+        assert!(Camera::new([0.0; 3], [0.0, 0.0, -1.0], [0.3, 1.0, 0.2]).is_some(), "a tilted up is fine");
+    }
+
+    #[test]
+    fn clip_planes_read_nearz_farz_and_keep_far_beyond_near() {
+        let (n, fr) = clip_planes(&json!({"nearz": 0.050000001, "farz": 5000.0}));
+        assert!((n - 0.05).abs() < 1e-7 && fr == 5000.0, "{n} {fr}");
+        assert_eq!(clip_planes(&Value::Null), (0.01, 10000.0));
+        assert_eq!(clip_planes(&json!({"nearz": "nan", "farz": "inf"})), (0.01, 10000.0));
+        assert_eq!(clip_planes(&json!({"nearz": 0.0, "farz": -3.0})), (0.01, 10000.0));
+        assert_eq!(clip_planes(&json!({"nearz": 1e-9})).0, 1e-4);
+        assert_eq!(clip_planes(&json!({"nearz": 5.0, "farz": 5.0})), (5.0, 10000.0));
+        assert_eq!(clip_planes(&json!({"nearz": 20000.0, "farz": 100.0})), (20000.0, 40000.0));
+        assert_eq!(clip_planes(&json!({"nearz": 1.0, "farz": 1e30})), (1.0, 1.0e7));
+        let (n, fr) = clip_planes(&json!({"nearz": 1e30, "farz": 1e31}));
+        assert!(n.is_finite() && fr.is_finite() && fr > n && (n * fr).is_finite());
+    }
+
+    #[test]
+    fn scenes_3d_draw_every_model_and_layer_through_the_camera_and_2d_scenes_keep_their_rules() {
+        let dir = std::env::temp_dir().join(format!("rust_lwpe_scene_3d_{}", std::process::id()));
+        for d in ["models", "materials"] {
+            std::fs::create_dir_all(dir.join(d)).unwrap();
+        }
+        let w = |p: &str, v: &str| std::fs::write(dir.join(p), v).unwrap();
+        std::fs::write(dir.join("models/m.mdl"), crate::mdl::static_mdl_bytes("materials/m.json")).unwrap();
+        w("materials/m.json", r#"{"passes":[{"shader":"malha","cullmode":"nocull","depthtest":"disabled","depthwrite":"disabled"}]}"#);
+        w("models/icon.json", r#"{"material":"materials/i.json","width":320,"height":128}"#);
+        w("models/fs.json", r#"{"material":"materials/i.json","fullscreen":true}"#);
+        w("materials/i.json", r#"{"passes":[{"shader":"genericimage2"}]}"#);
+        let objects = r#"[
+            {"id":1,"name":"sky","model":"models/m.mdl","origin":"0 0 0","scale":"1 1 1","angles":"0 0 0"},
+            {"id":2,"name":"icon","image":"models/icon.json","origin":"-0.06 0.865 -9.03","scale":"0.0046 0.0046 0.0046"},
+            {"id":3,"name":"post","image":"models/fs.json"},
+            {"id":4,"name":"nick","text":"x","origin":"0 120 0"}]"#;
+        // like 3860990311: no orthogonalprojection, a camera at the origin looking down -z, its own clip planes
+        w("scene.json", &format!(r#"{{"camera":{{"center":"0 0 -1","eye":"0 0 0","up":"0 1 0"}},"general":{{"fov":73.650589,"nearz":0.050000001,"farz":5000.0,"clearcolor":"0.45 0.62 0.8"}},"objects":{objects}}}"#));
+        let sc = load(&Assets::open(&dir, None).unwrap()).unwrap();
+        assert!(!sc.ortho);
+        assert_eq!(sc.camera, Some(Camera { eye: [0.0; 3], center: [0.0, 0.0, -1.0], up: [0.0, 1.0, 0.0] }));
+        assert!((sc.fov - 73.650589).abs() < 1e-4 && (sc.nearz - 0.05).abs() < 1e-7 && sc.farz == 5000.0, "{} {} {}", sc.fov, sc.nearz, sc.farz);
+        assert!(sc.skipped.is_empty(), "{:?}", sc.skipped);
+        let persp: Vec<(&str, bool, bool)> = sc
+            .layers
+            .iter()
+            .filter_map(|l| match l {
+                Layer::Image(i) => Some((i.name.as_str(), i.perspective, i.model.is_some())),
+                Layer::Text(t) => Some((t.name.as_str(), t.perspective, false)),
+                Layer::Particles(_) => None,
+            })
+            .collect();
+        assert_eq!(persp, [("sky", true, true), ("icon", true, false), ("post", false, false), ("nick", true, false)]);
+
+        // a perspective scene without a usable camera keeps the 2D rules
+        w("scene.json", &format!(r#"{{"camera":{{"center":"0 0 0","eye":"0 0 0","up":"0 1 0"}},"general":{{"fov":50}},"objects":{objects}}}"#));
+        let sc = load(&Assets::open(&dir, None).unwrap()).unwrap();
+        assert!(!sc.ortho && sc.camera.is_none());
+        assert_eq!(sc.skipped, [("model (orthographic)", "sky".to_string())]);
+        assert!(sc.layers.iter().all(|l| match l {
+            Layer::Image(i) => !i.perspective,
+            Layer::Text(t) => !t.perspective,
+            Layer::Particles(_) => true,
+        }));
+
+        // like 3437487219: a 2D scene that also saves a camera keeps skipping flat models and drawing flat layers
+        w("scene.json", &format!(r#"{{"camera":{{"center":"-783.5 -454.3 -1","eye":"-783.5 -454.3 0","up":"0 1 0"}},"general":{{"orthogonalprojection":{{"width":1920,"height":1080}},"nearz":0.0099999998,"farz":10000.0}},"objects":{objects}}}"#));
+        let sc = load(&Assets::open(&dir, None).unwrap()).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(sc.ortho);
+        assert!(sc.camera.is_some(), "parsed for scripts, but a 2D scene draws through its 2D camera");
+        assert_eq!(sc.skipped, [("model (orthographic)", "sky".to_string())]);
+        assert!(sc.layers.iter().all(|l| match l {
+            Layer::Image(i) => !i.perspective,
+            Layer::Text(t) => !t.perspective,
+            Layer::Particles(_) => true,
+        }));
     }
 
     #[test]

@@ -55,6 +55,10 @@ pub struct ScriptPatch {
     pub fx_vis: Vec<(i64, usize, bool)>,
     /// Commands scripts sent to keyframe timelines: (track index, command).
     pub timeline: Vec<(usize, Cmd)>,
+    /// The camera a script set with `thisScene.setCameraTransforms`.
+    pub camera: Option<scene::Camera>,
+    /// A new `thisScene.fov`, in degrees.
+    pub fov: Option<f32>,
 }
 
 pub struct ScriptRuntime {
@@ -70,6 +74,10 @@ pub struct ScriptRuntime {
     tl_dst: Vec<Option<(Option<i64>, String)>>,
     /// Timeline tracks scripts hold an IAnimation for.
     anims: Vec<usize>,
+    /// Some script reads `input`, so the cursor goes to JS every frame, not only with cursor events.
+    pub reads_input: bool,
+    /// The `engine.screenResolution` JS holds.
+    screen: [f32; 2],
 }
 
 const PRELUDE_JS: &str = r#"
@@ -199,7 +207,8 @@ globalThis.__audioCache = Object.create(null);
 globalThis.engine = {
   runtime: 0,
   frametime: 0.016,
-  // ScriptRuntime::new does not receive the real output resolution, so this defaults to scene resolution.
+  // ScriptRuntime::new does not receive the real output resolution, so this starts at the scene resolution;
+  // in a 3D scene the renderer then sets the render area's size every frame (set_screen).
   screenResolution: new Vec2(1920, 1080),
   canvasSize: new Vec2(1920, 1080),
   userProperties: Object.create(null),
@@ -275,11 +284,53 @@ globalThis.thisScene = {
       play(){}, stop(){}, isPlaying(){ return false; }
     };
   },
+  // CameraTransforms (lib.sceneScript.d.ts): copies, so writing to one changes nothing until setCameraTransforms
+  getCameraTransforms() {
+    const c = globalThis.__cam;
+    return { eye: new Vec3(c.eye[0], c.eye[1], c.eye[2]), center: new Vec3(c.center[0], c.center[1], c.center[2]), up: new Vec3(c.up[0], c.up[1], c.up[2]), zoom: c.zoom };
+  },
+  setCameraTransforms(t) {
+    const v = k => {
+      const x = t !== null && typeof t === 'object' ? t[k] : null;
+      if (x === null || typeof x !== 'object') return null;
+      const a = [x.x, x.y, x.z];
+      return a.every(n => typeof n === 'number' && Number.isFinite(n) && Math.abs(n) <= 1e18) ? a : null;
+    };
+    const eye = v('eye'), center = v('center'), up = v('up');
+    if (!eye || !center || !up || !globalThis.__camOk(eye, center, up)) return false;
+    const c = globalThis.__cam;
+    c.eye = eye; c.center = center; c.up = up;
+    const z = typeof t.zoom === 'number' ? t.zoom : NaN;
+    if (Number.isFinite(z) && z > 0) c.zoom = z;
+    c.dirty = true;
+    return true;
+  },
   clearcolor: new Vec3(0,0,0),
   ambientcolor: new Vec3(0.3,0.3,0.3),
-  skylightcolor: new Vec3(0.3,0.3,0.3),
-  fov: 50
+  skylightcolor: new Vec3(0.3,0.3,0.3)
 };
+// The scene camera scripts see; `dirty` and `fovDirty` mark what the renderer has not picked up yet.
+globalThis.__cam = { eye: [0, 0, 0], center: [0, 0, -1], up: [0, 1, 0], zoom: 1, fov: 50, dirty: false, fovDirty: false };
+globalThis.__camInit = function(eye, center, up, zoom, fov) {
+  Object.assign(globalThis.__cam, { eye, center, up, zoom, fov, dirty: false, fovDirty: false });
+};
+// The same test as scene::Camera::new: the eye off the center, and up not along the view.
+globalThis.__camOk = function(eye, center, up) {
+  const unit = v => { const l = Math.hypot(v[0], v[1], v[2]); return l > 1e-6 && Number.isFinite(l) ? v.map(c => c / l) : null; };
+  const f = unit([center[0] - eye[0], center[1] - eye[1], center[2] - eye[2]]), u = unit(up);
+  if (!f || !u) return false;
+  return Math.hypot(f[1] * u[2] - f[2] * u[1], f[2] * u[0] - f[0] * u[2], f[0] * u[1] - f[1] * u[0]) > 1e-4;
+};
+Object.defineProperty(globalThis.thisScene, 'fov', {
+  get() { return globalThis.__cam.fov; },
+  set(v) {
+    const n = Number(v);
+    if (!Number.isFinite(n)) return;
+    const f = Math.min(179, Math.max(1, n));
+    if (f !== globalThis.__cam.fov) { globalThis.__cam.fov = f; globalThis.__cam.fovDirty = true; }
+  },
+  enumerable: true, configurable: true
+});
 globalThis.__markValid(globalThis.thisScene);
 globalThis.createScriptProperties = function() {
   const vars = {};
@@ -741,10 +792,16 @@ impl ScriptRuntime {
                 .map(|(id, fx)| (id, fx.iter().enumerate().filter_map(|(k, e)| Some((e.name.as_str(), (k, e.visible?)))).collect()))
                 .collect();
             eval_str(&format!("globalThis.__fxByName = {};", serde_json::to_string(&fx_names).unwrap_or_else(|_| "{}".into())), "fx names")?;
+            // a 3D scene has no 2D canvas, so canvasSize is (0, 0) there (lib.sceneScript.d.ts)
+            let canvas = if sc.ortho { [sc.width, sc.height] } else { [0.0; 2] };
+            let cam = sc.camera.unwrap_or(scene::Camera { eye: [0.0; 3], center: [0.0, 0.0, -1.0], up: [0.0, 1.0, 0.0] });
+            let v3 = |v: [f32; 3]| format!("[{}, {}, {}]", v[0], v[1], v[2]);
+            // Rust prints infinity as `inf`, which is no JS number
+            let (zoom, fov) = (if sc.zoom.is_finite() { sc.zoom } else { 1.0 }, if sc.fov.is_finite() { sc.fov } else { 50.0 });
             eval_str(
                 &format!(
-                    "engine.userProperties = Object.assign(Object.create(null), {uprops_json}); engine.canvasSize = new Vec2({0}, {1}); engine.screenResolution = new Vec2({0}, {1}); thisScene.fov = {2}; thisScene.clearcolor = new Vec3({3}, {4}, {5});",
-                    sc.width, sc.height, sc.fov, sc.clear[0], sc.clear[1], sc.clear[2]
+                    "engine.userProperties = Object.assign(Object.create(null), {uprops_json}); engine.canvasSize = new Vec2({}, {}); engine.screenResolution = new Vec2({}, {}); __camInit({}, {}, {}, {}, {}); thisScene.clearcolor = new Vec3({}, {}, {});",
+                    canvas[0], canvas[1], sc.width, sc.height, v3(cam.eye), v3(cam.center), v3(cam.up), zoom, fov, sc.clear[0], sc.clear[1], sc.clear[2]
                 ),
                 "scene init",
             )?;
@@ -930,7 +987,17 @@ impl ScriptRuntime {
                 tg => timeline::addr(tg).filter(|a| a.1.is_none()).map(|(id, _, prop)| (Some(id), format!("__layers[{id}].{prop}"))),
             })
             .collect();
-        Ok(ScriptRuntime { _rt: rt, ctx, has_audio, cursor_ids, not_solid, uses_media, watched, tl_dst, anims: vec![] })
+        let reads_input = sc.scripts.iter().any(|b| b.source.contains("input."));
+        Ok(ScriptRuntime { _rt: rt, ctx, has_audio, cursor_ids, not_solid, uses_media, watched, tl_dst, anims: vec![], reads_input, screen: [sc.width, sc.height] })
+    }
+
+    /// `engine.screenResolution`: the pixel size of the area the wallpaper is drawn in.
+    pub fn set_screen(&mut self, px: [f32; 2]) {
+        if px == self.screen || !px.iter().all(|v| v.is_finite() && *v > 0.0) {
+            return;
+        }
+        self.screen = px;
+        let _ = self.ctx.with(|ctx| ctx.eval::<Value, _>(format!("engine.screenResolution = new Vec2({}, {});", px[0], px[1])).map(|_| ()));
     }
 
     pub fn media(&mut self, ev: &MediaEvent) {
@@ -1049,6 +1116,18 @@ impl ScriptRuntime {
                 .map(|c| (c[0] as usize, match c[1] as u8 { 0 => Cmd::Play, 1 => Cmd::Pause, 2 => Cmd::Stop, 3 => Cmd::Frame(c[2] as f32), _ => Cmd::Rate(c[2] as f32) }))
                 .collect();
             self.anims.extend(ctx.eval::<Vec<usize>, _>("__animNew.splice(0)").unwrap_or_default());
+
+            if let Ok(Some(c)) = ctx.eval::<Option<Vec<f64>>, _>("__cam.dirty ? (__cam.dirty = false, __cam.eye.concat(__cam.center, __cam.up)) : null")
+                && let &[ex, ey, ez, cx, cy, cz, ux, uy, uz] = c.as_slice()
+            {
+                let v = |x: f64, y: f64, z: f64| [x as f32, y as f32, z as f32];
+                out.camera = scene::Camera::new(v(ex, ey, ez), v(cx, cy, cz), v(ux, uy, uz));
+            }
+            if let Ok(Some(f)) = ctx.eval::<Option<f64>, _>("__cam.fovDirty ? (__cam.fovDirty = false, __cam.fov) : null")
+                && f.is_finite()
+            {
+                out.fov = Some((f as f32).clamp(1.0, 179.0));
+            }
 
             let g = ctx.globals();
             if let Ok(wids) = g.get::<_, Array>("__watchedIds") {
@@ -1598,6 +1677,117 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let l = patch.layers.iter().find(|l| l.id == 1).expect("angles patch");
         assert!((l.angles[1] - std::f32::consts::PI).abs() < 1e-4 && (l.angles[2] - std::f32::consts::FRAC_PI_2).abs() < 1e-4, "{:?}", l.angles);
+    }
+
+    /// A scene laid out like 3860990311: no orthogonalprojection, a top-level camera, and a bare transform object carrying the camera script.
+    fn camera_scene(tag: &str, script: &str) -> (Scene, Assets) {
+        let dir = std::env::temp_dir().join(format!("rust_lwpe_script_{tag}_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("project.json"), r#"{"type": "scene", "file": "scene.json"}"#).unwrap();
+        let doc = serde_json::json!({
+            "camera": {"center": "0 0 -1", "eye": "0 0 0", "up": "0 1 0"},
+            "general": {"fov": 73.650589, "nearz": 0.050000001, "farz": 5000.0, "clearcolor": "0.45 0.62 0.8", "camerashake": false},
+            "objects": [{"id": 999, "name": "Câmera", "origin": "0 0 0", "scale": {"script": script, "value": "1 1 1"}, "solid": true}]
+        });
+        std::fs::write(dir.join("scene.json"), doc.to_string()).unwrap();
+        let a = Assets::open(&dir, None).unwrap();
+        let sc = scene::load(&a).unwrap();
+        (sc, a)
+    }
+
+    #[test]
+    fn camera_transforms_seed_from_the_scene_and_scripts_move_the_camera() {
+        let script = "'use strict';
+let asp = 0;
+export function update(v) {
+  const m = input.cursorScreenPosition, R = engine.screenResolution;
+  if (R.x > 0 && R.y > 0 && R.x / R.y !== asp) { asp = R.x / R.y; thisScene.fov = 2 * Math.atan(Math.min(0.72789, 1.31733 / asp)) * 180 / Math.PI; }
+  const T = thisScene.getCameraTransforms();
+  shared.before = [T.eye.x, T.eye.y, T.eye.z, T.center.z, T.up.y, T.zoom];
+  T.eye = new Vec3(m.x / R.x, 2, 10); T.center = new Vec3(0, 2, 0); T.up = new Vec3(0, 1, 0);
+  shared.ok = thisScene.setCameraTransforms(T);
+  return v;
+}";
+        let (sc, a) = camera_scene("camera_move", script);
+        assert!(sc.scripts.iter().any(|b| b.target == ScriptTarget::Scale(999)), "a bare transform object's script runs");
+        let mut rt = ScriptRuntime::new(&sc, &a).unwrap();
+        assert!(rt.reads_input);
+        assert!(js::<bool>(&rt, "engine.canvasSize.x === 0 && engine.canvasSize.y === 0"), "a 3D scene has no 2D canvas");
+        assert!(js::<bool>(&rt, "(() => { const t = thisScene.getCameraTransforms(); return t.eye instanceof Vec3 && t.eye.x === 0 && t.eye.z === 0 && t.center.z === -1 && t.up.y === 1 && t.zoom === 1; })()"));
+        assert!(js::<bool>(&rt, "Math.abs(thisScene.fov - 73.650589) < 1e-4"));
+        assert!(js::<bool>(&rt, "(() => { thisScene.getCameraTransforms().eye.x = 5; return thisScene.getCameraTransforms().eye.x === 0; })()"), "copies, not the camera itself");
+
+        rt.set_screen([2560.0, 1080.0]);
+        rt.cursor([0.0; 2], [1280.0, 540.0], false, &[]);
+        let p = rt.tick(0.0, 0.016);
+        assert!(js::<bool>(&rt, "shared.ok === true && shared.before[0] === 0 && shared.before[3] === -1 && shared.before[5] === 1"));
+        assert_eq!(p.camera, Some(scene::Camera { eye: [0.5, 2.0, 10.0], center: [0.0, 2.0, 0.0], up: [0.0, 1.0, 0.0] }));
+        let want = 2.0 * 0.72789f64.min(1.31733 / (2560.0 / 1080.0)).atan().to_degrees();
+        assert!((p.fov.unwrap() as f64 - want).abs() < 1e-3, "{:?} vs {want}", p.fov);
+
+        // the next frame reads back what it set; an unchanged fov sends nothing
+        let p = rt.tick(0.016, 0.016);
+        assert!(js::<bool>(&rt, "shared.before[0] === 0.5 && shared.before[1] === 2 && shared.before[2] === 10"));
+        assert_eq!(p.fov, None);
+        assert!(p.camera.is_some());
+        let _ = std::fs::remove_dir_all(a.dir.clone());
+    }
+
+    #[test]
+    fn set_camera_transforms_rejects_broken_cameras_and_fov_stays_in_range() {
+        let (sc, a) = camera_scene("camera_reject", "export function update(v) { return v; }");
+        let mut rt = ScriptRuntime::new(&sc, &a).unwrap();
+        assert!(!rt.reads_input);
+        for bad in [
+            "null",
+            "42",
+            "{}",
+            "{ eye: new Vec3(0, 0, 0), center: new Vec3(0, 0, -1) }",
+            "{ eye: new Vec3(1, 2, 3), center: new Vec3(1, 2, 3), up: new Vec3(0, 1, 0) }",
+            "{ eye: new Vec3(0, 0, 0), center: new Vec3(0, 0, -1), up: new Vec3(0, 0, 3) }",
+            "{ eye: new Vec3(0, 0, 0), center: new Vec3(0, 0, -1), up: new Vec3(0, 0, 0) }",
+            "{ eye: { x: NaN, y: 0, z: 0 }, center: new Vec3(0, 0, -1), up: new Vec3(0, 1, 0) }",
+            "{ eye: { x: Infinity, y: 0, z: 0 }, center: new Vec3(0, 0, -1), up: new Vec3(0, 1, 0) }",
+            "{ eye: { x: '1', y: 0, z: 0 }, center: new Vec3(0, 0, -1), up: new Vec3(0, 1, 0) }",
+            "{ eye: { x: 1e30, y: 0, z: 0 }, center: new Vec3(0, 0, -1), up: new Vec3(0, 1, 0) }",
+        ] {
+            assert!(js::<bool>(&rt, &format!("thisScene.setCameraTransforms({bad}) === false")), "{bad}");
+        }
+        assert!(js::<bool>(&rt, "thisScene.getCameraTransforms().center.z === -1"), "a rejected camera changes nothing");
+        let p = rt.tick(0.0, 0.016);
+        assert_eq!((p.camera, p.fov), (None, None));
+
+        for (v, want) in [("NaN", None), ("'wide'", None), ("500", Some(179.0)), ("0", Some(1.0)), ("1", None), ("'60'", Some(60.0))] {
+            assert!(js::<bool>(&rt, &format!("(thisScene.fov = {v}, true)")));
+            assert_eq!(rt.tick(0.0, 0.016).fov, want, "fov = {v}");
+        }
+        assert!(js::<bool>(&rt, "thisScene.fov === 60"));
+
+        // a valid camera goes through, zoom included for scripts that read it back
+        assert!(js::<bool>(&rt, "thisScene.setCameraTransforms({ eye: new Vec3(1, 2, 3), center: new Vec3(1, 2, 0), up: new Vec3(0.1, 1, 0), zoom: 2 })"));
+        assert!(js::<bool>(&rt, "thisScene.getCameraTransforms().zoom === 2"));
+        assert_eq!(rt.tick(0.0, 0.016).camera, Some(scene::Camera { eye: [1.0, 2.0, 3.0], center: [1.0, 2.0, 0.0], up: [0.1, 1.0, 0.0] }));
+        let _ = std::fs::remove_dir_all(a.dir.clone());
+    }
+
+    #[test]
+    fn screen_resolution_follows_the_render_area_and_2d_scenes_keep_their_canvas() {
+        let (sc, a) = camera_scene("camera_screen", "export function update(v) { return v; }");
+        let mut rt = ScriptRuntime::new(&sc, &a).unwrap();
+        assert!(js::<bool>(&rt, "engine.screenResolution.x === 1920 && engine.screenResolution.y === 1080"));
+        rt.set_screen([1280.0, 1024.0]);
+        assert!(js::<bool>(&rt, "engine.screenResolution.x === 1280 && engine.screenResolution.y === 1024"));
+        rt.set_screen([f32::NAN, 0.0]);
+        assert!(js::<bool>(&rt, "engine.screenResolution.x === 1280"), "a broken size is ignored");
+        let _ = std::fs::remove_dir_all(a.dir.clone());
+
+        // like 3437487219: a 2D scene that also saves a camera keeps its canvas and shows scripts that camera
+        let (mut sc, a) = fixture("camera_2d", serde_json::json!([]));
+        (sc.ortho, sc.width, sc.height) = (true, 3840.0, 2160.0);
+        sc.camera = Some(scene::Camera { eye: [-783.5, -454.25, 0.0], center: [-783.5, -454.25, -1.0], up: [0.0, 1.0, 0.0] });
+        let rt = ScriptRuntime::new(&sc, &a).unwrap();
+        assert!(js::<bool>(&rt, "engine.canvasSize.x === 3840 && engine.canvasSize.y === 2160"));
+        assert!(js::<bool>(&rt, "(() => { const t = thisScene.getCameraTransforms(); return t.eye.x === -783.5 && t.eye.y === -454.25 && t.center.z === -1; })()"));
     }
 
     #[test]
