@@ -22,6 +22,21 @@ pub const MAX_PRESET_KEYS: usize = 512;
 /// Maximum UTF-8 byte length of a single property key inside a preset object.
 pub const MAX_PRESET_KEY_BYTES: usize = 256;
 
+/// Maximum byte length of each component (`boot_id` or `XDG_SESSION_ID`) in a login session id.
+#[allow(dead_code)]
+pub const MAX_SESSION_ID_PART_BYTES: usize = 128;
+
+/// Maximum byte size read from or written to `logon-sessions.json`.
+#[allow(dead_code)]
+pub const MAX_LOGON_STATE_BYTES: usize = 64 * 1024;
+
+/// Maximum number of `(region_key, playlist_name)` entries kept in `logon-sessions.json`.
+#[allow(dead_code)]
+pub const MAX_LOGON_DONE_ENTRIES: usize = 128;
+
+#[allow(dead_code)]
+const BOOT_ID_PATH: &str = "/proc/sys/kernel/random/boot_id";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Mode {
     #[default]
@@ -94,6 +109,158 @@ pub fn path(name: &str) -> PathBuf {
 
 pub fn presets_dir() -> PathBuf {
     crate::ctl::config_dir().join("presets")
+}
+
+/// Default path to the persisted logon-session marker file (`<state_dir>/rust-lwpe/logon-sessions.json`).
+#[allow(dead_code)]
+pub fn logon_state_path() -> PathBuf {
+    let base = std::env::var_os("XDG_STATE_HOME")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_default()
+                .join(".local/state")
+        });
+    base.join("rust-lwpe/logon-sessions.json")
+}
+
+#[allow(dead_code)]
+fn valid_session_part(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= MAX_SESSION_ID_PART_BYTES
+        && !raw.chars().any(|c| c.is_control() || c == ':')
+}
+
+#[allow(dead_code)]
+fn valid_session_id(raw: &str) -> bool {
+    if raw.is_empty() || raw.len() > MAX_SESSION_ID_PART_BYTES * 2 + 1 || raw.chars().any(char::is_control) {
+        return false;
+    }
+    match raw.split_once(':') {
+        Some((boot, session)) => valid_session_part(boot) && valid_session_part(session),
+        None => valid_session_part(raw),
+    }
+}
+
+/// Combines a kernel `boot_id` and optional `XDG_SESSION_ID` into `"<boot_id>:<session_id>"`
+/// (or `"<boot_id>"` when `XDG_SESSION_ID` is unset or invalid).
+/// Returns `None` when `boot_id` is missing, empty, oversized, or contains control chars or `:`.
+#[allow(dead_code)]
+pub fn format_session_id(boot_id: Option<&str>, xdg_session: Option<&str>) -> Option<String> {
+    let boot = boot_id?.trim();
+    if !valid_session_part(boot) {
+        return None;
+    }
+    let Some(session) = xdg_session.map(str::trim).filter(|s| valid_session_part(s)) else {
+        return Some(boot.to_string());
+    };
+    Some(format!("{boot}:{session}"))
+}
+
+/// Current OS login session identifier, derived from `/proc/sys/kernel/random/boot_id`
+/// and `XDG_SESSION_ID` when set and valid.
+#[allow(dead_code)]
+pub fn login_session_id() -> Option<String> {
+    let boot = crate::profile::read_bounded(Path::new(BOOT_ID_PATH), MAX_SESSION_ID_PART_BYTES + 16)
+        .ok()
+        .and_then(|b| String::from_utf8(b).ok());
+    let xdg = std::env::var("XDG_SESSION_ID").ok();
+    format_session_id(boot.as_deref(), xdg.as_deref())
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)]
+struct LogonState {
+    session_id: String,
+    done: Vec<(String, String)>,
+}
+
+#[allow(dead_code)]
+fn read_logon_state(path: &Path) -> Option<LogonState> {
+    let bytes = crate::profile::read_bounded(path, MAX_LOGON_STATE_BYTES).ok()?;
+    let v: Value = serde_json::from_slice(&bytes).ok()?;
+    let obj = v.as_object()?;
+    let session_id = obj.get("session_id")?.as_str()?;
+    if !valid_session_id(session_id) {
+        return None;
+    }
+    let arr = obj.get("done")?.as_array()?;
+    let mut done: Vec<(String, String)> = Vec::with_capacity(arr.len().min(MAX_LOGON_DONE_ENTRIES));
+    for entry in arr {
+        let pair = entry.as_array()?;
+        if pair.len() != 2 {
+            return None;
+        }
+        let region = pair[0].as_str()?;
+        let name = pair[1].as_str()?;
+        if done.len() < MAX_LOGON_DONE_ENTRIES
+            && !done.iter().any(|(r, p)| r.as_str() == region && p.as_str() == name)
+        {
+            done.push((region.to_string(), name.to_string()));
+        }
+    }
+    Some(LogonState { session_id: session_id.to_string(), done })
+}
+
+#[allow(dead_code)]
+fn encode_logon_state(state: &LogonState) -> Option<Vec<u8>> {
+    let done: Vec<Value> = state
+        .done
+        .iter()
+        .map(|(region, name)| serde_json::json!([region, name]))
+        .collect();
+    serde_json::to_vec(&serde_json::json!({
+        "session_id": state.session_id,
+        "done": done,
+    }))
+    .ok()
+}
+
+/// Returns `true` when the `logon` playlist `playlist_name` on `region_key` has not yet
+/// advanced during `session_id`, or when the marker file is missing, corrupt, oversized,
+/// or belongs to a different session.
+#[allow(dead_code)]
+pub fn should_advance_logon(path: &Path, session_id: &str, region_key: &str, playlist_name: &str) -> bool {
+    let Some(state) = read_logon_state(path) else {
+        return true;
+    };
+    if state.session_id != session_id {
+        return true;
+    }
+    !state.done.iter().any(|(r, p)| r.as_str() == region_key && p.as_str() == playlist_name)
+}
+
+/// Records `(region_key, playlist_name)` as advanced for `session_id` in `path`.
+/// Replaces any previous session's entries, caps `done` at `MAX_LOGON_DONE_ENTRIES`,
+/// and writes atomically via a temporary file in the same directory. Best-effort on error.
+#[allow(dead_code)]
+pub fn mark_logon_done(path: &Path, session_id: &str, region_key: &str, playlist_name: &str) {
+    if !valid_session_id(session_id) {
+        return;
+    }
+    let mut state = match read_logon_state(path) {
+        Some(existing) if existing.session_id == session_id => existing,
+        _ => LogonState { session_id: session_id.to_string(), done: Vec::new() },
+    };
+    if state.done.iter().any(|(r, p)| r.as_str() == region_key && p.as_str() == playlist_name) {
+        return;
+    }
+    while state.done.len() >= MAX_LOGON_DONE_ENTRIES {
+        state.done.remove(0);
+    }
+    state.done.push((region_key.to_string(), playlist_name.to_string()));
+    let mut encoded = encode_logon_state(&state);
+    while encoded.as_ref().is_some_and(|b| b.len() > MAX_LOGON_STATE_BYTES) && state.done.len() > 1 {
+        state.done.remove(0);
+        encoded = encode_logon_state(&state);
+    }
+    let Some(bytes) = encoded.filter(|b| b.len() <= MAX_LOGON_STATE_BYTES) else {
+        return;
+    };
+    let _ = crate::profile::write_bytes_atomic(path, &bytes, "logon");
 }
 
 pub fn load(name: &str) -> R<Playlist> {
@@ -775,6 +942,117 @@ mod tests {
         assert_eq!(combined.get("speed"), Some(&json!(3)));
 
         assert_eq!(std::fs::read_to_string(&props_file).unwrap(), disk_before);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn format_session_id_handles_valid_missing_and_unsafe_values() {
+        assert_eq!(format_session_id(Some("abc-123\n"), Some(" 42 ")), Some("abc-123:42".into()));
+        assert_eq!(format_session_id(Some("abc-123\n"), None), Some("abc-123".into()));
+        assert_eq!(format_session_id(Some("abc-123"), Some("")), Some("abc-123".into()));
+        assert_eq!(format_session_id(Some("abc-123"), Some("  \n")), Some("abc-123".into()));
+        assert_eq!(format_session_id(None, Some("42")), None);
+        assert_eq!(format_session_id(Some(""), Some("42")), None);
+        assert_eq!(format_session_id(Some("   \n"), Some("42")), None);
+        for bad in ["bad\nid", "bad\0id", "bad:id"] {
+            assert_eq!(format_session_id(Some(bad), Some("42")), None, "boot={bad:?}");
+            assert_eq!(format_session_id(Some("boot-1"), Some(bad)), Some("boot-1".into()), "xdg={bad:?}");
+        }
+        let exact = "b".repeat(MAX_SESSION_ID_PART_BYTES);
+        let too_long = "b".repeat(MAX_SESSION_ID_PART_BYTES + 1);
+        assert_eq!(format_session_id(Some(&exact), Some(&exact)), Some(format!("{exact}:{exact}")));
+        assert_eq!(format_session_id(Some(&too_long), Some("s1")), None);
+        assert_eq!(format_session_id(Some("boot-1"), Some(&too_long)), Some("boot-1".into()));
+    }
+
+    #[test]
+    fn logon_marker_persists_per_session_region_and_playlist() {
+        let root = std::env::temp_dir().join(format!("lwpe-pl-logon-persist-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let path = root.join("logon-sessions.json");
+
+        assert!(should_advance_logon(&path, "boot-1:s1", "DP-1", "Morning"));
+        mark_logon_done(&path, "boot-1:s1", "DP-1", "Morning");
+        assert!(!should_advance_logon(&path, "boot-1:s1", "DP-1", "Morning"));
+
+        mark_logon_done(&path, "boot-1:s1", "DP-1", "Morning");
+        let raw: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(raw["done"], json!([["DP-1", "Morning"]]));
+
+        assert!(should_advance_logon(&path, "boot-1:s1", "HDMI-1", "Morning"));
+        assert!(should_advance_logon(&path, "boot-1:s1", "DP-1", "Night"));
+        mark_logon_done(&path, "boot-1:s1", "HDMI-1", "Morning");
+        mark_logon_done(&path, "boot-1:s1", "DP-1", "Night");
+        assert!(!should_advance_logon(&path, "boot-1:s1", "DP-1", "Morning"));
+        assert!(!should_advance_logon(&path, "boot-1:s1", "HDMI-1", "Morning"));
+        assert!(!should_advance_logon(&path, "boot-1:s1", "DP-1", "Night"));
+
+        mark_logon_done(&path, "boot-1:s1", "a", "b:c");
+        assert!(should_advance_logon(&path, "boot-1:s1", "a:b", "c"));
+        mark_logon_done(&path, "boot-1:s1", "a:b", "c");
+        assert!(!should_advance_logon(&path, "boot-1:s1", "a", "b:c"));
+        assert!(!should_advance_logon(&path, "boot-1:s1", "a:b", "c"));
+
+        assert!(should_advance_logon(&path, "boot-2:s9", "DP-1", "Morning"));
+        mark_logon_done(&path, "boot-2:s9", "DP-1", "Morning");
+        let raw: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(raw["session_id"], json!("boot-2:s9"));
+        assert_eq!(raw["done"], json!([["DP-1", "Morning"]]));
+        assert!(should_advance_logon(&path, "boot-1:s1", "DP-1", "Morning"));
+        assert!(!should_advance_logon(&path, "boot-2:s9", "DP-1", "Morning"));
+        assert!(should_advance_logon(&path, "boot-2:s9", "HDMI-1", "Morning"));
+
+        let names: Vec<String> = std::fs::read_dir(&root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["logon-sessions.json"]);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn logon_marker_recovers_from_corrupt_and_oversized_files() {
+        let root = std::env::temp_dir().join(format!("lwpe-pl-logon-recover-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("logon-sessions.json");
+
+        for corrupt in [
+            "{nope",
+            "[]",
+            r#"{"session_id":"","done":[]}"#,
+            r#"{"session_id":"boot-1:s1:extra","done":[]}"#,
+            r#"{"session_id":"boot-1:s1","done":[["only-one"]]}"#,
+            r#"{"session_id":"boot-1:s1","done":[[1,2]]}"#,
+            r#"{"session_id":"boot-1:s1"}"#,
+        ] {
+            std::fs::write(&path, corrupt).unwrap();
+            assert!(should_advance_logon(&path, "boot-1:s1", "DP-1", "Day"), "corrupt={corrupt}");
+        }
+
+        mark_logon_done(&path, "boot-1:s1", "DP-1", "Day");
+        assert!(!should_advance_logon(&path, "boot-1:s1", "DP-1", "Day"));
+
+        mark_logon_done(&path, "bad\nid", "DP-1", "Other");
+        assert!(!should_advance_logon(&path, "boot-1:s1", "DP-1", "Day"));
+
+        std::fs::write(&path, vec![b' '; MAX_LOGON_STATE_BYTES + 1]).unwrap();
+        assert!(should_advance_logon(&path, "boot-1:s1", "DP-1", "Day"));
+        mark_logon_done(&path, "boot-1:s1", "DP-1", "Day");
+        assert!(!should_advance_logon(&path, "boot-1:s1", "DP-1", "Day"));
+
+        let cap_path = root.join("cap.json");
+        for i in 0..(MAX_LOGON_DONE_ENTRIES + 2) {
+            mark_logon_done(&cap_path, "boot-1:s1", "DP-1", &format!("p{i}"));
+        }
+        let raw: Value = serde_json::from_slice(&std::fs::read(&cap_path).unwrap()).unwrap();
+        assert_eq!(raw["done"].as_array().unwrap().len(), MAX_LOGON_DONE_ENTRIES);
+        assert!(should_advance_logon(&cap_path, "boot-1:s1", "DP-1", "p0"));
+        assert!(should_advance_logon(&cap_path, "boot-1:s1", "DP-1", "p1"));
+        assert!(!should_advance_logon(&cap_path, "boot-1:s1", "DP-1", "p2"));
+        assert!(!should_advance_logon(&cap_path, "boot-1:s1", "DP-1", &format!("p{}", MAX_LOGON_DONE_ENTRIES + 1)));
+
         let _ = std::fs::remove_dir_all(&root);
     }
 

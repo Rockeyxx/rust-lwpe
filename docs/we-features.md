@@ -56,7 +56,7 @@ Each feature counts as 1 when it is done, as 0.5 when only part of it is done, a
 | Feature | Status | Not done yet |
 |---|---|---|
 | Library with previews and search | done | |
-| Playlists | partly | day and night, change when a video ends, transitions |
+| Playlists | partly | day and night, transitions |
 | Playback rules (focused, maximized, fullscreen, audio, battery) | done | |
 | Display asleep rule | done | |
 | Application rules | partly | `play`/`mute`/`pause`/`stop` actions on mapped windows matching `app_id` (`running`, `focused`, `maximized`, `fullscreen`, including unfocused `maximized`/`fullscreen` while keeping global playback rules focus-gated); no `audio` condition, background processes without a window, or load wallpaper/playlist/profile actions |

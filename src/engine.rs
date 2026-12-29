@@ -163,6 +163,8 @@ struct Wallpaper {
     loaded: Option<(PathBuf, Option<PathBuf>)>,
     /// Transient preset overrides for the active playlist entry (not written to disk).
     preset_overrides: Option<HashMap<String, serde_json::Value>>,
+    /// Whether video wallpapers loop (false when a playlist enables `videosequence`).
+    video_loop: bool,
     stopped: bool,
     tracks: Vec<crate::sound::Track>,
     sound: Option<crate::sound::Player>,
@@ -190,6 +192,7 @@ impl Wallpaper {
             frozen: Vec::new(),
             loaded: None,
             preset_overrides: None,
+            video_loop: true,
             stopped: false,
             tracks: Vec::new(),
             sound: None,
@@ -825,7 +828,13 @@ impl Engine {
         let saved = region.lookup_in(&self.saved).cloned();
         if let Some(name) = region.lookup_in(&self.playlists).cloned() {
             let resume = |list: &Playlist| saved.as_deref().and_then(|id| list.index_of(id));
-            let advance_logon = startup && !self.logon_done.contains(&(region_key.clone(), name.clone()));
+            let session_id = playlist::login_session_id();
+            let marker_path = playlist::logon_state_path();
+            let advance_logon = startup
+                && !self.logon_done.contains(&(region_key.clone(), name.clone()))
+                && session_id
+                    .as_deref()
+                    .is_none_or(|sid| playlist::should_advance_logon(&marker_path, sid, &region_key, &name));
             match playlist::load(&name).and_then(|list| {
                 let is_logon = list.mode == playlist::Mode::Logon;
                 let res = resume(&list);
@@ -834,6 +843,9 @@ impl Engine {
             }) {
                 Ok((did_logon, res, picked)) => {
                     if did_logon {
+                        if let Some(sid) = session_id.as_deref() {
+                            playlist::mark_logon_done(&marker_path, sid, &region_key, &name);
+                        }
                         self.logon_done.insert((region_key, name));
                         if res != Some(picked) {
                             self.remember(gi);
@@ -847,6 +859,7 @@ impl Engine {
         }
         let Some(id) = saved else { return };
         let assets = self.assets.clone();
+        self.groups[gi].w.video_loop = true;
         if let Err(e) = crate::ctl::resolve(&id).and_then(|d| self.load_group(gi, &d, assets.as_deref(), None)) {
             eprintln!("rust-lwpe: could not restore {id}: {e}");
         }
@@ -948,7 +961,7 @@ impl Engine {
                 if !path.is_file() {
                     return Err(format!("video file missing: {}", path.display()).into());
                 }
-                w.renderer.load_video(gpu, &path, fps, w.rate)?;
+                w.renderer.load_video_with_loop(gpu, &path, fps, w.rate, w.video_loop)?;
                 w.renderer.load_grade(gpu)?;
                 if !muted {
                     w.tracks = crate::sound::video_track(&path);
@@ -1043,6 +1056,7 @@ impl Engine {
             match crate::ctl::resolve(&list.items[i]).and_then(|d| {
                 let id = d.file_name().unwrap_or_default().to_string_lossy().into_owned();
                 let preset = list.entry_overrides_from(&playlist::presets_dir(), i, &id);
+                self.groups[gi].w.video_loop = !list.video_sequence;
                 self.load_group(gi, &d, assets.as_deref(), preset.as_ref())
             }) {
                 Ok(()) => return Ok(i),
@@ -1425,6 +1439,7 @@ impl Engine {
         let next_id = next_item(&ids, self.groups[gi].w.current.as_deref()).ok_or("no supported wallpapers found")?.to_string();
         let dir = crate::ctl::resolve(&next_id)?;
         let assets = self.assets.clone();
+        self.groups[gi].w.video_loop = true;
         self.load_group(gi, &dir, assets.as_deref(), None)?;
         self.groups[gi].w.paused = false;
         self.remember(gi);
@@ -1455,6 +1470,7 @@ impl Engine {
     /// Play a wallpaper folder on screen `name` (None: the first screen). Returns the monitor key it is saved under.
     pub fn load(&mut self, name: Option<&str>, dir: &Path, global_assets: Option<&Path>) -> R<String> {
         let gi = self.target(name)?;
+        self.groups[gi].w.video_loop = true;
         self.load_group(gi, dir, global_assets, None)?;
         self.groups[gi].w.paused = false;
         self.groups[gi].playlist = None;
@@ -1831,6 +1847,18 @@ impl Engine {
             let w = &mut self.groups[gi].w;
             w.sync_sound();
             w.dirty = false;
+        }
+        if !self.vram_paused
+            && self.groups[gi].playlist.as_ref().is_some_and(|p| p.list.video_sequence)
+            && self.groups[gi].w.renderer.video_ended()
+        {
+            let (day, weekday) = match self.groups[gi].playlist.as_ref().map(|p| p.list.mode) {
+                Some(playlist::Mode::Daytime) => (playlist::today(), 0),
+                Some(playlist::Mode::DayOfWeek) => (0.0, playlist::today_weekday()),
+                _ => (0.0, 0),
+            };
+            self.advance(gi, day, weekday);
+            return Ok(Duration::from_secs_f32(1.0 / fps.max(1.0)));
         }
         Ok(if animated { Duration::from_secs_f32(1.0 / fps.max(1.0)) } else { idle })
     }
