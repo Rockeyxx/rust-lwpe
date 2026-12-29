@@ -12,6 +12,11 @@ pub const FLAG_VOLUME: u32 = 64;
 const MIN_SKIP_DIM: u32 = 4;
 /// Upper bound on an LZ4-decompressed mip payload (1 GiB).
 const MAX_MIP_BYTES: u32 = 1 << 30;
+/// Orthographic `auto` multiplier (`wallpaper64.exe` `0x140492848`).
+const AUTO_ORTHO_AREA_RATIO: f32 = 3.9;
+/// Output area below which `auto` halves perspective scenes (`wallpaper64.exe` `0x140492970`,
+/// `1920.0 * 1080.0 * 0.95 = 1_969_920.0`).
+const AUTO_PERSP_MAX_AREA: f32 = 1_969_920.0;
 
 /// Wallpaper Engine's Texture resolution setting (`resolution` in `config.json`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -21,7 +26,7 @@ pub enum TextureResolution {
     Full,
     /// High Performance (`"half"`): skip mip 0 on eligible multi-mip textures.
     Half,
-    /// Automatic (`"auto"`): skip mip 0 when the scene is much larger than the output.
+    /// Automatic (`"auto"`): skip mip 0 using WE's orthographic or perspective area rule.
     Auto,
 }
 
@@ -34,17 +39,38 @@ impl TextureResolution {
         }
     }
 
-    /// Matches Wallpaper Engine (`wallpaper64.exe` `0x14017e6f0`) for orthographic scenes:
-    /// `full` keeps mip 0, `half` skips mip 0, and `auto` skips mip 0 when
-    /// `scene_w * scene_h > out_w * out_h * 3.9` (e.g. 4K or 8K scenes on a 1080p screen).
+    /// Orthographic shorthand for [`Self::should_halve_for`] with `is_perspective = false`.
     pub fn should_halve(self, scene_size: [f32; 2], out_size: [f32; 2]) -> bool {
+        self.should_halve_for(scene_size, out_size, false)
+    }
+
+    /// Matches Wallpaper Engine (`wallpaper64.exe` `0x14017e6f0`):
+    /// - `full` keeps mip 0, `half` skips mip 0.
+    /// - `auto` on orthographic scenes (`[rcx+0x118]` bit `0x400` set) skips mip 0 when
+    ///   `scene_w * scene_h > out_w * out_h * 3.9` (`0x140492848`).
+    /// - `auto` on perspective scenes (`[rcx+0x118]` bit `0x400` clear) skips mip 0 when
+    ///   `out_w * out_h < 1_969_920.0` (`0x140492970`, `1920 * 1080 * 0.95`).
+    pub fn should_halve_for(self, scene_size: [f32; 2], out_size: [f32; 2], is_perspective: bool) -> bool {
         match self {
             Self::Full => false,
             Self::Half => true,
             Self::Auto => {
-                let scene_area = scene_size[0].max(0.0) * scene_size[1].max(0.0);
-                let out_area = out_size[0].max(0.0) * out_size[1].max(0.0);
-                out_area > 0.0 && scene_area > out_area * 3.9
+                if !out_size[0].is_finite() || !out_size[1].is_finite() || out_size[0] <= 0.0 || out_size[1] <= 0.0 {
+                    return false;
+                }
+                let out_area = out_size[0] * out_size[1];
+                if !out_area.is_finite() || out_area <= 0.0 {
+                    return false;
+                }
+                if is_perspective {
+                    out_area < AUTO_PERSP_MAX_AREA
+                } else {
+                    if !scene_size[0].is_finite() || !scene_size[1].is_finite() || scene_size[0] <= 0.0 || scene_size[1] <= 0.0 {
+                        return false;
+                    }
+                    let scene_area = scene_size[0] * scene_size[1];
+                    scene_area.is_finite() && scene_area > out_area * AUTO_ORTHO_AREA_RATIO
+                }
             }
         }
     }
@@ -584,13 +610,46 @@ mod tests {
         }
         assert_eq!(TextureResolution::parse(None), TextureResolution::Full);
         assert!(!TextureResolution::Full.should_halve([7680.0, 4320.0], [1280.0, 720.0]));
+        assert!(!TextureResolution::Full.should_halve_for([7680.0, 4320.0], [1280.0, 720.0], true));
         assert!(TextureResolution::Half.should_halve([1920.0, 1080.0], [3840.0, 2160.0]));
+        assert!(TextureResolution::Half.should_halve_for([1920.0, 1080.0], [3840.0, 2160.0], true));
+        // Orthographic auto: scene_area > out_area * 3.9
         assert!(TextureResolution::Auto.should_halve([3840.0, 2160.0], [1920.0, 1080.0]));
         assert!(TextureResolution::Auto.should_halve([7680.0, 4320.0], [1920.0, 1080.0]));
         assert!(!TextureResolution::Auto.should_halve([2560.0, 1440.0], [1920.0, 1080.0]));
         assert!(!TextureResolution::Auto.should_halve([1920.0, 1080.0], [1920.0, 1080.0]));
         assert!(!TextureResolution::Auto.should_halve([3840.0, 2160.0], [3840.0, 2160.0]));
-        assert!(!TextureResolution::Auto.should_halve([3840.0, 2160.0], [0.0, 1080.0]));
+        assert!(!TextureResolution::Auto.should_halve([1920.0, 1080.0], [1280.0, 720.0]));
+        assert!(TextureResolution::Auto.should_halve([1920.0, 1080.0], [640.0, 360.0]));
+        assert!(!TextureResolution::Auto.should_halve([3900.0, 1000.0], [1000.0, 1000.0]));
+        assert!(TextureResolution::Auto.should_halve([3901.0, 1000.0], [1000.0, 1000.0]));
+        // Perspective auto: out_area < 1_969_920.0 (1920 * 1080 * 0.95), ignoring scene_size
+        assert!(!TextureResolution::Auto.should_halve_for([7680.0, 4320.0], [1920.0, 1080.0], true));
+        assert!(!TextureResolution::Auto.should_halve_for([1920.0, 1080.0], [1920.0, 1026.0], true));
+        assert!(TextureResolution::Auto.should_halve_for([1920.0, 1080.0], [1920.0, 1025.0], true));
+        assert!(TextureResolution::Auto.should_halve_for([1920.0, 1080.0], [1600.0, 900.0], true));
+        assert!(TextureResolution::Auto.should_halve_for([0.0, 0.0], [1366.0, 768.0], true));
+        assert!(TextureResolution::Auto.should_halve_for([1920.0, 1080.0], [1280.0, 720.0], true));
+        assert!(!TextureResolution::Auto.should_halve_for([1920.0, 1080.0], [2560.0, 1440.0], true));
+        assert!(!TextureResolution::Auto.should_halve_for([1920.0, 1080.0], [3840.0, 2160.0], true));
+        assert!(TextureResolution::Auto.should_halve_for([f32::NAN, 0.0], [1280.0, 720.0], true));
+        assert!(!TextureResolution::Auto.should_halve_for([f32::INFINITY, -1.0], [1920.0, 1080.0], true));
+        // Invalid or non-finite dimensions never halve
+        for bad in [
+            [0.0, 1080.0],
+            [1920.0, 0.0],
+            [-1280.0, 720.0],
+            [1280.0, -720.0],
+            [f32::NAN, 720.0],
+            [1280.0, f32::NAN],
+            [f32::INFINITY, 720.0],
+            [1280.0, f32::NEG_INFINITY],
+            [f32::MAX, f32::MAX],
+        ] {
+            assert!(!TextureResolution::Auto.should_halve_for([3840.0, 2160.0], bad, false), "ortho out {bad:?}");
+            assert!(!TextureResolution::Auto.should_halve_for([3840.0, 2160.0], bad, true), "persp out {bad:?}");
+            assert!(!TextureResolution::Auto.should_halve_for(bad, [1280.0, 720.0], false), "ortho scene {bad:?}");
+        }
     }
 
     #[test]

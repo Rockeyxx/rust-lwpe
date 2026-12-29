@@ -1331,7 +1331,16 @@ impl Renderer {
         self.unload(gpu);
         self.video_out = out;
         self.video_fps = fps.clamp(1.0, 60.0);
-        self.halve_textures = self.texture_resolution.should_halve([sc.width, sc.height], out);
+        self.halve_textures = match self.texture_resolution {
+            TextureResolution::Auto => {
+                let (is_perspective, scene_size) = assets
+                    .json(&assets.scene_file)
+                    .map(|j| scene_auto_projection(&j, [sc.width, sc.height]))
+                    .unwrap_or((false, [sc.width, sc.height]));
+                self.texture_resolution.should_halve_for(scene_size, out, is_perspective)
+            }
+            res => res.should_halve([sc.width, sc.height], out),
+        };
         let d = &gpu.device;
         let pass_est: usize = sc.layers.iter().map(|l| match l {
             Layer::Image(im) => 2 + im.effects.iter().map(|e| e.passes.len()).sum::<usize>(),
@@ -4153,6 +4162,27 @@ unsafe fn upload_frame(d: &ash::Device, cb: vk::CommandBuffer, v: &mut VideoStat
     }
 }
 
+/// Matches Wallpaper Engine (`wallpaper64.exe` `0x1401874f6..0x140187691`) for the scene
+/// projection flag (`[rcx+0x118]` bit `0x400`) and scene size (`[rcx+0x84..0x88]`) read by
+/// `TextureResolution::Auto`: returns `(is_perspective, scene_size)`.
+fn scene_auto_projection(scene_json: &Value, fallback_size: [f32; 2]) -> (bool, [f32; 2]) {
+    let Some(ortho) = scene_json.get("general").and_then(|g| g.get("orthogonalprojection")).and_then(Value::as_object) else {
+        return (true, fallback_size);
+    };
+    if ortho.get("auto").and_then(Value::as_bool) == Some(true) {
+        // WE sets bit 0x400 (orthographic) and leaves scene_w = scene_h = 0, so auto keeps mip 0.
+        return (false, [0.0, 0.0]);
+    }
+    let (Some(w), Some(h)) = (ortho.get("width").and_then(Value::as_f64), ortho.get("height").and_then(Value::as_f64)) else {
+        return (true, fallback_size);
+    };
+    let (wi, hi) = (w as i32 as f32, h as i32 as f32);
+    if wi == 0.0 || hi == 0.0 {
+        return (true, fallback_size);
+    }
+    (false, [wi, hi])
+}
+
 /// Keeps LUTs, masks, and morph maps at full resolution even when halving textures.
 fn keep_full_texture_path(name: &str) -> bool {
     let lower = name.replace('\\', "/").to_ascii_lowercase();
@@ -4625,6 +4655,41 @@ mod tests {
         let (mut w, mut h) = (436, 91);
         refit(&mut w, &mut h, [872, 182], [872, 302]);
         assert_eq!((w, h), (436, 151));
+    }
+
+    #[test]
+    fn scene_auto_projection_matches_we_ortho_flag_and_area_rule() {
+        use serde_json::json;
+        let fallback = [1920.0, 1080.0];
+        for persp in [
+            json!({}),
+            json!({"general": {}}),
+            json!({"general": {"orthogonalprojection": null}}),
+            json!({"general": {"orthogonalprojection": false}}),
+            json!({"general": {"orthogonalprojection": {"width": 1920}}}),
+            json!({"general": {"orthogonalprojection": {"width": "1920", "height": 1080}}}),
+            json!({"general": {"orthogonalprojection": {"width": 0, "height": 1080}}}),
+            json!({"general": {"orthogonalprojection": {"width": 1920, "height": 0}}}),
+            json!({"general": {"orthogonalprojection": {"width": 0.5, "height": 1080}}}),
+        ] {
+            let (is_persp, sz) = scene_auto_projection(&persp, fallback);
+            assert!(is_persp, "{persp}");
+            assert_eq!(sz, fallback);
+            assert!(TextureResolution::Auto.should_halve_for(sz, [1280.0, 720.0], is_persp), "{persp}");
+            assert!(!TextureResolution::Auto.should_halve_for(sz, [1920.0, 1080.0], is_persp), "{persp}");
+        }
+        let auto_ortho = json!({"general": {"orthogonalprojection": {"auto": true, "width": 3840, "height": 2160}}});
+        assert_eq!(scene_auto_projection(&auto_ortho, fallback), (false, [0.0, 0.0]));
+        assert!(!TextureResolution::Auto.should_halve_for([0.0, 0.0], [640.0, 360.0], false));
+
+        let uhd_ortho = json!({"general": {"orthogonalprojection": {"width": 3840.9, "height": 2160.2, "auto": false}}});
+        assert_eq!(scene_auto_projection(&uhd_ortho, fallback), (false, [3840.0, 2160.0]));
+        assert!(TextureResolution::Auto.should_halve_for([3840.0, 2160.0], [1920.0, 1080.0], false));
+        assert!(!TextureResolution::Auto.should_halve_for([3840.0, 2160.0], [3840.0, 2160.0], false));
+
+        let fhd_ortho = json!({"general": {"orthogonalprojection": {"width": 1920, "height": 1080}}});
+        assert_eq!(scene_auto_projection(&fhd_ortho, fallback), (false, [1920.0, 1080.0]));
+        assert!(!TextureResolution::Auto.should_halve_for([1920.0, 1080.0], [1280.0, 720.0], false));
     }
 
     #[test]
