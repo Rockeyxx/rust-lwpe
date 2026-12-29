@@ -473,6 +473,13 @@ fn playlist_should_tick(paused: bool, list: &Playlist, cur: usize, elapsed_secs:
     (!paused || list.update_on_pause) && list.due_at(cur, elapsed_secs, day, weekday)
 }
 
+/// The item a due playlist changes to from `at`, or None when it stays on `at` (a Time of day or
+/// Day of week slot that has not moved, a one-item list or group).
+fn playlist_step(list: &Playlist, at: usize, day: f64, weekday: u8, period: DayNightPeriod, r: u64) -> Option<usize> {
+    let next = list.next_index(at, day, weekday, period, r);
+    (next != at).then_some(next)
+}
+
 /// Hysteresis state machine for pausing playback under GPU memory pressure.
 ///
 /// - Ignores `None` or zero-budget readings (keeps current state unchanged).
@@ -1103,10 +1110,52 @@ impl Engine {
         Ok(())
     }
 
+    /// The size group `gi` draws at: its picture, or its screen's swapchain.
+    fn draw_extent(&self, gi: usize) -> Option<vk::Extent2D> {
+        let run = &self.groups[gi];
+        if let Some(pic) = &run.picture {
+            return Some(vk::Extent2D { width: pic.width, height: pic.height });
+        }
+        let out = self.region_output_id(run.group.members[0].0)?;
+        self.screens.get(&out).map(|sc| sc.sc.extent)
+    }
+
+    /// The frame a playlist change of group `gi` transitions from, and the transition. None switches
+    /// at once: no transition set, a paused or stopped group, or nothing drawn by the renderer (a web
+    /// wallpaper runs in its own process).
+    fn transition_from(&mut self, gi: usize, list: &Playlist) -> Option<(Texture, u8)> {
+        let mode = playlist::resolve_transition(list, playlist::random())?;
+        if (self.pause_vram && self.vram_paused) || self.groups[gi].w.paused_at.is_some() {
+            return None;
+        }
+        let extent = self.draw_extent(gi)?;
+        let gpu = self.gpu.as_ref()?;
+        match self.groups[gi].w.renderer.snapshot(gpu, extent) {
+            Ok(prev) => prev.map(|t| (t, mode)),
+            Err(e) => {
+                eprintln!("rust-lwpe: transition skipped: {e}");
+                None
+            }
+        }
+    }
+
+    /// Start the transition from `from` (see `transition_from`) to what group `gi` just loaded.
+    fn begin_transition(&mut self, gi: usize, from: Option<(Texture, u8)>, ms: u32) {
+        let Some((prev, mode)) = from else { return };
+        let gpu = self.gpu.as_ref().expect("gpu");
+        let seed = (playlist::random() >> 40) as f32 / (1u64 << 24) as f32;
+        let w = &mut self.groups[gi].w;
+        match w.renderer.start_transition(gpu, prev, mode, ms as f32 / 1000.0, seed) {
+            Ok(()) => w.dirty = true,
+            Err(e) => eprintln!("rust-lwpe: transition skipped: {e}"),
+        }
+    }
+
     /// Show playlist item `at`, or the next playable one after it. Returns the item shown.
     fn show(&mut self, gi: usize, list: &Playlist, at: usize, period: DayNightPeriod) -> R<usize> {
         let assets = self.assets.clone();
         let mut last = String::new();
+        let from = self.transition_from(gi, list);
         for i in list.load_order(at, period) {
             match crate::ctl::resolve(&list.items[i]).and_then(|d| {
                 let id = d.file_name().unwrap_or_default().to_string_lossy().into_owned();
@@ -1115,12 +1164,18 @@ impl Engine {
                 self.groups[gi].w.video_loop = !(list.video_sequence && list.has_other_item(period));
                 self.load_group(gi, &d, assets.as_deref(), preset.as_ref())
             }) {
-                Ok(()) => return Ok(i),
+                Ok(()) => {
+                    self.begin_transition(gi, from, list.transition_ms);
+                    return Ok(i);
+                }
                 Err(e) => {
                     eprintln!("rust-lwpe: playlist item {}: {e}", list.items[i]);
                     last = e.to_string();
                 }
             }
+        }
+        if let (Some((prev, _)), Some(gpu)) = (from, self.gpu.as_ref()) {
+            crate::render::destroy_tex(gpu, prev);
         }
         Err(format!("nothing in the playlist plays ({last})").into())
     }
@@ -1162,17 +1217,23 @@ impl Engine {
 
     fn advance(&mut self, gi: usize, day: f64, weekday: u8) {
         let Some(mut p) = self.groups[gi].playlist.take() else { return };
-        let next = p.list.next_index(p.at, day, weekday, p.period, playlist::random());
-        if next != p.at {
+        let mut moved = false;
+        if let Some(next) = playlist_step(&p.list, p.at, day, weekday, p.period, playlist::random()) {
             match self.show(gi, &p.list, next, p.period) {
-                Ok(i) => p.at = i,
+                Ok(i) => {
+                    moved = i != p.at;
+                    p.at = i;
+                }
                 Err(e) => eprintln!("rust-lwpe: playlist {}: {e}", p.name),
             }
         }
         p.since = Instant::now();
         self.groups[gi].playlist = Some(p);
-        self.remember(gi);
-        self.changed = true;
+        // A wallpaper that stays needs no saving (a finished video under Time of day asks every frame).
+        if moved {
+            self.remember(gi);
+            self.changed = true;
+        }
     }
 
     /// Move a `daynight` playlist to the other group when day has turned to night or back.
@@ -1881,6 +1942,11 @@ impl Engine {
         }
         let fading = w.update_sound(group_muted, self.audio_output_device.as_deref());
         if effective >= Action::Pause {
+            // A paused group does not hold a transition's frames: it shows the new wallpaper on resume.
+            if w.renderer.in_transition() {
+                w.renderer.end_transition(self.gpu.as_ref().expect("gpu"));
+                w.dirty = true;
+            }
             match (fading, effective) {
                 (true, _) => {}
                 (_, Action::Stop) => self.stop_group(gi),
@@ -1918,6 +1984,7 @@ impl Engine {
             return Ok(idle);
         }
         let animated = w.renderer.animated;
+        let transitioning = w.renderer.in_transition();
         let ready = self.groups[gi]
             .group
             .members
@@ -1930,7 +1997,7 @@ impl Engine {
         let has_picture = self.groups[gi].picture.is_some();
         let has_wallpaper = self.groups[gi].w.current.is_some();
         let w = &mut self.groups[gi].w;
-        if (animated || w.dirty) && ready {
+        if (animated || transitioning || w.dirty) && ready {
             if !should_render_picture(has_picture, has_wallpaper) {
                 self.groups[gi].pic_ready = false;
                 self.groups[gi].w.dirty = false;
@@ -1969,7 +2036,7 @@ impl Engine {
             self.advance(gi, day, weekday);
             return Ok(Duration::from_secs_f32(1.0 / fps.max(1.0)));
         }
-        Ok(if animated { Duration::from_secs_f32(1.0 / fps.max(1.0)) } else { idle })
+        Ok(if animated || transitioning { Duration::from_secs_f32(1.0 / fps.max(1.0)) } else { idle })
     }
 
     fn draw_picture(&mut self, gi: usize) -> R<()> {
@@ -2384,6 +2451,25 @@ mod tests {
         assert!(should_render_picture(false, false));
         assert!(should_render_picture(true, true));
         assert!(!should_render_picture(true, false));
+    }
+
+    #[test]
+    fn a_playlist_that_stays_on_its_item_is_no_change() {
+        let list = |v: serde_json::Value| playlist::parse(&v);
+        let day = DayNightPeriod::Day;
+        let sorted = list(serde_json::json!({"settings": {"order": "sorted"}, "items": ["a", "b", "c"]}));
+        assert_eq!(playlist_step(&sorted, 0, 0.0, 0, day, 0), Some(1));
+        assert_eq!(playlist_step(&sorted, 2, 0.0, 0, day, 0), Some(0));
+        let one = list(serde_json::json!({"items": ["a"]}));
+        assert_eq!(playlist_step(&one, 0, 0.0, 0, day, 5), None, "one item: nothing to save");
+        let daytime = list(serde_json::json!({"settings": {"mode": "daytime"}, "items": [{"file": "a", "daytimeend": 0.5}, "b"]}));
+        assert_eq!(playlist_step(&daytime, 0, 0.25, 0, day, 0), None, "a finished video inside its time slot stays");
+        assert_eq!(playlist_step(&daytime, 0, 0.75, 0, day, 0), Some(1));
+        let week = list(serde_json::json!({"settings": {"mode": "dayofweek"}, "items": ["a", "b"]}));
+        assert_eq!(playlist_step(&week, 0, 0.0, 1, day, 0), None);
+        assert_eq!(playlist_step(&week, 0, 0.0, 6, day, 0), Some(1));
+        let daynight = list(serde_json::json!({"settings": {"mode": "daynight"}, "items": ["a", {"file": "b", "tag": "night"}]}));
+        assert_eq!(playlist_step(&daynight, 0, 0.0, 0, day, 3), None, "a one-item group stays");
     }
 
     #[test]

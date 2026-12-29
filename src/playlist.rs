@@ -38,6 +38,55 @@ pub const MAX_LOGON_DONE_ENTRIES: usize = 128;
 #[allow(dead_code)]
 const BOOT_ID_PATH: &str = "/proc/sys/kernel/random/boot_id";
 
+/// Wallpaper Engine's playlist transitions: ids `"0"` (Fade) to `"26"` (Boilover).
+pub const TRANSITION_COUNT: u8 = 27;
+
+/// Wallpaper Engine's `transitiontime` slider: 0 to 3000 ms, 1500 by default.
+pub const DEFAULT_TRANSITION_MS: u32 = 1500;
+pub const MAX_TRANSITION_MS: u32 = 3000;
+
+/// Maximum number of `transitionpool` entries read; Wallpaper Engine writes at most 27.
+pub const MAX_TRANSITION_POOL_ENTRIES: usize = 64;
+
+/// Wallpaper Engine `settings.transition`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Transition {
+    /// `"none"`, and what a playlist without the key (or with an unknown value) gets.
+    #[default]
+    None,
+    /// `"-2"`, None (reduce flicker). The old wallpaper already stays on screen until the new one
+    /// draws here, so it switches like `None`.
+    NoFlicker,
+    /// `"random"`: one of `transitionpool` each change.
+    Random,
+    /// `"0"` to `"26"`.
+    Effect(u8),
+}
+
+impl Transition {
+    fn parse(raw: Option<&str>) -> Self {
+        match raw {
+            Some("-2") => Self::NoFlicker,
+            Some("random") => Self::Random,
+            Some(id) => transition_id(id).map_or(Self::None, Self::Effect),
+            None => Self::None,
+        }
+    }
+}
+
+/// A transition id as Wallpaper Engine writes it: `"0"` to `"26"`, no sign or leading zero.
+fn transition_id(raw: &str) -> Option<u8> {
+    raw.parse::<u8>().ok().filter(|&id| id < TRANSITION_COUNT && id.to_string() == raw)
+}
+
+/// `transitionpool`: None (no array) enables all 27; an array keeps its valid ids, sorted and once each.
+fn transition_pool(v: &Value) -> Option<Vec<u8>> {
+    let mut ids: Vec<u8> = v.as_array()?.iter().take(MAX_TRANSITION_POOL_ENTRIES).filter_map(|id| id.as_str().and_then(transition_id)).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    Some(ids)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Mode {
     #[default]
@@ -150,6 +199,11 @@ pub struct Playlist {
     pub sunset_mins: u16,
     /// `(latitude, longitude)` in degrees for `DayNightSource::Location`; east and north are positive.
     pub daynight_coords: Option<(f64, f64)>,
+    pub transition: Transition,
+    /// Wallpaper Engine `transitiontime`, 0 to `MAX_TRANSITION_MS`.
+    pub transition_ms: u32,
+    /// Wallpaper Engine `transitionpool` for `Transition::Random`: None enables all 27.
+    pub transition_pool: Option<Vec<u8>>,
 }
 
 pub fn valid_name(name: &str) -> bool {
@@ -497,6 +551,29 @@ pub fn parse(v: &Value) -> Playlist {
         sunrise_mins: minute_of_day(&s["sunrise"]).unwrap_or(7 * 60),
         sunset_mins: minute_of_day(&s["sunset"]).unwrap_or(20 * 60),
         daynight_coords: degrees(&s["latitude"], 90.0).zip(degrees(&s["longitude"], 180.0)),
+        transition: Transition::parse(s["transition"].as_str()),
+        transition_ms: s["transitiontime"]
+            .as_f64()
+            .filter(|ms| ms.is_finite())
+            .map_or(DEFAULT_TRANSITION_MS, |ms| ms.clamp(0.0, MAX_TRANSITION_MS as f64) as u32),
+        transition_pool: transition_pool(&s["transitionpool"]),
+    }
+}
+
+/// The transition a change of wallpaper plays (`0..TRANSITION_COUNT`), or None to switch at once.
+/// `r` is a random number that picks for `Transition::Random`.
+pub fn resolve_transition(list: &Playlist, r: u64) -> Option<u8> {
+    if list.transition_ms == 0 {
+        return None;
+    }
+    match list.transition {
+        Transition::None | Transition::NoFlicker => None,
+        Transition::Effect(id) => Some(id),
+        Transition::Random => match &list.transition_pool {
+            None => Some((r % u64::from(TRANSITION_COUNT)) as u8),
+            Some(pool) if pool.is_empty() => None,
+            Some(pool) => Some(pool[(r % pool.len() as u64) as usize]),
+        },
     }
 }
 
@@ -927,6 +1004,9 @@ mod tests {
             sunrise_mins: 420,
             sunset_mins: 1200,
             daynight_coords: None,
+            transition: Transition::None,
+            transition_ms: DEFAULT_TRANSITION_MS,
+            transition_pool: None,
         }
     }
 
@@ -952,6 +1032,69 @@ mod tests {
         assert_eq!(p.delay_secs, 3600, "default delay is 60 minutes");
         assert!(!p.update_on_pause);
         assert!(!p.video_sequence);
+    }
+
+    #[test]
+    fn transitions_parse_like_wallpaper_engine_and_default_to_none() {
+        let t = |v: Value| parse(&json!({"settings": {"transition": v}, "items": []})).transition;
+        assert_eq!(parse(&json!({"items": []})).transition, Transition::None, "playlists without the key do not start fading");
+        assert_eq!(t(json!("none")), Transition::None);
+        assert_eq!(t(json!("-2")), Transition::NoFlicker);
+        assert_eq!(t(json!("random")), Transition::Random);
+        for id in 0..TRANSITION_COUNT {
+            assert_eq!(t(json!(id.to_string())), Transition::Effect(id));
+        }
+        for bad in [json!("27"), json!("-1"), json!("+3"), json!("03"), json!(" 3"), json!("Random"), json!(""), json!(5), json!(null), json!(["0"])] {
+            assert_eq!(t(bad.clone()), Transition::None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn transition_time_defaults_to_1500_and_clamps_to_the_slider() {
+        let ms = |v: Value| parse(&json!({"settings": {"transitiontime": v}, "items": []})).transition_ms;
+        assert_eq!(parse(&json!({"items": []})).transition_ms, 1500);
+        assert_eq!(ms(json!(0)), 0);
+        assert_eq!(ms(json!(750)), 750);
+        assert_eq!(ms(json!(3000)), 3000);
+        assert_eq!(ms(json!(3001)), 3000);
+        assert_eq!(ms(json!(u64::MAX)), 3000);
+        assert_eq!(ms(json!(-50)), 0);
+        assert_eq!(ms(json!(1234.9)), 1234);
+        assert_eq!(ms(json!("1000")), 1500);
+        assert_eq!(ms(json!(null)), 1500);
+    }
+
+    #[test]
+    fn transition_pool_keeps_valid_ids_once_and_absent_means_all() {
+        let pool = |v: Value| parse(&json!({"settings": {"transitionpool": v}, "items": []})).transition_pool;
+        assert_eq!(parse(&json!({"items": []})).transition_pool, None);
+        assert_eq!(pool(json!("0")), None, "not an array: all enabled");
+        assert_eq!(pool(json!([])), Some(vec![]));
+        assert_eq!(pool(json!(["26", "3", "3", "0", "27", "-2", 4, "x", null])), Some(vec![0, 3, 26]));
+        let long: Vec<Value> = (0..200).map(|i| json!(if i < MAX_TRANSITION_POOL_ENTRIES { "x".to_string() } else { "5".to_string() })).collect();
+        assert_eq!(pool(Value::Array(long)), Some(vec![]), "entries past the bound are not read");
+    }
+
+    #[test]
+    fn resolve_transition_switches_at_once_unless_a_transition_runs() {
+        let mut p = timer(2, false);
+        assert_eq!(resolve_transition(&p, 7), None, "None");
+        p.transition = Transition::NoFlicker;
+        assert_eq!(resolve_transition(&p, 7), None);
+        p.transition = Transition::Effect(13);
+        assert_eq!(resolve_transition(&p, 7), Some(13));
+        p.transition_ms = 0;
+        assert_eq!(resolve_transition(&p, 7), None, "0 ms is an instant switch");
+        p.transition_ms = 50;
+        p.transition = Transition::Random;
+        let all: std::collections::HashSet<u8> = (0..270).filter_map(|r| resolve_transition(&p, r)).collect();
+        assert_eq!(all.len(), TRANSITION_COUNT as usize, "no pool: every transition");
+        p.transition_pool = Some(vec![]);
+        assert_eq!(resolve_transition(&p, 7), None, "empty pool: none");
+        p.transition_pool = Some(vec![2, 9]);
+        let picked: std::collections::HashSet<u8> = (0..10).filter_map(|r| resolve_transition(&p, r)).collect();
+        assert_eq!(picked, [2, 9].into());
+        assert_eq!(resolve_transition(&p, u64::MAX), Some(9));
     }
 
     #[test]
