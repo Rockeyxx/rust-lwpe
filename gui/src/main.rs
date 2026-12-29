@@ -18,7 +18,6 @@ use std::time::{Duration, Instant};
 
 const FILTERS: [&str; 4] = ["All", "Scene", "Video", "Web"];
 const WE_EXAMPLE: &str = "~/.local/share/Steam/steamapps/common/wallpaper_engine";
-const WEB_WINDOW_TOOLTIP: &str = "Web wallpapers cannot play in a window yet.";
 
 /// Tab order of the app's areas.
 const SEARCH: usize = 0;
@@ -51,7 +50,7 @@ fn profile_args(name: &str) -> Vec<String> {
 }
 
 fn can_play_in_window(kind: &str) -> bool {
-    matches!(kind, "scene" | "video")
+    matches!(kind, "scene" | "video" | "web")
 }
 
 fn play_in_window_args(id: &str) -> Vec<String> {
@@ -614,11 +613,7 @@ impl App {
 
     fn play_in_window(&mut self, id: &str, kind: &str) -> Result<(), String> {
         if !can_play_in_window(kind) {
-            return Err(if kind == "web" {
-                WEB_WINDOW_TOOLTIP.to_string()
-            } else {
-                format!("{kind} wallpapers cannot play in a window.")
-            });
+            return Err(format!("{kind} wallpapers cannot play in a window."));
         }
         let bin = match std::env::var_os("APPIMAGE") {
             Some(a) => PathBuf::from(a),
@@ -2184,11 +2179,7 @@ impl App {
                     if r.clicked() {
                         action = Some(self.play(ctx, &item.id));
                     }
-                    let mut w = ui.add_enabled(can_window, egui::Button::new("Play in Window"));
-                    if item.supported && item.kind == "web" {
-                        w = w.on_disabled_hover_text(WEB_WINDOW_TOOLTIP);
-                        info_tip(ui, WEB_WINDOW_TOOLTIP);
-                    }
+                    let w = ui.add_enabled(can_window, egui::Button::new("Play in Window"));
                     if can_window {
                         first = first.or(Some(w.id));
                     }
@@ -2726,10 +2717,10 @@ esac
     }
 
     #[test]
-    fn play_in_window_allows_only_scene_and_video() {
+    fn play_in_window_allows_scene_video_and_web() {
         assert!(can_play_in_window("scene"));
         assert!(can_play_in_window("video"));
-        assert!(!can_play_in_window("web"));
+        assert!(can_play_in_window("web"));
         assert!(!can_play_in_window("application"));
         assert!(!can_play_in_window(""));
     }
@@ -2759,11 +2750,14 @@ esac
     }
 
     #[test]
-    fn play_in_window_rejects_web_and_reports_spawn_errors() {
+    fn play_in_window_rejects_unsupported_and_reports_spawn_errors() {
         let mut app = App::with_cli(PathBuf::from("/nonexistent/rust-lwpe"));
-        assert_eq!(app.play_in_window("42", "web"), Err(WEB_WINDOW_TOOLTIP.to_string()));
+        assert_eq!(app.play_in_window("42", "application"), Err("application wallpapers cannot play in a window.".to_string()));
         assert!(app.children.is_empty());
         let err = app.play_in_window("42", "scene").unwrap_err();
+        assert!(err.starts_with("cannot play in window:"), "{err}");
+        assert!(app.children.is_empty());
+        let err = app.play_in_window("42", "web").unwrap_err();
         assert!(err.starts_with("cannot play in window:"), "{err}");
         assert!(app.children.is_empty());
     }
@@ -2776,8 +2770,12 @@ esac
         assert_eq!(app.children.len(), 1);
         let status = app.children.pop().unwrap().wait().unwrap();
         assert!(status.success());
+        assert_eq!(app.play_in_window("100", "web"), Ok(()));
+        assert_eq!(app.children.len(), 1);
+        let status = app.children.pop().unwrap().wait().unwrap();
+        assert!(status.success());
         let log = std::fs::read_to_string(dir.join("log")).unwrap();
-        assert_eq!(log.lines().collect::<Vec<_>>(), ["run 99 --window"]);
+        assert_eq!(log.lines().collect::<Vec<_>>(), ["run 99 --window", "run 100 --window"]);
         let _ = std::fs::remove_dir_all(dir);
     }
 
