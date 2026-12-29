@@ -22,6 +22,39 @@ pub const MAX_PRESET_KEYS: usize = 512;
 /// Maximum UTF-8 byte length of a single property key inside a preset object.
 pub const MAX_PRESET_KEY_BYTES: usize = 256;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Mode {
+    #[default]
+    Timer,
+    Daytime,
+    DayOfWeek,
+    Logon,
+    Never,
+}
+
+impl Mode {
+    pub fn parse(raw: Option<&str>) -> Self {
+        match raw {
+            Some("daytime") => Self::Daytime,
+            Some("dayofweek") => Self::DayOfWeek,
+            Some("logon") => Self::Logon,
+            Some("never") => Self::Never,
+            _ => Self::Timer,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Timer => "timer",
+            Self::Daytime => "daytime",
+            Self::DayOfWeek => "dayofweek",
+            Self::Logon => "logon",
+            Self::Never => "never",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Playlist {
     /// What `play` takes: a wallpaper folder or Workshop id.
@@ -32,9 +65,14 @@ pub struct Playlist {
     pub presets: Vec<Option<String>>,
     /// Inline Wallpaper Engine `propertyPresets` overrides keyed by normalized item arg or id.
     pub property_presets: HashMap<String, Map<String, Value>>,
-    pub daytime: bool,
+    pub mode: Mode,
     pub delay_secs: u64,
     pub random: bool,
+    /// Wallpaper Engine `updateonpause`: allow scheduled changes while paused.
+    pub update_on_pause: bool,
+    /// Wallpaper Engine `videosequence`: advance when a video finishes (parsed; engine trigger awaits VideoPlayer EOF).
+    #[allow(dead_code)]
+    pub video_sequence: bool,
 }
 
 pub fn valid_name(name: &str) -> bool {
@@ -214,24 +252,80 @@ pub fn parse(v: &Value) -> Playlist {
         ends,
         presets,
         property_presets,
-        daytime: s["mode"] == "daytime",
-        delay_secs: s["delay"].as_u64().unwrap_or(60).max(1) * 60,
+        mode: Mode::parse(s["mode"].as_str()),
+        delay_secs: s["delay"].as_u64().unwrap_or(60).max(1).saturating_mul(60),
         random: s["order"].as_str().unwrap_or("random") == "random",
+        update_on_pause: s["updateonpause"].as_bool().unwrap_or(false),
+        video_sequence: s["videosequence"].as_bool().unwrap_or(false),
     }
 }
 
+/// Returns the inclusive `(start, end)` weekday range (`0` = Monday .. `6` = Sunday)
+/// covered by item `idx` when `count` items share the week.
+/// Matches Wallpaper Engine's `getDayOfWeekLabel` division (capped at 7 items).
+pub fn weekday_range(count: usize, idx: usize) -> Option<(u8, u8)> {
+    let active = count.clamp(1, 7);
+    if count == 0 || idx >= active {
+        return None;
+    }
+    let mut rem = 7usize;
+    for o in 0..active {
+        let start = 7 - rem;
+        let span = if o + 1 < active { rem / (active - o) } else { rem };
+        rem -= span;
+        if o == idx {
+            return Some((start as u8, (start + span - 1) as u8));
+        }
+    }
+    None
+}
+
 impl Playlist {
+    /// Whether this mode picks by clock/calendar rather than resuming the last wallpaper.
+    pub fn is_scheduled(&self) -> bool {
+        matches!(self.mode, Mode::Daytime | Mode::DayOfWeek)
+    }
+
     /// Time of day: the item whose span holds `day` (0..1).
     pub fn slot(&self, day: f64) -> usize {
         let last = self.items.len().saturating_sub(1);
         self.ends[..last].iter().position(|e| e.is_some_and(|e| day < e)).unwrap_or(last)
     }
 
-    /// The item to show after `cur` (None: the first one). `r` is a random number.
-    pub fn pick(&self, cur: Option<usize>, day: f64, r: u64) -> usize {
+    /// Day of week: the item whose weekday span holds `weekday` (`0` = Monday .. `6` = Sunday).
+    pub fn weekday_slot(&self, weekday: u8) -> usize {
+        let n = self.items.len();
+        if n <= 1 {
+            return 0;
+        }
+        let day = weekday % 7;
+        let active = n.min(7);
+        for i in 0..active {
+            if let Some((start, end)) = weekday_range(active, i)
+                && (start..=end).contains(&day)
+            {
+                return i;
+            }
+        }
+        active - 1
+    }
+
+    /// Item to show when starting or restoring a playlist.
+    /// `startup` is true only on initial daemon restore so `logon` advances once per run.
+    pub fn start_index(&self, resume: Option<usize>, startup: bool, day: f64, weekday: u8, r: u64) -> usize {
+        match self.mode {
+            Mode::Daytime | Mode::DayOfWeek => self.pick_at(None, day, weekday, r),
+            Mode::Logon if startup => self.pick_at(resume, day, weekday, r),
+            Mode::Logon | Mode::Never | Mode::Timer => resume.unwrap_or_else(|| self.pick_at(None, day, weekday, r)),
+        }
+    }
+
+    /// The item to show after `cur` (None: the first one). `day` is 0..1, `weekday` is 0 (Mon)..6 (Sun). `r` is a random number.
+    pub fn pick_at(&self, cur: Option<usize>, day: f64, weekday: u8, r: u64) -> usize {
         let n = self.items.len().max(1);
-        match (self.daytime, self.random, cur) {
-            (true, ..) => self.slot(day),
+        match (self.mode, self.random, cur) {
+            (Mode::Daytime, ..) => self.slot(day),
+            (Mode::DayOfWeek, ..) => self.weekday_slot(weekday),
             (_, true, None) => r as usize % n,
             (_, true, Some(c)) if n > 1 => (c + 1 + r as usize % (n - 1)) % n,
             (_, _, Some(c)) => (c + 1) % n,
@@ -243,8 +337,13 @@ impl Playlist {
         self.items.iter().position(|i| Path::new(i).file_name().is_some_and(|f| f == id))
     }
 
-    pub fn due(&self, cur: usize, elapsed_secs: u64, day: f64) -> bool {
-        if self.daytime { self.slot(day) != cur } else { elapsed_secs >= self.delay_secs }
+    pub fn due_at(&self, cur: usize, elapsed_secs: u64, day: f64, weekday: u8) -> bool {
+        match self.mode {
+            Mode::Timer => elapsed_secs >= self.delay_secs,
+            Mode::Daytime => self.slot(day) != cur,
+            Mode::DayOfWeek => self.weekday_slot(weekday) != cur,
+            Mode::Logon | Mode::Never => false,
+        }
     }
 
     /// Local preset name configured for item `at`, if any.
@@ -280,30 +379,67 @@ pub fn random() -> u64 {
     std::collections::hash_map::RandomState::new().build_hasher().finish()
 }
 
-pub fn today() -> f64 {
-    day_fraction(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64))
+fn unix_now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
 }
 
-/// Local time of day as a fraction (0..1) for a Unix time.
-pub fn day_fraction(unix: i64) -> f64 {
+pub fn today() -> f64 {
+    day_fraction(unix_now())
+}
+
+pub fn today_weekday() -> u8 {
+    weekday(unix_now())
+}
+
+fn local_tm(unix: i64) -> Option<(f64, u8)> {
     #[repr(C)]
     struct Tm {
         sec: i32,
         min: i32,
         hour: i32,
-        _rest: [i32; 6],
+        _mday: i32,
+        _mon: i32,
+        _year: i32,
+        wday: i32,
+        _yday: i32,
+        _isdst: i32,
         _gmtoff: i64,
         _zone: *const u8,
     }
     unsafe extern "C" {
         fn localtime_r(t: *const i64, tm: *mut Tm) -> *mut Tm;
     }
-    let mut tm = Tm { sec: 0, min: 0, hour: 0, _rest: [0; 6], _gmtoff: 0, _zone: std::ptr::null() };
+    let mut tm = Tm {
+        sec: 0,
+        min: 0,
+        hour: 0,
+        _mday: 0,
+        _mon: 0,
+        _year: 0,
+        wday: 0,
+        _yday: 0,
+        _isdst: 0,
+        _gmtoff: 0,
+        _zone: std::ptr::null(),
+    };
     // SAFETY: both pointers are valid for the call; glibc's struct tm has this layout on 64-bit Linux.
     if unsafe { localtime_r(&unix, &mut tm) }.is_null() {
-        return 0.0;
+        return None;
     }
-    (tm.hour * 3600 + tm.min * 60 + tm.sec) as f64 / 86400.0
+    let frac = (tm.hour * 3600 + tm.min * 60 + tm.sec) as f64 / 86400.0;
+    // glibc tm_wday: 0 = Sunday .. 6 = Saturday -> Wallpaper Engine: 0 = Monday .. 6 = Sunday.
+    let wday = (tm.wday + 6).rem_euclid(7) as u8;
+    Some((frac, wday))
+}
+
+/// Local time of day as a fraction (0..1) for a Unix time.
+pub fn day_fraction(unix: i64) -> f64 {
+    local_tm(unix).map_or(0.0, |(f, _)| f)
+}
+
+/// Local weekday (`0` = Monday .. `6` = Sunday) for a Unix time.
+pub fn weekday(unix: i64) -> u8 {
+    local_tm(unix).map_or(0, |(_, w)| w)
 }
 
 #[cfg(test)]
@@ -317,9 +453,11 @@ mod tests {
             ends: vec![None; n],
             presets: vec![None; n],
             property_presets: HashMap::new(),
-            daytime: false,
+            mode: Mode::Timer,
             delay_secs: 60,
             random,
+            update_on_pause: false,
+            video_sequence: false,
         }
     }
 
@@ -332,17 +470,121 @@ mod tests {
         ]}));
         assert_eq!(p.items, ["111", "222", "333"]);
         assert_eq!(p.ends, [None, Some(0.25), None]);
-        assert!(!p.daytime);
+        assert_eq!(p.mode, Mode::Timer);
         assert!(p.random, "Wallpaper Engine's default order is random");
         assert_eq!(p.delay_secs, 3600, "default delay is 60 minutes");
+        assert!(!p.update_on_pause);
+        assert!(!p.video_sequence);
     }
 
     #[test]
     fn parses_settings() {
         let p = parse(&json!({"settings": {"mode": "daytime", "order": "sorted", "delay": 0}, "items": []}));
-        assert!(p.daytime);
+        assert_eq!(p.mode, Mode::Daytime);
         assert!(!p.random);
         assert_eq!(p.delay_secs, 60, "delay is at least one minute");
+    }
+
+    #[test]
+    fn parses_all_modes_and_boolean_settings() {
+        for (raw, want) in [
+            ("timer", Mode::Timer),
+            ("daytime", Mode::Daytime),
+            ("dayofweek", Mode::DayOfWeek),
+            ("logon", Mode::Logon),
+            ("never", Mode::Never),
+            ("unknown", Mode::Timer),
+            ("login", Mode::Timer),
+        ] {
+            let p = parse(&json!({"settings": {"mode": raw}, "items": []}));
+            assert_eq!(p.mode, want, "mode={raw}");
+            if raw != "unknown" && raw != "login" {
+                assert_eq!(p.mode.as_str(), raw);
+            }
+        }
+        let bad = parse(&json!({
+            "settings": {"mode": 42, "updateonpause": "yes", "videosequence": 1, "delay": u64::MAX},
+            "items": []
+        }));
+        assert_eq!(bad.mode, Mode::Timer);
+        assert!(!bad.update_on_pause);
+        assert!(!bad.video_sequence);
+        assert_eq!(bad.delay_secs, u64::MAX);
+
+        let on = parse(&json!({
+            "settings": {"mode": "timer", "updateonpause": true, "videosequence": true},
+            "items": []
+        }));
+        assert!(on.update_on_pause);
+        assert!(on.video_sequence);
+    }
+
+    #[test]
+    fn weekday_ranges_match_wallpaper_engine_division() {
+        assert_eq!(weekday_range(0, 0), None);
+        let all: Vec<Vec<(u8, u8)>> = (1..=7)
+            .map(|c| (0..c).map(|i| weekday_range(c, i).unwrap()).collect())
+            .collect();
+        assert_eq!(all[0], vec![(0, 6)]);
+        assert_eq!(all[1], vec![(0, 2), (3, 6)]);
+        assert_eq!(all[2], vec![(0, 1), (2, 3), (4, 6)]);
+        assert_eq!(all[3], vec![(0, 0), (1, 2), (3, 4), (5, 6)]);
+        assert_eq!(all[4], vec![(0, 0), (1, 1), (2, 2), (3, 4), (5, 6)]);
+        assert_eq!(all[5], vec![(0, 0), (1, 1), (2, 2), (3, 3), (4, 4), (5, 6)]);
+        assert_eq!(all[6], vec![(0, 0), (1, 1), (2, 2), (3, 3), (4, 4), (5, 5), (6, 6)]);
+        assert_eq!(weekday_range(8, 6), Some((6, 6)));
+        assert_eq!(weekday_range(8, 7), None);
+    }
+
+    #[test]
+    fn dayofweek_mode_wraps_across_sunday_and_monday() {
+        let mut p = timer(8, false);
+        p.mode = Mode::DayOfWeek;
+        assert!(p.is_scheduled());
+        for d in 0..7u8 {
+            assert_eq!(p.weekday_slot(d), d as usize);
+            assert_eq!(p.pick_at(Some(0), 0.0, d, 0), d as usize);
+            assert_eq!(p.start_index(Some(0), false, 0.0, d, 0), d as usize);
+        }
+        assert_eq!(p.weekday_slot(7), 0, "wraps Sunday -> Monday");
+        assert!(p.due_at(6, 0, 0.0, 0), "Sunday slot rolls over to Monday");
+        assert!(!p.due_at(6, 99999, 0.0, 6), "same weekday ignores timer");
+        assert!(!p.due_at(0, 99999, 0.0, 7), "wrapped Monday matches slot 0");
+
+        let mut three = timer(3, true);
+        three.mode = Mode::DayOfWeek;
+        let slots: Vec<usize> = (0..7u8).map(|d| three.weekday_slot(d)).collect();
+        assert_eq!(slots, [0, 0, 1, 1, 2, 2, 2]);
+        assert_eq!(timer(1, false).weekday_slot(5), 0);
+    }
+
+    #[test]
+    fn logon_mode_advances_only_on_startup() {
+        let mut p = timer(3, false);
+        p.mode = Mode::Logon;
+        assert!(!p.is_scheduled());
+        assert_eq!(p.start_index(Some(0), true, 0.0, 0, 9), 1);
+        assert_eq!(p.start_index(Some(2), true, 0.0, 0, 9), 0, "sorted logon wraps");
+        assert_eq!(p.start_index(None, true, 0.0, 0, 9), 0);
+        assert_eq!(p.start_index(Some(1), false, 0.0, 0, 9), 1, "non-startup resume keeps item");
+        assert!(!p.due_at(0, 999_999, 0.5, 3), "logon never auto-advances on timer/clock");
+
+        p.random = true;
+        for r in 0..10 {
+            let next = p.start_index(Some(1), true, 0.0, 0, r);
+            assert!(next < 3 && next != 1, "r={r} next={next}");
+        }
+    }
+
+    #[test]
+    fn never_mode_resumes_and_never_auto_advances() {
+        let mut p = timer(3, false);
+        p.mode = Mode::Never;
+        assert!(!p.is_scheduled());
+        assert_eq!(p.start_index(Some(2), true, 0.5, 4, 0), 2);
+        assert_eq!(p.start_index(None, true, 0.5, 4, 0), 0);
+        assert!(!p.due_at(2, 999_999, 0.5, 4));
+        assert_eq!(p.pick_at(Some(2), 0.0, 0, 0), 0, "manual next still advances");
     }
 
     #[test]
@@ -373,15 +615,15 @@ mod tests {
     #[test]
     fn time_of_day_slots_follow_daytimeend() {
         let mut p = timer(3, false);
-        p.daytime = true;
+        p.mode = Mode::Daytime;
         p.ends = vec![Some(0.25), Some(0.75), None];
         assert_eq!(p.slot(0.0), 0);
         assert_eq!(p.slot(0.2499), 0);
         assert_eq!(p.slot(0.25), 1);
         assert_eq!(p.slot(0.9), 2);
-        assert_eq!(p.pick(Some(0), 0.5, 7), 1);
-        assert!(p.due(0, 0, 0.5));
-        assert!(!p.due(1, 99999, 0.5), "time of day ignores the timer");
+        assert_eq!(p.pick_at(Some(0), 0.5, 0, 7), 1);
+        assert!(p.due_at(0, 0, 0.5, 0));
+        assert!(!p.due_at(1, 99999, 0.5, 0), "time of day ignores the timer");
     }
 
     #[test]
@@ -396,24 +638,24 @@ mod tests {
     #[test]
     fn sorted_timer_walks_the_list_and_wraps() {
         let p = timer(3, false);
-        assert_eq!(p.pick(None, 0.0, 5), 0);
-        assert_eq!(p.pick(Some(0), 0.0, 5), 1);
-        assert_eq!(p.pick(Some(2), 0.0, 5), 0);
-        assert!(!p.due(0, 59, 0.0));
-        assert!(p.due(0, 60, 0.0));
+        assert_eq!(p.pick_at(None, 0.0, 0, 5), 0);
+        assert_eq!(p.pick_at(Some(0), 0.0, 0, 5), 1);
+        assert_eq!(p.pick_at(Some(2), 0.0, 0, 5), 0);
+        assert!(!p.due_at(0, 59, 0.0, 0));
+        assert!(p.due_at(0, 60, 0.0, 0));
     }
 
     #[test]
     fn random_timer_never_repeats_the_current_item() {
         let p = timer(3, true);
         for r in 0..20 {
-            assert!(p.pick(None, 0.0, r) < 3);
+            assert!(p.pick_at(None, 0.0, 0, r) < 3);
             for cur in 0..3 {
-                let n = p.pick(Some(cur), 0.0, r);
+                let n = p.pick_at(Some(cur), 0.0, 0, r);
                 assert!(n < 3 && n != cur, "cur {cur} r {r} -> {n}");
             }
         }
-        assert_eq!(timer(1, true).pick(Some(0), 0.0, 9), 0);
+        assert_eq!(timer(1, true).pick_at(Some(0), 0.0, 0, 9), 0);
     }
 
     #[test]
@@ -537,13 +779,15 @@ mod tests {
     }
 
     #[test]
-    fn day_fraction_matches_date() {
+    fn day_fraction_and_weekday_match_date() {
         for t in [0i64, 1_765_000_000, 1_781_234_567] {
-            let out = std::process::Command::new("date").args(["-d", &format!("@{t}"), "+%H %M %S"]).output().unwrap();
+            let out = std::process::Command::new("date").args(["-d", &format!("@{t}"), "+%H %M %S %u"]).output().unwrap();
             let s = String::from_utf8(out.stdout).unwrap();
             let v: Vec<f64> = s.split_whitespace().map(|x| x.parse().unwrap()).collect();
             let want = (v[0] * 3600.0 + v[1] * 60.0 + v[2]) / 86400.0;
+            let want_wday = (v[3] as u8) - 1;
             assert!((day_fraction(t) - want).abs() < 1e-9, "{t}: {} vs {want}", day_fraction(t));
+            assert_eq!(weekday(t), want_wday, "{t}: {} vs {want_wday}", weekday(t));
         }
     }
 }

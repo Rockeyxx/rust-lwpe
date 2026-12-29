@@ -377,6 +377,58 @@ enum ModalOutcome {
 /// Matches `src/playlist.rs::MAX_PRESET_NAME_BYTES` and `gui/src/presets.rs::MAX_NAME_BYTES`.
 const MAX_PLAYLIST_PRESET_NAME_BYTES: usize = 200;
 
+/// Wallpaper Engine playlist `settings.mode` values and labels.
+const PLAYLIST_MODES: [(&str, &str); 5] = [
+    ("timer", "On a timer"),
+    ("daytime", "Time of day"),
+    ("dayofweek", "Day of week"),
+    ("logon", "When logging in"),
+    ("never", "Never"),
+];
+
+const WEEKDAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+
+fn playlist_mode(raw: Option<&str>) -> &'static str {
+    match raw {
+        Some("daytime") => "daytime",
+        Some("dayofweek") => "dayofweek",
+        Some("logon") => "logon",
+        Some("never") => "never",
+        _ => "timer",
+    }
+}
+
+fn playlist_mode_label(mode: &str) -> &'static str {
+    PLAYLIST_MODES.iter().find(|(k, _)| *k == mode).map_or("On a timer", |(_, label)| *label)
+}
+
+/// Inclusive `(start, end)` weekday range (`0` = Mon .. `6` = Sun) for item `idx`
+/// across `count` items, matching Wallpaper Engine's `getDayOfWeekLabel` division.
+fn dayofweek_range(count: usize, idx: usize) -> Option<(u8, u8)> {
+    let active = count.clamp(1, 7);
+    if count == 0 || idx >= active {
+        return None;
+    }
+    let mut rem = 7usize;
+    for o in 0..active {
+        let start = 7 - rem;
+        let span = if o + 1 < active { rem / (active - o) } else { rem };
+        rem -= span;
+        if o == idx {
+            return Some((start as u8, (start + span - 1) as u8));
+        }
+    }
+    None
+}
+
+fn dayofweek_label(count: usize, idx: usize) -> String {
+    match dayofweek_range(count, idx) {
+        Some((s, e)) if s == e => WEEKDAYS[s as usize].into(),
+        Some((s, e)) => format!("{} - {}", WEEKDAYS[s as usize], WEEKDAYS[e as usize]),
+        None => "Unused (max 7)".into(),
+    }
+}
+
 enum PlaylistOp {
     Starts,
     Move(usize, usize),
@@ -1091,37 +1143,55 @@ impl App {
             let Some((_, pl)) = &mut self.editing else { return };
             ui.separator();
             let s = &mut pl["settings"];
-            let mut daytime = s["mode"] == "daytime";
+            let prev_mode = playlist_mode(s["mode"].as_str());
+            let mut mode = prev_mode;
             ui.horizontal(|ui| {
                 let l = ui.label("Change wallpaper");
                 egui::ComboBox::from_id_salt("pl_mode")
-                    .selected_text(if daytime { "By time of day" } else { "Every" })
+                    .selected_text(playlist_mode_label(mode))
                     .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut daytime, false, "Every");
-                        ui.selectable_value(&mut daytime, true, "By time of day");
+                        for (val, label) in PLAYLIST_MODES {
+                            ui.selectable_value(&mut mode, val, label);
+                        }
                     })
                     .response
                     .labelled_by(l.id);
-                if !daytime {
-                    let mut mins = s["delay"].as_u64().unwrap_or(60).max(1);
+                if mode == "timer" {
+                    let orig = s["delay"].as_u64().unwrap_or(60).max(1);
+                    let mut mins = orig;
                     let (mut h, mut m) = (mins / 60, mins % 60);
                     let lh = ui.add(egui::DragValue::new(&mut h).range(0..=168).suffix(" h"));
                     let lm = ui.add(egui::DragValue::new(&mut m).range(0..=59).suffix(" min"));
                     lh.labelled_by(l.id);
                     lm.labelled_by(l.id);
                     mins = (h * 60 + m).max(1);
-                    s["delay"] = mins.into();
+                    if mins != orig {
+                        s["delay"] = mins.into();
+                    }
                 }
             });
-            s["mode"] = if daytime { "daytime" } else { "timer" }.into();
-            if !daytime {
-                let mut random = s["order"].as_str().unwrap_or("random") == "random";
+            if mode != prev_mode {
+                s["mode"] = mode.into();
+            }
+            if matches!(mode, "timer" | "logon" | "never") {
+                let was_random = s["order"].as_str().unwrap_or("random") == "random";
+                let mut random = was_random;
                 ui.horizontal(|ui| {
                     let l = ui.label("Order");
                     ui.radio_value(&mut random, true, "Random").labelled_by(l.id);
                     ui.radio_value(&mut random, false, "In order").labelled_by(l.id);
                 });
-                s["order"] = if random { "random" } else { "sorted" }.into();
+                if random != was_random {
+                    s["order"] = if random { "random" } else { "sorted" }.into();
+                }
+            }
+            if matches!(mode, "timer" | "daytime" | "dayofweek") {
+                let was_uop = s["updateonpause"].as_bool().unwrap_or(false);
+                let mut update_on_pause = was_uop;
+                ui.checkbox(&mut update_on_pause, "Allow wallpaper to change while paused");
+                if update_on_pause != was_uop {
+                    s["updateonpause"] = update_on_pause.into();
+                }
             }
             ui.separator();
             let mut st = model::starts(pl);
@@ -1164,29 +1234,35 @@ impl App {
                     {
                         op = Some(PlaylistOp::Preset(i, next));
                     }
-                    if daytime {
-                        if i == 0 {
-                            ui.label("From 00:00");
-                        } else {
-                            let (lo, hi) = (st[i - 1] + 5, st.get(i + 1).map_or(1435, |x| x - 5));
-                            let mut m = st[i] as f64;
-                            ui.horizontal(|ui| {
-                                ui.label("From");
-                                ui.add(
-                                    egui::DragValue::new(&mut m)
-                                        .range(lo as f64..=hi.max(lo) as f64)
-                                        .custom_formatter(|v, _| format!("{:02}:{:02}", v as u32 / 60, v as u32 % 60))
-                                        .custom_parser(|t| t.split_once(':').and_then(|(h, m)| Some(h.trim().parse::<f64>().ok()? * 60.0 + m.trim().parse::<f64>().ok()?))),
-                                );
-                            });
-                            let m = (m as u32) / 5 * 5;
-                            if m != st[i] {
-                                st[i] = m;
-                                op = Some(PlaylistOp::Starts);
+                    match mode {
+                        "daytime" => {
+                            if i == 0 {
+                                ui.label("From 00:00");
+                            } else {
+                                let (lo, hi) = (st[i - 1] + 5, st.get(i + 1).map_or(1435, |x| x - 5));
+                                let mut m = st[i] as f64;
+                                ui.horizontal(|ui| {
+                                    ui.label("From");
+                                    ui.add(
+                                        egui::DragValue::new(&mut m)
+                                            .range(lo as f64..=hi.max(lo) as f64)
+                                            .custom_formatter(|v, _| format!("{:02}:{:02}", v as u32 / 60, v as u32 % 60))
+                                            .custom_parser(|t| t.split_once(':').and_then(|(h, m)| Some(h.trim().parse::<f64>().ok()? * 60.0 + m.trim().parse::<f64>().ok()?))),
+                                    );
+                                });
+                                let m = (m as u32) / 5 * 5;
+                                if m != st[i] {
+                                    st[i] = m;
+                                    op = Some(PlaylistOp::Starts);
+                                }
                             }
                         }
-                    } else {
-                        ui.label("");
+                        "dayofweek" => {
+                            ui.label(dayofweek_label(n, i));
+                        }
+                        _ => {
+                            ui.label("");
+                        }
                     }
                     ui.horizontal(|ui| {
                         if ui.add_enabled(i > 0, egui::Button::new("Up")).clicked() {
@@ -1212,7 +1288,11 @@ impl App {
             if n == 0 {
                 ui.label("Empty. Select a wallpaper in the grid, then add it.");
             }
-            let add = ui.add_enabled(selected.as_ref().is_some_and(|s| s.1), egui::Button::new("Add selected wallpaper"));
+            let week_full = mode == "dayofweek" && n >= 7;
+            if mode == "dayofweek" && n > 7 {
+                ui.label("Day of week supports up to 7 wallpapers; extra items are unused.");
+            }
+            let add = ui.add_enabled(!week_full && selected.as_ref().is_some_and(|s| s.1), egui::Button::new("Add selected wallpaper"));
             if add.clicked()
                 && let Some((path, _)) = &selected
             {
@@ -2714,6 +2794,25 @@ esac
         set_entry_preset(&mut pl, 1, None);
         assert_eq!(pl["items"][1]["daytimeend"], 0.5);
         assert_eq!(pl["items"][1].get("preset"), None);
+    }
+
+    #[test]
+    fn playlist_modes_and_dayofweek_labels_match_wallpaper_engine() {
+        assert_eq!(playlist_mode(None), "timer");
+        assert_eq!(playlist_mode(Some("unknown")), "timer");
+        for (val, label) in PLAYLIST_MODES {
+            assert_eq!(playlist_mode(Some(val)), val);
+            assert_eq!(playlist_mode_label(val), label);
+        }
+        assert_eq!(dayofweek_label(1, 0), "Mon - Sun");
+        assert_eq!(dayofweek_label(2, 0), "Mon - Wed");
+        assert_eq!(dayofweek_label(2, 1), "Thu - Sun");
+        assert_eq!(dayofweek_label(3, 0), "Mon - Tue");
+        assert_eq!(dayofweek_label(3, 1), "Wed - Thu");
+        assert_eq!(dayofweek_label(3, 2), "Fri - Sun");
+        assert_eq!(dayofweek_label(7, 0), "Mon");
+        assert_eq!(dayofweek_label(7, 6), "Sun");
+        assert_eq!(dayofweek_label(8, 7), "Unused (max 7)");
     }
 
     #[test]
