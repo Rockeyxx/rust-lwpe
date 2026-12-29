@@ -174,32 +174,76 @@ impl Player {
 pub struct Listener {
     loud: Arc<AtomicU8>,
     apps: Arc<Mutex<Vec<String>>>,
+    sample_loudness: Arc<AtomicBool>,
+    sample_gen: Arc<std::sync::atomic::AtomicU64>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Listener {
-    pub fn start() -> Listener {
-        let (loud, stop) = (Arc::new(AtomicU8::new(0)), Arc::new(AtomicBool::new(false)));
-        let apps: Arc<Mutex<Vec<String>>> = Arc::default();
-        let (l, st, ap) = (Arc::clone(&loud), Arc::clone(&stop), Arc::clone(&apps));
-        let thread = thread::spawn(move || {
-            let mut last_loud: Option<Instant> = None;
-            while !st.load(Ordering::Relaxed) {
-                let json = sink_inputs_json().unwrap_or_default();
-                if let Ok(mut a) = ap.lock() {
-                    *a = parse_playing_audio_apps(&json);
-                }
-                if others_loud(&json) {
-                    last_loud = Some(Instant::now());
-                }
-                l.store(1 + last_loud.is_some_and(|t| t.elapsed() < Duration::from_secs(5)) as u8, Ordering::Relaxed);
-                sleep_unless(&st, Duration::from_secs(2));
-            }
-        });
-        Listener { loud, apps, stop, thread: Some(thread) }
+    /// No poll thread: `loud()` is `None`, no app is playing and loudness sampling follows `sample_loudness`.
+    fn idle() -> Listener {
+        Listener {
+            loud: Arc::default(),
+            apps: Arc::default(),
+            sample_loudness: Arc::new(AtomicBool::new(true)),
+            sample_gen: Arc::default(),
+            stop: Arc::default(),
+            thread: None,
+        }
     }
 
+    pub fn start_with(sample_loudness: bool) -> Listener {
+        let mut listener = Listener::idle();
+        listener.sample_loudness.store(sample_loudness, Ordering::Relaxed);
+        let (l, st, ap) = (Arc::clone(&listener.loud), Arc::clone(&listener.stop), Arc::clone(&listener.apps));
+        let (sample, sgen) = (Arc::clone(&listener.sample_loudness), Arc::clone(&listener.sample_gen));
+        listener.thread = Some(thread::spawn(move || {
+            let mut last_loud: Option<Instant> = None;
+            let mut seen_apps = HashMap::new();
+            while !st.load(Ordering::Relaxed) {
+                let json = sink_inputs_json().unwrap_or_default();
+                let apps = hold_playing_apps(&mut seen_apps, parse_playing_audio_apps(&json), Instant::now(), APP_AUDIO_HOLD);
+                if let Ok(mut a) = ap.lock() {
+                    *a = apps;
+                }
+                let epoch = sgen.load(Ordering::Acquire);
+                let on = sample.load(Ordering::Relaxed);
+                let code = poll_loud(on, &mut last_loud, || others_loud(&json, || sample.load(Ordering::Relaxed) && sgen.load(Ordering::Acquire) == epoch));
+                if sgen.load(Ordering::Acquire) == epoch {
+                    if sample.load(Ordering::Relaxed) {
+                        l.store(code, Ordering::Relaxed);
+                    } else {
+                        last_loud = None;
+                        l.store(1, Ordering::Relaxed);
+                    }
+                } else if !sample.load(Ordering::Relaxed) {
+                    last_loud = None;
+                }
+                sleep_unless(&st, Duration::from_secs(2));
+            }
+        }));
+        listener
+    }
+
+    /// Loudness sampling, on by default, records every other stream for 300 ms per poll. Turn it
+    /// off when nothing reads [`Listener::loud`]; `playing_apps()` is unaffected.
+    /// Turning sampling back on resets `loud()` to `None` until the next poll finishes so callers
+    /// that mute on unknown loudness stay muted instead of trusting an old `Some(false)`.
+    pub fn set_sample_loudness(&self, on: bool) {
+        let prev = self.sample_loudness.swap(on, Ordering::AcqRel);
+        if prev != on {
+            self.sample_gen.fetch_add(1, Ordering::AcqRel);
+            if on {
+                self.loud.store(0, Ordering::Relaxed);
+            } else {
+                self.loud.store(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// `None` before the first poll. `Some(true)` when another app was heard in the last 5 seconds.
+    /// A poll with sampling off gives `Some(false)`.
     pub fn loud(&self) -> Option<bool> {
         match self.loud.load(Ordering::Relaxed) {
             0 => None,
@@ -207,8 +251,8 @@ impl Listener {
         }
     }
 
-    /// The [`parse_playing_audio_apps`] result of the last 2-second poll, without blocking on
-    /// `pactl`. Empty before the first poll.
+    /// The [`parse_playing_audio_apps`] names of the last 2-second poll and of earlier polls less
+    /// than 5 seconds old, sorted, without blocking on `pactl`. Empty before the first poll.
     pub fn playing_apps(&self) -> Vec<String> {
         self.apps.lock().map(|a| a.clone()).unwrap_or_default()
     }
@@ -226,6 +270,7 @@ impl Drop for Listener {
 const MAX_SINK_INPUTS_BYTES: usize = 2 * 1024 * 1024;
 const MAX_AUDIO_APP_LEN: usize = 256;
 const MAX_AUDIO_APPS: usize = 256;
+const APP_AUDIO_HOLD: Duration = Duration::from_secs(5);
 const AUDIO_APP_KEYS: [&str; 3] = ["application.name", "application.process.binary", "application.id"];
 
 fn read_capped(r: impl Read, cap: usize) -> Option<String> {
@@ -270,8 +315,39 @@ pub fn parse_playing_audio_apps(json: &str) -> Vec<String> {
         .collect()
 }
 
-fn others_loud(json: &str) -> bool {
-    other_streams(json).into_iter().any(|i| is_loud(&sample(i)))
+/// Adds `current` to `seen` (lowercase name to display name and time last seen) and returns the
+/// display names seen less than `hold` ago, so a gap between two tracks does not drop an app.
+/// Past [`MAX_AUDIO_APPS`] the longest unseen are forgotten.
+fn hold_playing_apps(seen: &mut HashMap<String, (String, Instant)>, current: Vec<String>, now: Instant, hold: Duration) -> Vec<String> {
+    for name in current {
+        seen.insert(name.to_lowercase(), (name, now));
+    }
+    seen.retain(|_, (_, last)| now.saturating_duration_since(*last) < hold);
+    if seen.len() > MAX_AUDIO_APPS {
+        let mut oldest: Vec<(Instant, String)> = seen.iter().map(|(key, (_, last))| (*last, key.clone())).collect();
+        oldest.sort_unstable();
+        for (_, key) in oldest.into_iter().take(seen.len() - MAX_AUDIO_APPS) {
+            seen.remove(&key);
+        }
+    }
+    let mut names: Vec<String> = seen.values().map(|(name, _)| name.clone()).collect();
+    names.sort_unstable();
+    names
+}
+
+/// The `Listener::loud` code of one poll: 2 while another app was heard in the last 5 seconds,
+/// else 1. With `sample` off, `hear` never runs and the 5-second memory is cleared.
+fn poll_loud(sample: bool, last_loud: &mut Option<Instant>, hear: impl FnOnce() -> bool) -> u8 {
+    if !sample {
+        *last_loud = None;
+    } else if hear() {
+        *last_loud = Some(Instant::now());
+    }
+    1 + last_loud.is_some_and(|t| t.elapsed() < Duration::from_secs(5)) as u8
+}
+
+fn others_loud(json: &str, still_on: impl Fn() -> bool) -> bool {
+    other_streams(json).into_iter().take_while(|_| still_on()).any(|i| is_loud(&sample(i)))
 }
 
 fn other_streams(json: &str) -> Vec<u64> {
@@ -552,6 +628,71 @@ mod tests {
         let apps = parse_playing_audio_apps(&serde_json::Value::Array(streams).to_string());
         assert_eq!(apps.len(), MAX_AUDIO_APPS);
         assert_eq!(apps[0], longest);
+    }
+
+    fn names(n: &[&str]) -> Vec<String> {
+        n.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn a_gone_app_is_held_until_the_hold_elapses_and_reappearing_restarts_it() {
+        let (mut seen, t0, hold) = (HashMap::new(), Instant::now(), Duration::from_secs(5));
+        let mut at = |ms: u64, current: &[&str]| hold_playing_apps(&mut seen, names(current), t0 + Duration::from_millis(ms), hold);
+        assert_eq!(at(0, &["mpv", "Spotify"]), ["Spotify", "mpv"]);
+        assert_eq!(at(4999, &[]), ["Spotify", "mpv"]);
+        assert_eq!(at(4999, &["mpv"]), ["Spotify", "mpv"]);
+        assert_eq!(at(5000, &[]), ["mpv"]);
+        assert_eq!(at(9998, &[]), ["mpv"]);
+        assert!(at(9999, &[]).is_empty());
+    }
+
+    #[test]
+    fn held_apps_are_deduplicated_ignoring_case_and_show_the_latest_casing() {
+        let (mut seen, t0) = (HashMap::new(), Instant::now());
+        hold_playing_apps(&mut seen, names(&["Firefox"]), t0, APP_AUDIO_HOLD);
+        let held = hold_playing_apps(&mut seen, names(&["FIREFOX", "firefox"]), t0 + Duration::from_secs(1), APP_AUDIO_HOLD);
+        assert_eq!(held, ["firefox"]);
+    }
+
+    #[test]
+    fn held_apps_are_capped_by_evicting_the_oldest() {
+        let (mut seen, t0) = (HashMap::new(), Instant::now());
+        let batch = |prefix: &str, n: usize| (0..n).map(|i| format!("{prefix}{i:03}")).collect::<Vec<_>>();
+        hold_playing_apps(&mut seen, batch("old", MAX_AUDIO_APPS), t0, APP_AUDIO_HOLD);
+        let held = hold_playing_apps(&mut seen, batch("new", 10), t0 + Duration::from_secs(1), APP_AUDIO_HOLD);
+        assert_eq!((held.len(), seen.len()), (MAX_AUDIO_APPS, MAX_AUDIO_APPS));
+        assert_eq!(held.iter().filter(|n| n.starts_with("new")).count(), 10);
+        assert_eq!(held.iter().filter(|n| n.starts_with("old")).count(), MAX_AUDIO_APPS - 10);
+        let held = hold_playing_apps(&mut seen, batch("flood", MAX_AUDIO_APPS * 2), t0 + Duration::from_secs(2), APP_AUDIO_HOLD);
+        assert_eq!((held.len(), seen.len()), (MAX_AUDIO_APPS, MAX_AUDIO_APPS));
+        assert!(held.iter().all(|n| n.starts_with("flood")));
+    }
+
+    #[test]
+    fn a_listener_samples_loudness_until_told_not_to() {
+        let l = Listener::idle();
+        assert!(l.sample_loudness.load(Ordering::Relaxed));
+        assert_eq!(l.loud(), None);
+        l.set_sample_loudness(false);
+        assert!(!l.sample_loudness.load(Ordering::Relaxed));
+        assert_eq!(l.loud(), Some(false));
+        l.set_sample_loudness(true);
+        assert!(l.sample_loudness.load(Ordering::Relaxed));
+        assert_eq!(l.loud(), None);
+    }
+
+    #[test]
+    fn without_sampling_a_poll_reports_silence_and_forgets_earlier_sound() {
+        let l = Listener::idle();
+        let mut last_loud = None;
+        let mut poll = |sample: bool, hear: &dyn Fn() -> bool| {
+            l.loud.store(poll_loud(sample, &mut last_loud, hear), Ordering::Relaxed);
+            l.loud()
+        };
+        assert_eq!(poll(true, &|| true), Some(true));
+        assert_eq!(poll(true, &|| false), Some(true));
+        assert_eq!(poll(false, &|| panic!("sampled while off")), Some(false));
+        assert_eq!(poll(true, &|| false), Some(false));
     }
 
     #[test]

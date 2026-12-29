@@ -31,6 +31,7 @@ const VIDEO_VERT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/video.vert.s
 const BLOOM_FRAG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/bloom.frag.spv"));
 const VIDEO_FRAG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/video.frag.spv"));
 const SHADOW_VERT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shadow.vert.spv"));
+const TRANSITION_FRAG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/transition.frag.spv"));
 const INST_BYTES: u64 = 64;
 const MAX_PARTICLE_INSTANCES: usize = 20_000;
 const MAX_EVENT_POOL: usize = 16;
@@ -846,6 +847,42 @@ unsafe fn present(d: &ash::Device, cb: vk::CommandBuffer, img: vk::Image, [from,
     gvk::barrier(d, cb, img, vk::ImageLayout::TRANSFER_DST_OPTIMAL, to, 1);
 }
 
+/// A playlist transition in progress. Everything here is freed when it ends, so a renderer
+/// holds no transition memory between changes.
+struct Transition {
+    /// The old wallpaper's last frame.
+    prev: Texture,
+    /// The new wallpaper's frame, drawn here first, at the size of what it shows on.
+    next: Option<Texture>,
+    pipe: vk::Pipeline,
+    pool: vk::DescriptorPool,
+    /// `transition.frag`'s binding 0 is `prev`, binding 1 `next`.
+    set: vk::DescriptorSet,
+    mode: u8,
+    seed: f32,
+    started: std::time::Instant,
+    secs: f32,
+}
+
+impl Transition {
+    fn progress(&self) -> f32 {
+        self.started.elapsed().as_secs_f32() / self.secs
+    }
+
+    fn destroy(self, gpu: &Gpu) {
+        let d = &gpu.device;
+        unsafe {
+            let _ = d.device_wait_idle();
+            d.destroy_pipeline(self.pipe, None);
+            d.destroy_descriptor_pool(self.pool, None);
+        }
+        destroy_tex(gpu, self.prev);
+        if let Some(n) = self.next {
+            destroy_tex(gpu, n);
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct LastView {
     rect: vk::Rect2D,
@@ -953,6 +990,7 @@ pub struct Renderer {
     lights: Vec<scene::Light>,
     scratch: Vec<Inst>,
     pub notes: Vec<String>,
+    transition: Option<Transition>,
 }
 
 fn shader(d: &ash::Device, code: &[u8]) -> R<vk::ShaderModule> {
@@ -1187,6 +1225,7 @@ impl Renderer {
                 lights: vec![],
                 scratch: vec![],
                 notes: vec![],
+                transition: None,
             })
         }
     }
@@ -2563,6 +2602,7 @@ impl Renderer {
     }
 
     pub fn unload(&mut self, gpu: &Gpu) {
+        self.end_transition(gpu);
         let d = &gpu.device;
         unsafe {
             let _ = d.device_wait_idle();
@@ -3375,7 +3415,143 @@ impl Renderer {
         }
     }
 
+    /// Whether a scene or video is loaded and can draw.
+    pub fn is_loaded(&self) -> bool {
+        self.pool != vk::DescriptorPool::null()
+    }
+
+    /// The frame showing now, drawn once more into a new texture `extent` big (on the GPU), for a
+    /// transition to start from. None when nothing is loaded.
+    pub fn snapshot(&mut self, gpu: &Gpu, extent: vk::Extent2D) -> R<Option<Texture>> {
+        if !self.is_loaded() {
+            return Ok(None);
+        }
+        let tex = Texture::target(gpu, self.format, extent.width, extent.height, 1)?;
+        let to = std::mem::replace(&mut self.final_layout, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        // the time of the last frame: scripts, timelines and particles do not move
+        let time = self.last_time;
+        let done = gpu.one_shot(|cb| self.record(gpu, cb, tex.image, tex.rt_view, extent, time));
+        self.final_layout = to;
+        if let Err(e) = done {
+            destroy_tex(gpu, tex);
+            return Err(e);
+        }
+        Ok(Some(tex))
+    }
+
+    /// Show the wallpaper just loaded through transition `mode` (`0..TRANSITION_COUNT`) from `prev`
+    /// (a `snapshot`) over `secs`. Takes `prev` either way; with nothing loaded it is freed.
+    pub fn start_transition(&mut self, gpu: &Gpu, prev: Texture, mode: u8, secs: f32, seed: f32) -> R<()> {
+        self.end_transition(gpu);
+        if !self.is_loaded() || secs <= 0.0 {
+            destroy_tex(gpu, prev);
+            return Ok(());
+        }
+        let d = &gpu.device;
+        let sizes = [vk::DescriptorPoolSize { ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER, descriptor_count: FX_SLOTS as u32 }];
+        let parts = unsafe {
+            Self::build_video_pipeline(d, self.format, self.refract_layout, TRANSITION_FRAG, Blend::Opaque).and_then(|pipe| {
+                let pool = match d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&sizes), None) {
+                    Ok(pool) => pool,
+                    Err(e) => {
+                        d.destroy_pipeline(pipe, None);
+                        return Err(e.into());
+                    }
+                };
+                match d.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&[self.fx_set_layout])) {
+                    Ok(sets) => Ok((pipe, pool, sets[0])),
+                    Err(e) => {
+                        d.destroy_descriptor_pool(pool, None);
+                        d.destroy_pipeline(pipe, None);
+                        Err(e.into())
+                    }
+                }
+            })
+        };
+        let (pipe, pool, set) = match parts {
+            Ok(parts) => parts,
+            Err(e) => {
+                destroy_tex(gpu, prev);
+                return Err(e);
+            }
+        };
+        for b in 0..FX_SLOTS as u32 {
+            self.write_set(gpu, set, b, if b == 0 { prev.view } else { self.dummy.view });
+        }
+        let started = std::time::Instant::now();
+        self.transition = Some(Transition { prev, next: None, pipe, pool, set, mode, seed, started, secs });
+        Ok(())
+    }
+
+    /// Whether a transition still draws; the caller keeps drawing frames until it ends.
+    pub fn in_transition(&self) -> bool {
+        self.transition.is_some()
+    }
+
+    /// Stop a transition (if one runs) and free its memory; the next frame shows the new wallpaper.
+    pub fn end_transition(&mut self, gpu: &Gpu) {
+        if let Some(tr) = self.transition.take() {
+            tr.destroy(gpu);
+        }
+    }
+
+    /// Draw a frame into `swap_image`: the wallpaper, or while a transition runs, the old frame giving
+    /// way to the new one. Leaves the image in `final_layout`.
     pub fn record(&mut self, gpu: &Gpu, cb: vk::CommandBuffer, swap_image: vk::Image, swap_view: vk::ImageView, extent: vk::Extent2D, time: f32) {
+        let Some(mut tr) = self.transition.take() else {
+            return self.record_frame(gpu, cb, swap_image, swap_view, extent, time);
+        };
+        let t = tr.progress();
+        if t >= 1.0 {
+            tr.destroy(gpu);
+            return self.record_frame(gpu, cb, swap_image, swap_view, extent, time);
+        }
+        if tr.next.as_ref().is_none_or(|n| (n.width, n.height) != (extent.width, extent.height)) {
+            match Texture::target(gpu, self.format, extent.width, extent.height, 1) {
+                Ok(n) => {
+                    self.write_set(gpu, tr.set, 1, n.view);
+                    if let Some(old) = tr.next.replace(n) {
+                        destroy_tex(gpu, old);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("rust-lwpe: transition skipped: {e}");
+                    tr.destroy(gpu);
+                    return self.record_frame(gpu, cb, swap_image, swap_view, extent, time);
+                }
+            }
+        }
+        let next = tr.next.as_ref().expect("next frame target");
+        let to = std::mem::replace(&mut self.final_layout, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        self.record_frame(gpu, cb, next.image, next.rt_view, extent, time);
+        self.final_layout = to;
+        let d = &gpu.device;
+        let area = vk::Rect2D { offset: vk::Offset2D::default(), extent };
+        let aspect = extent.width as f32 / extent.height.max(1) as f32;
+        let push = Push { mvp: Mat4::IDENTITY.to_cols_array(), uv: [t.max(0.0), tr.mode as f32, aspect, tr.seed], color: [1.0; 4], size: [1.0, 1.0], extra: [0.0; 2] };
+        unsafe {
+            gvk::barrier(d, cb, swap_image, vk::ImageLayout::UNDEFINED, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, 1);
+            let att = [vk::RenderingAttachmentInfo::default()
+                .image_view(swap_view)
+                .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .load_op(vk::AttachmentLoadOp::CLEAR)
+                .store_op(vk::AttachmentStoreOp::STORE)
+                .clear_value(vk::ClearValue { color: vk::ClearColorValue { float32: [0.0, 0.0, 0.0, 1.0] } })];
+            d.cmd_begin_rendering(cb, &vk::RenderingInfo::default().render_area(area).layer_count(1).color_attachments(&att));
+            d.cmd_set_viewport(cb, 0, &[viewport(area)]);
+            d.cmd_set_scissor(cb, 0, &[area]);
+            d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, tr.pipe);
+            d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::GRAPHICS, self.refract_layout, 0, &[tr.set], &[]);
+            d.cmd_push_constants(cb, self.refract_layout, vk::ShaderStageFlags::VERTEX, 0, bytes(std::slice::from_ref(&push)));
+            d.cmd_bind_vertex_buffers(cb, 0, &[self.quad_ndc.0], &[0]);
+            d.cmd_draw(cb, 6, 1, 0, 0);
+            d.cmd_end_rendering(cb);
+            gvk::barrier(d, cb, swap_image, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, to, 1);
+        }
+        self.transition = Some(tr);
+    }
+
+    fn record_frame(&mut self, gpu: &Gpu, cb: vk::CommandBuffer, swap_image: vk::Image, swap_view: vk::ImageView, extent: vk::Extent2D, time: f32) {
         let to = self.final_layout;
         let dt = (time - self.last_time).clamp(0.0, 0.25);
         self.last_time = time;

@@ -393,6 +393,142 @@ const DAYNIGHT_SOURCES: [(&str, &str); 3] = [("user", "Times below"), ("theme", 
 
 const WEEKDAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 
+/// Wallpaper Engine playlist `settings.transition` values and labels, in its order. The 27 after
+/// Random are ids `"0"` to `"26"` (`src/playlist.rs::TRANSITION_COUNT`).
+const TRANSITIONS: [(&str, &str); 30] = [
+    ("-2", "None (reduce flicker)"),
+    ("none", "None"),
+    ("random", "Random"),
+    ("0", "Fade"),
+    ("1", "Mosaic"),
+    ("2", "Diffuse"),
+    ("3", "Horizontal slide"),
+    ("4", "Vertical slide"),
+    ("5", "Horizontal fade"),
+    ("6", "Vertical fade"),
+    ("7", "Clouds"),
+    ("8", "Burnt paper"),
+    ("9", "Circular"),
+    ("10", "Zipper"),
+    ("11", "Door"),
+    ("12", "Lines"),
+    ("13", "Zoom"),
+    ("14", "Drip"),
+    ("15", "Pixelate"),
+    ("16", "Bricks"),
+    ("17", "Paint"),
+    ("18", "Fade to black"),
+    ("19", "Twister"),
+    ("20", "Black hole"),
+    ("21", "CRT"),
+    ("22", "Radial wipe"),
+    ("23", "Glass shatter"),
+    ("24", "Bullets"),
+    ("25", "Ice"),
+    ("26", "Boilover"),
+];
+
+/// The transitions `transitionpool` picks from: every entry after None and Random.
+const TRANSITION_EFFECTS: usize = TRANSITIONS.len() - 3;
+
+/// Wallpaper Engine's `transitiontime` slider: 0 to 3000 ms in steps of 50, 1500 by default.
+const MAX_TRANSITION_MS: u64 = 3000;
+const DEFAULT_TRANSITION_MS: u64 = 1500;
+
+/// Matches `src/playlist.rs::MAX_TRANSITION_POOL_ENTRIES`.
+const MAX_TRANSITION_POOL_ENTRIES: usize = 64;
+
+/// `settings.transitiontime` as the daemon reads it: clamped to the slider, 1500 when absent or not a number.
+fn transition_ms(s: &Value) -> u64 {
+    s["transitiontime"].as_f64().filter(|ms| ms.is_finite()).map_or(DEFAULT_TRANSITION_MS, |ms| ms.clamp(0.0, MAX_TRANSITION_MS as f64) as u64)
+}
+
+/// `settings.transition`; a playlist without one (or with an unknown one) switches without a transition.
+fn playlist_transition(s: &Value) -> &'static str {
+    TRANSITIONS.iter().find(|(v, _)| s["transition"].as_str() == Some(*v)).map_or("none", |(v, _)| *v)
+}
+
+/// `settings.transitionpool` as one flag per transition; without the array all are enabled.
+fn transition_pool(s: &Value) -> [bool; TRANSITION_EFFECTS] {
+    let Some(ids) = s["transitionpool"].as_array() else { return [true; TRANSITION_EFFECTS] };
+    let mut on = [false; TRANSITION_EFFECTS];
+    for id in ids.iter().take(MAX_TRANSITION_POOL_ENTRIES).filter_map(Value::as_str) {
+        if let Some(i) = TRANSITIONS[3..].iter().position(|(v, _)| *v == id) {
+            on[i] = true;
+        }
+    }
+    on
+}
+
+/// Writes `settings.transitionpool` as Wallpaper Engine does: no key when all are enabled.
+fn set_transition_pool(s: &mut Value, on: &[bool; TRANSITION_EFFECTS]) {
+    if on.iter().all(|&b| b) {
+        if let Some(settings) = s.as_object_mut() {
+            settings.remove("transitionpool");
+        }
+    } else {
+        s["transitionpool"] = TRANSITIONS[3..].iter().zip(on).filter(|(_, b)| **b).map(|((v, _), _)| Value::from(*v)).collect();
+    }
+}
+
+/// The Transition drop-down, its time, and for Random the transitions it picks from.
+fn transition_settings(ui: &mut egui::Ui, s: &mut Value) {
+    let prev = playlist_transition(s);
+    let mut value = prev;
+    ui.horizontal(|ui| {
+        let l = ui.label("Transition");
+        egui::ComboBox::from_id_salt("pl_transition")
+            .selected_text(TRANSITIONS.iter().find(|(v, _)| *v == prev).map_or("", |(_, text)| *text))
+            .show_ui(ui, |ui| {
+                for &(v, text) in &TRANSITIONS {
+                    ui.selectable_value(&mut value, v, text);
+                }
+            })
+            .response
+            .labelled_by(l.id);
+    });
+    if value != prev {
+        s["transition"] = value.into();
+    }
+    if matches!(value, "none" | "-2") {
+        return;
+    }
+    let orig = transition_ms(s);
+    let mut ms = orig;
+    ui.horizontal(|ui| {
+        let l = ui.label("Transition time");
+        // Edits: a saved time off the 50 ms steps shows as it is instead of being rounded on open.
+        let slider = egui::Slider::new(&mut ms, 0..=MAX_TRANSITION_MS).step_by(50.0).suffix(" ms").clamping(egui::SliderClamping::Edits);
+        ui.add(slider).labelled_by(l.id);
+    });
+    if ms != orig {
+        s["transitiontime"] = ms.into();
+    }
+    if value != "random" {
+        return;
+    }
+    let was = transition_pool(s);
+    let mut on = was;
+    egui::CollapsingHeader::new("Random transitions").id_salt("pl_transition_pool").show(ui, |ui| {
+        ui.horizontal(|ui| {
+            if ui.button("Enable all").clicked() {
+                on = [true; TRANSITION_EFFECTS];
+            }
+            if ui.button("Disable all").clicked() {
+                on = [false; TRANSITION_EFFECTS];
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            for (flag, (_, text)) in on.iter_mut().zip(&TRANSITIONS[3..]) {
+                ui.checkbox(flag, *text);
+            }
+        });
+    });
+    if on != was {
+        set_transition_pool(s, &on);
+    }
+}
+
 fn playlist_mode(raw: Option<&str>) -> &'static str {
     match raw {
         Some("daytime") => "daytime",
@@ -1322,6 +1458,7 @@ impl App {
             if video_sequence != was_vs {
                 s["videosequence"] = video_sequence.into();
             }
+            transition_settings(ui, s);
             ui.separator();
             let mut st = model::starts(pl);
             let n = st.len();
@@ -2982,6 +3119,73 @@ esac
             });
             assert_eq!(s, settings);
         }
+    }
+
+    #[test]
+    fn showing_transition_settings_writes_nothing() {
+        for settings in [
+            serde_json::json!({"mode": "timer", "delay": 60}),
+            serde_json::json!({"transition": "-2"}),
+            serde_json::json!({"transition": "unknown", "transitiontime": "fast"}),
+            serde_json::json!({"transition": "13", "transitiontime": 9000}),
+            serde_json::json!({"transition": "random", "transitiontime": 1234}),
+            serde_json::json!({"transition": "0", "transitiontime": 650.5}),
+            serde_json::json!({"transition": "random", "transitionpool": []}),
+            serde_json::json!({"transition": "random", "transitionpool": ["3", "x", "3"]}),
+        ] {
+            let mut s = settings.clone();
+            let ctx = egui::Context::default();
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| transition_settings(ui, &mut s));
+            });
+            assert_eq!(s, settings);
+        }
+    }
+
+    #[test]
+    fn transitions_match_wallpaper_engine_ids_and_default_to_none() {
+        assert_eq!(TRANSITION_EFFECTS, 27);
+        for (i, (v, _)) in TRANSITIONS[3..].iter().enumerate() {
+            assert_eq!(*v, i.to_string());
+        }
+        assert_eq!(TRANSITIONS[3].1, "Fade");
+        assert_eq!(TRANSITIONS[29].1, "Boilover");
+        assert_eq!(playlist_transition(&serde_json::json!({})), "none");
+        assert_eq!(playlist_transition(&serde_json::json!({"transition": 5})), "none");
+        assert_eq!(playlist_transition(&serde_json::json!({"transition": "-2"})), "-2");
+        assert_eq!(playlist_transition(&serde_json::json!({"transition": "26"})), "26");
+        assert_eq!(transition_ms(&serde_json::json!({})), 1500);
+        assert_eq!(transition_ms(&serde_json::json!({"transitiontime": 9000})), 3000);
+        assert_eq!(transition_ms(&serde_json::json!({"transitiontime": -5})), 0);
+        assert_eq!(transition_ms(&serde_json::json!({"transitiontime": 1234.9})), 1234);
+        assert_eq!(transition_ms(&serde_json::json!({"transitiontime": "1000"})), 1500);
+    }
+
+    #[test]
+    fn transition_pool_enable_all_drops_the_key_and_keeps_every_other_setting() {
+        let mut s = serde_json::json!({
+            "mode": "daynight", "delay": 30, "order": "sorted", "daynighttiming": "never", "daynightsource": "location",
+            "latitude": 1.5, "longitude": 2.5, "sunrise": 400, "sunset": 1100, "transition": "random", "transitiontime": 650, "extra": {"k": 1}
+        });
+        let before = s.clone();
+        assert_eq!(transition_pool(&s), [true; TRANSITION_EFFECTS], "no key: all enabled");
+
+        set_transition_pool(&mut s, &[false; TRANSITION_EFFECTS]);
+        assert_eq!(s["transitionpool"], serde_json::json!([]), "Disable all");
+        assert_eq!(transition_pool(&s), [false; TRANSITION_EFFECTS]);
+
+        let mut some = [false; TRANSITION_EFFECTS];
+        (some[0], some[13], some[26]) = (true, true, true);
+        set_transition_pool(&mut s, &some);
+        assert_eq!(s["transitionpool"], serde_json::json!(["0", "13", "26"]));
+        assert_eq!(transition_pool(&s), some);
+
+        set_transition_pool(&mut s, &[true; TRANSITION_EFFECTS]);
+        assert_eq!(s, before, "Enable all removes the key and nothing else changed");
+
+        let read = transition_pool(&serde_json::json!({"transitionpool": ["26", "27", "-2", 4, "04", "26"]}));
+        assert_eq!(read.iter().filter(|&&b| b).count(), 1);
+        assert!(read[26]);
     }
 
     #[test]
