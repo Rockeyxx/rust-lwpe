@@ -958,9 +958,13 @@ impl ScriptRuntime {
             if gate.is_some_and(|id| !self.watched.contains(&id)) {
                 continue;
             }
-            // scripts see layer angles in degrees; keyframes hold radians like scene.json
-            let v = if matches!(player.tracks[i].target, ScriptTarget::Angles(_)) { v.map(f32::to_degrees) } else { v };
-            let _ = if player.tracks[i].n == 1 { write!(code, "{dst} = {};", v[0]) } else { write!(code, "{dst} = new Vec3({}, {}, {});", v[0], v[1], v[2]) };
+            // scripts see layer angles in degrees and visible as a JS boolean (rquickjs rejects numeric bool reads)
+            if matches!(player.tracks[i].target, ScriptTarget::Visible(_)) {
+                let _ = write!(code, "{dst} = {};", v[0] >= 0.5);
+            } else {
+                let v = if matches!(player.tracks[i].target, ScriptTarget::Angles(_)) { v.map(f32::to_degrees) } else { v };
+                let _ = if player.tracks[i].n == 1 { write!(code, "{dst} = {};", v[0]) } else { write!(code, "{dst} = new Vec3({}, {}, {});", v[0], v[1], v[2]) };
+            }
         }
         patch.layers.retain(|l| !self.watched.contains(&l.id));
         if !self.anims.is_empty() {
@@ -1551,5 +1555,39 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let l = patch.layers.iter().find(|l| l.id == 1).expect("angles patch");
         assert!((l.angles[1] - std::f32::consts::PI).abs() < 1e-4 && (l.angles[2] - std::f32::consts::FRAC_PI_2).abs() < 1e-4, "{:?}", l.angles);
+    }
+
+    #[test]
+    fn visible_timeline_syncs_bool_to_watched_layer() {
+        let global = crate::ctl::assets().unwrap_or_default();
+        if !global.exists() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("rust_lwpe_vis_tl_script_{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("models")).unwrap();
+        std::fs::create_dir_all(dir.join("materials")).unwrap();
+        std::fs::write(dir.join("models/m.mdl"), crate::mdl::static_mdl_bytes("materials/m.json")).unwrap();
+        std::fs::write(dir.join("materials/m.json"), r#"{"passes":[{"shader":"generic4"}]}"#).unwrap();
+        std::fs::write(
+            dir.join("scene.json"),
+            r#"{"objects":[{"id":1,"name":"ball","model":"models/m.mdl","perspective":true,"alpha":{"script":"export function update(v){ return v; }","value":1.0},"visible":{"value":true,"animation":{"options":{"fps":10,"length":10,"mode":"loop"},"c0":[{"frame":0,"value":true,"step":true},{"frame":5,"value":false,"step":true}]}}}]}"#,
+        )
+        .unwrap();
+        let a = Assets::open(&dir, Some(global)).unwrap();
+        let sc = crate::scene::load(&a).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut player = Player::new(&sc.timelines, &sc.all_layers).expect("visible timeline");
+        let mut rt = ScriptRuntime::new(&sc, &a).unwrap();
+        // Prime `watched` on tick 0 so subsequent frames flow through the JS snapshot.
+        let _ = rt.tick(0.0, 0.0);
+        let vals = player.advance(0.6); // frame 6 -> visible false
+        let mut tl_patch = player.patch(&vals);
+        rt.sync_timelines(&player, &vals, &mut tl_patch);
+        assert!(!tl_patch.layers.iter().any(|l| l.id == 1), "watched layer should flow via JS snapshot");
+        let patch = rt.tick(0.6, 0.6);
+        let l = patch.layers.iter().find(|l| l.id == 1).expect("watched layer patch");
+        assert!(!l.visible, "expected JS bool false from visible timeline");
+        let is_bool: bool = rt.ctx.with(|ctx| ctx.eval("typeof __layers['1'].visible === 'boolean' && __layers['1'].visible === false")).unwrap();
+        assert!(is_bool);
     }
 }
