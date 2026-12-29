@@ -99,31 +99,56 @@ if (typeof Vec4 !== 'undefined') {
     });
   }
 }
-globalThis.localStorage = globalThis.localstorage = {
-  __stores: { screen: Object.create(null), global: Object.create(null) },
-  __bucket(loc) { return loc === 'global' ? 'global' : 'screen'; },
-  get(k, loc) {
-    const s = this.__stores[this.__bucket(loc)];
-    k = String(k);
-    return Object.prototype.hasOwnProperty.call(s, k) ? s[k] : null;
-  },
-  set(k, v, loc) {
-    const s = this.__stores[this.__bucket(loc)];
-    s[String(k)] = (v === null || v === undefined) ? '' : (typeof v === 'object' && v.toConfigString ? v.toConfigString() : String(v));
-  },
-  delete(k, loc) {
-    const s = this.__stores[this.__bucket(loc)];
-    k = String(k);
-    if (!Object.prototype.hasOwnProperty.call(s, k)) return false;
-    delete s[k];
+// ILocalStorage as scenescript64.dll does it: keys must be strings, values are kept as JSON, a missing key reads
+// undefined, and set(key, undefined) removes the key from the screen location whatever its location argument says.
+globalThis.localStorage = globalThis.localstorage = (function() {
+  const LIMIT = 100000; // bytes of serialized values per location (lib.sceneScript.d.ts); the same again for keys
+  const empty = () => ({ items: new Map(), values: 0, keys: 0 });
+  const stores = { screen: empty(), global: empty() };
+  const bucket = loc => loc === 'global' ? 'global' : 'screen';
+  const key = k => {
+    if (typeof k !== 'string') throw new TypeError('LocalStorage key not a string.');
+    return k;
+  };
+  // UTF-8 length, counted only as far as needed to know it is over LIMIT
+  const bytes = s => {
+    let n = 0;
+    for (let i = 0; i < s.length && n <= LIMIT; i++) {
+      const c = s.charCodeAt(i);
+      n += c < 0x80 ? 1 : c < 0x800 || (c >= 0xd800 && c <= 0xdfff) ? 2 : 3;
+    }
+    return n;
+  };
+  const drop = (s, k) => {
+    const e = s.items.get(k);
+    if (!e) return false;
+    s.items.delete(k);
+    s.values -= e.size;
+    s.keys -= e.keySize;
     return true;
-  },
-  remove(k, loc) { return this.delete(k, loc); },
-  clear(loc) {
-    this.__stores[this.__bucket(loc)] = Object.create(null);
-    return true;
-  }
-};
+  };
+  return {
+    get(k, loc) {
+      const e = stores[bucket(loc)].items.get(key(k));
+      return e ? JSON.parse(e.json) : undefined;
+    },
+    set(k, v, loc) {
+      k = key(k);
+      if (v === undefined) { drop(stores.screen, k); return; }
+      const json = JSON.stringify(v) ?? 'null';
+      const s = stores[bucket(loc)], old = s.items.get(k);
+      const size = bytes(json), keySize = old ? old.keySize : bytes(k);
+      const values = s.values - (old ? old.size : 0) + size, keys = s.keys + (old ? 0 : keySize);
+      if (values > LIMIT || keys > LIMIT) throw new Error('LocalStorageSet failed: over 100000 bytes.');
+      s.items.set(k, { json, size, keySize });
+      s.values = values;
+      s.keys = keys;
+    },
+    delete(k, loc) { return drop(stores[bucket(loc)], key(k)); },
+    remove(k, loc) { return this.delete(k, loc); },
+    clear(loc) { stores[bucket(loc)] = empty(); return true; }
+  };
+})();
 Object.defineProperties(globalThis.localStorage, {
   LOCATION_GLOBAL: { value: 'global', writable: false, enumerable: true, configurable: false },
   LOCATION_SCREEN: { value: 'screen', writable: false, enumerable: true, configurable: false }
@@ -304,10 +329,7 @@ globalThis.thisScene = {
     if (Number.isFinite(z) && z > 0) c.zoom = z;
     c.dirty = true;
     return true;
-  },
-  clearcolor: new Vec3(0,0,0),
-  ambientcolor: new Vec3(0.3,0.3,0.3),
-  skylightcolor: new Vec3(0.3,0.3,0.3)
+  }
 };
 // The scene camera scripts see; `dirty` and `fovDirty` mark what the renderer has not picked up yet.
 globalThis.__cam = { eye: [0, 0, 0], center: [0, 0, -1], up: [0, 1, 0], zoom: 1, fov: 50, dirty: false, fovDirty: false };
@@ -324,7 +346,8 @@ globalThis.__camOk = function(eye, center, up) {
 Object.defineProperty(globalThis.thisScene, 'fov', {
   get() { return globalThis.__cam.fov; },
   set(v) {
-    const n = Number(v);
+    // numbers and numeric strings only: Number() would read null, '', false and [] as 0
+    const n = typeof v === 'number' ? v : typeof v === 'string' && v.trim() !== '' ? Number(v) : NaN;
     if (!Number.isFinite(n)) return;
     const f = Math.min(179, Math.max(1, n));
     if (f !== globalThis.__cam.fov) { globalThis.__cam.fov = f; globalThis.__cam.fovDirty = true; }
@@ -528,6 +551,11 @@ globalThis.__startupScripts = function() {
       try { s.mod._applyUser(Object.assign({}, globalThis.engine.userProperties || {}, s.mod._sp || {})); } catch(_) {}
     }
   }
+  for (const s of globalThis.__scripts) {
+    if (s.mod._applyGeneral) {
+      try { s.mod._applyGeneral({ language: globalThis.__language }); } catch(_) {}
+    }
+  }
 };
 globalThis.input = { cursorWorldPosition: new Vec3(0, 0, 0), cursorScreenPosition: new Vec2(0, 0), cursorLeftDown: false };
 globalThis.__cursor = function(wx, wy, sx, sy, down, evs) {
@@ -638,6 +666,8 @@ class Vec3 {
 class Vec4 {
   constructor(x, y, z, w) { this.x = Number(x)||0; this.y = Number(y)||0; this.z = Number(z)||0; this.w = Number(w)||0; }
 }
+globalThis.IScene = Object.freeze({ BEFORE: 'before', AFTER: 'after' });
+globalThis.IModelData = Object.freeze({ POSITION: 'position', NORMAL: 'normal', TANGENT_SIGNED: 'tangentSigned', UV: 'uv', UV_VEC4: 'uvVec4', COLOR: 'color' });
 "#;
 
 fn strip_es_module(src: &str, mod_exports: Option<&mut Vec<String>>) -> String {
@@ -699,6 +729,81 @@ fn load_module_js(assets: &Assets, asset_path: &str, fallback: &str, mod_name: &
     let body = strip_es_module(&raw, Some(&mut exports));
     let fields: Vec<String> = exports.iter().map(|e| format!("{e}")).collect();
     format!("globalThis.__modules['{mod_name}'] = (function() {{\n{body}\nreturn {{ {} }};\n}})();", fields.join(", "))
+}
+
+/// Wallpaper Engine's interface languages (its `locale/core_*.json` files).
+const LANGUAGES: &[&str] = &[
+    "ar-sa", "be-by", "bg-bg", "cs-cz", "da-dk", "de-de", "el-gr", "en-us", "es-419", "es-es", "fa-ir", "fi-fi", "fil-ph", "fr-fr", "he-il",
+    "hu-hu", "id-id", "it-it", "ja-jp", "ko-kr", "lt-lt", "ms-my", "nb-no", "nl-nl", "pl-pl", "pt-br", "pt-pt", "ro-ro", "ru-ru", "sk-sk",
+    "sl-si", "sv-se", "th-th", "tr-tr", "uk-ua", "vi-vn", "zh-chs", "zh-cht",
+];
+
+/// The Wallpaper Engine language closest to a POSIX locale such as `de_AT.UTF-8`; English when there is none.
+fn we_language(locale: &str) -> &'static str {
+    let tag = locale.split(['.', '@']).next().unwrap_or("").replace('_', "-").to_ascii_lowercase();
+    let (lang, region) = tag.split_once('-').unwrap_or((tag.as_str(), ""));
+    let want = match (lang, region) {
+        ("zh", "tw" | "hk" | "mo") => "zh-cht",
+        ("zh", _) => "zh-chs",
+        ("es", "es" | "") => "es-es",
+        ("es", _) => "es-419",
+        ("pt", "br") => "pt-br",
+        ("pt", _) => "pt-pt",
+        ("no" | "nn", _) => "nb-no",
+        _ => lang,
+    };
+    LANGUAGES.iter().find(|l| **l == want || l.split('-').next() == Some(want)).copied().unwrap_or("en-us")
+}
+
+/// The `language` general setting, from the locale variables in POSIX order.
+fn system_language() -> &'static str {
+    let locale = ["LC_ALL", "LC_MESSAGES", "LANG"].iter().find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty()));
+    we_language(locale.as_deref().unwrap_or(""))
+}
+
+/// The `ISceneProperties` the scene carries; colors and tints are arrays. What the scene does not keep
+/// (the strengths of a switched-off effect) stays undefined.
+fn scene_properties(sc: &Scene) -> serde_json::Value {
+    // a color like "inf 0 0" in scene.json must still give numbers
+    let color = |v: [f32; 3]| v.map(|c| if c.is_finite() { c } else { 0.0 });
+    let mut p = serde_json::json!({
+        "clearcolor": color(sc.clear), "ambientcolor": color(sc.ambient), "skylightcolor": color(sc.skylight),
+        "nearz": sc.nearz, "farz": sc.farz,
+        "camerashake": sc.camera_shake.is_some(), "cameraparallax": sc.parallax.is_some(),
+    });
+    if sc.ortho {
+        p["perspectiveoverridefov"] = sc.persp_fov.into();
+    }
+    if let Some([speed, amplitude, roughness]) = sc.camera_shake {
+        p["camerashakespeed"] = speed.into();
+        p["camerashakeamplitude"] = amplitude.into();
+        p["camerashakeroughness"] = roughness.into();
+    }
+    if let Some([amount, delay, mouse]) = sc.parallax {
+        p["cameraparallaxamount"] = amount.into();
+        p["cameraparallaxdelay"] = delay.into();
+        p["cameraparallaxmouseinfluence"] = mouse.into();
+    }
+    // no bloom here can also mean Post-processing is off, so `bloom` is left undefined rather than false
+    match sc.bloom {
+        Some(scene::Bloom::Standard { strength, threshold, tint }) => {
+            p["bloom"] = true.into();
+            p["bloomstrength"] = strength.into();
+            p["bloomthreshold"] = threshold.into();
+            p["bloomtint"] = serde_json::json!(color(tint));
+        }
+        Some(scene::Bloom::Hdr(h)) => {
+            p["bloom"] = true.into();
+            p["bloomhdrstrength"] = h.strength.into();
+            p["bloomhdrthreshold"] = h.threshold.into();
+            p["bloomhdrfeather"] = h.feather.into();
+            p["bloomhdrscatter"] = h.scatter.into();
+            p["bloomhdriterations"] = h.iterations.into();
+            p["bloomtint"] = serde_json::json!(color(h.tint));
+        }
+        None => {}
+    }
+    p
 }
 
 fn prop_str<'a>(obj: &Object<'a>, k: &str) -> Option<String> {
@@ -800,8 +905,8 @@ impl ScriptRuntime {
             let (zoom, fov) = (if sc.zoom.is_finite() { sc.zoom } else { 1.0 }, if sc.fov.is_finite() { sc.fov } else { 50.0 });
             eval_str(
                 &format!(
-                    "engine.userProperties = Object.assign(Object.create(null), {uprops_json}); engine.canvasSize = new Vec2({}, {}); engine.screenResolution = new Vec2({}, {}); __camInit({}, {}, {}, {}, {}); thisScene.clearcolor = new Vec3({}, {}, {});",
-                    canvas[0], canvas[1], sc.width, sc.height, v3(cam.eye), v3(cam.center), v3(cam.up), zoom, fov, sc.clear[0], sc.clear[1], sc.clear[2]
+                    "engine.userProperties = Object.assign(Object.create(null), {uprops_json}); engine.canvasSize = new Vec2({}, {}); engine.screenResolution = new Vec2({}, {}); __camInit({}, {}, {}, {}, {}); for (const [k, v] of Object.entries({})) thisScene[k] = Array.isArray(v) ? new Vec3(v[0], v[1], v[2]) : v; globalThis.__language = '{}';",
+                    canvas[0], canvas[1], sc.width, sc.height, v3(cam.eye), v3(cam.center), v3(cam.up), zoom, fov, scene_properties(sc), system_language()
                 ),
                 "scene init",
             )?;
@@ -946,6 +1051,7 @@ impl ScriptRuntime {
       _init: (typeof init === 'function') ? init : null,
       _update: (typeof update === 'function') ? update : null,
       _applyUser: (typeof applyUserProperties === 'function') ? applyUserProperties : null,
+      _applyGeneral: (typeof applyGeneralSettings === 'function') ? applyGeneralSettings : null,
       _on: {{ cursorEnter: typeof cursorEnter === 'function' && cursorEnter, cursorLeave: typeof cursorLeave === 'function' && cursorLeave,
         cursorMove: typeof cursorMove === 'function' && cursorMove, cursorDown: typeof cursorDown === 'function' && cursorDown,
         cursorUp: typeof cursorUp === 'function' && cursorUp, cursorClick: typeof cursorClick === 'function' && cursorClick }},
@@ -1843,13 +1949,130 @@ export function update(v) {
         let rt = ScriptRuntime::new(&sc, &a).unwrap();
         assert!(js::<bool>(&rt, "localStorage.LOCATION_GLOBAL === 'global' && localStorage.LOCATION_SCREEN === 'screen'"));
         assert!(js::<bool>(&rt, "(() => { 'use strict'; try { localStorage.LOCATION_GLOBAL = 'x'; return false; } catch (_) { return localStorage.LOCATION_GLOBAL === 'global'; } })()"));
-        assert!(js::<bool>(&rt, "localStorage.set('k', 'screen_val'); localStorage.get('k') === 'screen_val' && localStorage.get('k', localStorage.LOCATION_SCREEN) === 'screen_val' && localStorage.get('k', localStorage.LOCATION_GLOBAL) === null"));
+        assert!(js::<bool>(&rt, "localStorage.set('k', 'screen_val'); localStorage.get('k') === 'screen_val' && localStorage.get('k', localStorage.LOCATION_SCREEN) === 'screen_val' && localStorage.get('k', localStorage.LOCATION_GLOBAL) === undefined"));
         assert!(js::<bool>(&rt, "localStorage.set('k', 'global_val', localStorage.LOCATION_GLOBAL); localStorage.get('k', localStorage.LOCATION_SCREEN) === 'screen_val' && localStorage.get('k', localStorage.LOCATION_GLOBAL) === 'global_val'"));
-        assert!(js::<bool>(&rt, "localStorage.delete('k', localStorage.LOCATION_SCREEN) === true && localStorage.get('k') === null && localStorage.get('k', localStorage.LOCATION_GLOBAL) === 'global_val'"));
+        assert!(js::<bool>(&rt, "localStorage.delete('k', localStorage.LOCATION_SCREEN) === true && localStorage.get('k') === undefined && localStorage.get('k', localStorage.LOCATION_GLOBAL) === 'global_val'"));
         assert!(js::<bool>(&rt, "localStorage.delete('missing') === false && localStorage.delete('k', localStorage.LOCATION_SCREEN) === false"));
-        assert!(js::<bool>(&rt, "localStorage.delete('k', localStorage.LOCATION_GLOBAL) === true && localStorage.get('k', localStorage.LOCATION_GLOBAL) === null"));
-        assert!(js::<bool>(&rt, "localStorage.set('a', '1'); localStorage.set('b', '2', localStorage.LOCATION_GLOBAL); localStorage.clear() === true && localStorage.get('a') === null && localStorage.get('b', localStorage.LOCATION_GLOBAL) === '2'"));
-        assert!(js::<bool>(&rt, "localStorage.clear(localStorage.LOCATION_GLOBAL) === true && localStorage.get('b', localStorage.LOCATION_GLOBAL) === null"));
+        assert!(js::<bool>(&rt, "localStorage.delete('k', localStorage.LOCATION_GLOBAL) === true && localStorage.get('k', localStorage.LOCATION_GLOBAL) === undefined"));
+        assert!(js::<bool>(&rt, "localStorage.set('a', '1'); localStorage.set('b', '2', localStorage.LOCATION_GLOBAL); localStorage.clear() === true && localStorage.get('a') === undefined && localStorage.get('b', localStorage.LOCATION_GLOBAL) === '2'"));
+        assert!(js::<bool>(&rt, "localStorage.clear(localStorage.LOCATION_GLOBAL) === true && localStorage.get('b', localStorage.LOCATION_GLOBAL) === undefined"));
+    }
+
+    #[test]
+    fn local_storage_keeps_values_as_json() {
+        let (sc, a) = fixture("storage_json", serde_json::json!([]));
+        let rt = ScriptRuntime::new(&sc, &a).unwrap();
+        assert!(js::<bool>(&rt, "localStorage.get('nope') === undefined"));
+        assert!(js::<bool>(&rt, "localStorage.set('n', 5); localStorage.set('b', false); localStorage.set('s', ''); localStorage.get('n') === 5 && localStorage.get('b') === false && localStorage.get('s') === ''"));
+        assert!(js::<bool>(&rt, "localStorage.set('z', null); localStorage.get('z') === null"));
+        assert!(js::<bool>(&rt, "localStorage.set('f', function () {}); localStorage.get('f') === null"));
+        assert!(js::<bool>(&rt, "const o = { a: [1, 'x', { b: true }] }; localStorage.set('o', o); o.a[0] = 9; localStorage.get('o').a[0] = 8; JSON.stringify(localStorage.get('o')) === '{\"a\":[1,\"x\",{\"b\":true}]}'"), "copies");
+        assert!(js::<bool>(&rt, "localStorage.set('v', new Vec3(1, 2, 3)); const v = localStorage.get('v'); v.x === 1 && v.y === 2 && v.z === 3"));
+        for call in ["localStorage.get(1)", "localStorage.get()", "localStorage.set(1, 'x')", "localStorage.set(null, 'x')", "localStorage.delete({})"] {
+            assert!(js::<bool>(&rt, &format!("(() => {{ try {{ {call}; return false; }} catch (e) {{ return e instanceof TypeError; }} }})()")), "{call}");
+        }
+        // as in WE, set(key, undefined) removes from the screen location only
+        assert!(js::<bool>(&rt, "localStorage.set('u', 1); localStorage.set('u', 2, 'global'); localStorage.set('u', undefined, 'global'); localStorage.get('u') === undefined && localStorage.get('u', 'global') === 2"));
+    }
+
+    #[test]
+    fn local_storage_is_bounded_per_location() {
+        let (sc, a) = fixture("storage_bounds", serde_json::json!([]));
+        let rt = ScriptRuntime::new(&sc, &a).unwrap();
+        js::<bool>(&rt, "globalThis.full = (k, v, loc) => { try { localStorage.set(k, v, loc); return false; } catch (_) { return true; } }, true");
+        // a string serializes with its two quotes
+        assert!(js::<bool>(&rt, "!full('a', 'x'.repeat(99998)) && full('b', 1) && localStorage.get('b') === undefined"));
+        assert!(js::<bool>(&rt, "full('a', 'x'.repeat(99999)) && localStorage.get('a').length === 99998"), "a rejected write keeps the old value");
+        assert!(js::<bool>(&rt, "!full('b', 1, 'global')"), "each location has its own limit");
+        assert!(js::<bool>(&rt, "!full('a', 1) && !full('b', 'y'.repeat(99997))"), "replacing frees the old value");
+        assert!(js::<bool>(&rt, "localStorage.delete('b') && !full('c', 'y'.repeat(99997))"), "so does deleting");
+        assert!(js::<bool>(&rt, "localStorage.clear(); full('e', '\\u00e9'.repeat(50000)) && !full('e', '\\u00e9'.repeat(49999))"), "bytes, not characters");
+        assert!(js::<bool>(&rt, "localStorage.clear(); full('k'.repeat(100001), 1) && !full('k'.repeat(100000), 1) && full('j', 1)"), "keys are bounded too");
+    }
+
+    #[test]
+    fn scene_and_model_data_constants() {
+        let check = "IScene.BEFORE === 'before' && IScene.AFTER === 'after' && IModelData.POSITION === 'position' && IModelData.NORMAL === 'normal' && IModelData.TANGENT_SIGNED === 'tangentSigned' && IModelData.UV === 'uv' && IModelData.UV_VEC4 === 'uvVec4' && IModelData.COLOR === 'color'";
+        let (sc, a) = fixture("constants", serde_json::json!([]));
+        assert!(js::<bool>(&ScriptRuntime::new(&sc, &a).unwrap(), check));
+        // WE's own baseclasses.js defines them too
+        let global = crate::ctl::assets().unwrap_or_default();
+        if global.exists() {
+            let a = Assets::open(&a.dir, Some(global)).unwrap();
+            assert!(js::<bool>(&ScriptRuntime::new(&sc, &a).unwrap(), check));
+        }
+    }
+
+    fn general_scene(tag: &str, general: serde_json::Value, level: scene::PostProcessing) -> ScriptRuntime {
+        let (_, a) = fixture(tag, serde_json::json!([]));
+        std::fs::write(a.dir.join("scene.json"), serde_json::json!({"general": general, "objects": []}).to_string()).unwrap();
+        let sc = scene::load_with_props(&a, &Default::default(), level).unwrap();
+        ScriptRuntime::new(&sc, &a).unwrap()
+    }
+
+    #[test]
+    fn this_scene_reports_the_general_settings_the_scene_carries() {
+        let general = serde_json::json!({
+            "orthogonalprojection": {"width": 1920, "height": 1080}, "perspectiveoverridefov": 60,
+            "clearcolor": "0.5 0.25 1", "ambientcolor": "0.5 0.5 0.5", "skylightcolor": "inf 0.25 0",
+            "nearz": 0.5, "farz": 500, "bloom": true, "hdr": true, "bloomstrength": 1.5, "bloomthreshold": 0.5, "bloomtint": "1 0.5 0.25",
+            "bloomhdrstrength": 0.5, "bloomhdrthreshold": 0.75, "bloomhdrfeather": 0.25, "bloomhdrscatter": 1.5, "bloomhdriterations": 5,
+            "camerashake": true, "camerashakespeed": 2, "camerashakeamplitude": 0.5, "camerashakeroughness": 0.25,
+            "cameraparallax": true, "cameraparallaxamount": 0.75, "cameraparallaxdelay": 0.5, "cameraparallaxmouseinfluence": 0.25,
+        });
+        let rt = general_scene("general_on", general.clone(), scene::PostProcessing::Enabled);
+        for want in [
+            "thisScene.clearcolor instanceof Vec3 && thisScene.clearcolor.x === 0.5 && thisScene.clearcolor.y === 0.25 && thisScene.clearcolor.z === 1",
+            "thisScene.ambientcolor.x === 0.5 && thisScene.skylightcolor.x === 0 && thisScene.skylightcolor.y === 0.25",
+            "thisScene.nearz === 0.5 && thisScene.farz === 500 && thisScene.perspectiveoverridefov === 60",
+            "thisScene.bloom === true && thisScene.bloomstrength === 1.5 && thisScene.bloomthreshold === 0.5 && thisScene.bloomtint.y === 0.5 && thisScene.bloomhdrstrength === undefined",
+            "thisScene.camerashake === true && thisScene.camerashakespeed === 2 && thisScene.camerashakeamplitude === 0.5 && thisScene.camerashakeroughness === 0.25",
+            "thisScene.cameraparallax === true && thisScene.cameraparallaxamount === 0.75 && thisScene.cameraparallaxdelay === 0.5 && thisScene.cameraparallaxmouseinfluence === 0.25",
+            "(() => { 'use strict'; thisScene.bloomstrength = 3; return thisScene.bloomstrength === 3; })()",
+        ] {
+            assert!(js::<bool>(&rt, want), "{want}");
+        }
+        let rt = general_scene("general_hdr", general, scene::PostProcessing::Ultra);
+        assert!(js::<bool>(&rt, "thisScene.bloom === true && thisScene.bloomhdrstrength === 0.5 && thisScene.bloomhdrthreshold === 0.75 && thisScene.bloomhdrfeather === 0.25 && thisScene.bloomhdrscatter === 1.5 && thisScene.bloomhdriterations === 5 && thisScene.bloomtint.z === 0.25 && thisScene.bloomstrength === undefined"));
+
+        let rt = general_scene("general_off", serde_json::json!({}), scene::PostProcessing::Enabled);
+        assert!(js::<bool>(&rt, "thisScene.camerashake === false && thisScene.cameraparallax === false && thisScene.ambientcolor.x === Math.fround(0.3)"));
+        for absent in ["bloom", "bloomstrength", "camerashakespeed", "cameraparallaxamount", "perspectiveoverridefov"] {
+            assert!(js::<bool>(&rt, &format!("thisScene.{absent} === undefined")), "{absent}");
+        }
+    }
+
+    #[test]
+    fn fov_takes_only_numbers_and_numeric_strings() {
+        let (sc, a) = camera_scene("camera_fov_types", "export function update(v) { return v; }");
+        let mut rt = ScriptRuntime::new(&sc, &a).unwrap();
+        for v in ["null", "undefined", "''", "'  '", "false", "true", "[]", "[60]", "({})", "Infinity"] {
+            assert!(js::<bool>(&rt, &format!("(thisScene.fov = {v}, Math.abs(thisScene.fov - 73.650589) < 1e-4)")), "fov = {v}");
+            assert_eq!(rt.tick(0.0, 0.016).fov, None, "fov = {v}");
+        }
+        let _ = std::fs::remove_dir_all(a.dir.clone());
+    }
+
+    #[test]
+    fn apply_general_settings_gets_the_language_once_at_load() {
+        let (sc, a) = fixture("general_settings", serde_json::json!([{"id": 1, "name": "t", "text": {"value": "x", "script": "
+            export function applyUserProperties() { shared.order = 'user'; }
+            export function applyGeneralSettings(g) { shared.lang = g.hasOwnProperty('language') && g.language; shared.order += ',general'; shared.calls = (shared.calls || 0) + 1; }"}}]));
+        let mut rt = ScriptRuntime::new(&sc, &a).unwrap();
+        rt.tick(0.1, 0.1);
+        assert_eq!(js::<String>(&rt, "shared.lang"), system_language());
+        assert_eq!(js::<String>(&rt, "shared.order + ',' + shared.calls"), "user,general,1");
+    }
+
+    #[test]
+    fn locales_map_to_wallpaper_engine_languages() {
+        for (locale, want) in [
+            ("de_DE.UTF-8", "de-de"), ("de_AT", "de-de"), ("en_GB.UTF-8", "en-us"), ("fil_PH", "fil-ph"),
+            ("zh_CN.UTF-8", "zh-chs"), ("zh_TW.UTF-8", "zh-cht"), ("zh_HK", "zh-cht"), ("es_ES@euro", "es-es"), ("es_MX.UTF-8", "es-419"),
+            ("pt_BR", "pt-br"), ("pt_PT", "pt-pt"), ("nn_NO", "nb-no"), ("C", "en-us"), ("POSIX", "en-us"), ("", "en-us"), ("'); evil(", "en-us"),
+        ] {
+            assert_eq!(we_language(locale), want, "{locale}");
+        }
     }
 
     #[test]
