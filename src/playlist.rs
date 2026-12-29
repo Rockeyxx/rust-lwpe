@@ -1,8 +1,25 @@
 //! Wallpaper Engine playlists: `{name, settings, items}` files in ~/.config/rust-lwpe/playlists/<name>.json.
 
 use crate::vk::R;
-use serde_json::Value;
+use serde_json::{Map, Value};
+use std::collections::HashMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
+
+/// Maximum UTF-8 byte length of a local preset name or wallpaper id used as a path component.
+pub const MAX_PRESET_NAME_BYTES: usize = 128;
+
+/// Maximum byte size of a local preset JSON file (matches `gui/src/presets.rs::MAX_IMPORT_BYTES`).
+pub const MAX_PRESET_FILE_BYTES: u64 = 256 * 1024;
+
+/// Maximum number of entries read from a playlist's inline `propertyPresets` map.
+pub const MAX_PROPERTY_PRESET_ENTRIES: usize = 256;
+
+/// Maximum number of property keys kept from a single preset object.
+pub const MAX_PRESET_KEYS: usize = 512;
+
+/// Maximum UTF-8 byte length of a single property key inside a preset object.
+pub const MAX_PRESET_KEY_BYTES: usize = 256;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Playlist {
@@ -10,6 +27,10 @@ pub struct Playlist {
     pub items: Vec<String>,
     /// Wallpaper Engine `daytimeend`: fraction of the day each item ends at (Time of day mode).
     pub ends: Vec<Option<f64>>,
+    /// Optional local preset name per item (aligned with `items` and `ends`).
+    pub presets: Vec<Option<String>>,
+    /// Inline Wallpaper Engine `propertyPresets` overrides keyed by normalized item arg or id.
+    pub property_presets: HashMap<String, Map<String, Value>>,
     pub daytime: bool,
     pub delay_secs: u64,
     pub random: bool,
@@ -19,8 +40,21 @@ pub fn valid_name(name: &str) -> bool {
     !name.is_empty() && !name.starts_with('.') && !name.contains(['/', '\\']) && !name.chars().any(char::is_control)
 }
 
+/// Validates a plain preset name or wallpaper id used as a single path component.
+/// Rejects empty or untrimmed strings, `..`, `/`, `\`, leading `.`, control chars, and > 128 bytes.
+pub fn valid_preset_name(name: &str) -> bool {
+    !name.is_empty()
+        && name == name.trim()
+        && name.len() <= MAX_PRESET_NAME_BYTES
+        && valid_name(name)
+}
+
 pub fn path(name: &str) -> PathBuf {
     crate::ctl::config_dir().join("playlists").join(format!("{name}.json"))
+}
+
+pub fn presets_dir() -> PathBuf {
+    crate::ctl::config_dir().join("presets")
 }
 
 pub fn load(name: &str) -> R<Playlist> {
@@ -30,6 +64,104 @@ pub fn load(name: &str) -> R<Playlist> {
     let b = std::fs::read(path(name)).map_err(|e| format!("playlist {name}: {e}"))?;
     let v: Value = serde_json::from_slice(&b).map_err(|e| format!("playlist {name}: {e}"))?;
     Ok(parse(&v))
+}
+
+fn is_stripped_entry(k: &str, v: &Value) -> bool {
+    k == "_sound"
+        || v.as_str().is_some_and(|s| {
+            s.starts_with("cmd:") || s.starts_with("file:") || s.starts_with("directory:") || s.starts_with("web:")
+        })
+}
+
+/// Drops empty/oversized keys, Wallpaper Engine user shortcuts (`cmd:`, `file:`,
+/// `directory:`, `web:`), and local `_sound` paths, matching `gui/src/presets.rs`.
+fn sanitize_preset_map(raw: &Map<String, Value>) -> Map<String, Value> {
+    raw.iter()
+        .filter(|(k, v)| !k.is_empty() && k.len() <= MAX_PRESET_KEY_BYTES && !is_stripped_entry(k, v))
+        .take(MAX_PRESET_KEYS)
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
+}
+
+/// Loads and validates `<presets_dir>/<id>/<name>.json`'s `properties` object.
+/// Rejects invalid names, symlinks, non-regular files, and files over `MAX_PRESET_FILE_BYTES`.
+pub fn load_local_preset(presets_dir: &Path, id: &str, name: &str) -> R<Map<String, Value>> {
+    if !valid_preset_name(id) {
+        return Err(format!("{id:?}: not a valid wallpaper id").into());
+    }
+    if !valid_preset_name(name) {
+        return Err(format!("{name:?}: not a valid preset name").into());
+    }
+    let dir = presets_dir.join(id);
+    let dir_meta = std::fs::symlink_metadata(&dir).map_err(|e| format!("preset dir {id}: {e}"))?;
+    if !dir_meta.file_type().is_dir() {
+        return Err(format!("preset dir {id}: not a regular directory").into());
+    }
+    let file_path = dir.join(format!("{name}.json"));
+    let meta = std::fs::symlink_metadata(&file_path).map_err(|e| format!("preset {id}/{name}: {e}"))?;
+    if !meta.file_type().is_file() {
+        return Err(format!("preset {id}/{name}: not a regular file").into());
+    }
+    if meta.len() > MAX_PRESET_FILE_BYTES {
+        return Err(format!("preset {id}/{name}: exceeds {MAX_PRESET_FILE_BYTES} bytes").into());
+    }
+    let file = std::fs::File::open(&file_path).map_err(|e| format!("preset {id}/{name}: {e}"))?;
+    let fmeta = file.metadata().map_err(|e| format!("preset {id}/{name}: {e}"))?;
+    if !fmeta.file_type().is_file() {
+        return Err(format!("preset {id}/{name}: not a regular file").into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (meta.dev(), meta.ino()) != (fmeta.dev(), fmeta.ino()) {
+            return Err(format!("preset {id}/{name}: changed while opening").into());
+        }
+    }
+    if fmeta.len() > MAX_PRESET_FILE_BYTES {
+        return Err(format!("preset {id}/{name}: exceeds {MAX_PRESET_FILE_BYTES} bytes").into());
+    }
+    let mut bytes = Vec::with_capacity(fmeta.len().min(MAX_PRESET_FILE_BYTES) as usize);
+    file.take(MAX_PRESET_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("preset {id}/{name}: {e}"))?;
+    if bytes.len() as u64 > MAX_PRESET_FILE_BYTES {
+        return Err(format!("preset {id}/{name}: exceeds {MAX_PRESET_FILE_BYTES} bytes").into());
+    }
+    let body = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
+    let value: Value = serde_json::from_slice(body).map_err(|e| format!("preset {id}/{name}: {e}"))?;
+    let props = value
+        .as_object()
+        .and_then(|o| o.get("properties"))
+        .and_then(Value::as_object)
+        .ok_or_else(|| format!("preset {id}/{name}: missing properties object"))?;
+    Ok(sanitize_preset_map(props))
+}
+
+/// Merges transient preset override keys onto `base` without modifying disk state.
+pub fn merge_overrides(mut base: HashMap<String, Value>, preset: Option<&HashMap<String, Value>>) -> HashMap<String, Value> {
+    if let Some(p) = preset {
+        for (k, v) in p {
+            base.insert(k.clone(), v.clone());
+        }
+    }
+    base
+}
+
+/// Merges a named local preset from `presets_dir` onto `base` transiently.
+/// On missing or invalid presets, logs a warning and returns `base` unchanged.
+pub fn apply_entry_preset_from(mut base: HashMap<String, Value>, presets_dir: &Path, id: &str, preset_name: Option<&str>) -> HashMap<String, Value> {
+    let Some(name) = preset_name else {
+        return base;
+    };
+    match load_local_preset(presets_dir, id, name) {
+        Ok(props) => {
+            for (k, v) in props {
+                base.insert(k, v);
+            }
+        }
+        Err(e) => eprintln!("rust-lwpe: ignoring playlist preset: {e}"),
+    }
+    base
 }
 
 /// A project.json path (Wallpaper Engine's form, Windows paths too) or a folder becomes a folder if it exists, else its Workshop id.
@@ -44,15 +176,35 @@ fn item_arg(file: &str) -> String {
 
 pub fn parse(v: &Value) -> Playlist {
     let s = &v["settings"];
-    let (items, ends) = v["items"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|i| Some((item_arg(i.as_str().or_else(|| i["file"].as_str())?), i["daytimeend"].as_f64())))
-        .unzip();
+    let mut items = Vec::new();
+    let mut ends = Vec::new();
+    let mut presets = Vec::new();
+    for entry in v["items"].as_array().into_iter().flatten() {
+        let Some(file) = entry.as_str().or_else(|| entry["file"].as_str()) else {
+            continue;
+        };
+        items.push(item_arg(file));
+        ends.push(entry["daytimeend"].as_f64());
+        presets.push(entry["preset"].as_str().filter(|p| valid_preset_name(p)).map(str::to_string));
+    }
+    let mut property_presets = HashMap::new();
+    if let Some(pp) = v.get("propertyPresets").and_then(Value::as_object) {
+        for (raw_key, val) in pp.iter().take(MAX_PROPERTY_PRESET_ENTRIES) {
+            if raw_key.is_empty() {
+                continue;
+            }
+            let Some(obj) = val.as_object() else { continue };
+            let clean = sanitize_preset_map(obj);
+            if !clean.is_empty() {
+                property_presets.insert(item_arg(raw_key), clean);
+            }
+        }
+    }
     Playlist {
         items,
         ends,
+        presets,
+        property_presets,
         daytime: s["mode"] == "daytime",
         delay_secs: s["delay"].as_u64().unwrap_or(60).max(1) * 60,
         random: s["order"].as_str().unwrap_or("random") == "random",
@@ -84,6 +236,33 @@ impl Playlist {
 
     pub fn due(&self, cur: usize, elapsed_secs: u64, day: f64) -> bool {
         if self.daytime { self.slot(day) != cur } else { elapsed_secs >= self.delay_secs }
+    }
+
+    /// Local preset name configured for item `at`, if any.
+    pub fn preset_at(&self, at: usize) -> Option<&str> {
+        self.presets.get(at).and_then(Option::as_deref)
+    }
+
+    /// Inline `propertyPresets` map for item `at`, if present.
+    pub fn property_preset_at(&self, at: usize) -> Option<&Map<String, Value>> {
+        let item = self.items.get(at)?;
+        self.property_presets.get(item).or_else(|| {
+            let id = Path::new(item).file_name()?.to_str()?;
+            self.property_presets.get(id)
+        })
+    }
+
+    /// Resolves transient preset overrides for item `at`: inline `propertyPresets`
+    /// followed by the local named preset file (so the explicit per-entry preset wins).
+    pub fn entry_overrides_from(&self, presets_dir: &Path, at: usize, id: &str) -> Option<HashMap<String, Value>> {
+        let mut delta = HashMap::new();
+        if let Some(inline) = self.property_preset_at(at) {
+            for (k, v) in inline {
+                delta.insert(k.clone(), v.clone());
+            }
+        }
+        let delta = apply_entry_preset_from(delta, presets_dir, id, self.preset_at(at));
+        (!delta.is_empty()).then_some(delta)
     }
 }
 
@@ -124,7 +303,15 @@ mod tests {
     use serde_json::json;
 
     fn timer(n: usize, random: bool) -> Playlist {
-        Playlist { items: (0..n).map(|i| i.to_string()).collect(), ends: vec![None; n], daytime: false, delay_secs: 60, random }
+        Playlist {
+            items: (0..n).map(|i| i.to_string()).collect(),
+            ends: vec![None; n],
+            presets: vec![None; n],
+            property_presets: HashMap::new(),
+            daytime: false,
+            delay_secs: 60,
+            random,
+        }
     }
 
     #[test]
@@ -218,6 +405,126 @@ mod tests {
             }
         }
         assert_eq!(timer(1, true).pick(Some(0), 0.0, 9), 0);
+    }
+
+    #[test]
+    fn parses_presets_per_entry_and_property_presets_map() {
+        let p = parse(&json!({
+            "items": [
+                "C:/Steam/workshop/content/431960/111/project.json",
+                {"file": "222", "daytimeend": 0.5, "preset": "Night"},
+                {"file": "333", "preset": "../escape"},
+                {"file": "444", "preset": "a".repeat(MAX_PRESET_NAME_BYTES + 1)},
+                {"file": "555", "preset": 42}
+            ],
+            "propertyPresets": {
+                "C:\\Steam\\workshop\\content\\431960\\111\\project.json": {
+                    "speed": 2,
+                    "_volume": 35,
+                    "_sound": "/tmp/evil.mp3",
+                    "cmdprop": "cmd:calc.exe",
+                    "fileprop": "file:C:/a.png",
+                    "dirprop": "directory:C:/pics",
+                    "webprop": "web:https://example.com"
+                },
+                "bad": "not-an-object",
+                "empty_after_strip": {"_sound": "/tmp/only.mp3"}
+            }
+        }));
+        assert_eq!(p.items, ["111", "222", "333", "444", "555"]);
+        assert_eq!(p.ends, [None, Some(0.5), None, None, None]);
+        assert_eq!(p.presets, [None, Some("Night".into()), None, None, None]);
+        assert_eq!(p.preset_at(1), Some("Night"));
+        assert_eq!(p.preset_at(2), None);
+        let pp = p.property_preset_at(0).expect("111 inline preset");
+        assert_eq!(pp.get("speed"), Some(&json!(2)));
+        assert_eq!(pp.get("_volume"), Some(&json!(35)));
+        for stripped in ["_sound", "cmdprop", "fileprop", "dirprop", "webprop"] {
+            assert!(!pp.contains_key(stripped), "{stripped} should be stripped");
+        }
+        assert!(!p.property_presets.contains_key("bad"));
+        assert!(!p.property_presets.contains_key("empty_after_strip"));
+    }
+
+    #[test]
+    fn rejects_invalid_preset_names_and_oversized_or_malformed_files() {
+        let too_long = "a".repeat(MAX_PRESET_NAME_BYTES + 1);
+        for bad in ["", "   ", ".", "..", ".hidden", "../evil", "a/b", "a\\b", "bad\0name", "bad\nname", " Untrimmed", too_long.as_str()] {
+            assert!(!valid_preset_name(bad), "expected invalid: {bad:?}");
+        }
+        assert!(valid_preset_name("Night look 2"));
+        assert!(valid_preset_name("Sunset..."));
+
+        let root = std::env::temp_dir().join(format!("lwpe-pl-presets-bad-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let wp_dir = root.join("111");
+        std::fs::create_dir_all(&wp_dir).unwrap();
+        std::fs::write(wp_dir.join("bad_json.json"), "{nope").unwrap();
+        std::fs::write(wp_dir.join("missing_props.json"), r#"{"name":"x","properties":[1,2]}"#).unwrap();
+        let big = format!(r#"{{"properties":{{"k":"{}"}}}}"#, "x".repeat(MAX_PRESET_FILE_BYTES as usize));
+        std::fs::write(wp_dir.join("big.json"), big).unwrap();
+
+        assert!(load_local_preset(&root, "../x", "ok").is_err());
+        assert!(load_local_preset(&root, "111", "../evil").is_err());
+        assert!(load_local_preset(&root, "111", "bad_json").is_err());
+        assert!(load_local_preset(&root, "111", "missing_props").is_err());
+        assert!(load_local_preset(&root, "111", "big").is_err());
+
+        #[cfg(unix)]
+        {
+            let secret = root.join("secret.json");
+            std::fs::write(&secret, r#"{"properties":{"_volume":99}}"#).unwrap();
+            std::os::unix::fs::symlink(&secret, wp_dir.join("link.json")).unwrap();
+            assert!(load_local_preset(&root, "111", "link").is_err());
+            let ext_dir = root.join("ext");
+            std::fs::create_dir_all(&ext_dir).unwrap();
+            std::fs::write(ext_dir.join("ok.json"), r#"{"properties":{"_volume":10}}"#).unwrap();
+            std::os::unix::fs::symlink(&ext_dir, root.join("222")).unwrap();
+            assert!(load_local_preset(&root, "222", "ok").is_err());
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn merges_preset_overrides_without_modifying_wallpaper_props_file() {
+        let root = std::env::temp_dir().join(format!("lwpe-pl-presets-merge-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let presets = root.join("presets");
+        let wp_preset_dir = presets.join("111");
+        std::fs::create_dir_all(&wp_preset_dir).unwrap();
+        let props_file = root.join("wallpapers/111.json");
+        std::fs::create_dir_all(props_file.parent().unwrap()).unwrap();
+        let disk_before = r#"{"_volume":80,"speed":1}"#;
+        std::fs::write(&props_file, disk_before).unwrap();
+        std::fs::write(
+            wp_preset_dir.join("Night.json"),
+            r#"{"name":"Night","wallpaper":"111","properties":{"_volume":20,"speed":3,"_sound":"/tmp/no.mp3","url":"web:https://example.com"}}"#,
+        )
+        .unwrap();
+
+        let base = HashMap::from([("_volume".into(), json!(80)), ("speed".into(), json!(1))]);
+        let merged = apply_entry_preset_from(base.clone(), &presets, "111", Some("Night"));
+        assert_eq!(merged.get("_volume"), Some(&json!(20)));
+        assert_eq!(merged.get("speed"), Some(&json!(3)));
+        assert!(!merged.contains_key("_sound"));
+        assert!(!merged.contains_key("url"));
+
+        let missing = apply_entry_preset_from(base.clone(), &presets, "111", Some("Missing"));
+        assert_eq!(missing, base);
+
+        let p = parse(&json!({
+            "items": [{"file": "111", "preset": "Night"}],
+            "propertyPresets": {"111": {"_volume": 50, "contrast": 1.2}}
+        }));
+        let delta = p.entry_overrides_from(&presets, 0, "111").expect("delta");
+        let combined = merge_overrides(base, Some(&delta));
+        assert_eq!(combined.get("_volume"), Some(&json!(20)), "local preset overrides inline propertyPresets");
+        assert_eq!(combined.get("contrast"), Some(&json!(1.2)));
+        assert_eq!(combined.get("speed"), Some(&json!(3)));
+
+        assert_eq!(std::fs::read_to_string(&props_file).unwrap(), disk_before);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
