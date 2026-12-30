@@ -522,6 +522,10 @@ pub struct Camera {
 }
 
 impl Camera {
+    /// Fallback camera for non-ortho scenes whose `camera` is missing or invalid; WE 2.9.23 still
+    /// frames objects at the origin centered rather than on a 2D canvas (exact default eye.z unmeasured).
+    pub const DEFAULT_3D: Camera = Camera { eye: [0.0, 0.0, 5.0], center: [0.0, 0.0, 0.0], up: [0.0, 1.0, 0.0] };
+
     /// None when a value is not finite, the eye sits on the center, or up is parallel to the view direction.
     pub fn new(eye: [f32; 3], center: [f32; 3], up: [f32; 3]) -> Option<Camera> {
         if !eye.iter().chain(&center).chain(&up).all(|v| v.is_finite()) {
@@ -1099,9 +1103,9 @@ pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>, level: Po
     let fov = f(g.get("fov"), 50.0);
     let persp_fov = f(g.get("perspectiveoverridefov"), if is_ortho { 95.0 } else { fov });
     let clear = if b(g.get("clearenabled"), true) { vec(g.get("clearcolor"), [0.0; 3]) } else { [0.0; 3] };
-    let camera = Camera::parse(j.get("camera"));
-    // a 3D scene draws everything through its camera; without a usable one the scene keeps the 2D rules
-    let scene_3d = !is_ortho && camera.is_some();
+    // a non-ortho scene is always 3D; live WE 2.9.23 still frames objects centered when `camera` is null
+    let camera = Camera::parse(j.get("camera")).or_else(|| (!is_ortho).then_some(Camera::DEFAULT_3D));
+    let scene_3d = !is_ortho;
     let empty = vec![];
     let objs = j.get("objects").and_then(Value::as_array).unwrap_or(&empty);
     let mut referenced = HashSet::new();
@@ -1561,16 +1565,18 @@ mod tests {
             .collect();
         assert_eq!(persp, [("sky", true, true), ("icon", true, false), ("post", false, false), ("nick", true, false)]);
 
-        // a perspective scene without a usable camera keeps the 2D rules
-        w("scene.json", &format!(r#"{{"camera":{{"center":"0 0 0","eye":"0 0 0","up":"0 1 0"}},"general":{{"fov":50}},"objects":{objects}}}"#));
-        let sc = load(&Assets::open(&dir, None).unwrap()).unwrap();
-        assert!(!sc.ortho && sc.camera.is_none());
-        assert_eq!(sc.skipped, [("model (orthographic)", "sky".to_string())]);
-        assert!(sc.layers.iter().all(|l| match l {
-            Layer::Image(i) => !i.perspective,
-            Layer::Text(t) => !t.perspective,
-            Layer::Particles(_) => true,
-        }));
+        // a perspective scene with null or unusable camera falls back to DEFAULT_3D and stays 3D
+        for cam_json in [r#"null"#, r#"{"center":"0 0 0","eye":"0 0 0","up":"0 1 0"}"#] {
+            w("scene.json", &format!(r#"{{"camera":{cam_json},"general":{{"fov":50}},"objects":{objects}}}"#));
+            let sc = load(&Assets::open(&dir, None).unwrap()).unwrap();
+            assert!(!sc.ortho && sc.camera == Some(Camera::DEFAULT_3D));
+            assert!(sc.skipped.is_empty());
+            assert!(sc.layers.iter().any(|l| match l {
+                Layer::Image(i) => i.perspective,
+                Layer::Text(t) => t.perspective,
+                Layer::Particles(_) => false,
+            }));
+        }
 
         // like 3437487219: a 2D scene that also saves a camera keeps skipping flat models and drawing flat layers
         w("scene.json", &format!(r#"{{"camera":{{"center":"-783.5 -454.3 -1","eye":"-783.5 -454.3 0","up":"0 1 0"}},"general":{{"orthogonalprojection":{{"width":1920,"height":1080}},"nearz":0.0099999998,"farz":10000.0}},"objects":{objects}}}"#));
