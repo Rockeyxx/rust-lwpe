@@ -95,8 +95,12 @@ pub struct ScriptPatch {
     /// Only the first tick, which runs while the scene loads, creates models and their layers. Layers come in draw order.
     pub models: Vec<ModelData>,
     pub model_layers: Vec<ModelLayer>,
-    /// New vertices from `IModelData.applyData`, by model id.
+    /// New vertices from `IModelData.applyData` or `replaceData`, by model id. Only `replaceData` sends more than the model had.
     pub model_verts: Vec<(i64, Vec<f32>)>,
+    /// Models `thisScene.destroyModelData` ended and no layer uses any more.
+    pub freed_models: Vec<i64>,
+    /// After `thisScene.sortLayer`: the ids of all layers, script-made ones too, in draw order.
+    pub order: Option<Vec<i64>>,
 }
 
 pub struct ScriptRuntime {
@@ -210,6 +214,7 @@ globalThis.shared = globalThis.shared || Object.create(null);
 globalThis.__modules = Object.create(null);
 globalThis.__layers = Object.create(null);
 globalThis.__order = [];
+globalThis.__orderDirty = false; // sortLayer changed it
 globalThis.__layersByName = Object.create(null);
 globalThis.__layerOf = new WeakMap(); // layers, and the proxies scripts hold of them, to the layer
 globalThis.__watchedSet = new Set();
@@ -334,6 +339,14 @@ globalThis.__fxVis = (objId, fxIdx, v, name) => globalThis.__fxvByKey[objId + ':
   getMaterialCount() { return globalThis.__fxPasses[objId]?.[fxIdx] | 0; },
   getMaterial(which) { return globalThis.__fxMaterial(objId, fxIdx, which); },
   setShaderConstantValue() {}, getShaderConstantValue() { return 0; } })) - 1]);
+globalThis.__fxInfo = {}; // [name, visible] of each effect of an object; visible is null when the renderer cannot switch it off
+globalThis.__fxAt = function(objId, i) {
+  const info = globalThis.__fxInfo[objId]?.[i];
+  if (!info) return null;
+  const e = globalThis.__fxVis(objId, i, info[1] ?? true, info[0]);
+  if (info[1] === null) Object.defineProperty(e, 'visible', { get() { return true; }, set() {}, enumerable: true, configurable: true });
+  return e;
+};
 globalThis.__animSlots = Object.create(null);
 globalThis.__animList = [];
 globalThis.__scripts = [];
@@ -426,6 +439,18 @@ globalThis.thisScene = {
     globalThis.__doomed.push(l);
     return true;
   },
+  // As wallpaper64.exe: the layer comes out first, then goes in at the index as a 32-bit integer; one past the end, or a
+  // negative one, means the end.
+  sortLayer(which, index) {
+    if (globalThis.__globalScope) throw new Error('sortLayer cannot be called from global scope.');
+    const l = globalThis.__findLayer(which), order = globalThis.__order;
+    if (!l || typeof index !== 'number') return false;
+    const from = order.indexOf(l), to = Math.min(index >>> 0, order.length - 1);
+    order.splice(from, 1);
+    order.splice(to, 0, l);
+    if (to !== from) globalThis.__orderDirty = true;
+    return true;
+  },
   getAnimation(n) { return globalThis.__tlFind(n); },
   getInitialLayerConfig(name) {
     return globalThis.__layersByName[name] || null;
@@ -438,6 +463,7 @@ globalThis.thisScene = {
       visible: true, alpha: 1, color: new Vec3(1,1,1), origin: new Vec3(0,0,0),
       scale: new Vec3(1,1,1), angles: new Vec3(0,0,0), size: new Vec2(1,1), text: '',
       getEffect() { return null; },
+      getEffectCount() { return 0; },
       getTextureAnimation() { return { pause(){}, play(){}, stop(){}, setFrame(){}, getFrame(){ return 0; } }; },
       play(){}, stop(){}, isPlaying(){ return false; }
     };
@@ -455,13 +481,21 @@ globalThis.thisScene = {
     if (String(s.vertexFormat) !== globalThis.__modelFormat) throw new Error('Only the vertex format POSITION, UV_VEC4 is supported.');
     if (typeof s.material !== 'string' || s.material === '') throw new Error('Material missing.');
     const first = globalThis.__modelVerts(s.vertexBuffer, limits.floats);
-    const m = { id: globalThis.__models.length + 1, material: s.material, size: first.length, dynamic: !!s.isVertexBufferDynamic, first, next: null };
     const md = typeof IModelData === 'function' ? new IModelData() : {};
+    const m = { id: ++globalThis.__modelCount, md, material: s.material, size: first.length, dynamic: !!s.isVertexBufferDynamic, first, next: null, destroyed: false, freed: false };
     Object.defineProperty(md, 'id', { value: m.id, enumerable: true });
     Object.defineProperty(md, 'applyData', { value: shapes => globalThis.__applyData(m, shapes) });
+    Object.defineProperty(md, 'replaceData', { value: shapes => globalThis.__replaceData(m, shapes) });
     globalThis.__models.push(m);
     globalThis.__modelOf.set(md, m);
     return globalThis.__markValid(md);
+  },
+  destroyModelData(md) {
+    if (globalThis.__globalScope) throw new Error('destroyModelData cannot be called from global scope.');
+    const m = globalThis.__modelOf.get(md);
+    if (!m) return;
+    m.destroyed = true;
+    globalThis.__freeModel(m);
   },
   // CameraTransforms (lib.sceneScript.d.ts): copies, so writing to one changes nothing until setCameraTransforms
   getCameraTransforms() {
@@ -489,8 +523,10 @@ globalThis.thisScene = {
 // has not picked up yet; `tick` checks everything here again, as scripts can reach these objects.
 globalThis.__loading = true;
 globalThis.__models = [];
+globalThis.__modelCount = 0;
+globalThis.__freedModels = []; // what the renderer can let go of
 globalThis.__modelOf = new WeakMap();
-globalThis.__modelLayers = new Map();
+globalThis.__modelLayers = new Map(); // layers made from a model, to that model
 globalThis.__modelFormat = 'position,uvVec4';
 globalThis.__modelVerts = function(buf, max) {
   if (!(buf instanceof Float32Array) && !Array.isArray(buf)) throw new Error('Vertex buffer missing.');
@@ -498,8 +534,19 @@ globalThis.__modelVerts = function(buf, max) {
   if (buf.length > max) throw new Error('Vertex buffer size cannot increase over ' + max + ' floats');
   return new Float32Array(buf);
 };
+globalThis.__modelShapes = arg => Array.isArray(arg) ? arg : arg !== null && typeof arg === 'object' && Array.isArray(arg.shapes) ? arg.shapes : [arg];
+// Destroyed data stays in use while a layer draws it, as in wallpaper64.exe.
+globalThis.__freeModel = function(m) {
+  if (!m.destroyed || m.freed || [...globalThis.__modelLayers.values()].includes(m)) return;
+  globalThis.__models.splice(globalThis.__models.indexOf(m), 1);
+  globalThis.__validObjects.delete(m.md);
+  if (!m.first) globalThis.__freedModels.push(m.id); // else the renderer never saw it
+  m.freed = true;
+  m.first = m.next = null;
+};
 globalThis.__applyData = function(m, arg) {
-  const shapes = Array.isArray(arg) ? arg : arg !== null && typeof arg === 'object' && Array.isArray(arg.shapes) ? arg.shapes : [arg];
+  if (m.freed) throw new Error('Invalid model data token');
+  const shapes = __modelShapes(arg);
   if (shapes.length > 1) throw new Error('Cannot add shapes in IModelData.applyData');
   const s = shapes[0];
   if (s === undefined) return;
@@ -507,12 +554,36 @@ globalThis.__applyData = function(m, arg) {
   if (s.material !== undefined && s.material !== m.material) throw new Error('Material cannot be changed in IModelData.applyData');
   if (s.vertexFormat !== undefined && String(s.vertexFormat) !== globalThis.__modelFormat) throw new Error('Vertex format cannot be changed in IModelData.applyData');
   if (s.vertexBuffer === undefined) return;
+  if (m.size === 0) throw new Error('Cannot add shapes in IModelData.applyData');
   if (!m.dynamic) throw new Error('Model data not created as dynamic');
   m.next = globalThis.__modelVerts(s.vertexBuffer, m.size);
 };
+// Unlike applyData this may change the vertex count and the dynamic flag, and null deletes the shape. The renderer builds the
+// material's pipeline once, so only data it has not picked up yet can change its material.
+globalThis.__replaceData = function(m, arg) {
+  if (globalThis.__updating) throw new Error('IModelData.replace cannot be called in update.');
+  if (m.freed) throw new Error('Invalid model data token');
+  const [s, ...more] = __modelShapes(arg);
+  if (s === undefined || typeof s !== 'object') throw new Error('Shapes missing.');
+  if (more.some(x => x !== null) || (s && s.indexBuffer !== undefined && s.indexBuffer !== null)) throw new Error('Only one shape without an index buffer is supported.');
+  let verts = null;
+  if (s) {
+    if (s.vertexFormat !== undefined && String(s.vertexFormat) !== globalThis.__modelFormat) throw new Error('Only the vertex format POSITION, UV_VEC4 is supported.');
+    if (s.material !== undefined && s.material !== m.material && (!m.first || typeof s.material !== 'string' || s.material === '')) throw new Error('Material cannot be changed once the scene has loaded.');
+    if (s.vertexBuffer !== undefined || m.size === 0) verts = globalThis.__modelVerts(s.vertexBuffer, globalThis.__limits.floats);
+    if (s.material !== undefined) m.material = s.material;
+    if (s.isVertexBufferDynamic !== undefined) m.dynamic = !!s.isVertexBufferDynamic;
+    if (!verts) return;
+  }
+  m.size = verts ? verts.length : 0;
+  if (!verts) verts = new Float32Array(21); // a deleted shape: one triangle without an area, which draws nothing
+  m.next = null;
+  if (m.first) m.first = verts;
+  else m.next = verts;
+};
 globalThis.__createModelLayer = function(m, cfg, where, self) {
   const order = globalThis.__order;
-  if (!globalThis.__loading || globalThis.__modelLayers.size >= globalThis.__limits.layers) return null;
+  if (m.freed || !globalThis.__loading || globalThis.__modelLayers.size >= globalThis.__limits.layers) return null;
   let at = order.length;
   if (where === 'before' || where === 'after') {
     at = order.indexOf(self);
@@ -528,7 +599,7 @@ globalThis.__createModelLayer = function(m, cfg, where, self) {
     typeof cfg.alpha === 'number' ? cfg.alpha : 1, v3(cfg.color, 1), v3(cfg.origin, 0), v3(cfg.scale, 1), v3(cfg.angles, 0), [0, 0], '', true, [1, 1]);
   order.splice(at, 0, order.pop());
   globalThis.__watchId(id);
-  globalThis.__modelLayers.set(l, m.id);
+  globalThis.__modelLayers.set(l, m);
   return l;
 };
 // [id, material or null, vertices] for each new model, then for each applyData.
@@ -548,7 +619,7 @@ globalThis.__takeModelLayers = function() {
   for (const l of globalThis.__order) {
     const model = globalThis.__modelLayers.get(l);
     if (model === undefined) index += 1;
-    else out.push([l.id, l.name, model, index]);
+    else out.push([l.id, l.name, model.id, index]);
   }
   return out;
 };
@@ -634,9 +705,11 @@ globalThis.__makeLayer = function(id, name, visible, alpha, c, o, s, a, sz, text
     lookAtYaw(center, up) { __setRotation(l, __aim(l, center, up, true)); },
     lookAtYawSmooth(center, turnSpeed, up) { __turn(l, turnSpeed, __aim(l, center, up, true)); },
     getEffect(n) {
+      if (typeof n === 'number') return globalThis.__fxAt(l.id, n);
       const e = (globalThis.__fxByName[l.id] || {})[n];
       return e ? globalThis.__fxVis(l.id, e[0], e[1], n) : { visible: true, setMaterialProperty(){}, setShaderConstantValue(){}, getShaderConstantValue(){ return 0; } };
     },
+    getEffectCount() { return globalThis.__fxInfo[l.id]?.length ?? 0; },
     getTextureAnimation() {
       return l.__ta || (l.__ta = globalThis.__texAnim(l));
     },
@@ -966,6 +1039,9 @@ globalThis.__bury = function() {
     for (const t of globalThis.__tweens.filter(t => t.target === l)) __tweenEnd(t, 'cancelled');
     for (const c of [...order.filter(c => c.__parent === l.id), l]) __attach(c, null, false);
     order.splice(order.indexOf(l), 1);
+    const model = globalThis.__modelLayers.get(l);
+    globalThis.__modelLayers.delete(l);
+    if (model) globalThis.__freeModel(model);
     for (const n of Object.keys(names).filter(n => names[n] === l)) {
       names[n] = order.find(o => o.name === n);
     }
@@ -1101,6 +1177,7 @@ globalThis.__tickAll = function(time, dt, loading) {
   }
   globalThis.__timers = keep;
   for (const ta of globalThis.__texOwn) ta._tick(dt);
+  globalThis.__updating = true;
   for (const s of globalThis.__scripts) {
     if (s.mod._update) {
       try {
@@ -1109,6 +1186,7 @@ globalThis.__tickAll = function(time, dt, loading) {
       } catch(_) {}
     }
   }
+  globalThis.__updating = false;
   globalThis.__runTweens(t => __tweenStep(t, dt));
   // the load tick is not shown, so what it holds stays held for the first frame that is
   if (!loading) {
@@ -1194,50 +1272,255 @@ globalThis.IScene = Object.freeze({ BEFORE: 'before', AFTER: 'after' });
 globalThis.IModelData = Object.freeze({ POSITION: 'position', NORMAL: 'normal', TANGENT_SIGNED: 'tangentSigned', UV: 'uv', UV_VEC4: 'uvVec4', COLOR: 'color' });
 "#;
 
-fn strip_es_module(src: &str, mod_exports: Option<&mut Vec<String>>) -> String {
-    let mut out = String::with_capacity(src.len() + 64);
-    let mut exports = Vec::new();
-    let s = src.strip_prefix('\u{feff}').unwrap_or(src);
-    for line in s.lines() {
-        let trimmed = line.trim_start();
-        let indent = &line[..line.len() - trimmed.len()];
-        if let Some(rest) = trimmed.strip_prefix("import ") {
-            if let Some(after_star) = rest.strip_prefix("* as ") {
-                if let Some((alias, from_part)) = after_star.split_once(" from ") {
-                    let mod_name = from_part.trim().trim_end_matches(';').trim().trim_matches(|c| c == '\'' || c == '"');
-                    out.push_str(&format!("{indent}const {} = globalThis.__modules['{mod_name}'] || {{}};\n", alias.trim()));
-                    continue;
+/// Length of the JS name, keyword or number at the start of `s`.
+fn word_len(s: &str) -> usize {
+    s.find(|c: char| !c.is_alphanumeric() && c != '_' && c != '$').unwrap_or(s.len())
+}
+
+/// Length of the string, comment or, where one can stand, regular expression at the start of `s`; 0 for anything else.
+/// A string without its end stops at the line's end, so that it only spoils its own line.
+fn literal_len(s: &str, regex: bool) -> usize {
+    let b = s.as_bytes();
+    let line = || s.find(['\n', '\r']).unwrap_or(s.len());
+    match (b.first(), b.get(1)) {
+        (Some(b'/'), Some(b'/')) => line(),
+        (Some(b'/'), Some(b'*')) => s[2..].find("*/").map_or(s.len(), |i| i + 4),
+        (Some(&q @ (b'"' | b'\'' | b'/')), _) if q != b'/' || regex => {
+            let (mut i, mut class) = (1, false);
+            while let Some(&c) = b.get(i) {
+                match c {
+                    b'\n' | b'\r' => return if q == b'/' { 0 } else { i },
+                    b'\\' if q != b'/' && b[i + 1..].starts_with(b"\r\n") => i += 2,
+                    b'\\' if q != b'/' || !matches!(b.get(i + 1), Some(b'\n' | b'\r')) => i += 1,
+                    b'[' if q == b'/' => class = true,
+                    b']' => class = false,
+                    _ if c == q && !class => return i + 1,
+                    _ => {}
                 }
-            } else if let Some(after_brace) = rest.strip_prefix('{') {
-                if let Some((names, from_part)) = after_brace.split_once("} from ") {
-                    let mod_name = from_part.trim().trim_end_matches(';').trim().trim_matches(|c| c == '\'' || c == '"');
-                    let bindings = names.replace(" as ", ": ");
-                    out.push_str(&format!("{indent}const {{ {bindings} }} = globalThis.__modules['{mod_name}'] || {{}};\n"));
-                    continue;
-                }
+                i += 1;
             }
-            out.push_str("// ");
-            out.push_str(line);
-            out.push('\n');
-        } else if let Some(after_exp) = trimmed.strip_prefix("export ") {
-            let body = after_exp.strip_prefix("default ").unwrap_or(after_exp);
-            for kw in ["function ", "let ", "var ", "const "] {
-                if let Some(decl) = body.strip_prefix(kw) {
-                    let name: String = decl.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '$').collect();
-                    if !name.is_empty() {
-                        exports.push(name);
-                    }
-                    break;
-                }
-            }
-            out.push_str(indent);
-            out.push_str(body);
-            out.push('\n');
-        } else {
-            out.push_str(line);
-            out.push('\n');
+            if q == b'/' { 0 } else { s.len() }
+        }
+        _ => 0,
+    }
+}
+
+/// Length of template text up to and including the closing backtick or the next `${`.
+fn template_len(s: &str) -> usize {
+    let b = s.as_bytes();
+    let mut i = 0;
+    while let Some(&c) = b.get(i) {
+        match c {
+            b'`' => return i + 1,
+            b'$' if b.get(i + 1) == Some(&b'{') => return i + 2,
+            b'\\' => i += 2,
+            _ => i += 1,
         }
     }
+    s.len()
+}
+
+/// `s` without the whitespace and comments at its start.
+fn skip_space(mut s: &str) -> &str {
+    loop {
+        s = s.trim_start();
+        if !s.starts_with("//") && !s.starts_with("/*") {
+            return s;
+        }
+        s = &s[literal_len(s, false)..];
+    }
+}
+
+/// The name a declaration such as `async function* f` makes.
+fn declared_name(mut s: &str) -> Option<&str> {
+    loop {
+        let (word, rest) = s.split_at(word_len(s));
+        match word {
+            "async" | "function" | "class" | "let" | "var" | "const" => s = skip_space(skip_space(rest).trim_start_matches('*')),
+            _ => return (!word.is_empty()).then_some(word),
+        }
+    }
+}
+
+/// The `a as b` pairs of an import or export list; without `as` both names are the same.
+fn module_names(list: &str) -> impl Iterator<Item = (&str, &str)> {
+    list.split(',').filter_map(|item| match item.split_whitespace().collect::<Vec<_>>()[..] {
+        [a] => Some((a, a)),
+        [a, "as", b] => Some((a, b)),
+        _ => None,
+    })
+}
+
+/// The module that the string at the start of `s` names, as the code that reads it, and what follows the string.
+fn module_of(s: &str) -> Option<(String, &str)> {
+    let s = skip_space(s);
+    let quote = s.chars().next().filter(|c| matches!(c, '\'' | '"'))?;
+    let (name, rest) = s[1..].split_once(quote)?;
+    Some((format!("(globalThis.__modules[{}] || {{}})", serde_json::Value::from(name)), rest))
+}
+
+/// What follows the keyword `export`: the rest of the script and what to write in place of the module syntax before it.
+/// Strips `//` and `/* */` comments from a JS import clause.
+fn strip_js_comments(src: &str) -> String {
+    let mut s = src;
+    let mut out = String::with_capacity(src.len());
+    while let Some(c) = s.chars().next() {
+        if s.starts_with("//") {
+            s = s.find('\n').map_or("", |i| &s[i..]);
+        } else if s.starts_with("/*") {
+            s = s.find("*/").map_or("", |i| &s[i + 2..]);
+        } else {
+            let n = c.len_utf8();
+            out.push_str(&s[..n]);
+            s = &s[n..];
+        }
+    }
+    out
+}
+
+/// `renamed` collects the names an export list gives, to be set when the script has run. None when this is no export.
+fn strip_export<'a>(s: &'a str, exports: &mut Vec<String>, renamed: &mut String) -> Option<(&'a str, String)> {
+    let s = skip_space(s);
+    if let Some(list) = s.strip_prefix('{') {
+        let (list, rest) = list.split_once('}')?;
+        let (module, rest) = match skip_space(rest).strip_prefix("from").and_then(module_of) {
+            Some((module, rest)) => (Some(module), rest),
+            None => (None, rest),
+        };
+        let mut inline = Vec::new();
+        for (from, to) in module_names(list).filter(|n| n.1 != "default") {
+            if module.is_some() {
+                inline.push(format!("{from}: {to}"));
+            } else if from != to {
+                let _ = write!(renamed, "\nvar {to} = {from};");
+            }
+            exports.push(to.to_string());
+        }
+        let js = match module {
+            Some(m) if !inline.is_empty() => format!("const {{ {} }} = {m};", inline.join(", ")),
+            _ => ";".into(),
+        };
+        return Some((rest, js));
+    }
+    let (word, rest) = s.split_at(word_len(s));
+    let default = word == "default";
+    let decl = if default { skip_space(rest) } else { s };
+    let declares = matches!(&decl[..word_len(decl)], "async" | "function" | "class" | "let" | "var" | "const");
+    match declared_name(decl).filter(|_| declares) {
+        Some(name) => exports.push(name.to_string()),
+        None if default => return Some((decl, "var __default = ".into())),
+        None if !declares => return None,
+        None => {}
+    }
+    Some((decl, String::new()))
+}
+
+/// The same for the keyword `import`. Wallpaper Engine's modules have no default export, so importing one makes nothing.
+fn strip_import(s: &str) -> Option<(&str, String)> {
+    let s = skip_space(s);
+    let (raw_clause, from) = s.split_at(s.find(['\'', '"'])?);
+    let clause = strip_js_comments(raw_clause);
+    if clause.contains(|c: char| !c.is_alphanumeric() && !c.is_whitespace() && !"_$*{},".contains(c)) {
+        return None;
+    }
+    let (module, rest) = module_of(from)?;
+    let clause = clause.trim();
+    let mut what = if clause.is_empty() { "" } else { clause.strip_suffix("from")?.trim() };
+    // Strip a leading default import binding before `* as` or `{ ... }` (e.g. `import d, { a } from 'm'`).
+    if let Some((head, tail)) = what.split_once(',') {
+        let head = head.trim();
+        if word_len(head) == head.len() && !head.is_empty() {
+            what = tail.trim();
+        }
+    }
+    let names = if let Some(all) = what.strip_prefix('*') {
+        all.trim_start().strip_prefix("as")?.trim().to_string()
+    } else if let Some(list) = what.strip_prefix('{').and_then(|l| l.strip_suffix('}')) {
+        format!("{{ {} }}", module_names(list).map(|(from, to)| format!("{from}: {to}")).collect::<Vec<_>>().join(", "))
+    } else {
+        return Some((rest, String::new()));
+    };
+    Some((rest, format!("const {names} = {module};")))
+}
+
+/// The script as code for a function body: `import` reads `__modules`, and `export` goes, with the exported names in `mod_exports`.
+/// Reads just enough JavaScript to leave strings, templates, regular expressions and comments alone.
+fn strip_es_module(src: &str, mod_exports: Option<&mut Vec<String>>) -> String {
+    let mut s = src.strip_prefix('\u{feff}').unwrap_or(src);
+    let mut out = String::with_capacity(s.len() + 64);
+    let (mut exports, mut renamed) = (Vec::new(), String::new());
+    let mut open = vec![]; // for each `${` around this place, how many `{` are open in it
+    let mut parens = vec![]; // true if the matching `(` followed if/while/for/with (so `)` allows a regex)
+    let mut last_word = "";
+    let mut regex = true; // a `/` here starts a regular expression
+    let mut member = false; // after a `.`
+    while let Some(c) = s.chars().next() {
+        let word = word_len(s);
+        if word > 0 {
+            let (name, rest) = s.split_at(word);
+            let module = match name {
+                "export" if !member => strip_export(rest, &mut exports, &mut renamed),
+                "import" if !member => strip_import(rest),
+                _ => None,
+            };
+            let operator = matches!(name, "return" | "typeof" | "case" | "in" | "of" | "delete" | "void" | "throw" | "new" | "else" | "do" | "instanceof" | "yield" | "await");
+            regex = module.is_some() || (operator && !member);
+            last_word = if module.is_some() { "" } else { name };
+            member = false;
+            s = match module {
+                Some((rest, js)) => {
+                    out.push_str(&js);
+                    rest
+                }
+                None => {
+                    out.push_str(name);
+                    rest
+                }
+            };
+            continue;
+        }
+        let comment = s.starts_with("//") || s.starts_with("/*");
+        let mut len = literal_len(s, regex);
+        if len > 0 && !comment {
+            (regex, member, last_word) = (false, false, "");
+        } else if len == 0 {
+            len = c.len_utf8();
+            let mut template = c == '`';
+            match (c, open.last_mut()) {
+                ('{', Some(n)) => *n += 1,
+                ('}', Some(0)) => {
+                    open.pop();
+                    template = true;
+                }
+                ('}', Some(n)) => *n -= 1,
+                _ => {}
+            }
+            if template {
+                len += template_len(&s[len..]);
+                if s[..len].ends_with("${") {
+                    open.push(0);
+                }
+            }
+            if !c.is_whitespace() {
+                let postfix = matches!(c, '+' | '-') && out.ends_with(c);
+                regex = if template {
+                    s[..len].ends_with("${")
+                } else if c == '(' {
+                    parens.push(matches!(last_word, "if" | "while" | "for" | "with"));
+                    true
+                } else if c == ')' {
+                    parens.pop().unwrap_or(false)
+                } else {
+                    !matches!(c, ']') && !postfix
+                };
+                member = c == '.';
+                last_word = "";
+            }
+        }
+        out.push_str(&s[..len]);
+        s = &s[len..];
+    }
+    out.push_str(&renamed);
     if let Some(dst) = mod_exports {
         *dst = exports;
     }
@@ -1386,6 +1669,7 @@ fn take_models(ctx: &Ctx, loading: bool, out: &mut ScriptPatch) -> rquickjs::Res
             Some(_) => {}
         }
     }
+    out.freed_models = ctx.eval("__freedModels.splice(0)").unwrap_or_default();
     if loading {
         for l in ctx.eval::<Array, _>("__takeModelLayers()")?.iter::<Array>().flatten().take(MAX_MODEL_LAYERS) {
             if let (Ok(id), Ok(model), Ok(index)) = (l.get(0), l.get(2), l.get(3)) {
@@ -1490,6 +1774,8 @@ impl ScriptRuntime {
                 .map(|(id, fx)| (id, fx.iter().enumerate().filter_map(|(k, e)| Some((e.name.as_str(), (k, e.visible?)))).collect()))
                 .collect();
             eval_str(&format!("globalThis.__fxByName = {};", serde_json::to_string(&fx_names).unwrap_or_else(|_| "{}".into())), "fx names")?;
+            let fx_info: HashMap<i64, Vec<(&str, Option<bool>)>> = fx_layers().map(|(id, fx)| (id, fx.iter().map(|e| (e.name.as_str(), e.visible)).collect())).collect();
+            eval_str(&format!("globalThis.__fxInfo = {};", serde_json::to_string(&fx_info).unwrap_or_else(|_| "{}".into())), "fx info")?;
             let fx_passes: HashMap<i64, Vec<usize>> = fx_layers().map(|(id, fx)| (id, fx.iter().map(|e| e.passes.len()).collect())).collect();
             eval_str(&format!("globalThis.__fxPasses = {};", serde_json::to_string(&fx_passes).unwrap_or_else(|_| "{}".into())), "fx passes")?;
             if sc.scripts.iter().any(|b| b.source.contains("getMaterial")) {
@@ -1858,6 +2144,8 @@ impl ScriptRuntime {
 
             let moved: Vec<Vec<Option<i64>>> = ctx.eval("(() => { const r = [...__reparented].map(l => [l.id, l.__parent]); __reparented.clear(); return r; })()").unwrap_or_default();
             out.parents = moved.iter().filter_map(|m| Some(((*m.first()?)?, *m.get(1)?))).collect();
+
+            out.order = ctx.eval("__orderDirty ? (__orderDirty = false, __order.map(l => l.id)) : null").unwrap_or_default();
 
             let cmds: Vec<f64> = ctx.eval("__animCmds.splice(0)").unwrap_or_default();
             out.timeline = cmds
@@ -3646,5 +3934,243 @@ export function update() { localStorage.set('up', 1); return log.join('|'); }"#;
         assert!(rt.tick(0.0, 0.1).layers.iter().any(|l| l.id == 8 && !l.visible));
         js::<bool>(&rt, "shared.d.alpha = 0.5; __layers[8].visible = true; true");
         assert!(rt.tick(0.0, 0.1).layers.iter().any(|l| l.id == 8 && !l.visible));
+    }
+
+    /// Loads `script` on a layer and returns what it left in `shared.r`.
+    fn run_script(tag: &str, script: &str) -> String {
+        let (sc, a) = fixture(tag, serde_json::json!([{"id": 1, "name": "t", "text": {"value": "x", "script": script}}]));
+        let mut rt = ScriptRuntime::new(&sc, &a).unwrap();
+        let _ = std::fs::remove_dir_all(&a.dir);
+        rt.tick(0.0, 0.0);
+        js(&rt, "String(shared.r)")
+    }
+
+    #[test]
+    fn exports_and_imports_work_anywhere_on_a_line() {
+        for (i, (script, want)) in [
+            ("let l; export function init(v) { l = 1; shared.r = l; }", "1"),
+            ("let l=2;export let k=3;export function init(v){shared.r=l+k}export function update(v){shared.r+='u'}", "5u"),
+            ("'use strict';import * as M from 'WEMath';import{mix as m}from\"WEMath\";export function init(v){shared.r=m(0,4,0.5)+(M.deg2rad>0?1:0)}", "3"),
+            ("import {\n  mix,\n  smoothStep as s\n} from 'WEMath';\nexport function init(v) { shared.r = mix(1, 3, s(0, 1, 1)); }", "3"),
+            ("var p = 1; export var scriptProperties = createScriptProperties().addSlider({ name: 's', value: 7 }).finish(); export function init(v) { shared.r = scriptProperties.s; }", "7"),
+            ("/* a */ export /* b */ function // c\n init(v) { shared.r = 8; }", "8"),
+            ("let go = v => { shared.r = 9; }; function up(v) { shared.r += 1; } export { go as init, up as update, go as default };", "10"),
+            ("function init(v) { shared.r = 11; }\nexport { init }", "11"),
+            ("let a = 1; export default function init(v) { shared.r = 12; }", "12"),
+            ("export default { a: 1, b: [2] }; export function init(v) { shared.r = 13; }", "13"),
+            ("let i = 8; i++ / 2; let q = '/'; export function init(v) { shared.r = i + q; }", "9/"),
+            ("export{mix as go,smoothStep}from'WEMath';export function init(v){shared.r=go(0,2,1)}", "2"),
+            ("export { a as update } from 'missing'; export function init(v) { shared.r = 1; }", "1"),
+            ("export default () => {}\nexport function init(v) { shared.r = 14; }", "14"),
+            ("\u{a0}export function init(v) { shared.r = 15; }\r\n\u{a0}export function update(v) { shared.r += 1; }", "16"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(run_script(&format!("export_{i}"), script), want, "{script}");
+        }
+        let mut names = vec![];
+        strip_es_module("export let a = 1; export const b = 2;export function* c() {} export async function d() {} class E {} export { E as F };export class G {}", Some(&mut names));
+        assert_eq!(names, ["a", "b", "c", "d", "F", "G"]);
+    }
+
+    #[test]
+    fn export_and_import_in_text_are_left_alone() {
+        let script = r#"
+            // it's; export function init(v) { shared.r = 'comment'; }
+            /* don't
+            export function init(v) { shared.r = 'block'; }
+            */
+            const s = "; export let a = 'x'", q = '\'; import b from "c"; export { d }', re = /["'`/]export let [/`]+/g;
+            const t = `
+            export function init(v) {} ${ [1, 2].map(n => { return `${n}; export var e`; }).join("}") } import * as f from 'g'`;
+            const o = { export: 1, import: 2 }, half = (o.export + o.import) / 2 / 1; const more = o . export;
+            export function init(v) { shared.r = [s, q, re.source, t.split('\n')[1].trim(), half, more].join('|'); }"#;
+        assert_eq!(
+            run_script("export_text", script),
+            r#"; export let a = 'x'|'; import b from "c"; export { d }|["'`/]export let [/`]+|export function init(v) {} 1; export var e}2; export var e import * as f from 'g'|1.5|1"#
+        );
+        // nothing here is module syntax, broken code included
+        for same in [
+            "", "'export let a", "\"export let a\\", "`export let a", "`${export", "`${`", "/* export let a", "// export let a", "/export let a/", "/[/]export let a/", "a / b; c /export", "export", "import", "export +", "import(", "import('x')",
+            "import.meta", "import x from y", "import {a} from", "import 'x", "export {", "exports let a", "reexport let a", "$export let a", "\u{e9}export let a", "x.export let", "}}}} `", "\u{1f600} '\u{1f600}\\\u{1f600}' `\u{1f600}` /\u{1f600}\\\u{1f600}/",
+        ] {
+            assert_eq!(strip_es_module(same, None), same);
+        }
+        // a lone quote only spoils its own line
+        assert_eq!(strip_es_module("it's\nexport let a = 1;", None), "it's\nlet a = 1;");
+    }
+
+    #[test]
+    fn effects_are_counted_and_found_by_index() {
+        let (sc, a) = fixture_with("fxcount", &[
+            ("effects/t/effect.json", r#"{"passes": [{"material": "materials/t.json"}]}"#),
+            ("materials/t.json", r#"{"passes": [{"shader": "t"}]}"#),
+            ("models/i.json", r#"{"material": "materials/t.json"}"#),
+        ], serde_json::json!([
+            {"id": 1, "name": "i", "image": "models/i.json", "size": "8 8", "alpha": {"value": 1, "script": "export function init(v) { shared.l = thisLayer; shared.b = thisLayer.getEffect('b'); }"}, "effects": [
+                {"file": "effects/t/effect.json", "name": "a"}, {"file": "effects/t/effect.json", "name": "b"}, {"file": "effects/t/effect.json"}]},
+            {"id": 2, "name": "plain", "text": {"value": "x"}}
+        ]));
+        let mut rt = ScriptRuntime::new(&sc, &a).unwrap();
+        let _ = std::fs::remove_dir_all(&a.dir);
+        rt.tick(0.0, 0.0);
+        assert_eq!(js::<String>(&rt, "[shared.l, thisScene.getLayer('plain'), thisScene.createLayer()].map(l => l.getEffectCount()).join()"), "3,0,0");
+        assert_eq!(js::<String>(&rt, "[0, 1, 2].map(i => shared.l.getEffect(i)).map(e => e.name + e.getMaterialCount() + e.visible).join()"), "a1true,b1true,1true");
+        assert!(js::<bool>(&rt, "shared.l.getEffect(1) === shared.b && shared.l.getEffect(0) === shared.l.getEffect(0)"));
+        assert!(js::<bool>(&rt, "[3, -1, 0.5, NaN, Infinity].every(i => shared.l.getEffect(i) === null) && thisScene.getLayer('plain').getEffect(0) === null"));
+        js::<bool>(&rt, "for (let i = 0; i < shared.l.getEffectCount(); i++) { const e = shared.l.getEffect(i); e.setMaterialProperty('x', i); e.visible = false; } true");
+        let p = rt.tick(0.1, 0.1);
+        assert_eq!(p.fx.iter().map(|f| (f.obj_id, f.fx_idx, f.vals[0])).collect::<Vec<_>>(), [(1, 0, 0.0), (1, 1, 1.0), (1, 2, 2.0)]);
+        // the renderer can only take out effects the scene loader found a script for
+        assert_eq!(p.fx_vis, [(1, 1, false)]);
+        assert_eq!(js::<String>(&rt, "[0, 1, 2].map(i => shared.l.getEffect(i).visible).join()"), "true,false,true");
+    }
+
+    #[test]
+    fn sort_layer_moves_a_layer_to_an_index() {
+        let mut rt = tweens("sort");
+        let order = |rt: &ScriptRuntime| js::<String>(rt, "thisScene.enumerateLayers().map(l => l.name).join('')");
+        assert_eq!(order(&rt), "abcd7");
+        for (call, want, ids) in [
+            ("L, 2", "bcad7", Some(vec![5, 7, 11, 8, 9])),
+            ("'d', 0", "dbca7", Some(vec![8, 5, 7, 11, 9])),
+            ("'5', 3", "dcab7", Some(vec![8, 7, 11, 5, 9])),
+            ("0, 1", "cdab7", Some(vec![7, 8, 11, 5, 9])),
+            ("'c', 99", "dab7c", Some(vec![8, 11, 5, 9, 7])),
+            ("'d', -1", "ab7cd", Some(vec![11, 5, 9, 7, 8])),
+            ("'b', 0.9", "ba7cd", Some(vec![5, 11, 9, 7, 8])),
+            ("'c', NaN", "cba7d", Some(vec![7, 5, 11, 9, 8])),
+            ("'b', 1", "cba7d", None),
+        ] {
+            assert!(js::<bool>(&rt, &format!("thisScene.sortLayer({call})")), "{call}");
+            assert_eq!(order(&rt), want, "{call}");
+            assert_eq!(rt.tick(0.0, 0.1).order, ids, "{call}");
+        }
+        assert!(js::<bool>(&rt, "thisScene.getLayerIndex('d') === 4 && thisScene.getLayer(0).name === 'c'"));
+        assert!(js::<bool>(&rt, "[['nope', 0], [null, 0], [{}, 0], [-1, 0], [0.5, 0], [L], [L, '0'], [L, null], [L, {}], []].every(a => thisScene.sortLayer(...a) === false)"));
+        assert_eq!(order(&rt), "cba7d");
+        assert_eq!(rt.tick(0.0, 0.1).order, None);
+        assert_eq!(js::<String>(&rt, "globalThis.__globalScope = true; const e = shared.throws(() => thisScene.sortLayer(L, 0)); globalThis.__globalScope = false; e"), "sortLayer cannot be called from global scope.");
+        // a destroyed layer is out of the order, and cannot be sorted
+        assert!(js::<bool>(&rt, "thisScene.sortLayer('d', 0); shared.gone = thisScene.getLayer('d'); thisScene.destroyLayer('d'); !thisScene.sortLayer(shared.gone, 1)"));
+        assert_eq!(rt.tick(0.0, 0.1).order, Some(vec![7, 5, 11, 9]));
+    }
+
+    #[test]
+    fn layers_sorted_while_loading_reach_the_renderer_with_the_layers_scripts_made() {
+        let (mut rt, patch) = model_script("sort_loading", "const made = thisScene.createLayer({ model: make({}), name: 'made' }); thisScene.sortLayer(made, 0); thisScene.sortLayer('first', 99)");
+        let made = patch.model_layers[0].id;
+        assert_eq!((patch.model_layers[0].index, patch.order), (0, Some(vec![made, 2, 3, 1])));
+        assert_eq!(rt.tick(0.0, 0.1).order, None);
+    }
+
+    #[test]
+    fn replace_data_swaps_the_geometry() {
+        let (mut rt, _) = model_script("replace", "shared.md = make({}); shared.fixed = make({ isVertexBufferDynamic: false }); shared.fill = (n, x) => tri(n).fill(x); shared.throws = throws");
+        // more vertices than the buffer had, on data that is not dynamic, in each way to pass a shape
+        for (arg, len) in [("{ vertexBuffer: shared.fill(3, 1) }", 63), ("[{ vertexBuffer: shared.fill(1, 1), vertexFormat: ['position', 'uvVec4'], material: 'materials/m.json', indexBuffer: null }]", 21), ("{ shapes: [{ vertexBuffer: shared.fill(2, 1) }, null] }", 42)] {
+            js::<bool>(&rt, &format!("shared.fixed.replaceData({arg}); true"));
+            assert_eq!(rt.tick(0.1, 0.1).model_verts, [(2, vec![1.0; len])], "{arg}");
+        }
+        // the new size and flag count from here on
+        assert_eq!(js::<String>(&rt, "shared.throws(() => shared.fixed.applyData({ vertexBuffer: shared.fill(1, 1) }))"), "Model data not created as dynamic");
+        js::<bool>(&rt, "shared.fixed.replaceData({ vertexBuffer: shared.fill(2, 1), isVertexBufferDynamic: true }); shared.fixed.applyData({ vertexBuffer: shared.fill(2, 5) }); true");
+        assert_eq!(rt.tick(0.1, 0.1).model_verts, [(2, vec![5.0; 42])]);
+        assert!(js::<String>(&rt, "shared.throws(() => shared.fixed.applyData({ vertexBuffer: shared.fill(3, 1) }))").starts_with("Vertex buffer size cannot increase"));
+        // a refused call changes nothing
+        for (arg, want) in [
+            ("", "Shapes missing."), ("[]", "Shapes missing."), ("{ shapes: [] }", "Shapes missing."), ("7", "Shapes missing."),
+            ("[{}, {}]", "Only one shape"), ("{ indexBuffer: new Uint16Array(3) }", "Only one shape"),
+            ("{ vertexFormat: ['position'], vertexBuffer: shared.fill(1, 1) }", "Only the vertex format"),
+            ("{ material: 'materials/other.json', isVertexBufferDynamic: false }", "Material cannot be changed"),
+            ("{ vertexBuffer: null }", "Vertex buffer missing."), ("{ vertexBuffer: new Float32Array(8), isVertexBufferDynamic: false }", "Inconsistent vertex buffer size"),
+            ("{ vertexBuffer: new Float32Array(7 * 65537) }", "Vertex buffer size cannot increase"),
+        ] {
+            let got = js::<String>(&rt, &format!("shared.throws(() => shared.fixed.replaceData({arg}))"));
+            assert!(got.starts_with(want), "{arg}: {got}");
+        }
+        assert!(rt.tick(0.1, 0.1).model_verts.is_empty());
+        assert_eq!(js::<String>(&rt, "shared.throws(() => shared.fixed.applyData({ vertexBuffer: shared.fill(1, 1) }))"), "no error");
+        // null deletes the shape: nothing is left to draw or to update until it is replaced again
+        js::<bool>(&rt, "shared.md.replaceData([null]); true");
+        assert!(rt.tick(0.1, 0.1).model_verts.iter().any(|(id, v)| *id == 1 && v.iter().all(|f| *f == 0.0)));
+        assert_eq!(js::<String>(&rt, "shared.throws(() => shared.md.applyData({ vertexBuffer: shared.fill(1, 1) }))"), "Cannot add shapes in IModelData.applyData");
+        assert_eq!(js::<String>(&rt, "shared.throws(() => shared.md.replaceData({}))"), "Vertex buffer missing.");
+        js::<bool>(&rt, "shared.md.replaceData({ vertexBuffer: shared.fill(1, 3) }); true");
+        assert_eq!(rt.tick(0.1, 0.1).model_verts, [(1, vec![3.0; 21])]);
+    }
+
+    #[test]
+    fn replace_data_while_loading_changes_what_is_created_and_update_may_not_call_it() {
+        let (_, patch) = model_script("replace_loading", "const md = make({}); md.applyData({ vertexBuffer: tri(1) }); md.replaceData({ vertexBuffer: tri(2).fill(4), material: 'materials/n.json' }); thisScene.createLayer(md)");
+        assert_eq!(patch.models, [ModelData { id: 1, material: "materials/n.json".into(), verts: vec![4.0; 42] }]);
+        assert!(patch.model_verts.is_empty());
+
+        let (sc, a) = fixture("replace_update", serde_json::json!([{"id": 1, "name": "t", "text": {"value": "x", "script": "
+            let md; const shape = () => ({ vertexBuffer: new Float32Array(21), vertexFormat: ['position', 'uvVec4'], material: 'materials/m.json' });
+            export function init(v) { md = thisScene.createModelData({ shapes: [shape()] }); engine.setTimeout(() => { md.replaceData(shape()); shared.timer = 'ok'; }, 10); }
+            export function update(v) { try { md.replaceData(shape()); } catch (e) { shared.error = e.message; } }"}}]));
+        let mut rt = ScriptRuntime::new(&sc, &a).unwrap();
+        let _ = std::fs::remove_dir_all(&a.dir);
+        rt.tick(0.0, 0.0);
+        assert!(rt.tick(1.0, 0.1).model_verts.len() == 1);
+        assert_eq!(js::<String>(&rt, "shared.error + shared.timer"), "IModelData.replace cannot be called in update.ok");
+    }
+
+    #[test]
+    fn destroyed_model_data_goes_once_no_layer_uses_it() {
+        let (mut rt, patch) = model_script("destroy_model", "
+            shared.throws = throws; shared.tri = tri; shared.free = make({}); shared.used = make({}); shared.never = make({});
+            shared.one = thisScene.createLayer(shared.used); shared.two = thisScene.createLayer({ model: shared.used });
+            thisScene.destroyModelData(shared.never); shared.none = thisScene.createLayer({ model: shared.never }) === null && thisScene.createLayer(shared.never) === null;
+            thisScene.destroyModelData(shared.used); shared.three = thisScene.createLayer(shared.used) !== null");
+        assert_eq!(patch.models.iter().map(|m| m.id).collect::<Vec<_>>(), [1, 2], "what was destroyed at once never reaches the renderer");
+        assert!(patch.freed_models.is_empty() && patch.model_layers.len() == 3);
+        assert!(js::<bool>(&rt, "shared.none && shared.three && !engine.isObjectValid(shared.never)"));
+
+        js::<bool>(&rt, "shared.free.applyData({ vertexBuffer: shared.tri(1) }); shared.r = thisScene.destroyModelData(shared.free); thisScene.destroyModelData(shared.free); shared.r === undefined");
+        let p = rt.tick(0.1, 0.1);
+        assert_eq!((p.freed_models, p.model_verts.len()), (vec![1], 0));
+        for call in ["applyData({ vertexBuffer: shared.tri(1) })", "applyData()", "replaceData({ vertexBuffer: shared.tri(1) })"] {
+            assert_eq!(js::<String>(&rt, &format!("shared.throws(() => shared.free.{call})")), "Invalid model data token", "{call}");
+        }
+        assert!(js::<bool>(&rt, "!engine.isObjectValid(shared.free)"));
+
+        // as in Wallpaper Engine, data a layer still uses keeps working until that layer is gone
+        js::<bool>(&rt, "shared.used.applyData({ vertexBuffer: shared.tri(1) }); thisScene.destroyLayer(shared.one); thisScene.destroyLayer(shared.two); true");
+        let p = rt.tick(0.1, 0.1);
+        assert!(p.freed_models.is_empty() && p.model_verts.len() == 1);
+        js::<bool>(&rt, "thisScene.destroyLayer(thisScene.getLayer(3)); true");
+        assert_eq!(rt.tick(0.1, 0.1).freed_models, [2]);
+        assert_eq!(js::<String>(&rt, "shared.throws(() => shared.used.applyData({ vertexBuffer: shared.tri(1) }))"), "Invalid model data token");
+        assert!(rt.tick(0.1, 0.1).freed_models.is_empty());
+
+        assert_eq!(js::<String>(&rt, "[undefined, null, 1, 'x', {}, shared.one].map(x => shared.throws(() => thisScene.destroyModelData(x))).join()"), ["no error"; 6].join(","));
+        assert_eq!(js::<String>(&rt, "globalThis.__globalScope = true; const e = shared.throws(() => thisScene.destroyModelData(shared.used)); globalThis.__globalScope = false; e"), "destroyModelData cannot be called from global scope.");
+    }
+
+    #[test]
+    fn destroyed_model_data_makes_room_for_more() {
+        let (rt, patch) = model_script("destroy_room", &format!("shared.n = 0; for (let i = 0; i < 3 * {MAX_MODELS}; i++) {{ const md = make({{}}); shared.n++; thisScene.destroyModelData(md); }} make({{}})"));
+        assert_eq!(js::<usize>(&rt, "shared.n"), 3 * MAX_MODELS);
+        assert_eq!(patch.models.len(), 1);
+    }
+
+    #[test]
+    fn strip_es_module_handles_inline_reexports_if_regex_and_commented_imports() {
+        let mut ex = Vec::new();
+        let re = strip_es_module("export { mix as go } from 'WEMath'; const x = go(0, 2, 1);", Some(&mut ex));
+        assert_eq!(ex, vec!["go"]);
+        assert!(re.starts_with("const { mix: go } = (globalThis.__modules[\"WEMath\"] || {});"), "{re}");
+        assert!(re.contains("const x = go(0, 2, 1);") && !re.contains("var go ="), "{re}");
+
+        let mut ex2 = Vec::new();
+        let rx = strip_es_module("if (x) /export \"/.test(s); export function init() {}", Some(&mut ex2));
+        assert_eq!(ex2, vec!["init"]);
+        assert!(rx.contains("function init() {}") && !rx.contains("export function"), "{rx}");
+
+        let ci = strip_es_module("import { /* c */ a } from 'WEMath'; import def, { b } from 'WEMath';", None);
+        assert!(ci.contains("const { a: a } =") && ci.contains("const { b: b } =") && !ci.contains("import "), "{ci}");
     }
 }

@@ -230,6 +230,11 @@ impl Shown {
         self.stopped = stopped;
     }
 
+    /// Also true without a helper, when the last layout had no place for the page: the next one may.
+    fn plays_web(&self) -> bool {
+        self.kind == "web" && !self.stopped
+    }
+
     /// The wallpaper to load to end a stop.
     fn to_restart(&self) -> Option<(PathBuf, Option<PathBuf>, Option<Overrides>)> {
         let (dir, assets) = self.loaded.clone().filter(|_| self.stopped)?;
@@ -522,13 +527,37 @@ fn group_member_rects(g: &Group, regions: &[Region], screens: &HashMap<u32, Scre
         .collect()
 }
 
-fn web_member_rect(r: &Region, sc: &Screen, wl_size: Option<[i32; 2]>) -> [u32; 4] {
-    if let Some([lw, lh]) = wl_size.filter(|s| s[0] > 0 && s[1] > 0) {
-        let ([x, y], [w, h]) = r.split.cell_rect_i32(r.col, r.row, [0, 0], [lw, lh]);
-        [x.max(0) as u32, y.max(0) as u32, w.max(1) as u32, h.max(1) as u32]
-    } else {
-        r.split.cell_rect_u32(r.col, r.row, sc.extent())
+/// Where one web helper of a group shows the page.
+#[derive(Clone, Debug, PartialEq)]
+struct WebPage {
+    /// The member whose clone flip applies.
+    region: u32,
+    output: u32,
+    /// Part of the output in logical pixels. None is all of it.
+    rect: Option<[u32; 4]>,
+}
+
+/// The web helpers a group needs: one for the regions its picture is spread over, and one per other member.
+/// A helper cannot show a crop of another's page, so a mirror shows the page whole, laid out for its own
+/// size. So does every screen of a group extended across unsplit monitors.
+fn web_pages(g: &Group, regions: &[Region]) -> Result<Vec<WebPage>, String> {
+    let find = |id: u32| regions.iter().find(|r| r.info.id == id);
+    let joined = g.span.len() > 1 && g.span.iter().any(|&id| find(id).is_some_and(|r| r.split.is_active()));
+    let mut pages = Vec::new();
+    for r in g.members.iter().filter_map(|m| find(m.0)) {
+        let id = r.info.id;
+        let rect = if joined && id == g.span[0] {
+            Some(screens::web_split_rect(&g.span, regions)?)
+        } else if joined && g.span.contains(&id) {
+            continue;
+        } else if r.split.is_active() {
+            Some(screens::web_split_rect(&[id], regions)?)
+        } else {
+            None
+        };
+        pages.push(WebPage { region: id, output: r.output_id, rect });
     }
+    Ok(pages)
 }
 
 fn group_picture_size(g: &Group, regions: &[Region], screens: &HashMap<u32, Screen>) -> [u32; 2] {
@@ -1122,9 +1151,10 @@ impl Engine {
             let mut run = run.unwrap();
             let fresh = run.w.shown.current.is_none() && run.w.shown.loaded.is_none();
             let resized = out_size(&run.group, &old_regions, &self.screens) != out_size(&g, &self.regions, &self.screens);
-            let moved = group_member_rects(&run.group, &old_regions, &self.screens) != group_member_rects(&g, &self.regions, &self.screens);
+            let moved = group_member_rects(&run.group, &old_regions, &self.screens) != group_member_rects(&g, &self.regions, &self.screens)
+                || web_pages(&run.group, &old_regions) != web_pages(&g, &self.regions);
             let flip_changed = run.flipped != flipped;
-            let web = !run.w.web.is_empty();
+            let web = run.w.shown.plays_web();
             run.group = g;
             run.flipped = flipped;
             if fresh
@@ -1319,17 +1349,11 @@ impl Engine {
         let audio_input = self.audio_input.clone();
         let props = self.wallpaper_props(dir);
         let muted = self.group_muted(&self.groups[gi]);
-        let has_split = self.groups[gi].group.members.iter().any(|m| self.regions.iter().any(|r| r.info.id == m.0 && r.split.is_active()));
-        let extended_split = has_split && self.groups[gi].group.members.len() > 1;
-        let member_outs: Vec<(u32, u32)> = self.groups[gi]
-            .group
-            .members
-            .iter()
-            .filter_map(|m| Some((m.0, self.region_output_id(m.0)?)))
-            .collect();
+        let pages = web_pages(&self.groups[gi].group, &self.regions);
+        let out_ids: HashSet<u32> = self.groups[gi].group.members.iter().filter_map(|m| self.region_output_id(m.0)).collect();
         let gpu = self.gpu.as_ref().ok_or("no gpu")?;
         let overrides = playlist::merge_overrides(props, preset_overrides);
-        let Playable { kind, file, content, path, scene } = check_playable(dir, global_assets, &overrides, self.window_mode, extended_split, post_processing)?;
+        let Playable { kind, file, content, path, scene, pages } = check_playable(dir, global_assets, &overrides, self.window_mode, pages, post_processing)?;
         let recording_enabled = self.recording_enabled;
         let run = &mut self.groups[gi];
         run.w.set_paused(false);
@@ -1393,20 +1417,16 @@ impl Engine {
                 };
                 let dirs = crate::web::dir_props(&content, &overrides);
                 w.web_muted = false;
-                for (k, &(reg_id, out_id)) in member_outs.iter().enumerate() {
-                    let Some(sc) = self.screens.get(&out_id) else { continue };
-                    let out_info = self.wl.state.outputs.get(&sc.surface.id).map(|o| (o.info.name.clone(), o.info.size));
-                    let name = out_info.as_ref().map(|(n, _)| n.as_str());
+                for (k, page) in pages.iter().enumerate() {
+                    let Some(sc) = self.screens.get(&page.output) else { continue };
+                    let name = self.wl.state.outputs.get(&sc.surface.id).map(|o| o.info.name.as_str());
                     let volume = if custom.is_some() || k > 0 { 0.0 } else { w.volume };
                     let mut member_grade = w.renderer.grade.clone();
-                    if flipped.contains(&reg_id) {
+                    if flipped.contains(&page.region) {
                         member_grade.flip = !member_grade.flip;
                     }
-                    let child = match self.regions.iter().find(|r| r.info.id == reg_id && r.split.is_active()) {
-                        Some(region) => {
-                            let rect = web_member_rect(region, sc, out_info.as_ref().map(|(_, s)| *s));
-                            crate::web::spawn_rect(&path, name, level, rect, props_file.as_deref(), volume, &member_grade, &dirs, audio_output_device.as_deref())?
-                        }
+                    let child = match page.rect {
+                        Some(rect) => crate::web::spawn_rect(&path, name, level, rect, props_file.as_deref(), volume, &member_grade, &dirs, audio_output_device.as_deref())?,
                         None => crate::web::spawn(&path, name, level, props_file.as_deref(), volume, &member_grade, &dirs, audio_output_device.as_deref())?,
                     };
                     w.web.push(child);
@@ -1424,7 +1444,6 @@ impl Engine {
         w.shown.set(dir, kind, global_assets, preset_overrides, exhausted);
         run.pic_ready = false;
         self.fit_picture(gi)?;
-        let out_ids: HashSet<u32> = member_outs.into_iter().map(|(_, o)| o).collect();
         for out_id in out_ids {
             self.sync_output_mouse(out_id);
         }
@@ -2850,17 +2869,18 @@ struct Playable {
     /// The wallpaper's main file.
     path: PathBuf,
     scene: Option<(Assets, scene::Scene)>,
+    /// Where a web wallpaper's helpers go; empty for other kinds.
+    pages: Vec<WebPage>,
 }
 
 /// Everything about a wallpaper that can be found wrong without touching a group or the GPU.
-fn check_playable(dir: &Path, global_assets: Option<&Path>, overrides: &Overrides, window_mode: bool, extended_split: bool, post_processing: scene::PostProcessing) -> R<Playable> {
+/// `pages` is the group's `web_pages`, whose error only concerns a web wallpaper.
+fn check_playable(dir: &Path, global_assets: Option<&Path>, overrides: &Overrides, window_mode: bool, pages: Result<Vec<WebPage>, String>, post_processing: scene::PostProcessing) -> R<Playable> {
     let (kind, file, _) = crate::ctl::project_meta(dir);
     if window_mode && kind == "web" {
         return Err("--window is not supported for web wallpapers".into());
     }
-    if extended_split && kind == "web" {
-        return Err("extended web wallpapers across multiple split regions are not supported yet".into());
-    }
+    let pages = if kind == "web" { pages? } else { Vec::new() };
     let content = crate::ctl::content_dir(dir);
     let (path, scene) = if kind == "web" {
         (crate::web::resolve_web_html(dir)?, None)
@@ -2875,7 +2895,7 @@ fn check_playable(dir: &Path, global_assets: Option<&Path>, overrides: &Override
         let sc = scene::load_with_props(&assets, overrides, post_processing)?;
         (content.join(&file), Some((assets, sc)))
     };
-    Ok(Playable { kind, file, content, path, scene })
+    Ok(Playable { kind, file, content, path, scene, pages })
 }
 
 fn kill_web(run: &mut GroupRun) {
@@ -2934,8 +2954,8 @@ mod tests {
     fn commands_go_to_the_first_screen_or_a_named_anchor() {
         let infos = [scr(7, "DP-1", 1920), scr(3, "eDP-1", 0), scr(9, "HDMI-A-1", 3840)];
         let groups = [
-            Group { anchor_key: "Acme eDP-1".into(), members: vec![(3, [0.0; 4]), (7, [0.0; 4])], picture: [1920, 1080], shared: true },
-            Group { anchor_key: "Acme HDMI-A-1".into(), members: vec![(9, [0.0; 4])], picture: [1920, 1080], shared: false },
+            Group { anchor_key: "Acme eDP-1".into(), members: vec![(3, [0.0; 4]), (7, [0.0; 4])], picture: [1920, 1080], shared: true, span: vec![3] },
+            Group { anchor_key: "Acme HDMI-A-1".into(), members: vec![(9, [0.0; 4])], picture: [1920, 1080], shared: false, span: vec![9] },
         ];
         assert_eq!(target(&infos, &groups, None), Ok(0));
         assert_eq!(target(&infos, &groups, Some("HDMI-A-1")), Ok(1));
@@ -3197,24 +3217,99 @@ mod tests {
     #[test]
     fn a_wallpaper_that_cannot_play_is_refused_before_the_group_changes() {
         let ws = std::env::temp_dir().join(format!("rust_lwpe_playable_{}", std::process::id()));
+        let gap = || Err("a web wallpaper can only extend across split regions that form a rectangle".to_string());
+        let page = page(1, 1, Some([0, 0, 960, 1080]));
         let check = |id: &str, project: &str, window: bool, split: bool| {
+            let pages = if split { gap() } else { Ok(vec![page.clone()]) };
             let dir = ws.join(id);
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join("project.json"), project).unwrap();
-            check_playable(&dir, None, &HashMap::new(), window, split, Default::default()).map(|p| (p.kind, p.scene.is_some())).map_err(|e| e.to_string())
+            check_playable(&dir, None, &HashMap::new(), window, pages, Default::default()).map(|p| (p.kind, p.scene.is_some(), p.pages.len())).map_err(|e| e.to_string())
         };
         std::fs::create_dir_all(ws.join("web")).unwrap();
         std::fs::write(ws.join("web/index.html"), "").unwrap();
         std::fs::create_dir_all(ws.join("scene")).unwrap();
         std::fs::write(ws.join("scene/scene.json"), r#"{"general":{},"objects":[]}"#).unwrap();
         let web = r#"{"type":"web","file":"index.html"}"#;
-        assert_eq!(check("web", web, false, false), Ok(("web".into(), false)));
+        assert_eq!(check("web", web, false, false), Ok(("web".into(), false, 1)));
         assert!(check("web", web, true, false).unwrap_err().contains("--window"));
-        assert!(check("web", web, false, true).unwrap_err().contains("split"));
+        assert_eq!(check("web", web, false, true), Err(gap().unwrap_err()));
         assert!(check("gone", r#"{"type":"video","file":"v.mp4"}"#, false, false).unwrap_err().starts_with("video file missing"));
-        assert_eq!(check("scene", r#"{"type":"scene","file":"scene.json"}"#, false, true), Ok(("scene".into(), true)));
+        assert_eq!(check("scene", r#"{"type":"scene","file":"scene.json"}"#, false, true), Ok(("scene".into(), true, 0)));
         assert!(check("empty", r#"{"type":"scene","file":"scene.json"}"#, false, false).unwrap_err().contains("scene.json missing"));
         std::fs::remove_dir_all(&ws).unwrap();
+    }
+
+    /// Regions 100.. of monitor A (id 1) and 200.. of B (id 2, to its right), and the groups they form. An unsplit monitor keeps its id.
+    fn split_groups(a: Split, b: Split, displays: serde_json::Value) -> (Vec<Region>, Vec<Group>) {
+        let info = |id: u32, name: &str, x: i32| ScreenInfo { id, name: name.into(), make: String::new(), model: String::new(), pos: [x, 0], size: [1920, 1080] };
+        let splits = HashMap::from([("A".to_string(), a), ("B".to_string(), b)]);
+        let regions = screens::expand_splits(&[info(1, "A", 0), info(2, "B", 1920)], &splits, &mut |out, i| out * 100 + i as u32);
+        let groups = screens::resolve_regions(&regions, &screens::parse_displays(&displays));
+        (regions, groups)
+    }
+
+    fn page(region: u32, output: u32, rect: Option<[u32; 4]>) -> WebPage {
+        WebPage { region, output, rect }
+    }
+
+    #[test]
+    fn a_web_page_extended_over_split_regions_gets_one_helper() {
+        let ext = || serde_json::json!({"mode": "extend", "of": "A#1"});
+        let dup = |of: &str| serde_json::json!({"mode": "duplicate", "of": of});
+        let own = || serde_json::json!({"mode": "own"});
+        let pages = |a: Split, b: Split, displays| {
+            let (regions, groups) = split_groups(a, b, displays);
+            web_pages(&groups[0], &regions)
+        };
+        let (off, halves, quarters) = (Split::unsplit(), Split { cols: 2, rows: 1 }, Split { cols: 2, rows: 2 });
+        let (left, right) = ([0, 0, 960, 1080], [960, 0, 960, 1080]);
+
+        assert_eq!(pages(quarters, off, serde_json::json!({"A#2": ext(), "B": own()})), Ok(vec![page(100, 1, Some([0, 0, 1920, 540]))]));
+        // Mirrors get a helper of their own, on the same monitor or another one, split or not.
+        assert_eq!(pages(quarters, off, serde_json::json!({"A#2": ext(), "A#3": dup("A#2"), "B": own()})), Ok(vec![page(100, 1, Some([0, 0, 1920, 540])), page(102, 1, Some([0, 540, 960, 540]))]));
+        assert_eq!(pages(halves, off, serde_json::json!({"A#2": ext()})), Ok(vec![page(100, 1, Some([0, 0, 1920, 1080])), page(2, 2, None)]));
+        assert_eq!(pages(halves, off, serde_json::json!({"A#2": dup("A#1")})), Ok(vec![page(100, 1, Some(left)), page(101, 1, Some(right)), page(2, 2, None)]));
+        assert_eq!(pages(off, halves, serde_json::json!({"B#2": dup("A")})), Ok(vec![page(1, 1, None), page(201, 2, Some(right))]));
+
+        let err = |a, b, displays| pages(a, b, displays).unwrap_err();
+        assert!(err(quarters, off, serde_json::json!({"A#2": ext(), "A#3": ext(), "B": own()})).contains("rectangle"));
+        assert!(err(halves, halves, serde_json::json!({"A#2": ext(), "B#1": ext(), "B#2": ext()})).contains("more than one monitor"));
+        assert!(err(halves, off, serde_json::json!({"B": ext()})).contains("more than one monitor"));
+        assert!(err(off, halves, serde_json::json!({"B#1": {"mode": "extend", "of": "A"}})).contains("more than one monitor"));
+        // Unsplit monitors keep a helper each.
+        assert_eq!(pages(off, off, serde_json::json!({"B": {"mode": "extend", "of": "A"}})), Ok(vec![page(1, 1, None), page(2, 2, None)]));
+    }
+
+    #[test]
+    fn a_changed_span_moves_the_web_page() {
+        let quarters = Split { cols: 2, rows: 2 };
+        let layout = |cells: &[&str]| {
+            let mut displays = serde_json::json!({"B": {"mode": "own"}});
+            for c in cells {
+                displays[*c] = serde_json::json!({"mode": "extend", "of": "A#1"});
+            }
+            let (regions, groups) = split_groups(quarters, Split::unsplit(), displays);
+            (web_pages(&groups[0], &regions), groups[0].picture)
+        };
+        let (one, two, bent, all) = (layout(&[]), layout(&["A#2"]), layout(&["A#2", "A#3"]), layout(&["A#2", "A#3", "A#4"]));
+        assert_ne!(one.0, two.0);
+        assert_ne!(two.0, bent.0);
+        assert_eq!(two.0, layout(&["A#2"]).0);
+        // From an L shape to the full grid the picture's size stays, so only the pages tell.
+        assert_eq!(bent.1, all.1);
+        assert!(bent.0.is_err());
+        assert_eq!(all.0, Ok(vec![page(100, 1, Some([0, 0, 1920, 1080]))]));
+
+        // The helper that the L shape ended comes back with the next layout, unless the group is stopped.
+        let mut shown = Shown::default();
+        assert!(!shown.plays_web());
+        shown.set(Path::new("/w/1"), "web".into(), None, None, false);
+        assert!(shown.plays_web());
+        shown.stopped = true;
+        assert!(!shown.plays_web());
+        shown.set(Path::new("/w/2"), "scene".into(), None, None, false);
+        assert!(!shown.plays_web());
     }
 
     #[test]

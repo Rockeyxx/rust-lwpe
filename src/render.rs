@@ -307,7 +307,7 @@ struct PuppetRig {
     caster: Option<BoneSlots>,
 }
 
-/// A perspective model's static mesh (48-byte vertices).
+/// A model's static mesh (48-byte vertices).
 struct StaticMesh {
     vb: (vk::Buffer, vk::DeviceMemory),
     ib: (vk::Buffer, vk::DeviceMemory),
@@ -318,6 +318,8 @@ struct StaticMesh {
 /// The geometry a model pass draws.
 enum PassMesh {
     Static(StaticMesh),
+    /// The pass's `rig`.
+    Skinned,
     /// The `ScriptModel` with this id; layers can share one.
     Script(i64),
 }
@@ -759,6 +761,16 @@ fn image_model(x: Xform, perspective: bool, base_size: [f32; 2], alignment: &str
         Mat4::from_translation(Vec3::from(x.origin) + Vec3::new(dx, dy, 0.0)) * Mat4::from_rotation_z(x.angle)
     };
     (model, [w, h])
+}
+
+/// The world matrix and quad size of a layer's pass. Models and puppets have their own vertices, so only `x` scales
+/// them; `image` is the layer's `image_model`.
+fn pass_transform(is_model: bool, is_puppet: bool, x: Xform, image: (Mat4, [f32; 2])) -> (Mat4, [f32; 2]) {
+    match (is_model, is_puppet) {
+        (true, _) => (x.matrix(), [1.0, 1.0]),
+        (false, true) => (image.0, [x.scale[0], x.scale[1]]),
+        (false, false) => image,
+    }
 }
 
 pub fn edge_blits(full: vk::Extent2D, r: vk::Rect2D) -> Vec<([i32; 4], [i32; 4])> {
@@ -2046,7 +2058,7 @@ impl Renderer {
         if img.passthrough && img.effects.is_empty() {
             return Ok(());
         }
-        let puppet_data = img.puppet.as_deref().and_then(|mp| {
+        let mut puppet_data = img.puppet.as_deref().and_then(|mp| {
             let bytes = assets.read(mp)?;
             let parsed = mdl::parse(&bytes).ok()?;
             let mut verts = Vec::new();
@@ -2062,8 +2074,14 @@ impl Renderer {
             Some(m) => {
                 let mesh = match &m.mesh {
                     ModelMesh::File(path) => {
-                        let mesh = assets.read(path).and_then(|b| mdl::parse(&b).ok()).and_then(|p| p.meshes.into_iter().find(|x| !x.static_verts.is_empty() && !x.indices.is_empty()));
-                        Some(mesh.ok_or_else(|| format!("model {path} has no static mesh"))?)
+                        let mut parsed = assets.read(path).and_then(|b| mdl::parse(&b).ok());
+                        let mesh = parsed.as_mut().and_then(scene::take_model_mesh).ok_or_else(|| format!("model {path} has no usable mesh"))?;
+                        if mesh.static_verts.is_empty() {
+                            puppet_data = parsed.map(|p| (p, mesh.verts, mesh.indices));
+                            None
+                        } else {
+                            Some(mesh)
+                        }
                     }
                     ModelMesh::Script(_) => None,
                 };
@@ -2333,6 +2351,14 @@ impl Renderer {
             }
             let combo_vec: Vec<_> = combos.into_iter().collect();
 
+            if skinned
+                && let Some((m_mdl, ..)) = &puppet_data
+                && (m_mdl.bones.len() as u64).saturating_mul(64) > gpu.max_ubo_range()
+            {
+                unsafe { free_passes(&gpu.device, std::mem::take(&mut compiled_passes)) };
+                return Err(format!("its {} bones exceed the GPU uniform limit of {} bytes", m_mdl.bones.len(), gpu.max_ubo_range()).into());
+            }
+
             let sh = match shader::compile_shader(assets, sp.dir.as_deref(), &sp.mat.shader, &combo_vec, &bound_slots, fmt0, fmt1) {
                 Ok(sh) => sh,
                 Err(e) => {
@@ -2343,6 +2369,11 @@ impl Renderer {
                     });
                 }
             };
+
+            if skinned && sh.ubo_size as u64 > gpu.max_ubo_range() {
+                unsafe { free_passes(&gpu.device, std::mem::take(&mut compiled_passes)) };
+                return Err(format!("its bones need {} bytes of uniforms, the GPU allows {}", sh.ubo_size, gpu.max_ubo_range()).into());
+            }
 
             if is_mesh
                 && script_mesh
@@ -2428,6 +2459,7 @@ impl Renderer {
                         }
                     }
                     let nb = m_mdl.bones.len();
+                    clear_stray_bones(&mut verts, nb);
                     let mut bones_buf = vec![0.0f32; nb * 12];
                     let mut alpha_buf = vec![1.0f32; nb];
                     if nb > 0 {
@@ -2485,7 +2517,8 @@ impl Renderer {
                     let ib = gpu.buffer(bytes(&mesh.indices), vk::BufferUsageFlags::INDEX_BUFFER)?;
                     Some(PassMesh::Static(StaticMesh { vb, ib, index_count: mesh.indices.len() as u32, cast_shadow: m.cast_shadow }))
                 }
-                _ => None,
+                Some((_, None)) => Some(PassMesh::Skinned),
+                None => None,
             };
             ubo_bytes[ubo_off..ubo_off + sh.ubo_size].copy_from_slice(&ubo_init);
 
@@ -2555,7 +2588,7 @@ impl Renderer {
 
             let desc_set = unsafe { gpu.device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(self.pool).set_layouts(&[self.fx_set_layout]))?[0] };
             let tex0_anim = matches!(slots[0], Some(TexRef::Asset(ti)) if self.texs[ti].frames.len() > 1);
-            let pass_size = if rig.is_some() { [x.scale[0], x.scale[1]] } else if mesh.is_some() { [1.0, 1.0] } else { [w, h] };
+            let (pass_model, pass_size) = pass_transform(is_mesh, rig.is_some(), x, (model, [w, h]));
 
             let light_fields = LIGHT_COLOR_UNIFORMS.map(find_f);
             compiled_passes.push(ShaderPass {
@@ -2566,7 +2599,7 @@ impl Renderer {
                 passthrough_final: sp.passthrough_final,
                 custom_vb,
                 rig,
-                model: if mesh.is_some() { x.matrix() } else { model },
+                model: pass_model,
                 mesh,
                 depth_cull,
                 fx_id: sp.fx_id,
@@ -2955,7 +2988,7 @@ impl Renderer {
 
     fn hit_box(&self, di: usize) -> Option<(Mat4, [f32; 2], bool)> {
         match &self.draws[di] {
-            Draw::ImageLayer { perspective, passes, .. } => passes.first().map(|p| (self.par_shift(di) * p.model * self.anchor_shift(di), p.size, *perspective || p.mesh.is_some())),
+            Draw::ImageLayer { perspective, passes, .. } => passes.first().map(|p| (self.par_shift(di) * p.model * self.anchor_shift(di), p.size, *perspective)),
             Draw::Particles { .. } => None,
         }
     }
@@ -3012,8 +3045,19 @@ impl Renderer {
     fn apply_patch(&mut self, gpu: &Gpu, patch: &ScriptPatch) {
         self.sound_cmds.extend_from_slice(&patch.sounds);
         for (id, verts) in &patch.model_verts {
-            if let Some(m) = self.script_models.get_mut(id) {
+            let Some(m) = self.script_models.get_mut(id) else { continue };
+            if verts.len() <= m.capacity {
                 m.write(verts);
+                continue;
+            }
+            match ScriptModel::new(gpu, verts) {
+                Ok(new) => std::mem::replace(m, new).destroy(&gpu.device),
+                Err(e) => self.notes.push(format!("script model {id}: {e}")),
+            }
+        }
+        for id in &patch.freed_models {
+            if let Some(m) = self.script_models.remove(id) {
+                m.destroy(&gpu.device);
             }
         }
         // only a scene drawn in 3D has a camera for scripts to move; a 2D scene keeps its 2D camera
@@ -3027,6 +3071,26 @@ impl Renderer {
         }
         let mut dirty_ids: Vec<i64> = Vec::with_capacity(patch.layers.len() + patch.parents.len());
         let mut lights_dirty = false;
+        if let Some(order) = &patch.order {
+            let mut rank = vec![usize::MAX; self.draws.len()];
+            for (r, id) in order.iter().enumerate() {
+                for &di in self.draws_by_id.get(id).into_iter().flatten() {
+                    rank[di] = r;
+                }
+            }
+            let mut perm: Vec<usize> = (0..rank.len()).collect();
+            perm.sort_by_key(|&i| rank[i]);
+            let mut old: Vec<_> = self.draws.drain(..).map(Some).collect();
+            self.draws = perm.iter().filter_map(|&i| old[i].take()).collect();
+            let mut at = vec![0; perm.len()];
+            for (new, &i) in perm.iter().enumerate() {
+                at[i] = new;
+            }
+            for i in self.draws_by_id.values_mut().flatten() {
+                *i = at[*i];
+            }
+            self.rebuild_draw_roots();
+        }
         for &(id, new_parent) in &patch.parents {
             dirty_ids.push(id);
             if let Some(meta) = self.meta_state.get_mut(&id) {
@@ -3164,14 +3228,9 @@ impl Renderer {
                         *world_visible = wvis;
                         if !*fullscreen {
                             let pivot = text_state.as_ref().map_or([0.0; 2], |t| t.spec.pivot_offset(*base_size));
-                            let (model, size) = image_model(wxf, *perspective, *base_size, alignment, pivot);
+                            let image = image_model(wxf, *perspective, *base_size, alignment, pivot);
                             for p in passes.iter_mut() {
-                                if p.mesh.is_some() {
-                                    p.model = wxf.matrix();
-                                    continue;
-                                }
-                                p.model = model;
-                                p.size = if p.rig.is_some() { [wxf.scale[0], wxf.scale[1]] } else { size };
+                                (p.model, p.size) = pass_transform(p.mesh.is_some(), p.rig.is_some(), wxf, image);
                             }
                         }
                     }
@@ -3943,6 +4002,8 @@ impl Renderer {
             tl_patch.fx_vis = patch.fx_vis;
             (tl_patch.camera, tl_patch.fov) = (patch.camera, patch.fov);
             tl_patch.model_verts = patch.model_verts;
+            tl_patch.order = patch.order;
+            tl_patch.freed_models = patch.freed_models;
             self.scripts = Some(rt);
         }
         if self.scripts.is_some() || self.timelines.is_some() {
@@ -4016,6 +4077,7 @@ impl Renderer {
                 }
             };
 
+            let ortho_eye = ortho_eye(self.scene_size, shake_xy);
             // perspective draws see the 2D camera's parallax shift through the perspective camera
             let pars: Vec<Mat4> = (0..self.draws.len()).map(|di| self.par_shift(di)).collect();
             let par_vp: Vec<Mat4> = pars.iter().map(|s| view_proj * *s).collect();
@@ -4113,7 +4175,7 @@ impl Renderer {
                                 }
                             };
                             let par = pars.get(di).copied().unwrap_or(Mat4::IDENTITY);
-                            let (vp, face_vp) = if *perspective || p.mesh.is_some() { (persp.vp * par, persp.face) } else { (vp, vp) };
+                            let (vp, face_vp, eye) = layer_view(*perspective, p.mesh.is_some(), vp, par, &persp, ortho_eye);
                             let world = p.model * anchors[di] * Mat4::from_scale(Vec3::new(p.size[0], p.size[1], 1.0));
                             let scene_mvp = if p.fullscreen_passthrough { Mat4::IDENTITY } else { vp * world };
                             let mvp = match &p.dst {
@@ -4144,7 +4206,7 @@ impl Renderer {
                                     wr(dst_slice, &p.dyn_f.model, &world.to_cols_array());
                                     wr(dst_slice, &p.dyn_f.vp, &(mvp * world.inverse()).to_cols_array());
                                 }
-                                wr(dst_slice, &p.dyn_f.eye, &persp.eye.to_array());
+                                wr(dst_slice, &p.dyn_f.eye, &eye.to_array());
                                 wr(dst_slice, &p.dyn_f.view_up, &persp.up.to_array());
                                 wr(dst_slice, &p.dyn_f.view_right, &persp.right.to_array());
                                 wr(dst_slice, &p.dyn_f.shadow_proj, &shadow_proj);
@@ -4274,6 +4336,8 @@ impl Renderer {
                                             d.cmd_draw(cb, m.vertices, 1, 0, 0);
                                         }
                                     }
+                                    // a skinned model has a rig, drawn above
+                                    Some(PassMesh::Skinned) => {}
                                     None => {
                                         d.cmd_bind_vertex_buffers(cb, 0, &[vb], &[0]);
                                         d.cmd_draw(cb, 6, 1, 0, 0);
@@ -4625,6 +4689,20 @@ pub fn cover(scene: [f32; 2], out: [f32; 2]) -> Mat4 {
     Mat4::from_scale(Vec3::new(2.0 / vw, -2.0 / vh, 1.0)) * Mat4::from_translation(Vec3::new(-cx, -cy, 0.0))
 }
 
+/// WE's orthographic camera sees z from -2000 to 2000 (wallpaper64.exe 2.8.42 0x140183df9) and gives shaders an eye at
+/// the near end (0x140189df0).
+const ORTHO_Z: f32 = 2000.0;
+
+/// Maps `cover`'s untouched z to clip depth, 0 at the eye, for models: other 2D layers are flat and have no depth test.
+fn ortho_depth() -> Mat4 {
+    Mat4::from_translation(Vec3::new(0.0, 0.0, 0.5)) * Mat4::from_scale(Vec3::new(1.0, 1.0, -0.5 / ORTHO_Z))
+}
+
+/// What `g_EyePosition` holds for models drawn through the orthographic camera.
+fn ortho_eye(scene: [f32; 2], shake: [f32; 2]) -> Vec3 {
+    Vec3::new(scene[0] * 0.5 + shake[0], scene[1] * 0.5 + shake[1], ORTHO_Z)
+}
+
 /// Perspective projection (`flags & 4`) matching CParticle's `eye = (0,0,1000)` camera.
 #[cfg(test)]
 pub fn persp_mvp(scene: [f32; 2], out: [f32; 2], fov_deg: f32, x: Xform) -> Mat4 {
@@ -4682,6 +4760,19 @@ struct PerspView {
     eye: Vec3,
     right: Vec3,
     up: Vec3,
+}
+
+/// What a layer's pass draws through: world to clip space, the matrix its front face comes from, and the shader's eye.
+/// `vp` is the 2D camera with the layer's parallax `par` already in it.
+fn layer_view(perspective: bool, is_model: bool, vp: Mat4, par: Mat4, persp: &PerspView, ortho_eye: Vec3) -> (Mat4, Mat4, Vec3) {
+    match (perspective, is_model) {
+        (true, _) => (persp.vp * par, persp.face, persp.eye),
+        (false, true) => {
+            let vp = ortho_depth() * vp;
+            (vp, vp, ortho_eye)
+        }
+        (false, false) => (vp, vp, persp.eye),
+    }
 }
 
 /// Vertical `fov_deg` over `aspect`, clip depth 0 at `near` and 1 at `far`, y down for Vulkan, as in `model_view_proj_3d`.
@@ -4971,6 +5062,31 @@ fn shadow_caster_vp(receiver: Mat4, bias: f32) -> Mat4 {
 const CASTER_BLOCK_BYTES: usize = 65536;
 const CASTER_STAGES: vk::ShaderStageFlags = vk::ShaderStageFlags::from_raw(vk::ShaderStageFlags::VERTEX.as_raw() | vk::ShaderStageFlags::FRAGMENT.as_raw());
 
+/// Drops blend slots that name a bone the file does not have: the shader reads `g_Bones` at every slot, whatever its weight.
+/// Renormalizes remaining weights if a non-zero slot was dropped, falling back to bone 0 if nothing remains.
+fn clear_stray_bones(verts: &mut [mdl::Vertex], bones: usize) {
+    for v in verts {
+        let mut dropped = false;
+        for (i, w) in v.indices.iter_mut().zip(&mut v.weights) {
+            if *i as usize >= bones {
+                dropped |= *w != 0.0;
+                (*i, *w) = (0, 0.0);
+            }
+        }
+        if dropped && bones > 0 {
+            let sum: f32 = v.weights.iter().sum();
+            if sum.is_finite() && sum.abs() > 1e-6 {
+                for w in &mut v.weights {
+                    *w /= sum;
+                }
+            } else {
+                v.indices[0] = 0;
+                v.weights = [1.0, 0.0, 0.0, 0.0];
+            }
+        }
+    }
+}
+
 /// Where shadow_image.vert finds a skinned pass's bones in that pass's uniforms: vec4 indices of `g_Bones` and
 /// `g_BonesAlpha` (`u32::MAX` without alpha tracks), and the bone count.
 #[repr(C)]
@@ -5227,7 +5343,7 @@ fn check_mip_sizes(fmt: vk::Format, mips: &[tex::Mip]) -> R<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{bone_slots, caster_push, tex_frame, BoneSlots, CasterPush, SHADOW_IMAGE_FRAG, SHADOW_IMAGE_VERT, SKINNED_ATTRIBUTES, custom_view_proj_3d, proj_3d, event_to_parent, image_model, is_morph_slot, keep_full_texture_path, layer_brightness, layer_color, layer_local_persp, layer_writes, normal_matrix, particle_cursor_local, particle_mvp, pass0_blend, passthrough_blend, persp_front_face, persp_mvp_shaken, resolve_shape_quad_points, scene_auto_projection, shadow_atlas_size, shadow_scissor, shadow_views, ShadowView, shape_quad_verts, texture_uv_and_res, Align, bloom_sizes, hdr_bloom_sizes, hdr_passes, hdr_threshold, front_face, model_view_proj, model_view_proj_3d, scene_camera, shake_offset, shake_offset_3d, anchor_offset, scene_insets, EffectFailed, PosTex, Scaling, image_rect, cover, edge_blits, strip_layout, frame_uv, is_render_target, mip_count, scene_scratch, PassDst, TexRef, rgba_mips, screen_footprint, Cursor, cursor_events, cursor_world, layer_local, parallax_offset, parallax_step, persp_mvp, place, pointer_uv, refit, retry_without_failing_effects, write_field_slice};
+    use super::{bone_slots, clear_stray_bones, ortho_depth, ortho_eye, layer_view, pass_transform, PerspView, caster_push, tex_frame, BoneSlots, CasterPush, SHADOW_IMAGE_FRAG, SHADOW_IMAGE_VERT, SKINNED_ATTRIBUTES, custom_view_proj_3d, proj_3d, event_to_parent, image_model, is_morph_slot, keep_full_texture_path, layer_brightness, layer_color, layer_local_persp, layer_writes, normal_matrix, particle_cursor_local, particle_mvp, pass0_blend, passthrough_blend, persp_front_face, persp_mvp_shaken, resolve_shape_quad_points, scene_auto_projection, shadow_atlas_size, shadow_scissor, shadow_views, ShadowView, shape_quad_verts, texture_uv_and_res, Align, bloom_sizes, hdr_bloom_sizes, hdr_passes, hdr_threshold, front_face, model_view_proj, model_view_proj_3d, scene_camera, shake_offset, shake_offset_3d, anchor_offset, scene_insets, EffectFailed, PosTex, Scaling, image_rect, cover, edge_blits, strip_layout, frame_uv, is_render_target, mip_count, scene_scratch, PassDst, TexRef, rgba_mips, screen_footprint, Cursor, cursor_events, cursor_world, layer_local, parallax_offset, parallax_step, persp_mvp, place, pointer_uv, refit, retry_without_failing_effects, write_field_slice};
     use crate::scene::{self, Blend, HdrBloom, Light, LightKind};
     use crate::tex::TextureResolution;
     use ash::vk;
@@ -5926,6 +6042,93 @@ mod tests {
                 let at = (s.alphas as usize + 24) * 16;
                 assert_eq!(f32::from_ne_bytes(buf[at..at + 4].try_into().unwrap()), 24.0);
             }
+        }
+    }
+
+    #[test]
+    fn only_a_puppets_quad_carries_the_layer_scale() {
+        let x = Xform { origin: [100.0, 50.0, -30.0], scale: [2.0, 3.0, 4.0], angle: 0.3, angles: [0.5, -0.2, 0.3] };
+        let image = image_model(x, false, [400.0, 200.0], "left", [0.0; 2]);
+        let full = |(m, s): (Mat4, [f32; 2])| m * Mat4::from_scale(Vec3::new(s[0], s[1], 1.0));
+        for skinned in [false, true] {
+            let t = pass_transform(true, skinned, x, image);
+            assert_eq!((t.0, t.1), (x.matrix(), [1.0, 1.0]), "skinned {skinned}");
+            // all three axes scale once, and x and y rotations stay
+            assert!((full(t).determinant() - 24.0).abs() < 1e-3);
+        }
+        assert_eq!(pass_transform(false, true, x, image), (image.0, [2.0, 3.0]));
+        assert_eq!(pass_transform(false, false, x, image), image);
+        assert_eq!(image.1, [800.0, 600.0]);
+    }
+
+    #[test]
+    fn orthographic_models_keep_their_2d_place_depth_order_and_winding() {
+        let (scene, out) = ([1920.0, 1080.0], [1280.0, 720.0]);
+        let (_, _, place_n) = place(Scaling::Fill, Align::default(), scene, out);
+        let flat = place_n * cover(scene, out) * scene_camera(scene, 1.25, [7.0, -4.0]);
+        let vp = ortho_depth() * flat;
+        let at = |z: f32| vp.project_point3(Vec3::new(700.0, 300.0, z));
+        let q = flat.project_point3(Vec3::new(700.0, 300.0, 0.0));
+        for z in [-1999.0, -100.0, 0.0, 100.0, 1999.0] {
+            let p = at(z);
+            assert!((p.x - q.x).abs() < 1e-6 && (p.y - q.y).abs() < 1e-6, "z moves nothing sideways");
+            assert!((0.0..=1.0).contains(&p.z), "{z} is clipped: {}", p.z);
+        }
+        assert!(at(100.0).z < at(0.0).z, "nearer the viewer passes LESS_OR_EQUAL");
+        assert!(at(2001.0).z < 0.0 && at(-2001.0).z > 1.0);
+        // the eye sits on the near plane over the middle of what the shaken camera shows
+        let eye = ortho_eye(scene, [7.0, -4.0]);
+        assert_eq!(eye.to_array(), [967.0, 536.0, 2000.0]);
+        assert!(vp.project_point3(eye).abs_diff_eq(Vec3::ZERO, 1e-5), "{}", vp.project_point3(eye));
+        // the same front faces as through the perspective camera, mirrored output and mirrored models included
+        let (persp, _) = model_view_proj(scene, out, 50.0, 1.0, [0.0; 2]);
+        let mirror = Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0));
+        for (flip, world) in [(Mat4::IDENTITY, Mat4::IDENTITY), (mirror, Mat4::IDENTITY), (Mat4::IDENTITY, mirror)] {
+            assert_eq!(persp_front_face(flip * vp, world, true), persp_front_face(flip * persp, world, true));
+        }
+    }
+
+    #[test]
+    fn only_perspective_layers_draw_through_the_perspective_camera() {
+        let (scene, out) = ([1920.0, 1080.0], [1920.0, 1080.0]);
+        let (cam, eye) = model_view_proj(scene, out, 50.0, 1.0, [0.0; 2]);
+        let persp = PerspView { vp: cam, face: cam, eye, right: Vec3::X, up: Vec3::Y };
+        let par = Mat4::from_translation(Vec3::new(12.0, -5.0, 0.0));
+        let flat = cover(scene, out) * par;
+        let near = ortho_eye(scene, [0.0; 2]);
+        for is_model in [false, true] {
+            assert_eq!(layer_view(true, is_model, flat, par, &persp, near), (cam * par, cam, eye), "model {is_model}");
+        }
+        assert_eq!(layer_view(false, true, flat, par, &persp, near), (ortho_depth() * flat, ortho_depth() * flat, near));
+        // images keep the matrix they always had
+        assert_eq!(layer_view(false, false, flat, par, &persp, near).0, flat);
+    }
+
+    #[test]
+    fn blend_slots_past_the_skeleton_are_dropped() {
+        let v = crate::mdl::Vertex { pos: [0.0; 3], norm: [0.0; 3], tan: [0.0; 4], indices: [1, 2, u32::MAX, 0], weights: [0.5, 0.25, 0.0, 0.25], uv: [0.0; 2] };
+        let bad = crate::mdl::Vertex { pos: [0.0; 3], norm: [0.0; 3], tan: [0.0; 4], indices: [9, 9, 9, 9], weights: [0.5, 0.5, 0.0, 0.0], uv: [0.0; 2] };
+        let mut verts = [v, bad];
+        clear_stray_bones(&mut verts, 2);
+        assert_eq!((verts[0].indices, verts[0].weights), ([1, 0, 0, 0], [2.0 / 3.0, 0.0, 0.0, 1.0 / 3.0]));
+        assert_eq!((verts[1].indices, verts[1].weights), ([0, 0, 0, 0], [1.0, 0.0, 0.0, 0.0]));
+    }
+
+    #[test]
+    fn wallpaper_engines_model_shader_compiles_skinned_and_lit() {
+        let Some(g) = crate::ctl::assets().filter(|p| p.join("shaders/common.h").exists()) else { return };
+        let a = scene::Assets::open(&std::env::temp_dir(), Some(g)).unwrap();
+        for normal_map in [0, 1] {
+            let combos = [("SKINNING", 1), ("BONECOUNT", 25), ("LIGHTING", 1), ("LIGHTS_POINT", 1), ("NORMALMAP", normal_map)].map(|(k, v)| (k.to_string(), v));
+            let c = shader::compile_shader(&a, None, "generic4", &combos, &[(0, 0), (1, 0)], 0, 0).expect("skinned generic4");
+            let f = |n: &str| c.ubo_fields.iter().find(|f| f.name == n);
+            assert_eq!(f("g_Bones").map(|f| &f.ty), Some(&UniformTy::Mat4x3Arr(25)));
+            for n in ["g_ModelMatrix", "g_NormalModelMatrix", "g_ViewProjectionMatrix", "g_EyePosition"] {
+                assert!(f(n).is_some(), "{n}");
+            }
+            // every vertex input has a slot in the skinned layout
+            assert!(c.attrs.iter().all(|(loc, _)| SKINNED_ATTRIBUTES.iter().any(|s| s.location == *loc as u32)), "{:?}", c.attrs);
+            assert!(c.attrs.iter().any(|(_, n)| n == "a_BlendIndices") && c.attrs.iter().any(|(_, n)| n == "a_BlendWeights"));
         }
     }
 

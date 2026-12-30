@@ -576,7 +576,7 @@ pub enum ModelMesh {
     Script(i64),
 }
 
-/// A mesh drawn with WE's perspective camera, and its material's depth and cull state.
+/// A model object's mesh, and its material's depth and cull state.
 #[derive(Clone, Debug)]
 pub struct Model {
     pub mesh: ModelMesh,
@@ -584,6 +584,15 @@ pub struct Model {
     pub depth_write: bool,
     pub cull: bool,
     pub cast_shadow: bool,
+}
+
+/// Takes the mesh a model object draws out of its file: the first static or skinned one with triangles, all of them
+/// inside its vertices. A file's other meshes are not drawn.
+pub fn take_model_mesh(mdl: &mut crate::mdl::Mdl) -> Option<crate::mdl::Mesh> {
+    std::mem::take(&mut mdl.meshes).into_iter().find(|m| {
+        let n = if m.static_verts.is_empty() { m.verts.len() } else { m.static_verts.len() / 48 };
+        !m.indices.is_empty() && m.indices.iter().all(|&i| usize::from(i) < n)
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -1354,16 +1363,11 @@ pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>, level: Po
                 None => skipped.push(("light", name)),
             }
         } else if let Some(path) = o.get("model").and_then(Value::as_str) {
-            // in a 3D scene every model is drawn through the scene camera, `perspective` or not
-            if !scene_3d && !b(o.get("perspective"), false) {
-                skipped.push(("model (orthographic)", name));
-                continue;
-            }
-            let mat_path = a.read(path).and_then(|raw| crate::mdl::parse(&raw).ok()).and_then(|m| m.meshes.into_iter().next()).filter(|m| !m.static_verts.is_empty()).map(|m| m.material);
-            let Some(mat_path) = mat_path else {
-                skipped.push(("model (not a static mesh)", name));
+            let Some(mesh) = a.read(path).and_then(|raw| crate::mdl::parse(&raw).ok()).and_then(|mut m| take_model_mesh(&mut m)) else {
+                skipped.push(("model (no usable mesh)", name));
                 continue;
             };
+            let (mat_path, is_static) = (mesh.material, !mesh.static_verts.is_empty());
             let mut pass = a.json(&mat_path).and_then(|j| j.get("passes")?.get(0).cloned()).unwrap_or(Value::Null);
             apply_user_props(&mut pass, &user_props);
             let Some(mat) = material(a, &mat_path, &user_props) else {
@@ -1376,6 +1380,7 @@ pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>, level: Po
             collect_script(&mut scripts, ScriptTarget::Scale(id), o.get("scale"), ScriptVal::Vec3(local_xf.scale));
             collect_script(&mut scripts, ScriptTarget::Angles(id), o.get("angles"), ScriptVal::Vec3(local_xf.angles));
             collect_const_scripts(&mut scripts, &mut timelines, pass.get("constantshadervalues"), id, MATERIAL_PASS, 0);
+            let anim_layers = if is_static { vec![] } else { parse_anim_layers(o, id, &mut scripts) };
             layers.push(Layer::Image(Image {
                 id,
                 parent,
@@ -1396,10 +1401,18 @@ pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>, level: Po
                 material: mat,
                 effects: vec![],
                 puppet: None,
-                anim_layers: vec![],
-                model: Some(Model { mesh: ModelMesh::File(path.into()), depth_test: on("depthtest"), depth_write: on("depthwrite"), cull: pass.get("cullmode").and_then(Value::as_str) != Some("nocull"), cast_shadow: b(o.get("castshadow"), false) }),
+                anim_layers,
+                model: Some(Model {
+                    mesh: ModelMesh::File(path.into()),
+                    depth_test: on("depthtest"),
+                    depth_write: on("depthwrite"),
+                    cull: pass.get("cullmode").and_then(Value::as_str) != Some("nocull"),
+                    // the shadow pass draws no skinned models
+                    cast_shadow: is_static && b(o.get("castshadow"), false),
+                }),
                 shape_quad: false,
-                perspective: true,
+                // a 3D scene draws every model through its own camera, `perspective` or not
+                perspective: scene_3d || b(o.get("perspective"), false),
                 cast_shadow: false,
             }));
         } else if let Some(shape) = o.get("shape").and_then(Value::as_str) {
@@ -1504,12 +1517,14 @@ mod tests {
         .unwrap();
         let sc = load(&Assets::open(&dir, None).unwrap()).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
-        let [Layer::Image(img)] = &sc.layers[..] else { panic!("one model layer expected") };
+        let [Layer::Image(img), Layer::Image(flat)] = &sc.layers[..] else { panic!("two model layers expected") };
         assert_eq!((img.name.as_str(), img.model.as_ref().map(|m| &m.mesh), img.material.shader.as_str()), ("ball", Some(&ModelMesh::File("models/m.mdl".into())), "chroma4"));
         assert_eq!(img.xform.origin, [1.0, 2.0, -3.0]);
         let m = img.model.as_ref().unwrap();
         assert_eq!((m.depth_test, m.depth_write, m.cull), (true, false, true));
-        assert_eq!(sc.skipped, [("model (orthographic)", "flat".to_string())]);
+        // in a 2D scene only `perspective` picks the perspective camera; without it the model keeps the 2D one
+        assert_eq!((img.perspective, flat.perspective, flat.model.is_some()), (true, false, true));
+        assert_eq!(sc.skipped, []);
         assert!(sc.scripts.iter().any(|s| s.target == ScriptTarget::Angles(1)));
         assert!(sc.scripts.iter().any(|s| s.target == ScriptTarget::FxConst { obj_id: 1, fx_idx: MATERIAL_PASS, pass_idx: 0, name: "tintback".into() }));
     }
@@ -1560,6 +1575,48 @@ mod tests {
             m.extend([b"MDLS0001\0".to_vec(), ints(&[end as u32]), bone].concat());
         }
         m
+    }
+
+
+    #[test]
+    fn skinned_models_load_with_their_animation_layers() {
+        let dir = std::env::temp_dir().join(format!("rust_lwpe_skinned_model_{}", std::process::id()));
+        for d in ["models", "materials"] {
+            std::fs::create_dir_all(dir.join(d)).unwrap();
+        }
+        let write = |f: &str, b: &[u8]| std::fs::write(dir.join(f), b).unwrap();
+        let whole = puppet_mdl_bytes(true);
+        write("models/s.mdl", &whole);
+        write("models/cut.mdl", &whole[..60]);
+        // the last index of the only triangle names a vertex the file does not have
+        let at = whole.windows(6).position(|w| w == [0, 0, 1, 0, 2, 0]).unwrap();
+        let mut stray = whole.clone();
+        stray[at + 4] = 3;
+        write("models/stray.mdl", &stray);
+        write("materials/p.json", br#"{"passes":[{"shader":"generic4","depthtest":"enabled","depthwrite":"enabled"}]}"#);
+        write(
+            "scene.json",
+            br#"{"general":{"orthogonalprojection":{"width":1920,"height":1080}},"objects":[
+                {"id":1,"name":"walker","model":"models/s.mdl","castshadow":true,"animationlayers":[
+                    {"animation":7,"rate":{"script":"export function update(v){return v;}","value":2},"blend":0.5,"additive":true}]},
+                {"id":2,"name":"deep","model":"models/s.mdl","perspective":true},
+                {"id":3,"name":"cut","model":"models/cut.mdl"},
+                {"id":4,"name":"stray","model":"models/stray.mdl"},
+                {"id":5,"name":"spot","light":"lspot","castshadow":true}]}"#,
+        );
+        let sc = load(&Assets::open(&dir, None).unwrap()).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let [Layer::Image(walker), Layer::Image(deep)] = &sc.layers[..] else { panic!("two model layers expected, skipped {:?}", sc.skipped) };
+        assert_eq!((walker.perspective, deep.perspective), (false, true));
+        let m = walker.model.as_ref().unwrap();
+        assert_eq!((&m.mesh, m.depth_test, m.depth_write), (&ModelMesh::File("models/s.mdl".into()), true, true));
+        assert!(walker.puppet.is_none(), "a model, not a puppet image layer");
+        let [al] = &walker.anim_layers[..] else { panic!("one animation layer expected") };
+        assert_eq!((al.anim_id, al.rate, al.blend, al.additive, al.visible), (7, 2.0, 0.5, true, true));
+        assert!(sc.scripts.iter().any(|s| s.target == ScriptTarget::AnimRate { obj_id: 1, anim_idx: 0 }));
+        assert_eq!(sc.skipped, [("model (no usable mesh)", "cut".to_string()), ("model (no usable mesh)", "stray".to_string())]);
+        // the shadow pass draws static meshes only, so a skinned model must not cost the light an empty atlas
+        assert!(!m.cast_shadow && !sc.lights[0].shadow);
     }
 
     #[test]
@@ -1736,13 +1793,14 @@ mod tests {
             }));
         }
 
-        // like 3437487219: a 2D scene that also saves a camera keeps skipping flat models and drawing flat layers
+        // like 3437487219: a 2D scene that also saves a camera keeps drawing flat models and layers through its 2D camera
         w("scene.json", &format!(r#"{{"camera":{{"center":"-783.5 -454.3 -1","eye":"-783.5 -454.3 0","up":"0 1 0"}},"general":{{"orthogonalprojection":{{"width":1920,"height":1080}},"nearz":0.0099999998,"farz":10000.0}},"objects":{objects}}}"#));
         let sc = load(&Assets::open(&dir, None).unwrap()).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         assert!(sc.ortho);
         assert!(sc.camera.is_some(), "parsed for scripts, but a 2D scene draws through its 2D camera");
-        assert_eq!(sc.skipped, [("model (orthographic)", "sky".to_string())]);
+        assert!(sc.skipped.is_empty());
+        assert!(sc.layers.iter().any(|l| matches!(l, Layer::Image(i) if i.model.is_some())), "the flat model loads");
         assert!(sc.layers.iter().all(|l| match l {
             Layer::Image(i) => !i.perspective,
             Layer::Text(t) => !t.perspective,
