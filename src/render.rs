@@ -2351,6 +2351,14 @@ impl Renderer {
             }
             let combo_vec: Vec<_> = combos.into_iter().collect();
 
+            if skinned
+                && let Some((m_mdl, ..)) = &puppet_data
+                && (m_mdl.bones.len() as u64).saturating_mul(64) > gpu.max_ubo_range()
+            {
+                unsafe { free_passes(&gpu.device, std::mem::take(&mut compiled_passes)) };
+                return Err(format!("its {} bones exceed the GPU uniform limit of {} bytes", m_mdl.bones.len(), gpu.max_ubo_range()).into());
+            }
+
             let sh = match shader::compile_shader(assets, sp.dir.as_deref(), &sp.mat.shader, &combo_vec, &bound_slots, fmt0, fmt1) {
                 Ok(sh) => sh,
                 Err(e) => {
@@ -2363,6 +2371,7 @@ impl Renderer {
             };
 
             if skinned && sh.ubo_size as u64 > gpu.max_ubo_range() {
+                unsafe { free_passes(&gpu.device, std::mem::take(&mut compiled_passes)) };
                 return Err(format!("its bones need {} bytes of uniforms, the GPU allows {}", sh.ubo_size, gpu.max_ubo_range()).into());
             }
 
@@ -3036,8 +3045,19 @@ impl Renderer {
     fn apply_patch(&mut self, gpu: &Gpu, patch: &ScriptPatch) {
         self.sound_cmds.extend_from_slice(&patch.sounds);
         for (id, verts) in &patch.model_verts {
-            if let Some(m) = self.script_models.get_mut(id) {
+            let Some(m) = self.script_models.get_mut(id) else { continue };
+            if verts.len() <= m.capacity {
                 m.write(verts);
+                continue;
+            }
+            match ScriptModel::new(gpu, verts) {
+                Ok(new) => std::mem::replace(m, new).destroy(&gpu.device),
+                Err(e) => self.notes.push(format!("script model {id}: {e}")),
+            }
+        }
+        for id in &patch.freed_models {
+            if let Some(m) = self.script_models.remove(id) {
+                m.destroy(&gpu.device);
             }
         }
         // only a scene drawn in 3D has a camera for scripts to move; a 2D scene keeps its 2D camera
@@ -3051,6 +3071,26 @@ impl Renderer {
         }
         let mut dirty_ids: Vec<i64> = Vec::with_capacity(patch.layers.len() + patch.parents.len());
         let mut lights_dirty = false;
+        if let Some(order) = &patch.order {
+            let mut rank = vec![usize::MAX; self.draws.len()];
+            for (r, id) in order.iter().enumerate() {
+                for &di in self.draws_by_id.get(id).into_iter().flatten() {
+                    rank[di] = r;
+                }
+            }
+            let mut perm: Vec<usize> = (0..rank.len()).collect();
+            perm.sort_by_key(|&i| rank[i]);
+            let mut old: Vec<_> = self.draws.drain(..).map(Some).collect();
+            self.draws = perm.iter().filter_map(|&i| old[i].take()).collect();
+            let mut at = vec![0; perm.len()];
+            for (new, &i) in perm.iter().enumerate() {
+                at[i] = new;
+            }
+            for i in self.draws_by_id.values_mut().flatten() {
+                *i = at[*i];
+            }
+            self.rebuild_draw_roots();
+        }
         for &(id, new_parent) in &patch.parents {
             dirty_ids.push(id);
             if let Some(meta) = self.meta_state.get_mut(&id) {
@@ -3962,6 +4002,8 @@ impl Renderer {
             tl_patch.fx_vis = patch.fx_vis;
             (tl_patch.camera, tl_patch.fov) = (patch.camera, patch.fov);
             tl_patch.model_verts = patch.model_verts;
+            tl_patch.order = patch.order;
+            tl_patch.freed_models = patch.freed_models;
             self.scripts = Some(rt);
         }
         if self.scripts.is_some() || self.timelines.is_some() {
@@ -5021,11 +5063,25 @@ const CASTER_BLOCK_BYTES: usize = 65536;
 const CASTER_STAGES: vk::ShaderStageFlags = vk::ShaderStageFlags::from_raw(vk::ShaderStageFlags::VERTEX.as_raw() | vk::ShaderStageFlags::FRAGMENT.as_raw());
 
 /// Drops blend slots that name a bone the file does not have: the shader reads `g_Bones` at every slot, whatever its weight.
+/// Renormalizes remaining weights if a non-zero slot was dropped, falling back to bone 0 if nothing remains.
 fn clear_stray_bones(verts: &mut [mdl::Vertex], bones: usize) {
     for v in verts {
+        let mut dropped = false;
         for (i, w) in v.indices.iter_mut().zip(&mut v.weights) {
             if *i as usize >= bones {
+                dropped |= *w != 0.0;
                 (*i, *w) = (0, 0.0);
+            }
+        }
+        if dropped && bones > 0 {
+            let sum: f32 = v.weights.iter().sum();
+            if sum.is_finite() && sum.abs() > 1e-6 {
+                for w in &mut v.weights {
+                    *w /= sum;
+                }
+            } else {
+                v.indices[0] = 0;
+                v.weights = [1.0, 0.0, 0.0, 0.0];
             }
         }
     }
@@ -6051,9 +6107,11 @@ mod tests {
     #[test]
     fn blend_slots_past_the_skeleton_are_dropped() {
         let v = crate::mdl::Vertex { pos: [0.0; 3], norm: [0.0; 3], tan: [0.0; 4], indices: [1, 2, u32::MAX, 0], weights: [0.5, 0.25, 0.0, 0.25], uv: [0.0; 2] };
-        let mut verts = [v];
+        let bad = crate::mdl::Vertex { pos: [0.0; 3], norm: [0.0; 3], tan: [0.0; 4], indices: [9, 9, 9, 9], weights: [0.5, 0.5, 0.0, 0.0], uv: [0.0; 2] };
+        let mut verts = [v, bad];
         clear_stray_bones(&mut verts, 2);
-        assert_eq!((verts[0].indices, verts[0].weights), ([1, 0, 0, 0], [0.5, 0.0, 0.0, 0.25]));
+        assert_eq!((verts[0].indices, verts[0].weights), ([1, 0, 0, 0], [2.0 / 3.0, 0.0, 0.0, 1.0 / 3.0]));
+        assert_eq!((verts[1].indices, verts[1].weights), ([0, 0, 0, 0], [1.0, 0.0, 0.0, 0.0]));
     }
 
     #[test]

@@ -1380,7 +1380,7 @@ pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>, level: Po
             collect_script(&mut scripts, ScriptTarget::Scale(id), o.get("scale"), ScriptVal::Vec3(local_xf.scale));
             collect_script(&mut scripts, ScriptTarget::Angles(id), o.get("angles"), ScriptVal::Vec3(local_xf.angles));
             collect_const_scripts(&mut scripts, &mut timelines, pass.get("constantshadervalues"), id, MATERIAL_PASS, 0);
-            let anim_layers = parse_anim_layers(o, id, &mut scripts);
+            let anim_layers = if is_static { vec![] } else { parse_anim_layers(o, id, &mut scripts) };
             layers.push(Layer::Image(Image {
                 id,
                 parent,

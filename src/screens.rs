@@ -565,26 +565,50 @@ pub fn resolve_regions(regions: &[Region], displays: &HashMap<String, Mode>) -> 
 /// The rectangle `[x, y, w, h]` that split regions `members` cover together, in their monitor's logical
 /// pixels: where one web page spread over them goes. They have to be on one monitor and leave no gap.
 pub fn web_split_rect(members: &[u32], regions: &[Region]) -> Result<[u32; 4], String> {
-    let cells: Vec<&Region> = regions.iter().filter(|r| members.contains(&r.info.id)).collect();
+    if members.is_empty() {
+        return Err("no screen region for the web wallpaper".into());
+    }
+    let mut seen = std::collections::HashSet::with_capacity(members.len());
+    let mut cells = Vec::with_capacity(members.len());
+    for &id in members {
+        if !seen.insert(id) {
+            return Err(format!("duplicate screen region {id} in web wallpaper span"));
+        }
+        let r = regions.iter().find(|r| r.info.id == id).ok_or_else(|| format!("missing screen region {id} for the web wallpaper"))?;
+        cells.push(r);
+    }
     let names = || cells.iter().map(|c| c.info.name.as_str()).collect::<Vec<_>>().join(", ");
-    let a = cells.first().ok_or("no screen region for the web wallpaper")?;
+    let a = cells[0];
     if cells.iter().any(|c| c.output_id != a.output_id) {
         return Err(format!("a web wallpaper cannot extend across split regions of more than one monitor ({})", names()));
+    }
+    if cells.iter().any(|c| c.split != a.split) {
+        return Err(format!("split regions in a web wallpaper span do not share the same grid ({})", names()));
     }
     let (c0, c1) = cells.iter().fold((a.col, a.col), |(lo, hi), c| (lo.min(c.col), hi.max(c.col)));
     let (r0, r1) = cells.iter().fold((a.row, a.row), |(lo, hi), c| (lo.min(c.row), hi.max(c.row)));
     if cells.len() != usize::from(c1 - c0 + 1) * usize::from(r1 - r0 + 1) {
         return Err(format!("a web wallpaper can only extend across split regions that form a rectangle ({} do not)", names()));
     }
-    let origin = regions.iter().find(|r| r.output_id == a.output_id).map_or([0, 0], |r| r.info.pos);
+    let origin = regions
+        .iter()
+        .find(|r| r.output_id == a.output_id && r.col == 0 && r.row == 0)
+        .map(|r| r.info.pos)
+        .unwrap_or_else(|| {
+            regions
+                .iter()
+                .filter(|r| r.output_id == a.output_id)
+                .fold([i32::MAX; 2], |acc, r| [acc[0].min(r.info.pos[0]), acc[1].min(r.info.pos[1])])
+        });
     let edge = |c: &Region, k: usize| i64::from(c.info.pos[k]) - i64::from(origin[k]);
-    let axis = |k: usize| {
+    let axis = |k: usize, label: &str| -> Result<[u32; 2], String> {
         let lo = cells.iter().map(|c| edge(c, k)).min().unwrap_or(0);
         let hi = cells.iter().map(|c| edge(c, k) + i64::from(c.info.size[k])).max().unwrap_or(0);
-        // Out of u32 is out of the helper's range too.
-        [lo, hi - lo].map(|v| u32::try_from(v).unwrap_or(u32::MAX))
+        let lo = u32::try_from(lo).map_err(|_| format!("web wallpaper region {label} offset {lo} is out of range"))?;
+        let span = u32::try_from(hi - lo as i64).map_err(|_| format!("web wallpaper region {label} size {} is out of range", hi - lo as i64))?;
+        Ok([lo, span])
     };
-    let ([x, w], [y, h]) = (axis(0), axis(1));
+    let ([x, w], [y, h]) = (axis(0, "x")?, axis(1, "y")?);
     crate::web::check_rect([x, y, w, h])
 }
 

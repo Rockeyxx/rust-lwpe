@@ -20,13 +20,13 @@ Each feature counts as 1 when it is done, as 0.5 when only part of it is done, a
 | Video in scenes | done | |
 | Mouse input and camera parallax | done | |
 | User options of a wallpaper | done | |
-| SceneScript | partly | 422 of the 626 API members exist (by name; includes `createModelData`, `applyData`, `registerAsset`, `createLayer` model layers, `destroyLayer`, `IComponent.destroy`, `setParent`, `getMaterial`, `getMaterialCount`, `engine.animate`, layer lookup/transform/look-at helpers, `setMaterialProperty`, `resizeScreen` including 2D scenes, `mediaStatusChanged`, complete `MediaPropertiesEvent` `11/11`, and `highContrastColor`; some interfaces still lack runtime objects) |
+| SceneScript | partly | 426 of the 626 API members exist (by name; includes `createModelData`, `applyData`, `replaceData`, `destroyModelData`, `registerAsset`, `createLayer` model layers, `destroyLayer`, `sortLayer`, `getEffectCount`/`getEffect(index)`, `IComponent.destroy`, `setParent`, `getMaterial`, `getMaterialCount`, `engine.animate`, layer lookup/transform/look-at helpers, `setMaterialProperty`, `resizeScreen` including 2D scenes, `mediaStatusChanged`, complete `MediaPropertiesEvent` `11/11`, `highContrastColor`, and mid-line `export`/`import`; some interfaces still lack runtime objects) |
 | Keyframe animation (timelines) | done | |
 | Bloom (standard, and HDR at Post-processing Ultra) | done | |
 | Camera shake and zoom | partly | custom 3D `scene.json` cameras (`eye`/`center`/`up`, `nearz`/`farz`) and WE 3D shake math (`0x140199580`) are built; synthetic 3D shake shifted geometry (not yet checked side-by-side in WE), and non-ortho scenes without a valid camera keep the pixel-distance fallback |
 | Lights on image layers | done | |
 | PBR mask maps (metallic, roughness, reflection, emissive) | done | |
-| 3D models | partly | static 3D meshes (`vflags = 0xf`, plus `MDLV0004` format `9` pos+UV); animated (skinned) models and orthographic models not built |
+| 3D models | partly | static, animated (skinned), and orthographic 3D meshes (`vflags = 0xf`, `0x180_000f`, plus `MDLV0004` format `9` pos+UV); multi-mesh `.mdl` and skinned 3D model shadow casting not built |
 | Shadows | done | spot, point (6-face 2×3 atlas), and directional (3-cascade texel-snapped) shadows for 3D model and skinned puppet image-layer casters (alpha-tested at 0.5, matching Wallpaper Engine 2.9.23; plain image quads do not cast shadows in Wallpaper Engine) |
 | Light cookies | missing | |
 | Lit particles | missing | |
@@ -61,7 +61,7 @@ Each feature counts as 1 when it is done, as 0.5 when only part of it is done, a
 | Display asleep rule | done | |
 | Application rules | partly | `play`/`mute`/`pause`/`stop`/`loadwallpaper`/`loadplaylist`/`loadprofile` matching window `app_id` (`running`, `focused`, `maximized`, `fullscreen`, including unfocused `maximized`/`fullscreen` while keeping global rules focus-gated) or uncorked, unmuted `pactl` stream names (`audio`, works without a window, 5 s hold, skips `parec` when global audio is `play`; `play` does not exempt from the global `audio` rule); no non-audio headless processes |
 | Multiple monitors (own wallpaper, duplicate, extend) | done | |
-| Monitor splits | partly | equal `cols×rows` grid splits (1..=4 per axis), including single-cell and duplicated web wallpapers alongside scenes and videos; no arbitrary split lines or extended web wallpapers across multiple split cells |
+| Monitor splits | partly | equal `cols×rows` grid splits (1..=4 per axis), including single-cell, duplicated, and rectangular same-monitor extended web wallpapers alongside scenes and videos (each mirror shows the full page at its own size); no arbitrary split lines, non-rectangular spans, or cross-monitor extended web spans |
 | More display actions (mute one display, copy, swap, flip a clone) | done | |
 | Profiles | done | |
 | Local presets | done | |

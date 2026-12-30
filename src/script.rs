@@ -98,10 +98,8 @@ pub struct ScriptPatch {
     /// New vertices from `IModelData.applyData` or `replaceData`, by model id. Only `replaceData` sends more than the model had.
     pub model_verts: Vec<(i64, Vec<f32>)>,
     /// Models `thisScene.destroyModelData` ended and no layer uses any more.
-    #[allow(dead_code)]
     pub freed_models: Vec<i64>,
     /// After `thisScene.sortLayer`: the ids of all layers, script-made ones too, in draw order.
-    #[allow(dead_code)]
     pub order: Option<Vec<i64>>,
 }
 
@@ -1362,22 +1360,47 @@ fn module_of(s: &str) -> Option<(String, &str)> {
 }
 
 /// What follows the keyword `export`: the rest of the script and what to write in place of the module syntax before it.
+/// Strips `//` and `/* */` comments from a JS import clause.
+fn strip_js_comments(src: &str) -> String {
+    let mut s = src;
+    let mut out = String::with_capacity(src.len());
+    while let Some(c) = s.chars().next() {
+        if s.starts_with("//") {
+            s = s.find('\n').map_or("", |i| &s[i..]);
+        } else if s.starts_with("/*") {
+            s = s.find("*/").map_or("", |i| &s[i + 2..]);
+        } else {
+            let n = c.len_utf8();
+            out.push_str(&s[..n]);
+            s = &s[n..];
+        }
+    }
+    out
+}
+
 /// `renamed` collects the names an export list gives, to be set when the script has run. None when this is no export.
 fn strip_export<'a>(s: &'a str, exports: &mut Vec<String>, renamed: &mut String) -> Option<(&'a str, String)> {
     let s = skip_space(s);
     if let Some(list) = s.strip_prefix('{') {
         let (list, rest) = list.split_once('}')?;
-        let (source, rest) = match skip_space(rest).strip_prefix("from").and_then(module_of) {
-            Some((module, rest)) => (module + ".", rest),
-            None => (String::new(), rest),
+        let (module, rest) = match skip_space(rest).strip_prefix("from").and_then(module_of) {
+            Some((module, rest)) => (Some(module), rest),
+            None => (None, rest),
         };
+        let mut inline = Vec::new();
         for (from, to) in module_names(list).filter(|n| n.1 != "default") {
-            if from != to || !source.is_empty() {
-                let _ = write!(renamed, "\nvar {to} = {source}{from};");
+            if module.is_some() {
+                inline.push(format!("{from}: {to}"));
+            } else if from != to {
+                let _ = write!(renamed, "\nvar {to} = {from};");
             }
             exports.push(to.to_string());
         }
-        return Some((rest, ";".into()));
+        let js = match module {
+            Some(m) if !inline.is_empty() => format!("const {{ {} }} = {m};", inline.join(", ")),
+            _ => ";".into(),
+        };
+        return Some((rest, js));
     }
     let (word, rest) = s.split_at(word_len(s));
     let default = word == "default";
@@ -1395,13 +1418,21 @@ fn strip_export<'a>(s: &'a str, exports: &mut Vec<String>, renamed: &mut String)
 /// The same for the keyword `import`. Wallpaper Engine's modules have no default export, so importing one makes nothing.
 fn strip_import(s: &str) -> Option<(&str, String)> {
     let s = skip_space(s);
-    let (clause, from) = s.split_at(s.find(['\'', '"'])?);
+    let (raw_clause, from) = s.split_at(s.find(['\'', '"'])?);
+    let clause = strip_js_comments(raw_clause);
     if clause.contains(|c: char| !c.is_alphanumeric() && !c.is_whitespace() && !"_$*{},".contains(c)) {
         return None;
     }
     let (module, rest) = module_of(from)?;
     let clause = clause.trim();
-    let what = if clause.is_empty() { "" } else { clause.strip_suffix("from")?.trim() };
+    let mut what = if clause.is_empty() { "" } else { clause.strip_suffix("from")?.trim() };
+    // Strip a leading default import binding before `* as` or `{ ... }` (e.g. `import d, { a } from 'm'`).
+    if let Some((head, tail)) = what.split_once(',') {
+        let head = head.trim();
+        if word_len(head) == head.len() && !head.is_empty() {
+            what = tail.trim();
+        }
+    }
     let names = if let Some(all) = what.strip_prefix('*') {
         all.trim_start().strip_prefix("as")?.trim().to_string()
     } else if let Some(list) = what.strip_prefix('{').and_then(|l| l.strip_suffix('}')) {
@@ -1419,6 +1450,8 @@ fn strip_es_module(src: &str, mod_exports: Option<&mut Vec<String>>) -> String {
     let mut out = String::with_capacity(s.len() + 64);
     let (mut exports, mut renamed) = (Vec::new(), String::new());
     let mut open = vec![]; // for each `${` around this place, how many `{` are open in it
+    let mut parens = vec![]; // true if the matching `(` followed if/while/for/with (so `)` allows a regex)
+    let mut last_word = "";
     let mut regex = true; // a `/` here starts a regular expression
     let mut member = false; // after a `.`
     while let Some(c) = s.chars().next() {
@@ -1432,6 +1465,7 @@ fn strip_es_module(src: &str, mod_exports: Option<&mut Vec<String>>) -> String {
             };
             let operator = matches!(name, "return" | "typeof" | "case" | "in" | "of" | "delete" | "void" | "throw" | "new" | "else" | "do" | "instanceof" | "yield" | "await");
             regex = module.is_some() || (operator && !member);
+            last_word = if module.is_some() { "" } else { name };
             member = false;
             s = match module {
                 Some((rest, js)) => {
@@ -1448,7 +1482,7 @@ fn strip_es_module(src: &str, mod_exports: Option<&mut Vec<String>>) -> String {
         let comment = s.starts_with("//") || s.starts_with("/*");
         let mut len = literal_len(s, regex);
         if len > 0 && !comment {
-            (regex, member) = (false, false);
+            (regex, member, last_word) = (false, false, "");
         } else if len == 0 {
             len = c.len_utf8();
             let mut template = c == '`';
@@ -1469,8 +1503,18 @@ fn strip_es_module(src: &str, mod_exports: Option<&mut Vec<String>>) -> String {
             }
             if !c.is_whitespace() {
                 let postfix = matches!(c, '+' | '-') && out.ends_with(c);
-                regex = if template { s[..len].ends_with("${") } else { !matches!(c, ')' | ']') && !postfix };
+                regex = if template {
+                    s[..len].ends_with("${")
+                } else if c == '(' {
+                    parens.push(matches!(last_word, "if" | "while" | "for" | "with"));
+                    true
+                } else if c == ')' {
+                    parens.pop().unwrap_or(false)
+                } else {
+                    !matches!(c, ']') && !postfix
+                };
                 member = c == '.';
+                last_word = "";
             }
         }
         out.push_str(&s[..len]);
@@ -4111,5 +4155,22 @@ export function update() { localStorage.set('up', 1); return log.join('|'); }"#;
         let (rt, patch) = model_script("destroy_room", &format!("shared.n = 0; for (let i = 0; i < 3 * {MAX_MODELS}; i++) {{ const md = make({{}}); shared.n++; thisScene.destroyModelData(md); }} make({{}})"));
         assert_eq!(js::<usize>(&rt, "shared.n"), 3 * MAX_MODELS);
         assert_eq!(patch.models.len(), 1);
+    }
+
+    #[test]
+    fn strip_es_module_handles_inline_reexports_if_regex_and_commented_imports() {
+        let mut ex = Vec::new();
+        let re = strip_es_module("export { mix as go } from 'WEMath'; const x = go(0, 2, 1);", Some(&mut ex));
+        assert_eq!(ex, vec!["go"]);
+        assert!(re.starts_with("const { mix: go } = (globalThis.__modules[\"WEMath\"] || {});"), "{re}");
+        assert!(re.contains("const x = go(0, 2, 1);") && !re.contains("var go ="), "{re}");
+
+        let mut ex2 = Vec::new();
+        let rx = strip_es_module("if (x) /export \"/.test(s); export function init() {}", Some(&mut ex2));
+        assert_eq!(ex2, vec!["init"]);
+        assert!(rx.contains("function init() {}") && !rx.contains("export function"), "{rx}");
+
+        let ci = strip_es_module("import { /* c */ a } from 'WEMath'; import def, { b } from 'WEMath';", None);
+        assert!(ci.contains("const { a: a } =") && ci.contains("const { b: b } =") && !ci.contains("import "), "{ci}");
     }
 }

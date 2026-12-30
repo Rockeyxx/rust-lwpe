@@ -102,7 +102,7 @@ impl CameraPath {
         let a = &self.transforms[next.saturating_sub(1)];
         let b = self.transforms.get(next).unwrap_or(a);
         let span = b.timestamp - a.timestamp;
-        let s = if span > 0.0 { (t - a.timestamp) / span } else { 0.0 };
+        let s = if span.is_finite() && span > 0.0 { ((t - a.timestamp) / span).clamp(0.0, 1.0) } else { 0.0 };
         // weighted, since `a + (b - a) * s` can overflow
         let mix = |a: f32, b: f32| a * (1.0 - s) + b * s;
         let mix3 = |a: [f32; 3], b: [f32; 3]| std::array::from_fn(|i| mix(a[i], b[i]));
@@ -119,7 +119,9 @@ impl CameraPath {
 
 /// The paths of one file named by `camera.paths` in scene.json. Paths without a usable keyframe are left out.
 pub fn parse_path_file(json: &Value) -> Vec<CameraPath> {
-    let list = |v: &Value, key: &str| v.get(key).and_then(Value::as_array).cloned().unwrap_or_default();
+    fn list<'a>(v: &'a Value, key: &str) -> &'a [Value] {
+        v.get(key).and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[])
+    }
     let keyframe = |k: &Value| CameraKeyframe {
         timestamp: f(k.get("timestamp"), f32::NAN),
         eye: vec(k.get("eye"), [f32::NAN; 3]),
@@ -139,7 +141,7 @@ pub fn parse_path_file(json: &Value) -> Vec<CameraPath> {
 
 /// Opacity of the camera fade (`general.camerafade`) `t` seconds into a path: 1 to 0 over the first
 /// `FADE_SECONDS`, back to 1 over the last. A path too short for both gives each half of its length.
-/// The quad's color is `tint * 0.7` (shaders/fade.frag).
+/// The quad's color is `tint * 0.7` (Wallpaper Engine's `assets/shaders/fade.frag`).
 ///
 /// The length and the linear ramp are not checked against the disassembly of WE 2.8.42.
 pub fn fade_alpha(t: f32, duration: f32, enabled: bool) -> f32 {
@@ -335,9 +337,10 @@ mod tests {
 
     #[test]
     fn installed_path_files() {
-        let expected: [(&str, &[f32]); 5] = [
+        let expected: [(&str, &[f32]); 6] = [
             ("arsenal", &[30.0, 40.0, 50.0, 45.0, 60.0]),
             ("neon_sunset", &[5.0]),
+            ("dna_fragment", &[5.0]),
             ("ricepod", &[43.0, 35.0, 37.0, 43.0]),
             ("fantasticcar", &[26.0, 29.0, 26.0, 33.0, 29.0, 33.0]),
             ("demon_core", &[300.0, 450.0, 400.0, 350.0]),
