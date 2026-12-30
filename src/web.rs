@@ -175,8 +175,15 @@ fn valid_rect([x, y, w, h]: [u32; 4]) -> bool {
     x <= MAX_RECT_POS && y <= MAX_RECT_POS && (1..=MAX_WINDOW_SIZE).contains(&w) && (1..=MAX_WINDOW_SIZE).contains(&h)
 }
 
+/// `rect` if the helper takes it, else why not.
+pub fn check_rect(rect: [u32; 4]) -> Result<[u32; 4], String> {
+    valid_rect(rect)
+        .then_some(rect)
+        .ok_or_else(|| format!("invalid web region {rect:?} (x and y must be 0..={MAX_RECT_POS}, width and height 1..={MAX_WINDOW_SIZE})"))
+}
+
 /// `rect` is `[x, y, w, h]` inside `output` in output-local logical pixels
-/// (for example `Split::cell_rect_i32(col, row, [0, 0], logical_size)`).
+/// (see `screens::web_split_rect`).
 #[allow(clippy::too_many_arguments)]
 pub fn build_rect_args(html: &Path, output: Option<&str>, layer: LayerLevel, rect: [u32; 4], props: Option<&Path>, volume: f32, grade: &Grade, dirs: &[DirProp]) -> Vec<String> {
     let [x, y, w, h] = rect;
@@ -213,12 +220,10 @@ pub fn spawn(html: &Path, output: Option<&str>, layer: LayerLevel, props: Option
     spawn_with_args(build_args(html, output, layer, props, volume, grade, dirs), audio_output_device)
 }
 
-/// Play a page in one region of a split screen (output-local logical pixels).
+/// Play a page in one region, or a rectangle of regions, of a split screen (output-local logical pixels).
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_rect(html: &Path, output: Option<&str>, layer: LayerLevel, rect: [u32; 4], props: Option<&Path>, volume: f32, grade: &Grade, dirs: &[DirProp], audio_output_device: Option<&str>) -> R<Child> {
-    if !valid_rect(rect) {
-        return Err(format!("invalid web region {rect:?} (x and y must be 0..={MAX_RECT_POS}, width and height 1..={MAX_WINDOW_SIZE})").into());
-    }
+    let rect = check_rect(rect)?;
     spawn_with_args(build_rect_args(html, output, layer, rect, props, volume, grade, dirs), audio_output_device)
 }
 

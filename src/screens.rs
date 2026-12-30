@@ -143,6 +143,8 @@ pub struct Group {
     pub members: Vec<(u32, [f32; 4])>,
     pub picture: [u32; 2],
     pub shared: bool,
+    /// The members one picture is spread over: the anchor, then the screens that extend it. The others mirror.
+    pub span: Vec<u32>,
 }
 
 pub fn parse_displays(v: &Value) -> HashMap<String, Mode> {
@@ -554,9 +556,36 @@ pub fn resolve_regions(regions: &[Region], displays: &HashMap<String, Mode>) -> 
             shared: members.len() > 1,
             members,
             picture: [(x1 - x0).max(1) as u32, (y1 - y0).max(1) as u32],
+            span: wide.iter().map(|&i| regions[i].info.id).collect(),
         });
     }
     out
+}
+
+/// The rectangle `[x, y, w, h]` that split regions `members` cover together, in their monitor's logical
+/// pixels: where one web page spread over them goes. They have to be on one monitor and leave no gap.
+pub fn web_split_rect(members: &[u32], regions: &[Region]) -> Result<[u32; 4], String> {
+    let cells: Vec<&Region> = regions.iter().filter(|r| members.contains(&r.info.id)).collect();
+    let names = || cells.iter().map(|c| c.info.name.as_str()).collect::<Vec<_>>().join(", ");
+    let a = cells.first().ok_or("no screen region for the web wallpaper")?;
+    if cells.iter().any(|c| c.output_id != a.output_id) {
+        return Err(format!("a web wallpaper cannot extend across split regions of more than one monitor ({})", names()));
+    }
+    let (c0, c1) = cells.iter().fold((a.col, a.col), |(lo, hi), c| (lo.min(c.col), hi.max(c.col)));
+    let (r0, r1) = cells.iter().fold((a.row, a.row), |(lo, hi), c| (lo.min(c.row), hi.max(c.row)));
+    if cells.len() != usize::from(c1 - c0 + 1) * usize::from(r1 - r0 + 1) {
+        return Err(format!("a web wallpaper can only extend across split regions that form a rectangle ({} do not)", names()));
+    }
+    let origin = regions.iter().find(|r| r.output_id == a.output_id).map_or([0, 0], |r| r.info.pos);
+    let edge = |c: &Region, k: usize| i64::from(c.info.pos[k]) - i64::from(origin[k]);
+    let axis = |k: usize| {
+        let lo = cells.iter().map(|c| edge(c, k)).min().unwrap_or(0);
+        let hi = cells.iter().map(|c| edge(c, k) + i64::from(c.info.size[k])).max().unwrap_or(0);
+        // Out of u32 is out of the helper's range too.
+        [lo, hi - lo].map(|v| u32::try_from(v).unwrap_or(u32::MAX))
+    };
+    let ([x, w], [y, h]) = (axis(0), axis(1));
+    crate::web::check_rect([x, y, w, h])
 }
 
 #[cfg(test)]
@@ -615,7 +644,7 @@ mod tests {
     #[test]
     fn one_screen_is_one_unshared_group() {
         let g = resolve(&[scr(7, "eDP-1", "L", [0, 0], [1920, 1080])], &HashMap::new());
-        assert_eq!(g, vec![Group { anchor_key: "Acme L".into(), members: vec![(7, [0.0, 0.0, 1920.0, 1080.0])], picture: [1920, 1080], shared: false }]);
+        assert_eq!(g, vec![Group { anchor_key: "Acme L".into(), members: vec![(7, [0.0, 0.0, 1920.0, 1080.0])], picture: [1920, 1080], shared: false, span: vec![7] }]);
     }
 
     #[test]
@@ -949,5 +978,107 @@ mod tests {
         assert_eq!(regions[2].key, "Acme UW (DP-2)#2");
         let saved = HashMap::from([("Acme UW#2".to_string(), "777".to_string())]);
         assert_eq!(regions[2].lookup_in(&saved).map(String::as_str), Some("777"));
+    }
+
+    /// Monitors as `(size, split)`, left to right from x = 100. Cell ids are `monitor * 100 + cell`, from 0, and a
+    /// monitor's own id is `monitor * 100 + 50`.
+    fn split_monitors(monitors: &[([i32; 2], (u8, u8))]) -> Vec<Region> {
+        let mut x = 100;
+        let mut infos = Vec::new();
+        let mut splits = HashMap::new();
+        for (i, &(size, (cols, rows))) in monitors.iter().enumerate() {
+            infos.push(scr(i as u32 * 100 + 50, &format!("DP-{i}"), &format!("M{i}"), [x, -50], size));
+            splits.insert(format!("Acme M{i}"), Split { cols, rows });
+            x += size[0];
+        }
+        expand_splits(&infos, &splits, &mut |out, i| out - 50 + i as u32)
+    }
+
+    #[test]
+    fn web_split_rect_joins_cells_on_exact_pixels() {
+        let rect = |size, split, cells: &[u32]| web_split_rect(cells, &split_monitors(&[(size, split)]));
+        let hd = [1920, 1080];
+        assert_eq!(rect(hd, (2, 1), &[0]), Ok([0, 0, 960, 1080]));
+        assert_eq!(rect(hd, (2, 1), &[0, 1]), Ok([0, 0, 1920, 1080]));
+        assert_eq!(rect(hd, (1, 2), &[1, 0]), Ok([0, 0, 1920, 1080]));
+        assert_eq!(rect(hd, (2, 2), &[0, 1, 2, 3]), Ok([0, 0, 1920, 1080]));
+        assert_eq!(rect(hd, (2, 2), &[1, 3]), Ok([960, 0, 960, 1080]));
+        // 2 columns by 4 rows, and 4 by 2.
+        assert_eq!(rect(hd, (2, 4), &[2, 3, 4, 5]), Ok([0, 270, 1920, 540]));
+        assert_eq!(rect(hd, (4, 2), &[1, 2, 5, 6]), Ok([480, 0, 960, 1080]));
+        assert_eq!(rect(hd, (4, 2), &[5, 6, 7]), Ok([480, 540, 1440, 540]));
+        assert_eq!(rect(hd, (3, 3), &[4, 5, 7, 8]), Ok([640, 360, 1280, 720]));
+        // Columns at 0, 455, 910, 1366 and rows at 0, 256, 512, 768.
+        assert_eq!(rect([1366, 768], (3, 3), &[1, 2, 4, 5]), Ok([455, 0, 911, 512]));
+        assert_eq!(rect([1366, 768], (3, 3), &[0, 1]), Ok([0, 0, 910, 256]));
+    }
+
+    /// Every rectangle of cells against the cells' own rects, so a joined page meets its neighbours exactly.
+    #[test]
+    fn web_split_rect_matches_its_cells_for_every_rectangle() {
+        for size in [[1920, 1080], [1707, 961], [1366, 768], [2561, 1439]] {
+            for (cols, rows) in (1..=4).flat_map(|c| (1..=4).map(move |r| (c, r))).filter(|&s| s != (1, 1)) {
+                let split = Split { cols, rows };
+                let regions = split_monitors(&[([800, 600], (2, 2)), (size, (cols, rows))]);
+                let cell = |c, r| split.cell_rect_u32(c, r, size.map(|v| v as u32));
+                for (c0, c1) in (0..cols).flat_map(|a| (a..cols).map(move |b| (a, b))) {
+                    for (r0, r1) in (0..rows).flat_map(|a| (a..rows).map(move |b| (a, b))) {
+                        let ids: Vec<u32> = regions.iter().filter(|r| r.output_id == 150 && (c0..=c1).contains(&r.col) && (r0..=r1).contains(&r.row)).map(|r| r.info.id).collect();
+                        let ([x0, y0, ..], [x1, y1, w1, h1]) = (cell(c0, r0), cell(c1, r1));
+                        assert_eq!(web_split_rect(&ids, &regions), Ok([x0, y0, x1 + w1 - x0, y1 + h1 - y0]), "{size:?} {split:?} {ids:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn web_split_rect_refuses_gaps_and_several_monitors() {
+        let regions = split_monitors(&[([1920, 1080], (3, 3)), ([1920, 1080], (2, 1)), ([1920, 1080], (1, 1))]);
+        let err = |ids: &[u32]| web_split_rect(ids, &regions).unwrap_err();
+        let ring = [0, 1, 2, 3, 5, 6, 7, 8];
+        for bent in [&[0, 1, 3][..], &[0, 4], &[0, 2], &[0, 8], &ring] {
+            assert!(err(bent).contains("form a rectangle"), "{bent:?}");
+        }
+        assert!(err(&[0, 1, 3]).contains("DP-0#1, DP-0#2, DP-0#4"));
+        // Neighbours on the desktop, but two monitors: split and split, split and whole.
+        for wide in [&[2, 100][..], &[100, 101, 2], &[101, 250]] {
+            assert!(err(wide).contains("more than one monitor"), "{wide:?}");
+        }
+        assert!(web_split_rect(&[], &regions).is_err());
+        assert!(web_split_rect(&[999], &regions).is_err());
+    }
+
+    #[test]
+    fn web_split_rect_stays_in_the_helpers_range() {
+        let rect = |size, split, cells: &[u32]| web_split_rect(cells, &split_monitors(&[(size, split)]));
+        assert_eq!(rect([16384, 16384], (4, 4), &[0, 1, 4, 5]), Ok([0, 0, 8192, 8192]));
+        assert!(rect([16384, 1080], (4, 1), &[0, 1, 2]).unwrap_err().contains("invalid web region [0, 0, 12288, 1080]"));
+        assert!(rect([1080, 8193], (1, 2), &[0, 1]).unwrap_err().contains("invalid web region [0, 0, 1080, 8193]"));
+        // A left edge at 32768 is the last one the helper takes.
+        let far = |x: i32, w: i32| {
+            let mut regions = split_monitors(&[([1920, 1080], (2, 1))]);
+            regions[1].info.pos[0] = 100 + x;
+            regions[1].info.size[0] = w;
+            web_split_rect(&[1], &regions)
+        };
+        assert_eq!(far(32768, 8192), Ok([32768, 0, 8192, 1080]));
+        assert!(far(32769, 1).is_err());
+        assert!(far(-1, 10).is_err());
+        assert!(far(0, 0).is_err());
+        assert!(far(i32::MAX - 100, i32::MAX).is_err());
+    }
+
+    #[test]
+    fn a_group_knows_which_members_its_picture_spans() {
+        let regions = split_monitors(&[([1920, 1080], (2, 2)), ([1920, 1080], (1, 1))]);
+        let g = resolve_regions(&regions, &modes(json!({
+            "Acme M0#2": {"mode": "extend", "of": "Acme M0#1"},
+            "Acme M0#3": {"mode": "duplicate", "of": "Acme M0#1"},
+            "Acme M0#4": {"mode": "own"}
+        })));
+        assert_eq!(g[0].span, [0, 1]);
+        assert_eq!(g[0].members.len(), 4);
+        assert_eq!(g[1].span, [3]);
     }
 }
