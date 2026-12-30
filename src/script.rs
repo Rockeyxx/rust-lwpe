@@ -84,7 +84,6 @@ pub struct ScriptPatch {
     pub anims: Vec<AnimPatch>,
     pub sounds: Vec<(i64, SoundCmd)>,
     /// Layers that changed parents, and the new one.
-    #[allow(dead_code)] // the renderer does not read it yet
     pub parents: Vec<(i64, Option<i64>)>,
     pub fx_vis: Vec<(i64, usize, bool)>,
     /// Commands scripts sent to keyframe timelines: (track index, command).
@@ -617,10 +616,10 @@ globalThis.__makeLayer = function(id, name, visible, alpha, c, o, s, a, sz, text
     __texDur: [],
     __parent: parent,
     getParent() {
-      const p = l.__parent === null ? undefined : globalThis.__layers[l.__parent];
+      const p = l.__parent === null ? null : __alive(globalThis.__layers[l.__parent]);
       return p ? globalThis.__watchOnWrite(p) : null;
     },
-    getChildren() { return globalThis.__order.filter(c => c.__parent === l.id).map(globalThis.__watchOnWrite); },
+    getChildren() { return globalThis.__order.filter(c => c.__parent === l.id && __alive(c)).map(globalThis.__watchOnWrite); },
     // rust-lwpe reads no attachments, so naming one does what it does in Wallpaper Engine on a parent without it
     setParent(parent, attachment, adjustTransforms) {
       if (!__attach(l, globalThis.__findLayer(parent), attachment === true || adjustTransforms === true)) throw new Error('Invalid parent configuration.');
@@ -738,24 +737,27 @@ function __lineage(l) {
 // where it is. A layer that would sit inside itself ends up without a parent, and the result is false.
 globalThis.__reparented = new Set();
 function __attach(l, p, keep) {
-  const ok = !__lineage(p).includes(l), old = l.getParent();
+  const ok = !__lineage(p).includes(l), old = l.__parent === null ? null : (globalThis.__layers[l.__parent] || null);
   if (!ok) p = null;
   if (p === old) return ok;
   const turn = l => __lineage(l).map(__layerRotation).reduce((m, r) => __mul3(r, m), [1, 0, 0, 0, 1, 0, 0, 0, 1]);
   const world = l => globalThis.__worldMatrix(l).m, col = (m, i) => m.slice(4 * i, 4 * i + 3);
-  const lengths = () => { l.scale = new Vec3(1, 1, 1); return [0, 1, 2].map(i => Math.hypot(...col(world(l), i))); };
-  keep = keep && ok && { at: col(world(l), 3), turn: turn(l), scale: __toVec3(l.scale, new Vec3(1, 1, 1)), lengths: lengths() };
+  keep = keep && ok && { at: col(world(l), 3), cols: [0, 1, 2].map(i => col(world(l), i)), turn: turn(l) };
   l.__parent = p ? p.id : null;
   globalThis.__reparented.add(l);
   globalThis.__watchId(l.id);
   if (!keep) return ok;
   const m = p ? world(p) : new Mat4().m, r = turn(p), [a, b, c] = [0, 1, 2].map(i => col(m, i));
   const d = keep.at.map((v, i) => v - m[12 + i]), det = __dot(a, __cross(b, c));
-  const at = [__dot(d, __cross(b, c)), __dot(a, __cross(d, c)), __dot(a, __cross(b, d))].map(v => v / det);
-  if (at.every(Number.isFinite)) l.origin = new Vec3(...at);
+  const vol = Math.hypot(...a) * Math.hypot(...b) * Math.hypot(...c);
+  if (vol > 1e-12 && Math.abs(det) > 1e-6 * vol) {
+    const at = [__dot(d, __cross(b, c)), __dot(a, __cross(d, c)), __dot(a, __cross(b, d))].map(v => v / det);
+    if (at.every(Number.isFinite)) l.origin = new Vec3(...at);
+  }
   __setRotation(l, __mul3([r[0], r[3], r[6], r[1], r[4], r[7], r[2], r[5], r[8]], keep.turn));
-  const now = lengths();
-  l.scale = new Vec3(...['x', 'y', 'z'].map((k, i) => keep.scale[k] * keep.lengths[i] / (now[i] > 1.1920929e-7 ? now[i] : 1)));
+  l.scale = new Vec3(1, 1, 1);
+  const now = world(l);
+  l.scale = new Vec3(...[0, 1, 2].map(i => { const nc = col(now, i), den = __dot(nc, nc); return den > 1e-12 ? __dot(keep.cols[i], nc) / den : 1; }));
   return ok;
 }
 // The product of the layer's and its parents' transforms, as a Mat4 (column-major, moves points from the layer to the world).
@@ -3578,6 +3580,12 @@ export function update() { localStorage.set('up', 1); return log.join('|'); }"#;
         js::<bool>(&rt, "globalThis.n = x => thisScene.getLayer(x); n('b').scale = new Vec3(0, 0, 0); n('a').setParent('b', true); true");
         assert!(world(&rt, 11).iter().all(|v| v.is_finite()));
         assert!(js::<bool>(&rt, "['origin', 'angles', 'scale'].every(k => [n('a')[k].x, n('a')[k].y, n('a')[k].z].every(Number.isFinite))"));
+        // a parent with negative scale keeps the child's world orientation by flipping local scale
+        let rt = tweens("adjust_neg_scale");
+        js::<bool>(&rt, "globalThis.n = x => thisScene.getLayer(x); n('b').scale = new Vec3(-1, 1, 1); n('b').angles = new Vec3(0, 0, 0); n('a').origin = new Vec3(4, 5, 6); n('a').angles = new Vec3(0, 0, 0); n('a').scale = new Vec3(1, 2, 3); true");
+        let before = world(&rt, 11);
+        js::<bool>(&rt, "n('a').setParent('b', true); true");
+        assert!(near(&world(&rt, 11), &before), "neg scale: {:?} != {before:?}", world(&rt, 11));
     }
 
     #[test]
@@ -3596,7 +3604,7 @@ export function update() { localStorage.set('up', 1); return log.join('|'); }"#;
         let (sc, a) = fixture("destroy", serde_json::json!([
             {"id": 1, "name": "a", "text": {"value": "x", "script": "let l;\nexport function init(v) { shared.log = []; shared.layer = thisLayer; }
                 export function update(v) { if (!shared.go) return; shared.go = false; l = thisScene.getLayer('b');
-                    shared.seen = [thisScene.destroyLayer('b'), thisScene.destroyLayer(l), thisScene.destroyLayer('nope'), thisScene.getLayer('b') === null, thisScene.getLayerByID('2') === null, thisScene.getLayerIndex(l), thisScene.getLayerCount(), thisScene.enumerateLayers().length, engine.isObjectValid(l)].join(); }"}},
+                    shared.seen = [thisScene.destroyLayer('b'), thisScene.destroyLayer(l), thisScene.destroyLayer('nope'), thisScene.getLayer('b') === null, thisScene.getLayerByID('2') === null, thisScene.getLayerIndex(l), thisScene.getLayerCount(), thisScene.enumerateLayers().length, engine.isObjectValid(l), thisScene.getLayer('c').getParent() === null].join(); }"}},
             {"id": 2, "name": "b", "alpha": {"value": 1, "script": "export function update(v) { shared.log.push('update'); }\nexport function destroy() { shared.log.push('destroy ' + thisLayer.name + ' ' + engine.isObjectValid(thisLayer)); }"}, "text": {"value": "y"}},
             {"id": 3, "name": "c", "parent": 2, "origin": "1 2 3", "text": {"value": "z"}},
             {"id": 4, "name": "b", "text": {"value": "second"}}
@@ -3606,7 +3614,7 @@ export function update() { localStorage.set('up', 1); return log.join('|'); }"#;
         rt.tick(0.0, 0.0);
         js::<bool>(&rt, "shared.b = __layers[2]; shared.fade = engine.animate(shared.b, 'alpha', 0, { seconds: 1 }); shared.log.length = 0; shared.go = true; true");
         let p = rt.tick(0.1, 0.1);
-        assert_eq!(js::<String>(&rt, "shared.seen"), "true,false,false,true,true,-1,3,3,true", "it is gone for lookups at once");
+        assert_eq!(js::<String>(&rt, "shared.seen"), "true,false,false,true,true,-1,3,3,true,true", "it is gone for lookups and getParent at once");
         assert_eq!(js::<String>(&rt, "shared.log.join()"), "update,destroy b true", "its scripts finish the frame");
         assert!(!p.layers.iter().find(|l| l.id == 2).unwrap().visible);
         assert_eq!(p.parents, [(3, None)], "children stay, detached");
@@ -3634,6 +3642,7 @@ export function update() { localStorage.set('up', 1); return log.join('|'); }"#;
     fn a_listed_layer_stays_hidden_once_destroyed_and_its_timeline_cannot_show_it() {
         let mut rt = tweens("destroy_listed");
         js::<bool>(&rt, "shared.d = thisScene.enumerateLayers()[3]; thisScene.destroyLayer(shared.d); true");
+        assert!(js::<bool>(&rt, "thisScene.getLayer('c').getChildren().length === 0"), "doomed child hidden from getChildren immediately");
         assert!(rt.tick(0.0, 0.1).layers.iter().any(|l| l.id == 8 && !l.visible));
         js::<bool>(&rt, "shared.d.alpha = 0.5; __layers[8].visible = true; true");
         assert!(rt.tick(0.0, 0.1).layers.iter().any(|l| l.id == 8 && !l.visible));

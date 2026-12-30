@@ -1568,7 +1568,8 @@ impl Renderer {
                 }
             }
         }
-        let image_casters = sc.layers.iter().any(|l| matches!(l, Layer::Image(i) if i.cast_shadow));
+        let image_casters = gpu.max_ubo_range() >= CASTER_BLOCK_BYTES as u64
+            && sc.layers.iter().any(|l| matches!(l, Layer::Image(i) if i.cast_shadow));
         self.shadow = build_shadows(gpu, &sc.lights, image_casters.then_some([self.set_layout, self.fx_ubo_layout]))?;
         self.lights = sc.lights.clone();
         self.clear = sc.clear;
@@ -1704,16 +1705,24 @@ impl Renderer {
             self.build_script_layer(gpu, sc, assets, &mut cache, &mut ubo_bytes, p, l);
         }
 
-        // shadow_image.vert's block starts at a pass and must end inside the buffer
+        // Dynamic UBO offsets require a finite range within the buffer and device limit; puppet casters also read 64 KB.
+        let max_pass_ubo = self.draws.iter()
+            .filter_map(|d| match d { Draw::ImageLayer { passes, .. } => Some(passes), _ => None })
+            .flatten()
+            .map(|p| p.ubo_init.len())
+            .max()
+            .unwrap_or(0);
         let caster_block = if self.shadow.as_ref().is_some_and(|s| s.image.is_some()) { CASTER_BLOCK_BYTES } else { 0 };
-        let ubo_total = (ubo_bytes.len() + caster_block).max(256);
+        let tail = caster_block.max(max_pass_ubo);
+        let ubo_total = (ubo_bytes.len() + tail).max(256);
         if ubo_bytes.len() < ubo_total {
             ubo_bytes.resize(ubo_total, 0);
         }
         let (ubuf, umem) = gpu.buffer(&ubo_bytes, vk::BufferUsageFlags::UNIFORM_BUFFER)?;
         let uptr = unsafe { d.map_memory(umem, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())? as *mut u8 };
         let uset = unsafe { d.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(self.pool).set_layouts(&[self.fx_ubo_layout]))?[0] };
-        let binfo = [vk::DescriptorBufferInfo::default().buffer(ubuf).offset(0).range(vk::WHOLE_SIZE)];
+        let ubo_range = if tail > 0 { tail as u64 } else { vk::WHOLE_SIZE };
+        let binfo = [vk::DescriptorBufferInfo::default().buffer(ubuf).offset(0).range(ubo_range)];
         let uw = [vk::WriteDescriptorSet::default().dst_set(uset).descriptor_type(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC).buffer_info(&binfo)];
         unsafe { d.update_descriptor_sets(&uw, &[]) };
         self.ubo_buf = ubuf;
@@ -1723,21 +1732,7 @@ impl Renderer {
         if let Some(ref p) = init_patch {
             self.apply_patch(gpu, p);
         }
-        self.draw_root = vec![-1; self.draws.len()];
-        self.draw_id = vec![-1; self.draws.len()];
-        for (&id, idxs) in &self.draws_by_id {
-            let mut root = id;
-            for _ in 0..32 {
-                match self.meta_state.get(&root).and_then(|m| m.0) {
-                    Some(p) => root = p,
-                    None => break,
-                }
-            }
-            for &i in idxs {
-                self.draw_root[i] = root;
-                self.draw_id[i] = id;
-            }
-        }
+        self.rebuild_draw_roots();
         if self.scripts.is_some() {
             let frames: Vec<(i64, Vec<f32>)> = self
                 .draws_by_id
@@ -2668,7 +2663,7 @@ impl Renderer {
                         let t = &self.texs[*ti];
                         let (frame, _, image) = if p.tex0_anim { tex_frame(&t.frames, *manual_tex_frame, time) } else { ([0.0, 0.0, 1.0, 1.0], 0.0, 0) };
                         let world = p.model * anchors[di] * Mat4::from_scale(Vec3::new(p.size[0], p.size[1], 1.0));
-                        // one and two channel textures have no alpha of their own, but their sets move a channel there
+                        // one and two channel textures have no alpha of their own, and p.desc_set binds their unswizzled view where .a == 1.0
                         let Some(push) = caster_push(v.vp * world, frame, bones, !t.quad_views.is_empty(), *alpha) else { continue };
                         let set = t.sets[(image as usize).min(t.sets.len() - 1)];
                         d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::GRAPHICS, layout, 0, &[set, self.ubo_set], &[p.ubo_off as u32]);
@@ -2996,6 +2991,24 @@ impl Renderer {
         }
     }
 
+    fn rebuild_draw_roots(&mut self) {
+        self.draw_root = vec![-1; self.draws.len()];
+        self.draw_id = vec![-1; self.draws.len()];
+        for (&id, idxs) in &self.draws_by_id {
+            let mut root = id;
+            for _ in 0..32 {
+                match self.meta_state.get(&root).and_then(|m| m.0) {
+                    Some(p) => root = p,
+                    None => break,
+                }
+            }
+            for &i in idxs {
+                self.draw_root[i] = root;
+                self.draw_id[i] = id;
+            }
+        }
+    }
+
     fn apply_patch(&mut self, gpu: &Gpu, patch: &ScriptPatch) {
         self.sound_cmds.extend_from_slice(&patch.sounds);
         for (id, verts) in &patch.model_verts {
@@ -3012,8 +3025,22 @@ impl Renderer {
                 self.cam_fov = f;
             }
         }
-        let mut dirty_ids: Vec<i64> = Vec::with_capacity(patch.layers.len());
+        let mut dirty_ids: Vec<i64> = Vec::with_capacity(patch.layers.len() + patch.parents.len());
         let mut lights_dirty = false;
+        for &(id, new_parent) in &patch.parents {
+            dirty_ids.push(id);
+            if let Some(meta) = self.meta_state.get_mut(&id) {
+                meta.0 = new_parent;
+            }
+            for &di in self.draws_by_id.get(&id).into_iter().flatten() {
+                match &mut self.draws[di] {
+                    Draw::ImageLayer { parent, .. } | Draw::Particles { parent, .. } => *parent = new_parent,
+                }
+            }
+        }
+        if !patch.parents.is_empty() {
+            self.rebuild_draw_roots();
+        }
         for lp in &patch.layers {
             dirty_ids.push(lp.id);
             if let Some(meta) = self.meta_state.get_mut(&lp.id) {
@@ -3912,6 +3939,7 @@ impl Renderer {
             tl_patch.fx.extend(patch.fx);
             tl_patch.anims = patch.anims;
             tl_patch.sounds = patch.sounds;
+            tl_patch.parents = patch.parents;
             tl_patch.fx_vis = patch.fx_vis;
             (tl_patch.camera, tl_patch.fov) = (patch.camera, patch.fov);
             tl_patch.model_verts = patch.model_verts;
@@ -4957,8 +4985,9 @@ struct BoneSlots {
 fn bone_slots(bones: Option<&UboField>, alphas: Option<&UboField>) -> Option<BoneSlots> {
     let bones = bones?;
     let UniformTy::Mat4x3Arr(count) = bones.ty else { return None };
-    let fits = |f: &UboField| f.offset.is_multiple_of(16) && f.offset + f.size <= CASTER_BLOCK_BYTES;
-    (count > 0 && fits(bones) && alphas.is_none_or(fits)).then_some(BoneSlots {
+    let fits = |f: &UboField| f.offset.is_multiple_of(16) && f.offset.checked_add(f.size).is_some_and(|end| end <= CASTER_BLOCK_BYTES);
+    let alphas_ok = alphas.is_none_or(|a| fits(a) && matches!(a.ty, UniformTy::FloatArr(n) if n >= count));
+    (count > 0 && bones.size >= count.saturating_mul(64) && fits(bones) && alphas_ok).then_some(BoneSlots {
         bones: (bones.offset / 16) as u32,
         alphas: alphas.map_or(u32::MAX, |f| (f.offset / 16) as u32),
         count: count as u32,
@@ -5030,7 +5059,7 @@ fn build_shadows(gpu: &Gpu, lights: &[Light], image_sets: Option<[vk::Descriptor
     let atlas = Texture::depth(gpu, w, h, true)?;
     unsafe {
         let edge = vk::SamplerAddressMode::CLAMP_TO_EDGE;
-        let sampler = d.create_sampler(
+        let sampler = match d.create_sampler(
             &vk::SamplerCreateInfo::default()
                 .mag_filter(vk::Filter::LINEAR)
                 .min_filter(vk::Filter::LINEAR)
@@ -5040,21 +5069,48 @@ fn build_shadows(gpu: &Gpu, lights: &[Light], image_sets: Option<[vk::Descriptor
                 .compare_enable(true)
                 .compare_op(vk::CompareOp::LESS_OR_EQUAL),
             None,
-        )?;
-        let range = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::VERTEX).size(64)];
-        let layout = d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&range), None)?;
-        let va = [vk::VertexInputAttributeDescription::default().location(0).format(vk::Format::R32G32B32_SFLOAT).offset(0)];
-        let pipe = caster_pipeline(d, layout, SHADOW_VERT, None, 48, &va)?;
-        let image = match image_sets {
-            Some(sets) => {
-                let range = [vk::PushConstantRange::default().stage_flags(CASTER_STAGES).size(size_of::<CasterPush>() as u32)];
-                let layout = d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&sets).push_constant_ranges(&range), None)?;
-                let pipe = caster_pipeline(d, layout, SHADOW_IMAGE_VERT, Some(SHADOW_IMAGE_FRAG), size_of::<mdl::Vertex>() as u32, &SKINNED_ATTRIBUTES)?;
-                Some((layout, pipe))
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                destroy_tex(gpu, atlas);
+                return Err(e.into());
             }
-            None => None,
         };
-        Ok(Some(Shadows { atlas, sampler, layout, pipe, image }))
+        let mut layout = vk::PipelineLayout::null();
+        let mut pipe = vk::Pipeline::null();
+        let mut img_layout = vk::PipelineLayout::null();
+        let res = (|| -> R<Option<(vk::PipelineLayout, vk::Pipeline)>> {
+            let range = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::VERTEX).size(64)];
+            layout = d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&range), None)?;
+            let va = [vk::VertexInputAttributeDescription::default().location(0).format(vk::Format::R32G32B32_SFLOAT).offset(0)];
+            pipe = caster_pipeline(d, layout, SHADOW_VERT, None, 48, &va)?;
+            match image_sets {
+                Some(sets) => {
+                    let range = [vk::PushConstantRange::default().stage_flags(CASTER_STAGES).size(size_of::<CasterPush>() as u32)];
+                    img_layout = d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&sets).push_constant_ranges(&range), None)?;
+                    let img_pipe = caster_pipeline(d, img_layout, SHADOW_IMAGE_VERT, Some(SHADOW_IMAGE_FRAG), size_of::<mdl::Vertex>() as u32, &SKINNED_ATTRIBUTES)?;
+                    Ok(Some((img_layout, img_pipe)))
+                }
+                None => Ok(None),
+            }
+        })();
+        match res {
+            Ok(image) => Ok(Some(Shadows { atlas, sampler, layout, pipe, image })),
+            Err(e) => {
+                if img_layout != vk::PipelineLayout::null() {
+                    d.destroy_pipeline_layout(img_layout, None);
+                }
+                if pipe != vk::Pipeline::null() {
+                    d.destroy_pipeline(pipe, None);
+                }
+                if layout != vk::PipelineLayout::null() {
+                    d.destroy_pipeline_layout(layout, None);
+                }
+                d.destroy_sampler(sampler, None);
+                destroy_tex(gpu, atlas);
+                Err(e)
+            }
+        }
     }
 }
 
@@ -5062,7 +5118,13 @@ fn build_shadows(gpu: &Gpu, lights: &[Light], image_sets: Option<[vk::Descriptor
 unsafe fn caster_pipeline(d: &ash::Device, layout: vk::PipelineLayout, vert: &[u8], frag: Option<&[u8]>, stride: u32, va: &[vk::VertexInputAttributeDescription]) -> R<vk::Pipeline> {
     unsafe {
         let vs = shader(d, vert)?;
-        let fs = frag.map(|f| shader(d, f)).transpose()?;
+        let fs = match frag.map(|f| shader(d, f)).transpose() {
+            Ok(fs) => fs,
+            Err(e) => {
+                d.destroy_shader_module(vs, None);
+                return Err(e);
+            }
+        };
         let stage = |s, m| vk::PipelineShaderStageCreateInfo::default().stage(s).module(m).name(c"main");
         let stages: Vec<_> = std::iter::once(stage(vk::ShaderStageFlags::VERTEX, vs)).chain(fs.map(|m| stage(vk::ShaderStageFlags::FRAGMENT, m))).collect();
         let vb = [vk::VertexInputBindingDescription::default().stride(stride).input_rate(vk::VertexInputRate::VERTEX)];
@@ -5830,6 +5892,10 @@ mod tests {
         assert_eq!(bone_slots(Some(&bones(1022, 128)), None).map(|s| s.count), Some(1022));
         assert_eq!(bone_slots(Some(&bones(1023, 128)), None), None);
         assert_eq!(bone_slots(Some(&bones(1000, 128)), Some(&alphas(1000, 64128))), None);
+        assert_eq!(bone_slots(Some(&bones(4, 120)), None), None, "unaligned offset");
+        assert_eq!(bone_slots(Some(&bones(4, 128)), Some(&alphas(3, 512))), None, "alpha array shorter than bones");
+        assert_eq!(bone_slots(Some(&f("g_Bones", UniformTy::Mat4x3Arr(4), 128, 64, 64)), None), None, "bones size too short");
+        assert_eq!(bone_slots(Some(&f("g_Bones", UniformTy::Mat4x3Arr(4), usize::MAX - 16, 256, 64)), None), None, "overflow");
     }
 
     #[test]
