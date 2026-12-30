@@ -1,8 +1,8 @@
 # Wallpaper Engine features in rust-lwpe
 
-This list compares rust-lwpe with Wallpaper Engine 2.8.42 (its settings, its SceneScript API and the scenes in one Workshop library). It was last counted at v1.16.0.
+This list compares rust-lwpe with Wallpaper Engine 2.8.42 (its settings, its SceneScript API and the scenes in one Workshop library). It was last counted after v1.16.0.
 
-At v1.16.0: 58 features, 43 done, 6 partly done and 9 missing, so 79% is done and 21% is still to do. Most of the missing features are app settings; the scene features that installed wallpapers use are mostly done.
+After v1.16.0: 58 features, 44 done, 6 partly done and 8 missing, so 81% is done and 19% is still to do. Most of the missing features are app settings; the scene features that installed wallpapers use are mostly done.
 
 Each feature counts as 1 when it is done, as 0.5 when only part of it is done, and as 0 when it is missing. Not counted: Windows-only settings, the editor, browsing the Workshop (Steam does that), application wallpapers, Take screenshot and the wallpaper and lock screen image.
 
@@ -20,7 +20,7 @@ Each feature counts as 1 when it is done, as 0.5 when only part of it is done, a
 | Video in scenes | done | |
 | Mouse input and camera parallax | done | |
 | User options of a wallpaper | done | |
-| SceneScript | partly | 426 of the 626 API members exist (by name; includes `createModelData`, `applyData`, `replaceData`, `destroyModelData`, `registerAsset`, `createLayer` model layers, `destroyLayer`, `sortLayer`, `getEffectCount`/`getEffect(index)`, `IComponent.destroy`, `setParent`, `getMaterial`, `getMaterialCount`, `engine.animate`, layer lookup/transform/look-at helpers, `setMaterialProperty`, `resizeScreen` including 2D scenes, `mediaStatusChanged`, complete `MediaPropertiesEvent` `11/11`, `highContrastColor`, and mid-line `export`/`import`; some interfaces still lack runtime objects) |
+| SceneScript | partly | 446 of the 626 API members exist (by name; includes `createModelData`, `applyData`, `replaceData`, `destroyModelData`, `registerAsset`, `createLayer` model layers, `destroyLayer`, `sortLayer`, `getEffectCount`/`getEffect(index)`, `IComponent.destroy`, `setParent`, `getMaterial`, `getMaterialCount`, `engine.animate`, layer lookup/transform/look-at helpers, `setMaterialProperty`, `resizeScreen` including 2D scenes, `mediaStatusChanged`, complete `MediaPropertiesEvent` `11/11` and `MediaThumbnailEvent` `6/6`, text layout such as `pointsize`, `anchor`, `maxwidth` and `backgroundcolor`, sound `playbackmode`/`mintime`/`maxtime`, image `alignment`, and mid-line `export`/`import`; some interfaces still lack runtime objects) |
 | Keyframe animation (timelines) | done | |
 | Bloom (standard, and HDR at Post-processing Ultra) | done | |
 | Camera shake and zoom | partly | custom 3D `scene.json` cameras (`eye`/`center`/`up`, `nearz`/`farz`) and WE 3D shake math (`0x140199580`) are built; synthetic 3D shake shifted geometry (not yet checked side-by-side in WE), and non-ortho scenes without a valid camera keep the pixel-distance fallback |
@@ -28,7 +28,7 @@ Each feature counts as 1 when it is done, as 0.5 when only part of it is done, a
 | PBR mask maps (metallic, roughness, reflection, emissive) | done | |
 | 3D models | partly | static, animated (skinned), and orthographic 3D meshes (`vflags = 0xf`, `0x180_000f`, plus `MDLV0004` format `9` pos+UV); multi-mesh `.mdl` and skinned 3D model shadow casting not built |
 | Shadows | done | spot, point (6-face 2×3 atlas), and directional (3-cascade texel-snapped) shadows for 3D model and skinned puppet image-layer casters (alpha-tested at 0.5, matching Wallpaper Engine 2.9.23; plain image quads do not cast shadows in Wallpaper Engine) |
-| Light cookies | missing | |
+| Light cookies | done | one spot light per scene projects its texture, the limit in Wallpaper Engine's editor; `cookie/flashlight1` stands in for a missing one |
 | Lit particles | missing | |
 | Perspective image layers | done | |
 | Light-shaft layers (`shape` layers) | done | |
