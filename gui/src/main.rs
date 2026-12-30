@@ -2025,7 +2025,7 @@ impl App {
             });
             ui.horizontal(|ui| {
                 ui.checkbox(&mut self.settings.pause_vram, "Pause when VRAM is exhausted");
-                info_tip(ui, "Checks GPU video memory every 2 seconds and pauses wallpapers when usage reaches 95% or under 256 MiB remains. Resumes at 85% or less with at least 512 MiB free. Uses VK_EXT_memory_budget, or Linux DRM sysfs when unavailable.");
+                info_tip(ui, "Checks GPU video memory every 2 seconds. When usage reaches 95% or under 256 MiB remains, unloads the wallpapers with their GPU memory, pictures, web helpers and sound, and sends one desktop notification if notify-send is installed. Loads them again at 85% or less with at least 512 MiB free and room for them, waiting longer after each reload that runs out again. Uses VK_EXT_memory_budget, or Linux DRM sysfs when unavailable.");
             });
             ui.horizontal(|ui| {
                 let l = ui.label("Post-processing");
@@ -2247,11 +2247,12 @@ impl App {
                 egui::ScrollArea::vertical().id_salt("app_rules_scroll").max_height(180.0).show(ui, |ui| {
                     egui::Grid::new("application_rules_grid").num_columns(5).show(ui, |ui| {
                         for (i, rule) in self.settings.application_rules.iter_mut().enumerate() {
-                            let r = ui.add(
+                            // A grid cell offers a text field only the 40 px it starts with, whatever its desired width.
+                            let r = ui.add_sized(
+                                [140.0, ui.spacing().interact_size.y],
                                 egui::TextEdit::singleline(&mut rule.app)
                                     .id_salt(("app_rule_app", i))
                                     .hint_text("app id")
-                                    .desired_width(110.0)
                                     .char_limit(model::MAX_APPLICATION_RULE_APP_LEN),
                             );
                             if r.changed() && rule.app.len() > model::MAX_APPLICATION_RULE_APP_LEN {
@@ -3341,6 +3342,59 @@ esac
         assert!(resp.sense.is_focusable());
         assert!(!resp.sense.senses_click());
         assert!(resp.rect.width() > 0.0 && resp.rect.height() > 0.0);
+    }
+
+    /// Every painted text as `(text, its rect, the rect it is clipped to)`.
+    fn painted_texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<(String, egui::Rect, egui::Rect)> {
+        fn walk(shape: &egui::Shape, clip: egui::Rect, out: &mut Vec<(String, egui::Rect, egui::Rect)>) {
+            match shape {
+                egui::Shape::Text(t) => out.push((t.galley.text().to_string(), t.visual_bounding_rect(), clip)),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, clip, out)),
+                _ => {}
+            }
+        }
+        let mut out = vec![];
+        shapes.iter().for_each(|s| walk(&s.shape, s.clip_rect, &mut out));
+        out
+    }
+
+    #[test]
+    fn application_rule_rows_show_whole_app_names_at_half_screen_width() {
+        const APPS: [&str; 4] = ["blender", "gnome-terminal", "org.kde.dolphin", "steam_app_1245620"];
+        let mut app = App::with_cli(PathBuf::from("/nonexistent/rust-lwpe"));
+        app.settings = Settings {
+            // The widest condition and actions, with and without a target list.
+            application_rules: APPS
+                .iter()
+                .zip(["stop", "loadwallpaper", "loadplaylist", "loadprofile"])
+                .map(|(name, action)| model::ApplicationRule { app: name.to_string(), condition: "audio".into(), action: action.into(), ..Default::default() })
+                .collect(),
+            ..Default::default()
+        };
+        app.show_settings = true;
+        let ctx = egui::Context::default();
+        // Opens the collapsed sections, hence the tall screen.
+        ctx.memory_mut(|m| m.set_everything_is_visible(true));
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, 4000.0));
+        let mut texts = vec![];
+        // The grid and the window settle on their sizes over the first frames.
+        for _ in 0..5 {
+            let out = ctx.run(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ctx| app.settings_window(ctx));
+            texts = painted_texts(&out.shapes);
+        }
+        let shown = |text: &str| texts.iter().filter(|t| t.0 == text).cloned().collect::<Vec<_>>();
+        let mut whole = vec![];
+        for name in APPS {
+            whole.extend(shown(name));
+        }
+        assert_eq!(whole.len(), APPS.len());
+        let remove = shown("Remove");
+        assert_eq!(remove.len(), APPS.len());
+        whole.extend(remove);
+        for (text, rect, clip) in whole {
+            let visible = clip.intersect(screen).x_range();
+            assert!(visible.contains(rect.left()) && visible.contains(rect.right()), "{text} spans {:?} but only {visible:?} shows", rect.x_range());
+        }
     }
 
     #[test]
