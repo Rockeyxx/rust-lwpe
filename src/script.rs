@@ -49,7 +49,6 @@ pub enum SoundCmd {
 
 /// How a text layer is laid out after a script changed it. Lengths are bounded, whatever the script wrote.
 #[derive(Clone, Debug)]
-#[allow(dead_code)]
 pub struct TextPatch {
     pub id: i64,
     spec: TextSpec,
@@ -58,7 +57,6 @@ pub struct TextPatch {
 
 impl TextPatch {
     /// Puts the script's values in place of the layer's own; only `font_path` stays.
-    #[allow(dead_code)]
     pub fn apply(&self, spec: &mut TextSpec, anchor: &mut String) {
         let font_path = std::mem::take(&mut spec.font_path);
         *spec = TextSpec { font_path, ..self.spec.clone() };
@@ -69,7 +67,6 @@ impl TextPatch {
 /// A sound layer's `playbackmode`, `mintime` and `maxtime` (seconds) after a script changed one of them. Wallpaper Engine
 /// reads them when a sound ends, so a change leaves what plays alone.
 #[derive(Clone, Debug, PartialEq)]
-#[allow(dead_code)]
 pub struct SoundPatch {
     pub id: i64,
     pub mode: String,
@@ -132,12 +129,9 @@ pub struct ScriptPatch {
     pub freed_models: Vec<i64>,
     /// After `thisScene.sortLayer`: the ids of all layers, script-made ones too, in draw order.
     pub order: Option<Vec<i64>>,
-    #[allow(dead_code)]
     pub texts: Vec<TextPatch>,
-    #[allow(dead_code)]
     pub sound_props: Vec<SoundPatch>,
     /// Image layers with a new `alignment`.
-    #[allow(dead_code)]
     pub alignments: Vec<(i64, String)>,
 }
 
@@ -2360,7 +2354,6 @@ impl ScriptRuntime {
     }
 
     /// The pixel sizes the renderer gave text layers, padding included, for `ITextLayer.size`.
-    #[allow(dead_code)]
     pub fn set_text_sizes(&mut self, sizes: &[(i64, [f32; 2])]) {
         let code: String = sizes
             .iter()

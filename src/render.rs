@@ -6,7 +6,7 @@ use crate::mdl;
 use crate::media::{self, MediaEvent, MediaInfo};
 use crate::particles::{self, Inst, ParticleEvent, Sim};
 use crate::scene::{self, Assets, Blend, Bloom, HdrBloom, Layer, Light, LightKind, Material, ModelMesh, ParticleChild, ParticleChildKind, Scene, Xform};
-use crate::script::{MODEL_VERTEX_FLOATS, ModelLayer, ScriptPatch, ScriptRuntime, SoundCmd};
+use crate::script::{MODEL_VERTEX_FLOATS, ModelLayer, ScriptPatch, ScriptRuntime, SoundCmd, SoundPatch};
 use crate::shader::{self, CompiledShader, UboField, UniformTy};
 use crate::tex::{self, Format, TextureResolution};
 use crate::text;
@@ -1056,6 +1056,7 @@ pub struct Renderer {
     pub animated: bool,
     pub uses_pointer: bool,
     pub sound_cmds: Vec<(i64, SoundCmd)>,
+    pub sound_props: Vec<SoundPatch>,
     media: Option<(Receiver<media::Msg>, MediaInfo)>,
     media_tex: Vec<(usize, bool)>,
     media_art: Option<media::Art>,
@@ -1297,6 +1298,7 @@ impl Renderer {
                 animated: false,
                 uses_pointer: false,
                 sound_cmds: vec![],
+                sound_props: vec![],
                 media: None,
                 media_tex: vec![],
                 media_art: None,
@@ -1761,6 +1763,11 @@ impl Renderer {
                 .collect();
             if let Some(rt) = self.scripts.as_mut() {
                 rt.set_tex_frames(&frames);
+                let sizes: Vec<_> = self.draws_by_id.iter().filter_map(|(&id, idxs)| idxs.iter().find_map(|&i| match &self.draws[i] {
+                    Draw::ImageLayer { text_state: Some(_), base_size, .. } => Some((id, *base_size)),
+                    _ => None,
+                })).collect();
+                rt.set_text_sizes(&sizes);
             }
         }
         let uses_audio = self.draws.iter().any(|d| matches!(d, Draw::ImageLayer { passes, .. } if passes.iter().any(|p| p.dyn_f.has_audio())))
@@ -2959,6 +2966,7 @@ impl Renderer {
         self.scripts = None;
         self.timelines = None;
         self.sound_cmds.clear();
+        self.sound_props.clear();
         self.media = None;
         self.media_tex.clear();
         self.media_art = None;
@@ -3064,6 +3072,7 @@ impl Renderer {
 
     fn apply_patch(&mut self, gpu: &Gpu, patch: &ScriptPatch) {
         self.sound_cmds.extend_from_slice(&patch.sounds);
+        self.sound_props.extend_from_slice(&patch.sound_props);
         for (id, verts) in &patch.model_verts {
             let Some(m) = self.script_models.get_mut(id) else { continue };
             if verts.len() <= m.capacity {
@@ -3125,6 +3134,30 @@ impl Renderer {
         if !patch.parents.is_empty() {
             self.rebuild_draw_roots();
         }
+        for (id, new) in &patch.alignments {
+            dirty_ids.push(*id);
+            for &di in self.draws_by_id.get(id).into_iter().flatten() {
+                if let Draw::ImageLayer { alignment, .. } = &mut self.draws[di] {
+                    alignment.clone_from(new);
+                }
+            }
+        }
+        // the new layout comes first, so that a text that changes too is drawn with it
+        let mut text_sizes = vec![];
+        for tp in &patch.texts {
+            dirty_ids.push(tp.id);
+            let new_text = patch.layers.iter().rev().find(|l| l.id == tp.id).and_then(|l| l.text.as_ref());
+            for &di in self.draws_by_id.get(&tp.id).into_iter().flatten() {
+                if let Draw::ImageLayer { text_state: Some(tr), base_size, passes, .. } = &mut self.draws[di] {
+                    tp.apply(&mut tr.spec, &mut tr.anchor);
+                    if let Some(t) = new_text {
+                        tr.current.clone_from(t);
+                    }
+                    redraw_text(gpu, &mut self.texs, tr, base_size, passes);
+                    text_sizes.push((tp.id, *base_size));
+                }
+            }
+        }
         for lp in &patch.layers {
             dirty_ids.push(lp.id);
             if let Some(meta) = self.meta_state.get_mut(&lp.id) {
@@ -3174,22 +3207,8 @@ impl Renderer {
                             if let Some(tr) = text_state.as_mut() {
                                 if tr.current != *new_txt {
                                     tr.current = new_txt.clone();
-                                    let (nw, nh, rgba) = text::rasterize(tr.font.as_ref(), &tr.spec, &tr.current);
-                                    if swap_image(gpu, &mut self.texs[tr.tex_idx], nw, nh, &rgba) {
-                                        let old = base_size.map(|v| v.round().max(1.0) as u32);
-                                        *base_size = [nw as f32, nh as f32];
-                                        for p in passes.iter_mut() {
-                                            if let PassDst::Scratch(w, h, _) | PassDst::Named(_, w, h, _) = &mut p.dst {
-                                                refit(w, h, old, [nw, nh]);
-                                            }
-                                            for t in p.slots.iter_mut().flatten() {
-                                                if let TexRef::Scratch(w, h, _) | TexRef::Named(_, w, h, _) = t {
-                                                    refit(w, h, old, [nw, nh]);
-                                                }
-                                            }
-                                            p.desc_gen = u64::MAX;
-                                        }
-                                    }
+                                    redraw_text(gpu, &mut self.texs, tr, base_size, passes);
+                                    text_sizes.push((lp.id, *base_size));
                                 }
                             }
                         }
@@ -3216,6 +3235,10 @@ impl Renderer {
                     }
                 }
             }
+        }
+
+        if let Some(rt) = self.scripts.as_mut().filter(|_| !text_sizes.is_empty()) {
+            rt.set_text_sizes(&text_sizes);
         }
 
         if lights_dirty && !self.ubo_ptr.is_null() {
@@ -4018,6 +4041,9 @@ impl Renderer {
             tl_patch.fx.extend(patch.fx);
             tl_patch.anims = patch.anims;
             tl_patch.sounds = patch.sounds;
+            tl_patch.sound_props = patch.sound_props;
+            tl_patch.texts = patch.texts;
+            tl_patch.alignments = patch.alignments;
             tl_patch.parents = patch.parents;
             tl_patch.fx_vis = patch.fx_vis;
             (tl_patch.camera, tl_patch.fov) = (patch.camera, patch.fov);
@@ -5065,6 +5091,27 @@ fn refit(w: &mut u32, h: &mut u32, old: [u32; 2], new: [u32; 2]) {
     }
     let s = (old[0] / *w).max(1);
     (*w, *h) = ((new[0] / s).max(1), (new[1] / s).max(1));
+}
+
+/// Draws a text layer's picture again after its text or layout changed, and fits its passes to the new size.
+fn redraw_text(gpu: &Gpu, texs: &mut [GpuTex], tr: &TextRender, base_size: &mut [f32; 2], passes: &mut [ShaderPass]) {
+    let (nw, nh, rgba) = text::rasterize(tr.font.as_ref(), &tr.spec, &tr.current);
+    if !swap_image(gpu, &mut texs[tr.tex_idx], nw, nh, &rgba) {
+        return;
+    }
+    let old = base_size.map(|v| v.round().max(1.0) as u32);
+    *base_size = [nw as f32, nh as f32];
+    for p in passes {
+        if let PassDst::Scratch(w, h, _) | PassDst::Named(_, w, h, _) = &mut p.dst {
+            refit(w, h, old, [nw, nh]);
+        }
+        for t in p.slots.iter_mut().flatten() {
+            if let TexRef::Scratch(w, h, _) | TexRef::Named(_, w, h, _) = t {
+                refit(w, h, old, [nw, nh]);
+            }
+        }
+        p.desc_gen = u64::MAX;
+    }
 }
 
 fn swap_image(gpu: &Gpu, gt: &mut GpuTex, w: u32, h: u32, rgba: &[u8]) -> bool {

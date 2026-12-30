@@ -327,6 +327,14 @@ impl Wallpaper {
     }
 
     fn sync_sound(&mut self) {
+        for sp in std::mem::take(&mut self.renderer.sound_props) {
+            for (s, _) in self.tracks.iter_mut().filter(|t| t.0.id == sp.id) {
+                (s.mode, s.mintime, s.maxtime) = (sp.mode.clone(), sp.mintime, sp.maxtime);
+            }
+            if let Some(p) = self.sound.as_mut() {
+                p.set_props(sp);
+            }
+        }
         for (id, c) in std::mem::take(&mut self.renderer.sound_cmds) {
             match c {
                 SoundCmd::Play(v) => self.sound_on.insert(id, v),
@@ -632,8 +640,9 @@ fn apply_split_map(splits: &mut HashMap<String, Split>, phys_key: &str, info: &S
     }
 }
 
-fn should_render_picture(has_picture: bool, has_wallpaper: bool) -> bool {
-    !has_picture || has_wallpaper
+/// A web wallpaper without helpers has nothing to render: `composite_output` draws its screens black.
+fn should_render_picture(has_picture: bool, has_wallpaper: bool, web: bool) -> bool {
+    !web && (!has_picture || has_wallpaper)
 }
 
 fn remove_aliases<T>(map: &mut HashMap<String, T>, key: &str, s: &ScreenInfo) {
@@ -1209,7 +1218,6 @@ impl Engine {
                     if !run.w.web.is_empty() {
                         run.w.set_paused(false);
                         kill_web(run);
-                        self.fit_picture(gi)?;
                     }
                 }
             }
@@ -1250,7 +1258,7 @@ impl Engine {
         let exhausted = self.is_vram_paused();
         let gpu = self.gpu.as_ref().expect("gpu");
         let run = &mut self.groups[gi];
-        let is_web = !run.w.web.is_empty();
+        let is_web = run.w.shown.kind == "web";
         let want = (!exhausted && group_needs_picture(&run.group, &self.regions, is_web)).then(|| group_picture_size(&run.group, &self.regions, &self.screens));
         if run.picture.as_ref().map(|t| [t.width, t.height]) != want {
             if let Some(t) = run.picture.take() {
@@ -1488,6 +1496,9 @@ impl Engine {
         self.fit_picture(gi)?;
         for out_id in out_ids {
             self.sync_output_mouse(out_id);
+        }
+        if self.groups[gi].w.shown.kind == "web" && self.groups[gi].w.web.is_empty() {
+            self.mark_group_outputs_dirty(gi);
         }
         trim();
         Ok(())
@@ -2710,9 +2721,10 @@ impl Engine {
             });
         let has_picture = self.groups[gi].picture.is_some();
         let has_wallpaper = self.groups[gi].w.shown.current.is_some();
+        let web = self.groups[gi].w.shown.kind == "web";
         let w = &mut self.groups[gi].w;
         if (animated || transitioning || w.dirty) && ready {
-            if !should_render_picture(has_picture, has_wallpaper) {
+            if !should_render_picture(has_picture, has_wallpaper, web) {
                 self.groups[gi].pic_ready = false;
                 self.groups[gi].w.dirty = false;
                 self.mark_group_outputs_dirty(gi);
@@ -3597,9 +3609,11 @@ mod tests {
         apply_split_map(&mut splits, "Acme UW", &info, Split::unsplit());
         assert!(splits.is_empty());
 
-        assert!(should_render_picture(false, false));
-        assert!(should_render_picture(true, true));
-        assert!(!should_render_picture(true, false));
+        assert!(should_render_picture(false, false, false));
+        assert!(should_render_picture(true, true, false));
+        assert!(!should_render_picture(true, false, false));
+        // drawn straight into the swapchain, a split's dead web cell would cover the other cells
+        assert!(!should_render_picture(false, true, true));
     }
 
     #[test]

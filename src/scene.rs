@@ -735,8 +735,9 @@ pub fn parse_sound(o: &Value) -> Option<Sound> {
         files,
         volume: f(o.get("volume"), 1.0),
         mode: o.get("playbackmode").and_then(Value::as_str).unwrap_or("loop").to_string(),
-        mintime: f(o.get("mintime"), 1.0),
-        maxtime: f(o.get("maxtime"), 5.0),
+        // NaN too becomes a length the sound thread can sleep for
+        mintime: f(o.get("mintime"), 1.0).max(0.0).min(86400.0),
+        maxtime: f(o.get("maxtime"), 5.0).max(0.0).min(86400.0),
     })
 }
 
@@ -2050,6 +2051,9 @@ mod tests {
         assert!(silent.silent && silent.id == 7);
         assert!(!s.silent);
         assert!(parse_sound(&json!({"sound": []})).is_none());
+        let waits = parse_sound(&json!({"sound": ["x.mp3"], "playbackmode": "random", "mintime": -4.0, "maxtime": 1e300})).unwrap();
+        assert_eq!((waits.mintime, waits.maxtime), (0.0, 86400.0), "waits the sound thread can sleep for");
+        assert_eq!(parse_sound(&json!({"sound": ["x.mp3"], "mintime": "nan"})).unwrap().mintime, 0.0);
     }
 
     #[test]

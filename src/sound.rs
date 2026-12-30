@@ -1,4 +1,5 @@
 use crate::scene::{Assets, Sound};
+use crate::script::SoundPatch;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::io::{Read, Write};
@@ -20,6 +21,8 @@ pub struct Player {
 
 struct Chan {
     track: Track,
+    /// What a script changed, which the thread takes up when the sound that plays ends.
+    props: Arc<Mutex<Option<SoundPatch>>>,
     stop: Arc<AtomicBool>,
     done: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
@@ -106,7 +109,7 @@ impl Player {
         let chans = tracks
             .iter()
             .map(|t| {
-                let c = Chan { track: t.clone(), stop: Arc::default(), done: Arc::default(), thread: None, started: Instant::now(), offset: 0.0 };
+                let c = Chan { track: t.clone(), props: Arc::default(), stop: Arc::default(), done: Arc::default(), thread: None, started: Instant::now(), offset: 0.0 };
                 (t.0.id, c)
             })
             .collect();
@@ -127,13 +130,23 @@ impl Player {
         let Some(c) = self.chans.get_mut(&id) else { return };
         c.halt();
         (c.stop, c.done, c.started) = (Arc::default(), Arc::default(), Instant::now());
+        let props = Arc::clone(&c.props);
         let (stop, done, (s, files), offset) = (Arc::clone(&c.stop), Arc::clone(&c.done), c.track.clone(), c.offset);
         let (mute, pids) = (Arc::clone(&self.mute), Arc::clone(&self.pids));
         let vol = volume.unwrap_or(s.volume) * master;
         c.thread = Some(thread::spawn(move || {
-            play(&s, &files, vol, device.as_deref(), &stop, &mute, offset, &pids);
+            play(s, &files, vol, device.as_deref(), &stop, &mute, offset, &pids, &props);
             done.store(true, Ordering::Relaxed);
         }));
+    }
+
+    pub fn set_props(&mut self, sp: SoundPatch) {
+        if let Some(c) = self.chans.get_mut(&sp.id) {
+            (c.track.0.mode, c.track.0.mintime, c.track.0.maxtime) = (sp.mode.clone(), sp.mintime, sp.maxtime);
+            if let Ok(mut p) = c.props.lock() {
+                *p = Some(sp);
+            }
+        }
     }
 
     pub fn pids(&self) -> Vec<i32> {
@@ -414,7 +427,8 @@ fn ffmpeg_args(file: &Path, volume: f32, looped: bool, offset: f32) -> Vec<Strin
     a
 }
 
-fn play(s: &Sound, files: &[PathBuf], volume: f32, device: Option<&str>, stop: &AtomicBool, mute: &AtomicBool, mut offset: f32, pids: &Mutex<Vec<i32>>) {
+#[allow(clippy::too_many_arguments)]
+fn play(mut s: Sound, files: &[PathBuf], volume: f32, device: Option<&str>, stop: &AtomicBool, mute: &AtomicBool, mut offset: f32, pids: &Mutex<Vec<i32>>, props: &Mutex<Option<SoundPatch>>) {
     let mut seed = Instant::now().elapsed().subsec_nanos() as u64 ^ std::process::id() as u64;
     let mut rand = move || {
         seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
@@ -434,6 +448,9 @@ fn play(s: &Sound, files: &[PathBuf], volume: f32, device: Option<&str>, stop: &
                 continue;
             }
             return;
+        }
+        if let Some(p) = props.lock().ok().and_then(|mut p| p.take()) {
+            (s.mode, s.mintime, s.maxtime) = (p.mode, p.mintime, p.maxtime);
         }
         if s.mode == "single" {
             return;
