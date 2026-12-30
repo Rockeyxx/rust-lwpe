@@ -191,9 +191,11 @@ pub fn build_window_args(html: &Path, size: (u32, u32), props: Option<&Path>, vo
     build_args_with(mode, None, html, props, volume, grade, dirs)
 }
 
+/// Send the helper's sound to `device`. WebKit picks the GStreamer sink itself, so set both variables:
+/// libpulse (`pulsesink`) reads `PULSE_SINK`, libpipewire (`pipewiresink`) reads `PIPEWIRE_NODE`.
 pub fn apply_output_device(cmd: &mut Command, device: Option<&str>) {
     if let Some(sink) = device.and_then(crate::sound::parse_output_device) {
-        cmd.env("PULSE_SINK", sink);
+        cmd.env("PULSE_SINK", &sink).env("PIPEWIRE_NODE", &sink);
     }
 }
 
@@ -509,20 +511,20 @@ mod tests {
     }
 
     #[test]
-    fn output_device_sets_pulse_sink_only_for_valid_non_default_sinks() {
+    fn output_device_sets_both_sink_variables_only_for_valid_non_default_sinks() {
         let sink_env = |device: Option<&str>| {
             let mut cmd = Command::new("true");
             apply_output_device(&mut cmd, device);
             cmd.get_envs()
-                .find(|(k, _)| *k == "PULSE_SINK")
-                .and_then(|(_, v)| v)
-                .map(|v| v.to_string_lossy().into_owned())
+                .map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|v| v.to_string_lossy().into_owned())))
+                .collect::<Vec<_>>()
         };
-        assert_eq!(sink_env(None), None);
-        assert_eq!(sink_env(Some("")), None);
-        assert_eq!(sink_env(Some("default")), None);
-        assert_eq!(sink_env(Some("--device=evil")), None);
-        assert_eq!(sink_env(Some("bad\nsink")), None);
-        assert_eq!(sink_env(Some("alsa_output.test")), Some("alsa_output.test".into()));
+        for device in [None, Some(""), Some("  "), Some("default"), Some("Default"), Some("--device=evil"), Some("-d"), Some("bad\nsink"), Some("bad sink")] {
+            assert_eq!(sink_env(device), vec![], "{device:?}");
+        }
+        for device in ["alsa_output.test", "  alsa_output.test  "] {
+            let want = Some("alsa_output.test".to_string());
+            assert_eq!(sink_env(Some(device)), vec![("PIPEWIRE_NODE".to_string(), want.clone()), ("PULSE_SINK".to_string(), want)]);
+        }
     }
 }
