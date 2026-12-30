@@ -247,6 +247,8 @@ struct DynUbo {
     /// g_ViewUp and g_ViewRight: the perspective camera's axes in world space, for billboards
     view_up: Option<UboField>,
     view_right: Option<UboField>,
+    /// g_LFeature_ShadowProjection: cascades follow the camera
+    shadow_proj: Option<UboField>,
 }
 
 impl DynUbo {
@@ -359,14 +361,19 @@ impl ScriptModel {
     }
 }
 
-/// Spot shadow maps: `_rt_shadowAtlas` with one tile per shadowed light, its comparison sampler, and the depth-only
-/// caster pipeline with each light's clip matrix.
+/// Shadow maps: `_rt_shadowAtlas` with the tiles `shader::shadow_tiles` counts, its comparison sampler, and the
+/// depth-only caster pipeline.
 struct Shadows {
     atlas: Texture,
     sampler: vk::Sampler,
     layout: vk::PipelineLayout,
     pipe: vk::Pipeline,
-    vps: Vec<Mat4>,
+}
+
+/// One caster draw into the shadow atlas: the clip matrix and the pixels it fills (x, y, width, height).
+struct ShadowView {
+    vp: Mat4,
+    rect: [f32; 4],
 }
 
 struct TextRender {
@@ -2277,10 +2284,12 @@ impl Renderer {
                         combos.insert(key.into(), n as i32);
                     }
                 }
-                let shadowed = sc.lights.iter().filter(|l| l.shadow).count();
-                if shadowed > 0 {
-                    // every lit material receives, as in WE; quality 2 is its Shadows setting Medium (9-tap PCF)
-                    combos.extend([("LIGHTS_SPOT_SHADOW".into(), shadowed as i32), ("LIGHTS_SHADOW_MAPPING".into(), 1), ("LIGHTS_SHADOW_MAPPING_QUALITY".into(), 2)]);
+                for (kind, key) in [(LightKind::Point, "LIGHTS_POINT_SHADOW"), (LightKind::Spot, "LIGHTS_SPOT_SHADOW"), (LightKind::Directional, "LIGHTS_DIRECTIONAL_SHADOW")] {
+                    let n = sc.lights.iter().filter(|l| l.shadow && l.kind == kind).count();
+                    if n > 0 {
+                        // every lit material receives, as in WE; quality 2 is its Shadows setting Medium (9-tap PCF)
+                        combos.extend([(key.into(), n as i32), ("LIGHTS_SHADOW_MAPPING".into(), 1), ("LIGHTS_SHADOW_MAPPING_QUALITY".into(), 2)]);
+                    }
                 }
             }
             let skinned = k == 0 && puppet_data.is_some();
@@ -2495,6 +2504,7 @@ impl Renderer {
                 normal: find_f("g_NormalModelMatrix").filter(|_| is_mesh || (img.perspective && matches!(dst, PassDst::Scene))),
                 view_up: find_f("g_ViewUp").filter(|_| is_mesh || (img.perspective && matches!(dst, PassDst::Scene))),
                 view_right: find_f("g_ViewRight").filter(|_| is_mesh || (img.perspective && matches!(dst, PassDst::Scene))),
+                shadow_proj: find_f("g_LFeature_ShadowProjection"),
             };
             if dyn_f.time.is_some() {
                 self.animated = true;
@@ -2597,9 +2607,8 @@ impl Renderer {
     }
 
     #[allow(clippy::too_many_arguments)]
-    /// Draws every visible casting model into each shadowed light's atlas tile, at the world matrix its lit pass uses.
-    unsafe fn shadow_pass(&self, d: &ash::Device, cb: vk::CommandBuffer, sh: &Shadows, anchors: &[Mat4]) {
-        let t = shader::SHADOW_TILE;
+    /// Draws every visible casting model into each shadowed light's atlas tiles, at the world matrix its lit pass uses.
+    unsafe fn shadow_pass(&self, d: &ash::Device, cb: vk::CommandBuffer, sh: &Shadows, views: &[ShadowView], anchors: &[Mat4]) {
         let datt = vk::RenderingAttachmentInfo::default()
             .image_view(sh.atlas.view)
             .image_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL)
@@ -2611,16 +2620,16 @@ impl Renderer {
             gvk::depth_layout(d, cb, sh.atlas.image, vk::ImageLayout::UNDEFINED, vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL);
             d.cmd_begin_rendering(cb, &vk::RenderingInfo::default().render_area(area).layer_count(1).depth_attachment(&datt));
             d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, sh.pipe);
-            for (k, lvp) in sh.vps.iter().enumerate() {
-                let tile = vk::Rect2D { offset: vk::Offset2D { x: (k as u32 * t) as i32, y: 0 }, extent: vk::Extent2D { width: t, height: t } };
-                d.cmd_set_viewport(cb, 0, &[viewport(tile)]);
-                d.cmd_set_scissor(cb, 0, &[tile]);
+            for v in views {
+                let [x, y, width, height] = v.rect;
+                d.cmd_set_viewport(cb, 0, &[vk::Viewport { x, y, width, height, min_depth: 0.0, max_depth: 1.0 }]);
+                d.cmd_set_scissor(cb, 0, &[shadow_scissor(v.rect)]);
                 for (di, dr) in self.draws.iter().enumerate() {
                     let Draw::ImageLayer { world_visible: true, passes, .. } = dr else { continue };
                     for p in passes {
                         let Some(PassMesh::Static(m @ StaticMesh { cast_shadow: true, .. })) = &p.mesh else { continue };
                         let world = p.model * anchors[di] * Mat4::from_scale(Vec3::new(p.size[0], p.size[1], 1.0));
-                        d.cmd_push_constants(cb, sh.layout, vk::ShaderStageFlags::VERTEX, 0, bytes(&(*lvp * world).to_cols_array()));
+                        d.cmd_push_constants(cb, sh.layout, vk::ShaderStageFlags::VERTEX, 0, bytes(&(v.vp * world).to_cols_array()));
                         d.cmd_bind_vertex_buffers(cb, 0, &[m.vb.0], &[0]);
                         d.cmd_bind_index_buffer(cb, m.ib.0, 0, vk::IndexType::UINT16);
                         d.cmd_draw_indexed(cb, m.index_count, 1, 0, 0, 0);
@@ -3813,9 +3822,7 @@ impl Renderer {
             if let Some(ref sp) = audio_sp {
                 rt.set_audio(sp);
             }
-            if !self.ortho {
-                rt.set_screen(px);
-            }
+            rt.set_screen(px);
             let screen_px = [pointer[0] * px[0], pointer[1] * px[1]];
             let mut cursor_sent = false;
             if !rt.cursor_ids.is_empty() {
@@ -3940,8 +3947,12 @@ impl Renderer {
             let pars: Vec<Mat4> = (0..self.draws.len()).map(|di| self.par_shift(di)).collect();
             let par_vp: Vec<Mat4> = pars.iter().map(|s| view_proj * *s).collect();
             let anchors: Vec<Mat4> = (0..self.draws.len()).map(|di| self.anchor_shift(di)).collect();
+            let mut shadow_proj = vec![];
             if let Some(sh) = &self.shadow {
-                self.shadow_pass(d, cb, sh, &anchors);
+                let cam = shader::ShadowCam { eye: persp.eye, forward: persp.up.cross(persp.right), ortho: self.ortho };
+                let proj = shader::shadow_projections(&self.lights, &cam);
+                self.shadow_pass(d, cb, sh, &shadow_views(&self.lights, &proj), &anchors);
+                shadow_proj = proj.iter().flat_map(Mat4::to_cols_array).collect();
             }
             begin_scene(d, &mut scene_cleared, &mut in_scene_rp, &mut msaa_dirty);
             let parallax_pos = match self.parallax {
@@ -4076,6 +4087,7 @@ impl Renderer {
                                 wr(dst_slice, &p.dyn_f.eye, &persp.eye.to_array());
                                 wr(dst_slice, &p.dyn_f.view_up, &persp.up.to_array());
                                 wr(dst_slice, &p.dyn_f.view_right, &persp.right.to_array());
+                                wr(dst_slice, &p.dyn_f.shadow_proj, &shadow_proj);
                                 wr(dst_slice, &p.dyn_f.normal, &normal_matrix(world).to_cols_array());
                                 wr(dst_slice, &p.dyn_f.time, &[time]);
                                 wr(dst_slice, &p.dyn_f.daytime, &[0.5]);
@@ -4494,9 +4506,9 @@ fn write_static_uniforms(
     for (name, vals) in shader::light_uniforms(&sc.lights) {
         sh.write_f32(buf, name, &vals);
     }
-    let shadowed = sc.lights.iter().filter(|l| l.shadow).count();
-    if shadowed > 0 {
-        let [w, h] = shadow_atlas_size(shadowed).map(|v| v as f32);
+    let tiles = shader::shadow_tiles(&sc.lights);
+    if tiles > 0 {
+        let [w, h] = shadow_atlas_size(tiles).map(|v| v as f32);
         sh.write_f32(buf, "g_Texture6Texel", &[1.0 / w, 1.0 / h, w, h]);
     }
     sh.write_f32(buf, "g_EyePosition", &[0.0, 0.0, 1000.0]);
@@ -4887,24 +4899,48 @@ fn swap_image(gpu: &Gpu, gt: &mut GpuTex, w: u32, h: u32, rgba: &[u8]) -> bool {
     true
 }
 
-/// The caster's clip matrix for a shadowed spot light: the receivers' matrix with y flipped, since Vulkan rasterizes
-/// +y down the atlas where CalculateProjectedCoords reads +y up.
-fn shadow_caster_vp(l: &Light) -> Mat4 {
-    Mat4::from_scale(Vec3::new(1.0, -1.0, 1.0)) * shader::spot_shadow_matrix(l)
+/// The casters' clip matrix for a shadow map: the receivers' matrix with y flipped, since Vulkan rasterizes +y down the
+/// atlas where common_pbr_2.h reads +y up, and `bias` away from the light, so a surface does not shadow itself.
+fn shadow_caster_vp(receiver: Mat4, bias: f32) -> Mat4 {
+    let mut m = Mat4::from_scale(Vec3::new(1.0, -1.0, 1.0)) * receiver;
+    m.w_axis.z += bias;
+    m
 }
 
-fn shadow_atlas_size(lights: usize) -> [u32; 2] {
-    [shader::SHADOW_TILE * lights as u32, shader::SHADOW_TILE]
+/// Every caster draw a frame's shadow atlas needs, `proj` being its `shader::shadow_projections`. The biases are
+/// wallpaper64.exe 2.9.23's: 0x14018a9dd for spot lights and cascades, 0x140188e38 for point lights.
+fn shadow_views(lights: &[Light], proj: &[Mat4]) -> Vec<ShadowView> {
+    let tile = shader::SHADOW_TILE as f32;
+    let flat = proj.iter().enumerate().map(|(k, m)| ShadowView { vp: shadow_caster_vp(*m, 0.0005), rect: [k as f32 * tile, 0.0, tile, tile] });
+    let points = lights.iter().filter(|l| l.shadow && l.kind == LightKind::Point).enumerate().flat_map(|(k, l)| {
+        let x = (proj.len() + k) as f32 * tile;
+        shader::point_shadow_matrices(l).into_iter().enumerate().map(move |(face, m)| {
+            let [fx, fy, w, h] = shader::point_shadow_face_rect(face).map(|v| v * tile);
+            ShadowView { vp: shadow_caster_vp(m, 0.001), rect: [x + fx, fy, w, h] }
+        })
+    });
+    flat.chain(points).collect()
 }
 
-/// The shadow atlas and caster pipeline, only for scenes with a shadowed spot light (which implies a caster).
+/// The whole texels of a view's rectangle; neighbours share an edge and no texel.
+fn shadow_scissor([x, y, w, h]: [f32; 4]) -> vk::Rect2D {
+    let [x0, y0, x1, y1] = [x, y, x + w, y + h].map(|v| v.round() as i32);
+    vk::Rect2D { offset: vk::Offset2D { x: x0, y: y0 }, extent: vk::Extent2D { width: (x1 - x0) as u32, height: (y1 - y0) as u32 } }
+}
+
+/// One row of tiles: `scene::limit_shadows` keeps it to 15, 3840 pixels, under the 4096 every Vulkan device allows.
+fn shadow_atlas_size(tiles: usize) -> [u32; 2] {
+    [shader::SHADOW_TILE * tiles as u32, shader::SHADOW_TILE]
+}
+
+/// The shadow atlas and caster pipeline, only for scenes with a shadowed light (which implies a caster).
 fn build_shadows(gpu: &Gpu, lights: &[Light]) -> R<Option<Shadows>> {
-    let vps: Vec<Mat4> = lights.iter().filter(|l| l.shadow).map(shadow_caster_vp).collect();
-    if vps.is_empty() {
+    let tiles = shader::shadow_tiles(lights);
+    if tiles == 0 {
         return Ok(None);
     }
     let d = &gpu.device;
-    let [w, h] = shadow_atlas_size(vps.len());
+    let [w, h] = shadow_atlas_size(tiles);
     let atlas = Texture::depth(gpu, w, h, true)?;
     unsafe {
         let edge = vk::SamplerAddressMode::CLAMP_TO_EDGE;
@@ -4928,7 +4964,7 @@ fn build_shadows(gpu: &Gpu, lights: &[Light]) -> R<Option<Shadows>> {
         let vi = vk::PipelineVertexInputStateCreateInfo::default().vertex_binding_descriptions(&vb).vertex_attribute_descriptions(&va);
         let ia = vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::TRIANGLE_LIST);
         let vp = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
-        // shortcut: WE's caster depth bias was not located (raster state of materials/util/shadowcaster.json); these are common values, revisit if a caster shows acne or detached shadows
+        // common values on top of WE's clip-space bias (`shadow_views`); WE's own raster state for casters is not known
         let rs = vk::PipelineRasterizationStateCreateInfo::default().cull_mode(vk::CullModeFlags::NONE).line_width(1.0).depth_bias_enable(true).depth_bias_constant_factor(1.25).depth_bias_slope_factor(1.75);
         let ms = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
         let dss = vk::PipelineDepthStencilStateCreateInfo::default().depth_test_enable(true).depth_write_enable(true).depth_compare_op(vk::CompareOp::LESS_OR_EQUAL);
@@ -4950,7 +4986,7 @@ fn build_shadows(gpu: &Gpu, lights: &[Light]) -> R<Option<Shadows>> {
             .push_next(&mut rendering);
         let pipe = d.create_graphics_pipelines(vk::PipelineCache::null(), &[info], None).map_err(|(_, e)| e);
         d.destroy_shader_module(vs, None);
-        Ok(Some(Shadows { atlas, sampler, layout, pipe: pipe?[0], vps }))
+        Ok(Some(Shadows { atlas, sampler, layout, pipe: pipe?[0] }))
     }
 }
 
@@ -5022,8 +5058,8 @@ fn check_mip_sizes(fmt: vk::Format, mips: &[tex::Mip]) -> R<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{custom_view_proj_3d, proj_3d, event_to_parent, image_model, is_morph_slot, keep_full_texture_path, layer_brightness, layer_color, layer_local_persp, layer_writes, normal_matrix, particle_cursor_local, particle_mvp, pass0_blend, passthrough_blend, persp_front_face, persp_mvp_shaken, resolve_shape_quad_points, scene_auto_projection, shadow_atlas_size, shadow_caster_vp, shape_quad_verts, texture_uv_and_res, Align, bloom_sizes, hdr_bloom_sizes, hdr_passes, hdr_threshold, front_face, model_view_proj, model_view_proj_3d, scene_camera, shake_offset, shake_offset_3d, anchor_offset, scene_insets, EffectFailed, PosTex, Scaling, image_rect, cover, edge_blits, strip_layout, frame_uv, is_render_target, mip_count, scene_scratch, PassDst, TexRef, rgba_mips, screen_footprint, Cursor, cursor_events, cursor_world, layer_local, parallax_offset, parallax_step, persp_mvp, place, pointer_uv, refit, retry_without_failing_effects, write_field_slice};
-    use crate::scene::{Blend, HdrBloom};
+    use super::{custom_view_proj_3d, proj_3d, event_to_parent, image_model, is_morph_slot, keep_full_texture_path, layer_brightness, layer_color, layer_local_persp, layer_writes, normal_matrix, particle_cursor_local, particle_mvp, pass0_blend, passthrough_blend, persp_front_face, persp_mvp_shaken, resolve_shape_quad_points, scene_auto_projection, shadow_atlas_size, shadow_scissor, shadow_views, ShadowView, shape_quad_verts, texture_uv_and_res, Align, bloom_sizes, hdr_bloom_sizes, hdr_passes, hdr_threshold, front_face, model_view_proj, model_view_proj_3d, scene_camera, shake_offset, shake_offset_3d, anchor_offset, scene_insets, EffectFailed, PosTex, Scaling, image_rect, cover, edge_blits, strip_layout, frame_uv, is_render_target, mip_count, scene_scratch, PassDst, TexRef, rgba_mips, screen_footprint, Cursor, cursor_events, cursor_world, layer_local, parallax_offset, parallax_step, persp_mvp, place, pointer_uv, refit, retry_without_failing_effects, write_field_slice};
+    use crate::scene::{self, Blend, HdrBloom, Light, LightKind};
     use crate::tex::TextureResolution;
     use ash::vk;
     use crate::scene::Xform;
@@ -5624,22 +5660,79 @@ mod tests {
         assert_eq!(front_face(Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0)) * vp), vk::FrontFace::CLOCKWISE);
     }
 
+    fn shadowed_light(kind: LightKind) -> Light {
+        Light {
+            id: 0,
+            kind,
+            color: [1.0; 3],
+            intensity: 1.0,
+            radius: 900.0,
+            exponent: 2.0,
+            cones: [20.0, 40.0],
+            origin: [100.0, 50.0, 400.0],
+            axis: [0.3, -0.2, -1.0],
+            up: [0.0, 1.0, 0.0],
+            end: [0.0; 3],
+            shadow: true,
+            near: 0.05,
+            cascades: [300.0, 1000.0, 5000.0],
+        }
+    }
+
     #[test]
     fn shadow_casters_write_the_atlas_texel_receivers_read() {
-        use crate::scene::{Light, LightKind};
-        let l = Light { id: 0, kind: LightKind::Spot, color: [1.0; 3], intensity: 1.0, radius: 900.0, exponent: 2.0, cones: [20.0, 40.0], origin: [100.0, 50.0, 400.0], axis: [0.3, -0.2, -1.0], end: [0.0; 3], shadow: true };
-        let (k, n) = (1usize, 3usize);
-        let p = Vec4::new(150.0, 20.0, 0.0, 1.0);
-        // receiver: CalculateProjectedCoords, then PerformShadowMapping's tile transform
-        let r = crate::shader::spot_shadow_matrix(&l) * p;
-        let t = crate::shader::shadow_tile(k, n as f32);
-        let recv = [(r.x / r.w * 0.5 + 0.5) * t[2] + t[0], (r.y / r.w * -0.5 + 0.5) * t[3] + t[1], r.z / r.w];
-        // caster: Vulkan's viewport over tile k of the atlas
-        let c = shadow_caster_vp(&l) * p;
-        let (tile, [aw, ah]) = (crate::shader::SHADOW_TILE as f32, shadow_atlas_size(n).map(|v| v as f32));
-        let cast = [(k as f32 * tile + (c.x / c.w * 0.5 + 0.5) * tile) / aw, ((c.y / c.w * 0.5 + 0.5) * tile) / ah, c.z / c.w];
-        assert!(recv.iter().zip(cast).all(|(a, b)| (a - b).abs() < 1e-5), "{recv:?} {cast:?}");
-        assert!(recv[2] > 0.0 && recv[2] < 1.0);
+        let lights = [LightKind::Spot, LightKind::Directional, LightKind::Point].map(shadowed_light);
+        let cam = shader::ShadowCam { eye: Vec3::new(120.0, 40.0, 100.0), forward: Vec3::NEG_Z, ortho: false };
+        let proj = shader::shadow_projections(&lights, &cam);
+        let views = shadow_views(&lights, &proj);
+        assert_eq!(views.len(), 1 + 3 + 6);
+        let tiles = shader::shadow_tiles(&lights);
+        let [aw, ah] = shadow_atlas_size(tiles).map(|v| v as f32);
+        let p = Vec3::new(150.0, 20.0, 0.0);
+        // Vulkan's viewport transform over the view's rectangle, as atlas uv
+        let cast = |v: &ShadowView| {
+            let c = v.vp.project_point3(p);
+            [(v.rect[0] + (c.x * 0.5 + 0.5) * v.rect[2]) / aw, (v.rect[1] + (c.y * 0.5 + 0.5) * v.rect[3]) / ah, c.z]
+        };
+        for (k, m) in proj.iter().enumerate() {
+            // CalculateProjectedCoords or CalculateProjectedCoordsCascades, then the tile transform
+            let (r, t) = (m.project_point3(p), shader::shadow_tile(k, tiles as f32));
+            let recv = [(r.x * 0.5 + 0.5) * t[2] + t[0], (r.y * -0.5 + 0.5) * t[3] + t[1]];
+            let c = cast(&views[k]);
+            assert!(recv.iter().zip(c).all(|(a, b)| (a - b).abs() < 1e-5), "{k}: {recv:?} {c:?}");
+            // the caster is pushed away from the light a little, so a surface does not shadow itself
+            assert!(c[2] > r.z && c[2] - r.z < 6e-4, "{k}: {} {}", c[2], r.z);
+        }
+        // the point light sees `p` through its -z face, the last one
+        let (m, r, t) = (shader::point_shadow_matrices(&lights[2])[5], shader::point_shadow_face_rect(5), shader::shadow_tile(4, tiles as f32));
+        let n = m.project_point3(p);
+        let recv = [t[0] + (r[0] + (n.x * 0.5 + 0.5) * r[2]) * t[2], t[1] + (r[1] + (n.y * -0.5 + 0.5) * r[3]) * t[3]];
+        let c = cast(&views[9]);
+        assert!(recv.iter().zip(c).all(|(a, b)| (a - b).abs() < 1e-5) && c[2] > n.z, "{recv:?} {c:?}");
+    }
+
+    #[test]
+    fn shadow_atlas_stays_small_however_many_lights_a_scene_has() {
+        let mut lights: Vec<Light> = [LightKind::Point, LightKind::Spot, LightKind::Directional].iter().flat_map(|&k| std::iter::repeat_n(shadowed_light(k), 1000)).collect();
+        scene::limit_shadows(&mut lights, true);
+        let cam = shader::ShadowCam { eye: Vec3::ZERO, forward: Vec3::NEG_Z, ortho: false };
+        // 3 spot tiles, 3 x 3 cascades and 3 point tiles; Vulkan guarantees 4096
+        let [w, h] = shadow_atlas_size(shader::shadow_tiles(&lights));
+        assert_eq!([w, h], [15 * 256, 256]);
+        let views = shadow_views(&lights, &shader::shadow_projections(&lights, &cam));
+        assert_eq!(views.len(), 3 + 9 + 18);
+        for (i, v) in views.iter().enumerate() {
+            assert!(v.rect[0] >= 0.0 && v.rect[1] >= 0.0 && v.rect[0] + v.rect[2] <= w as f32 && v.rect[1] + v.rect[3] <= h as f32, "{:?}", v.rect);
+            let a = shadow_scissor(v.rect);
+            let end = |r: vk::Rect2D| (r.offset.x + r.extent.width as i32, r.offset.y + r.extent.height as i32);
+            assert!(end(a).0 <= w as i32 && end(a).1 <= h as i32);
+            for o in &views[..i] {
+                let b = shadow_scissor(o.rect);
+                assert!(end(a).0 <= b.offset.x || end(b).0 <= a.offset.x || end(a).1 <= b.offset.y || end(b).1 <= a.offset.y, "{a:?} overlaps {b:?}");
+            }
+        }
+        scene::limit_shadows(&mut lights, false);
+        assert_eq!(shader::shadow_tiles(&lights), 0);
     }
 
     #[test]
