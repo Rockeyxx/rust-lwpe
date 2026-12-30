@@ -15,6 +15,10 @@ pub const MAX_BLOCKLIST_ENTRY_LEN: usize = 256;
 
 static BLOCKLIST: RwLock<Vec<String>> = RwLock::new(Vec::new());
 
+/// Limits on one metadata text field: how many list entries are joined, and the characters kept.
+const MAX_META_ITEMS: usize = 64;
+const MAX_META_CHARS: usize = 1024;
+
 /// Normalize untrusted media blocklist entries: trim, drop empty or overlong items,
 /// deduplicate case-insensitively (keeping the first spelling), and cap the list length.
 pub fn normalize_blocklist<'a>(entries: impl IntoIterator<Item = &'a str>) -> Vec<String> {
@@ -137,6 +141,9 @@ pub struct MediaInfo {
     pub title: String,
     pub artist: String,
     pub album: String,
+    pub album_artist: String,
+    /// Joined with a comma and no space, as WE's `MediaPropertiesEvent.genres`.
+    pub genres: String,
     pub position: f64,
     pub duration: f64,
     pub art_url: String,
@@ -145,7 +152,7 @@ pub struct MediaInfo {
 #[derive(Clone, Debug, PartialEq)]
 pub enum MediaEvent {
     Playback(u8),
-    Properties { title: String, artist: String, album: String },
+    Properties { title: String, artist: String, album: String, album_artist: String, genres: String },
     Timeline { position: f64, duration: f64 },
     Thumbnail { primary: [f32; 3], secondary: [f32; 3] },
 }
@@ -168,10 +175,12 @@ pub fn parse_props(json: &str) -> Option<MediaInfo> {
     let p = v.get("data")?.get(0)?;
     let get = |o: &Value, k: &str| o.get(k).and_then(|x| x.get("data")).cloned().unwrap_or(Value::Null);
     let md = get(p, "Metadata");
-    let text = |k: &str| match get(&md, k) {
-        Value::Array(a) => a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", "),
+    // players send a list or a single string for the same key
+    let joined = |k: &str, sep: &str| match get(&md, k) {
+        Value::Array(a) => a.iter().filter_map(Value::as_str).filter(|s| !s.is_empty()).take(MAX_META_ITEMS).collect::<Vec<_>>().join(sep),
         x => x.as_str().unwrap_or("").to_string(),
     };
+    let text = |k: &str, sep: &str| joined(k, sep).chars().take(MAX_META_CHARS).collect::<String>();
     let secs = |x: Value| x.as_f64().unwrap_or(0.0) / 1e6;
     Some(MediaInfo {
         state: match get(p, "PlaybackStatus").as_str() {
@@ -179,12 +188,14 @@ pub fn parse_props(json: &str) -> Option<MediaInfo> {
             Some("Paused") => 2,
             _ => 0,
         },
-        title: text("xesam:title"),
-        artist: text("xesam:artist"),
-        album: text("xesam:album"),
+        title: text("xesam:title", ", "),
+        artist: text("xesam:artist", ", "),
+        album: text("xesam:album", ", "),
+        album_artist: text("xesam:albumArtist", ", "),
+        genres: text("xesam:genre", ","),
         position: secs(get(p, "Position")),
         duration: secs(get(&md, "mpris:length")),
-        art_url: text("mpris:artUrl"),
+        art_url: joined("mpris:artUrl", ", "),
     })
 }
 
@@ -193,8 +204,16 @@ pub fn events(prev: &MediaInfo, cur: &MediaInfo) -> Vec<MediaEvent> {
     if prev.state != cur.state {
         out.push(MediaEvent::Playback(cur.state));
     }
-    if (&prev.title, &prev.artist, &prev.album) != (&cur.title, &cur.artist, &cur.album) {
-        out.push(MediaEvent::Properties { title: cur.title.clone(), artist: cur.artist.clone(), album: cur.album.clone() });
+    if (prev.title.as_str(), prev.artist.as_str(), prev.album.as_str(), prev.album_artist.as_str(), prev.genres.as_str())
+        != (cur.title.as_str(), cur.artist.as_str(), cur.album.as_str(), cur.album_artist.as_str(), cur.genres.as_str())
+    {
+        out.push(MediaEvent::Properties {
+            title: cur.title.clone(),
+            artist: cur.artist.clone(),
+            album: cur.album.clone(),
+            album_artist: cur.album_artist.clone(),
+            genres: cur.genres.clone(),
+        });
     }
     if (prev.position, prev.duration) != (cur.position, cur.duration) {
         out.push(MediaEvent::Timeline { position: cur.position, duration: cur.duration });
@@ -216,6 +235,18 @@ pub fn accent(rgba: &[u8]) -> ([f32; 3], [f32; 3]) {
     let far = |c: [f32; 3]| (0..3).map(|i| (c[i] - primary[i]).powi(2)).sum::<f32>() > 0.0625;
     let secondary = by_count.iter().map(|b| mean(b)).find(|&c| far(c)).unwrap_or(primary);
     (primary, secondary)
+}
+
+/// Black or white, whichever has the higher WCAG 2.1 contrast ratio with an sRGB color
+/// (ties return white; WE's exact contrast formula is not yet confirmed).
+pub fn high_contrast(c: [f32; 3]) -> [f32; 3] {
+    let [r, g, b] = c.map(|v| {
+        let v = if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+        if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+    });
+    let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    let (on_black, on_white) = ((lum + 0.05) / 0.05, 1.05 / (lum + 0.05));
+    if on_black > on_white { [0.0; 3] } else { [1.0; 3] }
 }
 
 pub fn art_path(url: &str) -> Option<PathBuf> {
@@ -297,7 +328,7 @@ pub fn start() -> Receiver<Msg> {
 mod tests {
     use super::*;
 
-    const PLAYING: &str = r#"{"type":"a{sv}","data":[{"PlaybackStatus":{"type":"s","data":"Playing"},"Position":{"type":"x","data":61500000},"Metadata":{"type":"a{sv}","data":{"xesam:title":{"type":"s","data":"Song"},"xesam:artist":{"type":"as","data":["A","B"]},"xesam:album":{"type":"s","data":"Alb"},"mpris:length":{"type":"x","data":180000000},"mpris:artUrl":{"type":"s","data":"file:///tmp/my%20art.png"}}}}]}"#;
+    const PLAYING: &str = r#"{"type":"a{sv}","data":[{"PlaybackStatus":{"type":"s","data":"Playing"},"Position":{"type":"x","data":61500000},"Metadata":{"type":"a{sv}","data":{"xesam:title":{"type":"s","data":"Song"},"xesam:artist":{"type":"as","data":["A","B"]},"xesam:album":{"type":"s","data":"Alb"},"xesam:albumArtist":{"type":"as","data":["C","D"]},"xesam:genre":{"type":"as","data":["Rock","Jazz"]},"mpris:length":{"type":"x","data":180000000},"mpris:artUrl":{"type":"s","data":"file:///tmp/my%20art.png"}}}}]}"#;
 
     #[test]
     fn parses_busctl_player_properties() {
@@ -316,13 +347,88 @@ mod tests {
             events(&MediaInfo::default(), &cur),
             vec![
                 MediaEvent::Playback(1),
-                MediaEvent::Properties { title: "Song".into(), artist: "A, B".into(), album: "Alb".into() },
+                MediaEvent::Properties { title: "Song".into(), artist: "A, B".into(), album: "Alb".into(), album_artist: "C, D".into(), genres: "Rock,Jazz".into() },
                 MediaEvent::Timeline { position: 61.5, duration: 180.0 },
             ]
         );
         let later = MediaInfo { position: 62.5, ..cur.clone() };
         assert_eq!(events(&cur, &later), vec![MediaEvent::Timeline { position: 62.5, duration: 180.0 }]);
         assert_eq!(events(&cur, &cur), vec![]);
+    }
+
+    fn metadata(md: Value) -> MediaInfo {
+        parse_props(&serde_json::json!({"type": "a{sv}", "data": [{"Metadata": {"type": "a{sv}", "data": md}}]}).to_string()).unwrap()
+    }
+
+    #[test]
+    fn album_artist_and_genre_take_a_list_or_a_string() {
+        use serde_json::json;
+        let read = |v: Value| {
+            let m = metadata(json!({"xesam:albumArtist": v, "xesam:genre": v}));
+            (m.album_artist, m.genres)
+        };
+        let both = |a: &str, g: &str| (a.to_string(), g.to_string());
+        assert_eq!(read(json!({"type": "as", "data": ["A", "B"]})), both("A, B", "A,B"));
+        assert_eq!(read(json!({"type": "as", "data": ["A"]})), both("A", "A"));
+        assert_eq!(read(json!({"type": "s", "data": "A; B"})), both("A; B", "A; B"));
+        for empty in [json!({"type": "as", "data": []}), json!({"type": "as", "data": [""]}), json!({"type": "s", "data": ""})] {
+            assert_eq!(read(empty), both("", ""));
+        }
+        let m = metadata(json!({}));
+        assert_eq!((m.album_artist, m.genres), both("", ""));
+        // not strings: skipped in a list, empty on their own
+        assert_eq!(read(json!({"type": "av", "data": ["A", 7, null, ["x"], {"data": "y"}, "", "B"]})), both("A, B", "A,B"));
+        for bad in [json!({"type": "i", "data": 7}), json!({"type": "b", "data": true}), json!({"data": null}), json!({"data": {"a": "b"}}), json!({}), json!("bare"), json!(null)] {
+            assert_eq!(read(bad), both("", ""));
+        }
+    }
+
+    #[test]
+    fn metadata_text_is_bounded() {
+        use serde_json::json;
+        let long = "é".repeat(MAX_META_CHARS + 50);
+        let many: Vec<String> = (0..MAX_META_ITEMS + 50).map(|i| i.to_string()).collect();
+        for key in ["xesam:title", "xesam:artist", "xesam:album", "xesam:albumArtist", "xesam:genre"] {
+            let read = |v: Value| {
+                let m = metadata(json!({key: {"data": v}}));
+                [m.title, m.artist, m.album, m.album_artist, m.genres].concat()
+            };
+            assert_eq!(read(json!(long)), "é".repeat(MAX_META_CHARS), "{key}");
+            assert_eq!(read(json!([long, long])).chars().count(), MAX_META_CHARS, "{key}");
+            let sep = if key == "xesam:genre" { "," } else { ", " };
+            assert_eq!(read(json!(many)), many[..MAX_META_ITEMS].join(sep), "{key}");
+        }
+        // a cut URL would point somewhere else
+        let url = format!("file:///{long}");
+        assert_eq!(metadata(json!({"mpris:artUrl": {"data": url}})).art_url, url);
+    }
+
+    #[test]
+    fn a_new_album_artist_or_genre_is_a_properties_event() {
+        let cur = parse_props(PLAYING).unwrap();
+        for next in [MediaInfo { album_artist: "Z".into(), ..cur.clone() }, MediaInfo { genres: "Z".into(), ..cur.clone() }] {
+            let MediaInfo { title, artist, album, album_artist, genres, .. } = next.clone();
+            assert_eq!(events(&cur, &next), vec![MediaEvent::Properties { title, artist, album, album_artist, genres }]);
+        }
+    }
+
+    #[test]
+    fn high_contrast_color_is_black_or_white() {
+        let (black, white) = ([0.0; 3], [1.0; 3]);
+        for (c, want) in [
+            (black, white),
+            (white, black),
+            ([0.0, 0.0, 1.0], white),
+            ([1.0, 1.0, 0.0], black),
+            ([1.0, 0.0, 0.0], black),
+            ([0.4; 3], white),
+            ([0.5; 3], black),
+            ([-1.0; 3], white),
+            ([2.0; 3], black),
+            ([f32::NAN; 3], white),
+        ] {
+            assert_eq!(high_contrast(c), want, "{c:?}");
+        }
     }
 
     #[test]
@@ -390,7 +496,7 @@ mod tests {
             bus_name: bus.into(),
             identity: id.into(),
             desktop_entry: de.into(),
-            info: MediaInfo { state, title: title.into(), artist: "Art".into(), album: "Alb".into(), position: 10.0, duration: 100.0, art_url: String::new() },
+            info: MediaInfo { state, title: title.into(), artist: "Art".into(), album: "Alb".into(), album_artist: String::new(), genres: String::new(), position: 10.0, duration: 100.0, art_url: String::new() },
         };
         let list = [
             cand("org.mpris.MediaPlayer2.spotify", "Spotify", "spotify", 1, "Blocked"),
@@ -408,7 +514,7 @@ mod tests {
 
     #[test]
     fn select_media_clears_state_when_all_players_are_blocked() {
-        let prev = MediaInfo { state: 1, title: "Song".into(), artist: "A".into(), album: "Alb".into(), position: 42.0, duration: 180.0, art_url: "file:///tmp/a.png".into() };
+        let prev = MediaInfo { state: 1, title: "Song".into(), artist: "A".into(), album: "Alb".into(), album_artist: "C".into(), genres: "Rock".into(), position: 42.0, duration: 180.0, art_url: "file:///tmp/a.png".into() };
         let cleared = select_media(
             [
                 PlayerCandidate { bus_name: "org.mpris.MediaPlayer2.spotify".into(), identity: "Spotify".into(), desktop_entry: "spotify".into(), info: prev.clone() },
@@ -421,7 +527,7 @@ mod tests {
             events(&prev, &cleared),
             vec![
                 MediaEvent::Playback(0),
-                MediaEvent::Properties { title: String::new(), artist: String::new(), album: String::new() },
+                MediaEvent::Properties { title: String::new(), artist: String::new(), album: String::new(), album_artist: String::new(), genres: String::new() },
                 MediaEvent::Timeline { position: 0.0, duration: 0.0 },
             ]
         );

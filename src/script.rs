@@ -1,7 +1,7 @@
 //! Lazy QuickJS SceneScript runtime (`rquickjs`) for dynamic WE properties, time-of-day, and text.
 
 use crate::audio::Spectrum;
-use crate::media::MediaEvent;
+use crate::media::{self, MediaEvent};
 use crate::scene::{self, Assets, Image, Layer, Scene, ScriptTarget, ScriptVal};
 use crate::timeline::{self, Cmd, Player};
 use rquickjs::{Array, Context, Ctx, Object, Runtime, TypedArray, Value};
@@ -328,7 +328,7 @@ globalThis.engine = {
   runtime: 0,
   frametime: 0.016,
   // ScriptRuntime::new does not receive the real output resolution, so this starts at the scene resolution;
-  // in a 3D scene the renderer then sets the render area's size every frame (set_screen).
+  // the renderer then sets the render area's size every frame (set_screen).
   screenResolution: new Vec2(1920, 1080),
   canvasSize: new Vec2(1920, 1080),
   userProperties: Object.create(null),
@@ -1626,14 +1626,20 @@ impl ScriptRuntime {
     }
 
     pub fn media(&mut self, ev: &MediaEvent) {
-        let js = |s: &str| serde_json::to_string(s).unwrap_or_default();
+        let js = |s: &str| serde_json::to_string(s).unwrap_or_else(|_| "''".into());
         let v3 = |c: &[f32; 3]| format!("new Vec3({}, {}, {})", c[0], c[1], c[2]);
         let (name, obj) = match ev {
             MediaEvent::Playback(s) => ("mediaPlaybackChanged", format!("{{ state: {s} }}")),
-            // MPRIS has no content type, which WE reports as an empty string
-            MediaEvent::Properties { title, artist, album } => ("mediaPropertiesChanged", format!("{{ title: {}, artist: {}, albumTitle: {}, contentType: '' }}", js(title), js(artist), js(album))),
+            // MPRIS has no subtitle or content type, which WE reports as empty strings
+            MediaEvent::Properties { title, artist, album, album_artist, genres } => (
+                "mediaPropertiesChanged",
+                format!(
+                    "{{ title: {}, artist: {}, subTitle: '', albumTitle: {}, albumArtist: {}, genres: {}, contentType: '' }}",
+                    js(title), js(artist), js(album), js(album_artist), js(genres)
+                ),
+            ),
             MediaEvent::Timeline { position, duration } => ("mediaTimelineChanged", format!("{{ position: {position}, duration: {duration} }}")),
-            MediaEvent::Thumbnail { primary, secondary } => ("mediaThumbnailChanged", format!("{{ hasThumbnail: true, primaryColor: {}, secondaryColor: {} }}", v3(primary), v3(secondary))),
+            MediaEvent::Thumbnail { primary, secondary } => ("mediaThumbnailChanged", format!("{{ hasThumbnail: true, primaryColor: {}, secondaryColor: {}, highContrastColor: {} }}", v3(primary), v3(secondary), v3(&media::high_contrast(*primary)))),
         };
         let _ = self.ctx.with(|ctx| ctx.eval::<Value, _>(format!("__media('{name}', {obj});")).map(|_| ()));
     }
@@ -3307,11 +3313,41 @@ export function update() { localStorage.set('up', 1); return log.join('|'); }"#;
             export function mediaPropertiesChanged(e) { shared.log.push(typeof e.contentType, e.contentType.length, e.title); }");
         assert!(rt.uses_media);
         rt.tick(0.0, 0.0);
-        rt.media(&MediaEvent::Properties { title: "song".into(), artist: String::new(), album: String::new() });
+        rt.media(&MediaEvent::Properties { title: "song".into(), artist: String::new(), album: String::new(), album_artist: String::new(), genres: String::new() });
         assert_eq!(js::<String>(&rt, "shared.log.join()"), "init,status,true,string,0,song");
         assert_eq!(js::<String>(&rt, "['UNKNOWN', 'MUSIC', 'VIDEO', 'IMAGE'].map(k => MediaPropertiesEvent['CONTENT_TYPE_' + k]).join()"), ",music,video,image");
         assert!(js::<bool>(&rt, "Object.isFrozen(MediaPropertiesEvent)"));
         assert!(family("media_status_only", "export function mediaStatusChanged() {}").uses_media);
         assert!(!family("media_status_none", KEEP).uses_media);
+    }
+
+    #[test]
+    fn media_properties_carry_every_field_as_a_string() {
+        let mut rt = family("media_props", "export function init(v) { return v; }
+            export function mediaPropertiesChanged(e) { shared.e = e; shared.n = (shared.n || 0) + 1; }");
+        rt.tick(0.0, 0.0);
+        let keys = ["title", "artist", "subTitle", "albumTitle", "albumArtist", "genres", "contentType"];
+        let read = |rt: &ScriptRuntime| keys.map(|k| js::<String>(rt, &format!("typeof shared.e.{k} === 'string' ? shared.e.{k} : 'not a string'")));
+        rt.media(&MediaEvent::Properties { title: "T".into(), artist: "A".into(), album: "L".into(), album_artist: "C, D".into(), genres: "Rock,Jazz".into() });
+        assert_eq!(read(&rt), ["T", "A", "", "L", "C, D", "Rock,Jazz", ""]);
+        assert_eq!(js::<usize>(&rt, "Object.keys(shared.e).length"), keys.len());
+        // player text stays text, whatever it holds
+        let nasty = "'\"`\\ ${shared.n = 9} \n\r\t\0\u{2028}\u{2029} '}); shared.n = 9; ({x: ' </script> \u{1f3b5}é";
+        rt.media(&MediaEvent::Properties { title: nasty.into(), artist: nasty.into(), album: nasty.into(), album_artist: nasty.into(), genres: nasty.into() });
+        assert_eq!(read(&rt), [nasty, nasty, "", nasty, nasty, nasty, ""]);
+        assert_eq!(js::<i32>(&rt, "shared.n"), 2);
+        rt.media(&MediaEvent::Properties { title: String::new(), artist: String::new(), album: String::new(), album_artist: String::new(), genres: String::new() });
+        assert_eq!(read(&rt), [""; 7]);
+    }
+
+    #[test]
+    fn media_thumbnail_carries_a_high_contrast_color() {
+        let mut rt = family("media_thumb", "export function init(v) { return v; }
+            export function mediaThumbnailChanged(e) { const c = e.highContrastColor; shared.c = [c instanceof Vec3, c.x, c.y, c.z].join(); }");
+        rt.tick(0.0, 0.0);
+        for (primary, want) in [([1.0, 1.0, 0.0], "true,0,0,0"), ([0.0, 0.0, 0.5], "true,1,1,1")] {
+            rt.media(&MediaEvent::Thumbnail { primary, secondary: [0.5; 3] });
+            assert_eq!(js::<String>(&rt, "shared.c"), want);
+        }
     }
 }

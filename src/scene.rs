@@ -463,10 +463,16 @@ pub struct Light {
     pub origin: [f32; 3],
     /// The light's world +X axis: the way a spot or directional light shines.
     pub axis: [f32; 3],
+    /// The light's world +Y axis, which orients its shadow map.
+    pub up: [f32; 3],
     /// A tube light's far end: its control point in world space.
     pub end: [f32; 3],
-    /// A spot light with `castshadow` in a scene where some model casts one.
+    /// The light has `castshadow`, some model casts one, and `limit_shadows` gave it a shadow map.
     pub shadow: bool,
+    /// The near plane of a point or spot light's shadow map.
+    pub near: f32,
+    /// `cascadedistance0..2`: how far ahead of the camera each of a directional light's shadow maps reaches.
+    pub cascades: [f32; 3],
 }
 
 #[derive(Clone, Debug)]
@@ -813,10 +819,32 @@ fn parse_light(o: &Value, world: &Xform, id: i64) -> Option<Light> {
         cones: [f(o.get("innercone"), 20.0), f(o.get("outercone"), 30.0)],
         origin: world.origin,
         axis: m.x_axis.truncate().into(),
+        up: m.y_axis.truncate().into(),
         end: m.transform_point3(vec(o.get("controlpoint"), [0.0; 3]).into()).into(),
-        // shortcut: point and directional lights ignore `castshadow` (WE's cube maps and cascades); build them when an installed scene has such a caster
-        shadow: kind == LightKind::Spot && b(o.get("castshadow"), false),
+        shadow: kind != LightKind::Tube && b(o.get("castshadow"), false),
+        near: if kind == LightKind::Point { f(o.get("lightsourcesize"), 0.0).max(0.05).min(1e6) } else { 0.05 },
+        cascades: {
+            let mut c = [("cascadedistance0", 3.0), ("cascadedistance1", 10.0), ("cascadedistance2", 100.0)].map(|(k, d)| f(o.get(k), d).max(1e-3).min(1e7));
+            c[1] = c[1].max(c[0]);
+            c[2] = c[2].max(c[1]);
+            c
+        },
     })
+}
+
+/// wallpaper64.exe 0x140190dee packs each kind's shadowed light count into two bits.
+const MAX_SHADOWED: usize = 3;
+
+/// Keeps shadow maps for the first lights of each kind, or for none when no model casts a shadow: an empty shadow map
+/// lights every pixel, so the plain shader is the same picture. The shadowed lights move to the front, in order.
+pub(crate) fn limit_shadows(lights: &mut [Light], casters: bool) {
+    let mut left = [MAX_SHADOWED; 4];
+    for l in lights.iter_mut().filter(|l| l.shadow) {
+        let n = &mut left[l.kind as usize];
+        l.shadow = casters && *n > 0;
+        *n = n.saturating_sub(1);
+    }
+    lights.sort_by_key(|l| !l.shadow);
 }
 
 fn prop_matches(val: &Value, cond: &Value) -> bool {
@@ -1298,7 +1326,11 @@ pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>, level: Po
             sounds.extend(parse_sound(o));
         } else if o.get("light").is_some() {
             match parse_light(o, &world_xf, id) {
-                Some(l) => {
+                Some(mut l) => {
+                    if is_ortho {
+                        // wallpaper64.exe 0x14025d9c1, for scenes with an orthographic camera
+                        l.near = 1.0;
+                    }
                     collect_script(&mut scripts, ScriptTarget::Color(id), o.get("color"), ScriptVal::Vec3(color));
                     lights.push(l);
                 }
@@ -1408,10 +1440,8 @@ pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>, level: Po
             collect_layer_scripts(&mut scripts, id, o, alpha, color, &local_xf);
         }
     }
-    // an empty shadow map lights every pixel, so without a caster the plain shader is the same picture
     let casters = layers.iter().any(|l| matches!(l, Layer::Image(Image { model: Some(m), .. }) if m.cast_shadow));
-    lights.iter_mut().for_each(|l| l.shadow &= casters);
-    lights.sort_by_key(|l| !l.shadow);
+    limit_shadows(&mut lights, casters);
     let (ambient, skylight) = (vec(g.get("ambientcolor"), [0.3; 3]), vec(g.get("skylightcolor"), [0.3; 3]));
     let (nearz, farz) = clip_planes(&g);
     Ok(Scene { width, height, fov, persp_fov, ortho: is_ortho, clear, layers, all_layers, scripts, timelines, user_props, skipped, sounds, parallax: parallax(&g), lights, ambient, skylight, bloom: bloom(&g, level), camera_shake: camera_shake(&g), zoom: ortho_zoom(&g), camera, nearz, farz })
@@ -1466,7 +1496,7 @@ mod tests {
     }
 
     #[test]
-    fn spot_lights_cast_shadows_only_onto_scenes_with_a_caster() {
+    fn lights_cast_shadows_only_onto_scenes_with_a_caster() {
         let dir = std::env::temp_dir().join(format!("rust_lwpe_shadows_{}", std::process::id()));
         std::fs::create_dir_all(dir.join("models")).unwrap();
         std::fs::create_dir_all(dir.join("materials")).unwrap();
@@ -1478,8 +1508,11 @@ mod tests {
                 format!(
                     r#"{{"objects":[
                     {{"id":1,"name":"plain","light":"lspot","castshadow":false}},
-                    {{"id":2,"name":"caster","light":"lspot","castshadow":true}},
-                    {{"id":3,"name":"sun","light":"ldirectional","castshadow":true}},
+                    {{"id":2,"name":"tube","light":"ltube","castshadow":true}},
+                    {{"id":3,"name":"spot","light":"lspot","castshadow":true}},
+                    {{"id":5,"name":"sun","light":"ldirectional","castshadow":true}},
+                    {{"id":6,"name":"lamp","light":"lpoint","castshadow":true}},
+                    {{"id":7,"name":"dim","light":"lpoint"}},
                     {{"id":4,"name":"ball","model":"models/m.mdl","perspective":true,"castshadow":{caster}}}]}}"#
                 ),
             )
@@ -1487,13 +1520,48 @@ mod tests {
             let sc = load(&Assets::open(&dir, None).unwrap()).unwrap();
             let Layer::Image(img) = &sc.layers[0] else { panic!("model layer expected") };
             assert_eq!(img.model.as_ref().map(|m| m.cast_shadow), Some(caster));
-            sc.lights.iter().map(|l| (l.kind, l.shadow)).collect::<Vec<_>>()
+            sc.lights.iter().map(|l| (l.id, l.shadow)).collect::<Vec<_>>()
         };
-        // shadowed spot lights come first, as the shader's shadow loop reads g_LSpot_*[0..n]; directional cascades are not built
-        assert_eq!(lights(true), [(LightKind::Spot, true), (LightKind::Spot, false), (LightKind::Directional, false)]);
-        // without a caster the atlas would stay empty and every pixel lit, so the light keeps the plain shader
+        // shadowed lights come first, as each kind's shadow loop reads its arrays from 0; WE's tube lights have no shadow variant
+        assert_eq!(lights(true), [(3, true), (5, true), (6, true), (1, false), (2, false), (7, false)]);
+        // without a caster the atlas would stay empty and every pixel lit, so the lights keep the plain shader
         assert_eq!(lights(false).iter().filter(|l| l.1).count(), 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn light_shadow_ranges_take_wallpaper_engine_defaults_and_survive_broken_values() {
+        let light = |o: Value| parse_light(&o, &Xform { origin: [0.0; 3], scale: [1.0; 3], angle: 0.0, angles: [0.0; 3] }, 1).unwrap();
+        let sun = light(json!({"light": "ldirectional", "castshadow": true}));
+        assert_eq!((sun.shadow, sun.cascades), (true, [3.0, 10.0, 100.0]));
+        let sun = light(json!({"light": "ldirectional", "cascadedistance0": 5.0, "cascadedistance1": 50, "cascadedistance2": "500"}));
+        assert_eq!((sun.shadow, sun.cascades), (false, [5.0, 50.0, 500.0]));
+        let bad = light(json!({"light": "ldirectional", "cascadedistance0": 0, "cascadedistance1": "nan", "cascadedistance2": 1e300}));
+        assert!(bad.cascades.iter().all(|c| c.is_finite() && *c > 0.0), "{:?}", bad.cascades);
+        let inv = light(json!({"light": "ldirectional", "cascadedistance0": 100, "cascadedistance1": 10, "cascadedistance2": 3}));
+        assert_eq!(inv.cascades, [100.0, 100.0, 100.0]);
+        // a point light's near plane is its source size, at least 0.05; other lights ignore the size
+        assert_eq!(light(json!({"light": "lpoint"})).near, 0.05);
+        assert_eq!(light(json!({"light": "lpoint", "lightsourcesize": 2.5})).near, 2.5);
+        assert_eq!(light(json!({"light": "lspot", "lightsourcesize": 2.5})).near, 0.05);
+        assert!(light(json!({"light": "lpoint", "castshadow": true})).shadow);
+        assert!(!light(json!({"light": "ltube", "castshadow": true})).shadow);
+    }
+
+    #[test]
+    fn at_most_three_lights_of_a_kind_cast_shadows() {
+        let mut lights: Vec<Light> = ["lpoint", "lspot", "ldirectional"]
+            .iter()
+            .flat_map(|k| (0..1000).map(move |i| (k, i)))
+            .map(|(k, i)| parse_light(&json!({"light": k, "castshadow": true}), &Xform { origin: [0.0; 3], scale: [1.0; 3], angle: 0.0, angles: [0.0; 3] }, i).unwrap())
+            .collect();
+        limit_shadows(&mut lights, true);
+        for kind in [LightKind::Point, LightKind::Spot, LightKind::Directional] {
+            let ids: Vec<i64> = lights.iter().filter(|l| l.kind == kind && l.shadow).map(|l| l.id).collect();
+            assert_eq!(ids, [0, 1, 2], "{kind:?}");
+        }
+        assert_eq!(lights.len(), 3000);
+        assert!(lights[..9].iter().all(|l| l.shadow));
     }
 
     #[test]
