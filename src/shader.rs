@@ -279,8 +279,8 @@ fn light_view([r, u, f]: [Vec3; 3], eye: Vec3) -> Mat4 {
 
 /// A square perspective with depth 0..1, `h` being the cotangent of half its field of view. It ends at the light's radius.
 fn light_perspective(l: &Light, h: f32) -> Mat4 {
-    let near = l.near;
-    let far = l.radius.max(near + 0.01).min(1e7);
+    let near = if l.near.is_finite() { l.near.clamp(0.05, 1e6) } else { 0.05 };
+    let far = l.radius.max(near + 0.01_f32.max(near * 1e-3)).min(1e7);
     let r = far / (near - far);
     Mat4::from_cols(Vec4::new(h, 0.0, 0.0, 0.0), Vec4::new(0.0, h, 0.0, 0.0), Vec4::new(0.0, 0.0, r, -1.0), Vec4::new(0.0, 0.0, r * near, 0.0))
 }
@@ -306,7 +306,7 @@ pub fn cascade_matrices(l: &Light, cam: &ShadowCam) -> [Mat4; 3] {
         }
         // moving by whole texels keeps shadow edges from crawling with the camera
         let texel = size / SHADOW_TILE as f32;
-        let center = center - u * (u.dot(center) % texel) - r * (r.dot(center) % texel);
+        let center = center - u * u.dot(center).rem_euclid(texel) - r * r.dot(center).rem_euclid(texel);
         let ortho = Mat4::from_cols(Vec4::X * (2.0 / size), Vec4::Y * (2.0 / size), Vec4::Z * (-1.0 / depth), Vec4::new(0.0, 0.0, 0.5, 1.0));
         ortho * light_view(axes, center)
     })
@@ -1849,10 +1849,12 @@ mod tests {
     #[test]
     fn shadow_matrices_stay_finite_for_broken_lights() {
         for v in [0.0, -5.0, f32::NAN, f32::INFINITY] {
-            for axis in [[0.0; 3], [0.0, 1.0, 0.0], [f32::NAN; 3]] {
-                let l = |k| Light { radius: v, cones: [v, v], axis, up: [0.0, 1.0, 0.0], ..light(k, true) };
-                let all = [vec![spot_shadow_matrix(&l(LightKind::Spot))], cascade_matrices(&l(LightKind::Directional), &CAM).to_vec(), point_shadow_matrices(&l(LightKind::Point)).to_vec()].concat();
-                assert!(all.iter().all(|m| m.is_finite()), "{v} {axis:?}: {all:?}");
+            for near in [0.05, 1.0, 262_144.0, 1e6, f32::NAN] {
+                for axis in [[0.0; 3], [0.0, 1.0, 0.0], [f32::NAN; 3]] {
+                    let l = |k| Light { radius: v, near, cones: [v, v], axis, up: [0.0, 1.0, 0.0], ..light(k, true) };
+                    let all = [vec![spot_shadow_matrix(&l(LightKind::Spot))], cascade_matrices(&l(LightKind::Directional), &CAM).to_vec(), point_shadow_matrices(&l(LightKind::Point)).to_vec()].concat();
+                    assert!(all.iter().all(|m| m.is_finite()), "{v} {near} {axis:?}: {all:?}");
+                }
             }
         }
     }

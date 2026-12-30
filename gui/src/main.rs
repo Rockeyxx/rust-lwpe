@@ -2025,7 +2025,7 @@ impl App {
             });
             ui.horizontal(|ui| {
                 ui.checkbox(&mut self.settings.pause_vram, "Pause when VRAM is exhausted");
-                info_tip(ui, "Checks GPU video memory every 2 seconds. When usage reaches 95% or under 256 MiB remains, unloads the wallpapers with their GPU memory, pictures, web helpers and sound, and sends one desktop notification if notify-send is installed. Loads them again at 85% or less with at least 512 MiB free and room for them, waiting longer after each reload that runs out again. Uses VK_EXT_memory_budget, or Linux DRM sysfs when unavailable.");
+                info_tip(ui, "Checks GPU video memory every 2 seconds. When usage reaches 95% or under 256 MiB remains, unloads the wallpapers with their GPU memory, offscreen pictures, web helpers and sound, and sends one desktop notification if notify-send is installed. Loads them again at 85% or less with at least 512 MiB free and room for them, waiting longer after each reload that runs out again. Uses VK_EXT_memory_budget, or Linux DRM sysfs when unavailable.");
             });
             ui.horizontal(|ui| {
                 let l = ui.label("Post-processing");
@@ -2125,7 +2125,7 @@ impl App {
                     })
                     .response
                     .labelled_by(l.id);
-                info_tip(ui, "Routes scene, video and custom sound to this PulseAudio/PipeWire sink. Web wallpapers pass PULSE_SINK (PulseAudio / pipewire-pulse only).");
+                info_tip(ui, "Routes scene, video and custom sound to this PulseAudio/PipeWire sink. Web wallpapers pass both PULSE_SINK and PIPEWIRE_NODE (covering pulsesink and native pipewiresink).");
             });
             self.audio_recording_ui(ui);
             ui.horizontal(|ui| {

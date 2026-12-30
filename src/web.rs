@@ -515,9 +515,12 @@ mod tests {
         let sink_env = |device: Option<&str>| {
             let mut cmd = Command::new("true");
             apply_output_device(&mut cmd, device);
-            cmd.get_envs()
+            let mut envs = cmd
+                .get_envs()
                 .map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|v| v.to_string_lossy().into_owned())))
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>();
+            envs.sort();
+            envs
         };
         for device in [None, Some(""), Some("  "), Some("default"), Some("Default"), Some("--device=evil"), Some("-d"), Some("bad\nsink"), Some("bad sink")] {
             assert_eq!(sink_env(device), vec![], "{device:?}");

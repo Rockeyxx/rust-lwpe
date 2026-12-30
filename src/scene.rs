@@ -823,7 +823,12 @@ fn parse_light(o: &Value, world: &Xform, id: i64) -> Option<Light> {
         end: m.transform_point3(vec(o.get("controlpoint"), [0.0; 3]).into()).into(),
         shadow: kind != LightKind::Tube && b(o.get("castshadow"), false),
         near: if kind == LightKind::Point { f(o.get("lightsourcesize"), 0.0).max(0.05).min(1e6) } else { 0.05 },
-        cascades: [("cascadedistance0", 3.0), ("cascadedistance1", 10.0), ("cascadedistance2", 100.0)].map(|(k, d)| f(o.get(k), d).max(1e-3).min(1e7)),
+        cascades: {
+            let mut c = [("cascadedistance0", 3.0), ("cascadedistance1", 10.0), ("cascadedistance2", 100.0)].map(|(k, d)| f(o.get(k), d).max(1e-3).min(1e7));
+            c[1] = c[1].max(c[0]);
+            c[2] = c[2].max(c[1]);
+            c
+        },
     })
 }
 
@@ -1533,6 +1538,8 @@ mod tests {
         assert_eq!((sun.shadow, sun.cascades), (false, [5.0, 50.0, 500.0]));
         let bad = light(json!({"light": "ldirectional", "cascadedistance0": 0, "cascadedistance1": "nan", "cascadedistance2": 1e300}));
         assert!(bad.cascades.iter().all(|c| c.is_finite() && *c > 0.0), "{:?}", bad.cascades);
+        let inv = light(json!({"light": "ldirectional", "cascadedistance0": 100, "cascadedistance1": 10, "cascadedistance2": 3}));
+        assert_eq!(inv.cascades, [100.0, 100.0, 100.0]);
         // a point light's near plane is its source size, at least 0.05; other lights ignore the size
         assert_eq!(light(json!({"light": "lpoint"})).near, 0.05);
         assert_eq!(light(json!({"light": "lpoint", "lightsourcesize": 2.5})).near, 2.5);

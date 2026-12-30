@@ -204,15 +204,16 @@ pub fn events(prev: &MediaInfo, cur: &MediaInfo) -> Vec<MediaEvent> {
     if prev.state != cur.state {
         out.push(MediaEvent::Playback(cur.state));
     }
-    let props = |m: &MediaInfo| MediaEvent::Properties {
-        title: m.title.clone(),
-        artist: m.artist.clone(),
-        album: m.album.clone(),
-        album_artist: m.album_artist.clone(),
-        genres: m.genres.clone(),
-    };
-    if props(prev) != props(cur) {
-        out.push(props(cur));
+    if (prev.title.as_str(), prev.artist.as_str(), prev.album.as_str(), prev.album_artist.as_str(), prev.genres.as_str())
+        != (cur.title.as_str(), cur.artist.as_str(), cur.album.as_str(), cur.album_artist.as_str(), cur.genres.as_str())
+    {
+        out.push(MediaEvent::Properties {
+            title: cur.title.clone(),
+            artist: cur.artist.clone(),
+            album: cur.album.clone(),
+            album_artist: cur.album_artist.clone(),
+            genres: cur.genres.clone(),
+        });
     }
     if (prev.position, prev.duration) != (cur.position, cur.duration) {
         out.push(MediaEvent::Timeline { position: cur.position, duration: cur.duration });
@@ -236,9 +237,13 @@ pub fn accent(rgba: &[u8]) -> ([f32; 3], [f32; 3]) {
     (primary, secondary)
 }
 
-/// Black or white, whichever has the higher contrast ratio (WCAG) with an sRGB color.
+/// Black or white, whichever has the higher WCAG 2.1 contrast ratio with an sRGB color
+/// (ties return white; WE's exact contrast formula is not yet confirmed).
 pub fn high_contrast(c: [f32; 3]) -> [f32; 3] {
-    let [r, g, b] = c.map(|v| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) });
+    let [r, g, b] = c.map(|v| {
+        let v = if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+        if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+    });
     let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
     let (on_black, on_white) = ((lum + 0.05) / 0.05, 1.05 / (lum + 0.05));
     if on_black > on_white { [0.0; 3] } else { [1.0; 3] }
@@ -410,7 +415,18 @@ mod tests {
     #[test]
     fn high_contrast_color_is_black_or_white() {
         let (black, white) = ([0.0; 3], [1.0; 3]);
-        for (c, want) in [(black, white), (white, black), ([0.0, 0.0, 1.0], white), ([1.0, 1.0, 0.0], black), ([1.0, 0.0, 0.0], black), ([0.4; 3], white), ([0.5; 3], black)] {
+        for (c, want) in [
+            (black, white),
+            (white, black),
+            ([0.0, 0.0, 1.0], white),
+            ([1.0, 1.0, 0.0], black),
+            ([1.0, 0.0, 0.0], black),
+            ([0.4; 3], white),
+            ([0.5; 3], black),
+            ([-1.0; 3], white),
+            ([2.0; 3], black),
+            ([f32::NAN; 3], white),
+        ] {
             assert_eq!(high_contrast(c), want, "{c:?}");
         }
     }

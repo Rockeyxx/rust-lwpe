@@ -328,7 +328,7 @@ globalThis.engine = {
   runtime: 0,
   frametime: 0.016,
   // ScriptRuntime::new does not receive the real output resolution, so this starts at the scene resolution;
-  // in a 3D scene the renderer then sets the render area's size every frame (set_screen).
+  // the renderer then sets the render area's size every frame (set_screen).
   screenResolution: new Vec2(1920, 1080),
   canvasSize: new Vec2(1920, 1080),
   userProperties: Object.create(null),
@@ -1626,7 +1626,7 @@ impl ScriptRuntime {
     }
 
     pub fn media(&mut self, ev: &MediaEvent) {
-        let js = |s: &str| serde_json::to_string(s).unwrap_or_default();
+        let js = |s: &str| serde_json::to_string(s).unwrap_or_else(|_| "''".into());
         let v3 = |c: &[f32; 3]| format!("new Vec3({}, {}, {})", c[0], c[1], c[2]);
         let (name, obj) = match ev {
             MediaEvent::Playback(s) => ("mediaPlaybackChanged", format!("{{ state: {s} }}")),
