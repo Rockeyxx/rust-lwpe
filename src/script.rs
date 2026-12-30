@@ -109,6 +109,8 @@ pub struct ScriptRuntime {
     pub reads_input: bool,
     /// The `engine.screenResolution` JS holds.
     screen: [f32; 2],
+    /// The renderer has set `screen`, so a new size is a change scripts hear about.
+    sized: bool,
     /// Some script calls createModelData, so `tick` looks for models.
     makes_models: bool,
     /// No tick has run yet.
@@ -235,6 +237,13 @@ globalThis.__watchOnWrite = function(l) {
   }
   return l;
 };
+// The layer a script means by an index, a name, an ID string or the layer itself, or null.
+globalThis.__findLayer = function(which) {
+  if (typeof which === 'number') return globalThis.__order[which] || null;
+  if (typeof which === 'string') return globalThis.__layersByName[which] || globalThis.__layers[which] || null;
+  // `thisObject` can be a proxy of the layer; every layer has a getEffect of its own, which the proxy passes on
+  return which !== null && typeof which === 'object' && globalThis.__order.find(l => l.getEffect === which.getEffect) || null;
+};
 globalThis.__fxSlots = Object.create(null);
 globalThis.__fxList = [];
 // One value of an effect pass, of a model's own material (fxIdx -1) or of a particle instance (fxIdx -2).
@@ -262,8 +271,27 @@ globalThis.__fxObject = function(objId, fxIdx, passIdx, vals, bound) {
 globalThis.__fxvList = [];
 globalThis.__fxByName = {};
 globalThis.__fxvByKey = {};
+globalThis.__fxPasses = {}; // how many passes each effect of an object has
+globalThis.__setMaterialProperty = function(e, name, v) {
+  const val = __constantValue(v);
+  if (typeof name !== 'string' || val === undefined) return;
+  // the renderer skips the passes whose material has no such value
+  for (let pass = 0; pass < globalThis.__fxPasses[e.objId][e.fxIdx]; pass++) {
+    Object.assign(__fxSlot(e.objId, e.fxIdx, pass, name, val), { val, isVec: typeof val === 'object', dirty: true });
+  }
+};
+// A copy of a finite number, Vec2, Vec3 or Vec4; undefined for anything else.
+function __constantValue(v) {
+  if (typeof v === 'number') return Number.isFinite(v) ? v : undefined;
+  const T = [Vec2, Vec3, Vec4].find(T => v instanceof T);
+  if (!T) return undefined;
+  const c = __components(v, T);
+  return c.every(Number.isFinite) ? new T(...c) : undefined;
+}
+function __components(v, T) { return ['x', 'y', 'z', 'w'].slice(0, T === Vec2 ? 2 : T === Vec3 ? 3 : 4).map(k => v[k]); }
 globalThis.__fxVis = (objId, fxIdx, v) => globalThis.__fxvByKey[objId + ':' + fxIdx] || (globalThis.__fxvByKey[objId + ':' + fxIdx] = globalThis.__fxvList[globalThis.__fxvList.push(globalThis.__markValid({ objId, fxIdx, _v: v, dirty: false,
   get visible() { return this._v; }, set visible(x) { if (typeof x === 'boolean' && x !== this._v) { this._v = x; this.dirty = true; } },
+  setMaterialProperty(name, v) { globalThis.__setMaterialProperty(this, name, v); },
   setShaderConstantValue() {}, getShaderConstantValue() { return 0; } })) - 1]);
 globalThis.__animSlots = Object.create(null);
 globalThis.__animList = [];
@@ -331,11 +359,18 @@ Object.defineProperty(globalThis.engine, 'timeOfDay', {
   configurable: true
 });
 globalThis.thisScene = {
-  getLayer(name) {
-    const l = globalThis.__layersByName[name];
-    if (l) { globalThis.__watchId(l.id); return l; }
-    return null;
+  getLayer(which) {
+    const l = typeof which === 'string' || typeof which === 'number' ? globalThis.__findLayer(which) : null;
+    if (l) globalThis.__watchId(l.id);
+    return l;
   },
+  getLayerByID(id) {
+    const l = typeof id === 'string' || typeof id === 'number' ? globalThis.__layers[id] : null;
+    if (!l) return null;
+    globalThis.__watchId(l.id);
+    return l;
+  },
+  getLayerIndex(which) { return globalThis.__order.indexOf(globalThis.__findLayer(which)); },
   getLayerCount() {
     return globalThis.__order.length;
   },
@@ -518,7 +553,7 @@ globalThis.createScriptProperties = function() {
 };
 globalThis.__solidDirty = false;
 globalThis.__notSolid = () => __scripts.filter(s => s.layer.solid === false && Object.values(s.mod._on).some(Boolean)).map(s => s.layer.id);
-globalThis.__makeLayer = function(id, name, visible, alpha, c, o, s, a, sz, text, solid, pd) {
+globalThis.__makeLayer = function(id, name, visible, alpha, c, o, s, a, sz, text, solid, pd, parent = null) {
   const l = {
     id, name, visible, alpha,
     color: new Vec3(c[0], c[1], c[2]),
@@ -530,6 +565,21 @@ globalThis.__makeLayer = function(id, name, visible, alpha, c, o, s, a, sz, text
     __lastText: text,
     __texFrame: -1,
     __texDur: [],
+    __parent: parent,
+    getParent() {
+      const p = l.__parent === null ? undefined : globalThis.__layers[l.__parent];
+      return p ? globalThis.__watchOnWrite(p) : null;
+    },
+    getChildren() { return globalThis.__order.filter(c => c.__parent === l.id).map(globalThis.__watchOnWrite); },
+    getTransformMatrix() { return globalThis.__worldMatrix(l); },
+    rotateObjectSpace(angles) {
+      const a = __xyz(angles);
+      if (a) __setRotation(l, __mul3(__layerRotation(l), __rotation(a[0], a[1], a[2])));
+    },
+    lookAt(center, up) { __setRotation(l, __aim(l, center, up, false)); },
+    lookAtSmooth(center, turnSpeed, up) { __turn(l, turnSpeed, __aim(l, center, up, false)); },
+    lookAtYaw(center, up) { __setRotation(l, __aim(l, center, up, true)); },
+    lookAtYawSmooth(center, turnSpeed, up) { __turn(l, turnSpeed, __aim(l, center, up, true)); },
     getEffect(n) {
       const e = (globalThis.__fxByName[l.id] || {})[n];
       return e ? globalThis.__fxVis(l.id, e[0], e[1]) : { visible: true, setShaderConstantValue(){}, getShaderConstantValue(){ return 0; } };
@@ -551,6 +601,87 @@ globalThis.__makeLayer = function(id, name, visible, alpha, c, o, s, a, sz, text
   globalThis.__order.push(l);
   if (name && !globalThis.__layersByName[name]) globalThis.__layersByName[name] = l;
   return l;
+};
+// Layer rotations as wallpaper64.exe computes them: Rz * Ry * Rx, here as the 9 values of a column-major 3x3 matrix.
+function __xyz(v) {
+  const a = v !== null && typeof v === 'object' ? [v.x, v.y, v.z] : [];
+  return a.length === 3 && a.every(Number.isFinite) ? a : null;
+}
+function __rotation(x, y, z) {
+  const cx = Math.cos(x), sx = Math.sin(x), cy = Math.cos(y), sy = Math.sin(y), cz = Math.cos(z), sz = Math.sin(z);
+  return [cy * cz, cy * sz, -sy, sx * sy * cz - cx * sz, sx * sy * sz + cx * cz, sx * cy, cx * sy * cz + sx * sz, cx * sy * sz - sx * cz, cx * cy];
+}
+function __layerRotation(l) {
+  const a = __toVec3(l.angles, new Vec3(0, 0, 0)), rad = Math.PI / 180;
+  return __rotation(a.x * rad, a.y * rad, a.z * rad);
+}
+function __mul3(a, b) {
+  return b.map((_, i) => { const c = i - i % 3, r = i % 3; return a[r] * b[c] + a[3 + r] * b[c + 1] + a[6 + r] * b[c + 2]; });
+}
+function __setRotation(l, r) {
+  if (!r) return;
+  const z = Math.atan2(r[1], r[0]), y = Math.atan2(-r[2], Math.hypot(r[5], r[8]));
+  const x = Math.atan2(Math.sin(z) * r[6] - Math.cos(z) * r[7], Math.cos(z) * r[4] - Math.sin(z) * r[3]);
+  if (![x, y, z].every(Number.isFinite)) return;
+  const deg = 180 / Math.PI;
+  l.angles = new Vec3(x * deg, y * deg, z * deg);
+  globalThis.__watchId(l.id);
+}
+// The rotation that points the layer's +Z axis from its origin to `center`, or null when there is none.
+function __aim(l, center, up, yawOnly) {
+  const c = __xyz(center), u = up === undefined ? [0, 1, 0] : __xyz(up);
+  if (!c || !u) return null;
+  const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+  const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+  const unit = v => { const n = Math.hypot(v[0], v[1], v[2]); return n > 1e-6 ? v.map(x => x / n) : null; };
+  const o = __toVec3(l.origin, new Vec3(0, 0, 0));
+  let d = [c[0] - o.x, c[1] - o.y, c[2] - o.z];
+  if (yawOnly) { const k = dot(u, d); d = d.map((x, i) => x - u[i] * k); }
+  if (!(dot(d, d) > 1.1920929e-7)) return null;
+  const z = unit(d), n = unit(u), x = z && n && unit(cross(n, z));
+  return x && [...x, ...cross(z, x), ...z];
+}
+// Turns towards rotation `to` by at most `speed` degrees a second, the short way round.
+function __turn(l, speed = 360, to) {
+  if (!Number.isFinite(speed) || speed < 0) throw new Error('Turn speed must be a finite non-negative number.');
+  const most = speed * Math.PI / 180 * globalThis.engine.frametime;
+  if (!to || !(most > 0)) return;
+  const a = __quat(__layerRotation(l));
+  let b = __quat(to), dot = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
+  if (dot < 0) { dot = -dot; b = b.map(v => -v); }
+  const half = Math.acos(Math.min(1, dot)), t = most / (2 * half);
+  if (!(t < 1)) { __setRotation(l, to); return; }
+  // close together the arc is a straight line, and sin(half) too small to divide by
+  const [ka, kb] = dot > 0.9995 ? [1 - t, t] : [Math.sin((1 - t) * half) / Math.sin(half), Math.sin(t * half) / Math.sin(half)];
+  const q = a.map((v, i) => ka * v + kb * b[i]), n = Math.hypot(...q);
+  const [x, y, z, w] = q.map(v => v / n);
+  __setRotation(l, [1 - 2 * (y * y + z * z), 2 * (x * y + z * w), 2 * (x * z - y * w), 2 * (x * y - z * w), 1 - 2 * (x * x + z * z), 2 * (y * z + x * w),
+    2 * (x * z + y * w), 2 * (y * z - x * w), 1 - 2 * (x * x + y * y)]);
+}
+// The rotation as a quaternion [x, y, z, w], from its largest component so nothing small is divided by.
+function __quat(r) {
+  const [xx, xy, xz, yx, yy, yz, zx, zy, zz] = r;
+  const all = [
+    [1 + xx - yy - zz, yx + xy, zx + xz, yz - zy],
+    [yx + xy, 1 + yy - xx - zz, zy + yz, zx - xz],
+    [zx + xz, zy + yz, 1 + zz - xx - yy, xy - yx],
+    [yz - zy, zx - xz, xy - yx, 1 + xx + yy + zz]
+  ];
+  const q = all.reduce((best, v, i) => v[i] > best[0] ? [v[i], v] : best, [-1, null])[1], n = Math.hypot(...q);
+  return q.map(v => v / n);
+}
+// The product of the layer's and its parents' transforms, as a Mat4 (column-major, moves points from the layer to the world).
+globalThis.__worldMatrix = function(layer) {
+  let m = null;
+  const seen = new Set(); // a scene file can make layers parents of each other
+  for (let l = layer; l && !seen.has(l); l = l.__parent === null ? null : globalThis.__layers[l.__parent]) {
+    seen.add(l);
+    globalThis.__watchId(l.id); // keyframe timelines only write to watched layers
+    const r = __layerRotation(l), s = __toVec3(l.scale, new Vec3(1, 1, 1)), o = __toVec3(l.origin, new Vec3(0, 0, 0));
+    const own = [r[0] * s.x, r[1] * s.x, r[2] * s.x, 0, r[3] * s.y, r[4] * s.y, r[5] * s.y, 0, r[6] * s.z, r[7] * s.z, r[8] * s.z, 0, o.x, o.y, o.z, 1];
+    m = m ? m.map((_, i) => { const c = i - i % 4, k = i % 4; return own[k] * m[c] + own[4 + k] * m[c + 1] + own[8 + k] * m[c + 2] + own[12 + k] * m[c + 3]; }) : own;
+  }
+  return new Mat4(m);
 };
 // Keyframe timelines as [obj, fx, pass, prop, name, fps, length, owner, startpaused], filled only when a script calls getAnimation.
 globalThis.__tl = [];
@@ -674,6 +805,124 @@ function __writeSlot(s, v) {
     if (Number.isFinite(n)) { s.anim[s.prop] = n; s.anim.dirty = true; }
   }
 }
+// engine.animate, with the errors and the order of events of scenescript64.dll. A tween is 'active', then 'cancelled', or
+// 'completing' until its callbacks have run and 'completed' after. `held` ones were made since the last shown frame.
+globalThis.__tweens = [];
+globalThis.__tweenCalls = [];
+globalThis.__easings = Object.assign(Object.create(null), {
+  linear: p => p, easeIn: p => p * p, easeOut: p => (2 - p) * p, easeInOut: p => p < 0.5 ? 2 * p * p : 1 - 2 * (1 - p) * (1 - p)
+});
+// A value as its vector class (null for a number) and a copy of its components.
+function __tweenValue(v) {
+  if (typeof v === 'number') {
+    if (!Number.isFinite(v)) throw new Error('Animation values must be finite.');
+    return { T: null, c: [v] };
+  }
+  const T = [Vec2, Vec3, Vec4].find(T => v instanceof T);
+  if (!T) throw new Error('Animation values must be numbers or Vec2, Vec3 or Vec4 objects.');
+  const c = __components(v, T);
+  if (!c.every(Number.isFinite)) throw new Error('Animation vector components must be finite numbers.');
+  return { T, c };
+}
+function __tweenRead(t) {
+  const v = __tweenValue(t.read());
+  if (v.T !== t.to.T) throw new Error("Animation endpoints must match the target property's numeric or vector type.");
+  return v;
+}
+function __tweenWrite(t, p) {
+  const c = p >= 1 ? t.to.c : t.start.c.map((v, i) => v + (t.to.c[i] - v) * p);
+  t.write(t.to.T ? new t.to.T(...c) : c[0]);
+}
+function __tweenEnd(t, state) {
+  if (t.state !== 'active') return false;
+  t.state = state;
+  globalThis.__tweens.splice(globalThis.__tweens.indexOf(t), 1);
+  globalThis.__tweenCalls.push(t);
+  return true;
+}
+function __tweenStep(t, dt) {
+  if (t.held && (t.from || t.duration > 0 || t.wait > 0)) return;
+  if (t.wait > 0) {
+    if (!(dt > 0)) return;
+    t.wait = Math.max(t.wait - dt, 0);
+    if (t.wait > 0) return;
+    t.start = t.from || __tweenRead(t);
+    if (t.from || t.duration > 0) { __tweenWrite(t, 0); return; }
+  }
+  t.elapsed = Math.min(t.elapsed + Math.max(dt, 0), t.duration);
+  const p = t.duration > 0 ? t.elapsed / t.duration : 1;
+  __tweenWrite(t, t.easing(p));
+  if (p >= 1) __tweenEnd(t, 'completing');
+}
+globalThis.__runTweens = function(each) {
+  for (const t of globalThis.__tweens.slice()) {
+    if (t.state !== 'active') continue;
+    try { each(t); } catch(_) { __tweenEnd(t, 'cancelled'); }
+  }
+  for (const t of globalThis.__tweenCalls.splice(0)) {
+    if (t.state === 'cancelled') { try { t.onCancelled?.(); } catch(_) {} continue; }
+    try { t.onComplete?.(); } catch(_) {}
+    for (let i = 0; i < t.then.length; i++) { try { t.then[i](); } catch(_) {} }
+    t.state = 'completed';
+  }
+};
+globalThis.engine.animate = function(target, key, ...rest) {
+  if (globalThis.__globalScope) throw new Error('engine.animate must be called from a running script event or callback.');
+  if (rest.length !== 2 && rest.length !== 3) throw new Error('engine.animate requires a target and property, or getter and setter, followed by [from,] to and options.');
+  const byCall = typeof target === 'function' && typeof key === 'function';
+  if (!byCall && (target === null || typeof target !== 'object' || typeof key !== 'string')) throw new Error('engine.animate requires an object and property name, or getter and setter functions.');
+  const options = rest.pop() ?? {};
+  // the first member that is set, in seconds
+  const seconds = (what, members) => {
+    const m = members.find(m => options[m[0]] !== undefined);
+    if (m && !(Number.isFinite(options[m[0]]) && options[m[0]] >= 0)) throw new Error(`Animation ${what} must be a finite, nonnegative number.`);
+    return m && options[m[0]] * m[1];
+  };
+  const duration = seconds('duration', [['milliseconds', 0.001], ['seconds', 1], ['duration', 0.001]]);
+  if (duration === undefined) throw new Error('Animation options require milliseconds, seconds or duration.');
+  const wait = seconds('delay', [['delaymilliseconds', 0.001], ['delayseconds', 1], ['delay', 0.001]]) ?? 0;
+  const { onComplete, onCancelled } = options;
+  const easing = globalThis.__easings[options.easing === undefined ? 'linear' : options.easing];
+  if (!easing) throw new Error('Animation easing must be linear, easeIn, easeOut or easeInOut.');
+  if ([onComplete, onCancelled].some(f => f !== undefined && typeof f !== 'function')) throw new Error('Animation callbacks must be functions.');
+  const to = __tweenValue(rest.pop()), from = rest.length ? __tweenValue(rest[0]) : null;
+  if (from && from.T !== to.T) throw new Error('Animation endpoints must have the same numeric or vector type.');
+
+  const layer = byCall ? null : globalThis.__findLayer(target);
+  if (layer) target = layer;
+  if (!byCall) {
+    let o = target, d;
+    while (o !== null && !(d = Object.getOwnPropertyDescriptor(o, key))) o = Object.getPrototypeOf(o);
+    if (d ? !d.writable && !d.set : !Object.isExtensible(target)) throw new Error('The animation property is not writable.');
+  }
+  const t = {
+    target, key, from, to, duration, wait, easing, onComplete, onCancelled, state: 'active', held: true, elapsed: 0, then: [], start: from,
+    read: byCall ? target : () => target[key], write: byCall ? key : v => { target[key] = v; }
+  };
+  if (wait === 0 && !(from && byCall)) {
+    const now = __tweenRead(t);
+    t.start = from || now;
+  }
+  const old = globalThis.__tweens.find(o => o.target === target && o.key === key);
+  if (old) __tweenEnd(old, 'cancelled');
+  if (layer) globalThis.__watchId(layer.id);
+  globalThis.__tweens.push(t);
+  if (from && wait === 0) {
+    try { __tweenWrite(t, 0); } catch (e) { __tweenEnd(t, 'cancelled'); throw e; }
+  }
+  const handle = () => {
+    if (globalThis.__globalScope) throw new Error('Animations can only be cancelled from a running script event or callback.');
+    return __tweenEnd(t, 'cancelled');
+  };
+  handle.then = f => {
+    if (globalThis.__globalScope) throw new Error('Animation completion callbacks must be registered from a running script event or callback.');
+    if (typeof f !== 'function') throw new Error('Animation then requires one callback function.');
+    if (t.state === 'completed') { try { f(); } catch(_) {} }
+    else if (t.state !== 'cancelled') t.then.push(f);
+    return handle;
+  };
+  return handle;
+};
 globalThis.__startupScripts = function() {
   for (const s of globalThis.__scripts) {
     if (s.mod._init) {
@@ -693,6 +942,14 @@ globalThis.__startupScripts = function() {
       try { s.mod._applyGeneral({ language: globalThis.__language }); } catch(_) {}
     }
   }
+  globalThis.__media('mediaStatusChanged', { enabled: true }); // rust-lwpe has no setting to switch it off
+};
+globalThis.__resize = function(w, h, changed) {
+  globalThis.engine.screenResolution = new Vec2(w, h);
+  if (!changed) return;
+  for (const s of globalThis.__scripts) {
+    if (s.mod._resize) { try { s.mod._resize(new Vec2(w, h)); } catch(_) {} }
+  }
 };
 globalThis.input = { cursorWorldPosition: new Vec3(0, 0, 0), cursorScreenPosition: new Vec2(0, 0), cursorLeftDown: false };
 globalThis.__cursor = function(wx, wy, sx, sy, down, evs) {
@@ -710,7 +967,7 @@ globalThis.__media = function(name, ev) {
     if (f) { try { f(ev); } catch(_) {} }
   }
 };
-globalThis.__tickAll = function(time, dt) {
+globalThis.__tickAll = function(time, dt, loading) {
   globalThis.engine.runtime = time;
   globalThis.engine.frametime = dt;
   const keep = [];
@@ -735,6 +992,14 @@ globalThis.__tickAll = function(time, dt) {
         if (r !== undefined && r !== null) __writeSlot(s, r);
       } catch(_) {}
     }
+  }
+  globalThis.__runTweens(t => __tweenStep(t, dt));
+  // the load tick is not shown, so what it holds stays held for the first frame that is
+  if (!loading) {
+    globalThis.__runTweens(t => {
+      if (t.held && t.from && t.wait === 0) __tweenWrite(t, 0); // update() may have overwritten the start value
+      t.held = false;
+    });
   }
 };
 "#;
@@ -803,6 +1068,10 @@ class Vec3 {
 class Vec4 {
   constructor(x, y, z, w) { this.x = Number(x)||0; this.y = Number(y)||0; this.z = Number(z)||0; this.w = Number(w)||0; }
 }
+class Mat4 {
+  constructor(m) { this.m = Array.isArray(m) && m.length === 16 ? m.slice() : [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]; }
+}
+globalThis.IEngineAnimationOptions = Object.freeze({ EASING_LINEAR: 'linear', EASING_EASE_IN: 'easeIn', EASING_EASE_OUT: 'easeOut', EASING_EASE_IN_OUT: 'easeInOut' });
 globalThis.IScene = Object.freeze({ BEFORE: 'before', AFTER: 'after' });
 globalThis.IModelData = Object.freeze({ POSITION: 'position', NORMAL: 'normal', TANGENT_SIGNED: 'tangentSigned', UV: 'uv', UV_VEC4: 'uvVec4', COLOR: 'color' });
 "#;
@@ -1080,17 +1349,19 @@ impl ScriptRuntime {
             eval_str(&mod_color, "WEColor")?;
             eval_str(&mod_vec, "WEVector")?;
             let uprops_json = serde_json::to_string(&sc.user_props).unwrap_or_else(|_| "{}".into());
-            let fx_names: HashMap<i64, HashMap<&str, (usize, bool)>> = sc
-                .layers
-                .iter()
-                .filter_map(|l| match l {
+            let fx_layers = || {
+                sc.layers.iter().filter_map(|l| match l {
                     Layer::Image(i) => Some((i.id, &i.effects)),
                     Layer::Text(t) => Some((t.id, &t.effects)),
                     _ => None,
                 })
+            };
+            let fx_names: HashMap<i64, HashMap<&str, (usize, bool)>> = fx_layers()
                 .map(|(id, fx)| (id, fx.iter().enumerate().filter_map(|(k, e)| Some((e.name.as_str(), (k, e.visible?)))).collect()))
                 .collect();
             eval_str(&format!("globalThis.__fxByName = {};", serde_json::to_string(&fx_names).unwrap_or_else(|_| "{}".into())), "fx names")?;
+            let fx_passes: HashMap<i64, Vec<usize>> = fx_layers().map(|(id, fx)| (id, fx.iter().map(|e| e.passes.len()).collect())).collect();
+            eval_str(&format!("globalThis.__fxPasses = {};", serde_json::to_string(&fx_passes).unwrap_or_else(|_| "{}".into())), "fx passes")?;
             // a 3D scene has no 2D canvas, so canvasSize is (0, 0) there (lib.sceneScript.d.ts)
             let canvas = if sc.ortho { [sc.width, sc.height] } else { [0.0; 2] };
             let cam = sc.camera.unwrap_or(scene::Camera { eye: [0.0; 3], center: [0.0, 0.0, -1.0], up: [0.0, 1.0, 0.0] });
@@ -1112,7 +1383,7 @@ impl ScriptRuntime {
                 let nj = serde_json::to_string(&m.name).unwrap_or_else(|_| "\"\"".into());
                 let tj = serde_json::to_string(m.text.as_deref().unwrap_or("")).unwrap_or_else(|_| "\"\"".into());
                 let call = format!(
-                    "__makeLayer({}, {nj}, {}, {}, [{},{},{}], [{},{},{}], [{},{},{}], [{},{},{}], [{},{}], {tj}, {}, [{},{}]);",
+                    "__makeLayer({}, {nj}, {}, {}, [{},{},{}], [{},{},{}], [{},{},{}], [{},{},{}], [{},{}], {tj}, {}, [{},{}], {});",
                     m.id,
                     m.visible,
                     m.alpha,
@@ -1122,7 +1393,8 @@ impl ScriptRuntime {
                     m.xform.angles[0].to_degrees(), m.xform.angles[1].to_degrees(), m.xform.angles[2].to_degrees(),
                     m.size[0], m.size[1],
                     m.solid,
-                    m.depth[0], m.depth[1]
+                    m.depth[0], m.depth[1],
+                    m.parent.map_or("null".into(), |p| p.to_string())
                 );
                 let _ = eval_str(&call, "layer reg");
             }
@@ -1255,13 +1527,15 @@ impl ScriptRuntime {
       _update: (typeof update === 'function') ? update : null,
       _applyUser: (typeof applyUserProperties === 'function') ? applyUserProperties : null,
       _applyGeneral: (typeof applyGeneralSettings === 'function') ? applyGeneralSettings : null,
+      _resize: (typeof resizeScreen === 'function') ? resizeScreen : null,
       _on: {{ cursorEnter: typeof cursorEnter === 'function' && cursorEnter, cursorLeave: typeof cursorLeave === 'function' && cursorLeave,
         cursorMove: typeof cursorMove === 'function' && cursorMove, cursorDown: typeof cursorDown === 'function' && cursorDown,
         cursorUp: typeof cursorUp === 'function' && cursorUp, cursorClick: typeof cursorClick === 'function' && cursorClick }},
       _media: {{ mediaPlaybackChanged: typeof mediaPlaybackChanged === 'function' && mediaPlaybackChanged,
         mediaPropertiesChanged: typeof mediaPropertiesChanged === 'function' && mediaPropertiesChanged,
         mediaTimelineChanged: typeof mediaTimelineChanged === 'function' && mediaTimelineChanged,
-        mediaThumbnailChanged: typeof mediaThumbnailChanged === 'function' && mediaThumbnailChanged }},
+        mediaThumbnailChanged: typeof mediaThumbnailChanged === 'function' && mediaThumbnailChanged,
+        mediaStatusChanged: typeof mediaStatusChanged === 'function' && mediaStatusChanged }},
       _sp: (typeof scriptProperties !== 'undefined') ? scriptProperties : (__sp || {{}})
     }};
     }})(__layer, {this_obj}, globalThis.__seedProps{scene_arg});
@@ -1299,16 +1573,20 @@ impl ScriptRuntime {
             .collect();
         let reads_input = sc.scripts.iter().any(|b| b.source.contains("input."));
         let makes_models = sc.scripts.iter().any(|b| b.source.contains("createModelData"));
-        Ok(ScriptRuntime { _rt: rt, ctx, has_audio, cursor_ids, not_solid, uses_media, watched, tl_dst, anims: vec![], reads_input, screen: [sc.width, sc.height], makes_models, loading: true })
+        Ok(ScriptRuntime { _rt: rt, ctx, has_audio, cursor_ids, not_solid, uses_media, watched, tl_dst, anims: vec![], reads_input, screen: [sc.width, sc.height], sized: false, makes_models, loading: true })
     }
 
-    /// `engine.screenResolution`: the pixel size of the area the wallpaper is drawn in.
+    /// `engine.screenResolution`: the pixel size of the area the wallpaper is drawn in. Every size after the first calls `resizeScreen`.
     pub fn set_screen(&mut self, px: [f32; 2]) {
-        if px == self.screen || !px.iter().all(|v| v.is_finite() && *v > 0.0) {
+        if !px.iter().all(|v| v.is_finite() && *v > 0.0) {
+            return;
+        }
+        let changed = std::mem::replace(&mut self.sized, true);
+        if px == self.screen {
             return;
         }
         self.screen = px;
-        let _ = self.ctx.with(|ctx| ctx.eval::<Value, _>(format!("engine.screenResolution = new Vec2({}, {});", px[0], px[1])).map(|_| ()));
+        let _ = self.ctx.with(|ctx| ctx.eval::<Value, _>(format!("__resize({}, {}, {changed});", px[0], px[1])).map(|_| ()));
     }
 
     pub fn media(&mut self, ev: &MediaEvent) {
@@ -1316,7 +1594,8 @@ impl ScriptRuntime {
         let v3 = |c: &[f32; 3]| format!("new Vec3({}, {}, {})", c[0], c[1], c[2]);
         let (name, obj) = match ev {
             MediaEvent::Playback(s) => ("mediaPlaybackChanged", format!("{{ state: {s} }}")),
-            MediaEvent::Properties { title, artist, album } => ("mediaPropertiesChanged", format!("{{ title: {}, artist: {}, albumTitle: {} }}", js(title), js(artist), js(album))),
+            // MPRIS has no content type, which WE reports as an empty string
+            MediaEvent::Properties { title, artist, album } => ("mediaPropertiesChanged", format!("{{ title: {}, artist: {}, albumTitle: {}, contentType: '' }}", js(title), js(artist), js(album))),
             MediaEvent::Timeline { position, duration } => ("mediaTimelineChanged", format!("{{ position: {position}, duration: {duration} }}")),
             MediaEvent::Thumbnail { primary, secondary } => ("mediaThumbnailChanged", format!("{{ hasThumbnail: true, primaryColor: {}, secondaryColor: {} }}", v3(primary), v3(secondary))),
         };
@@ -1411,7 +1690,7 @@ impl ScriptRuntime {
         let mut out = ScriptPatch::default();
         let loading = std::mem::replace(&mut self.loading, false);
         let _ = self.ctx.with(|ctx| -> rquickjs::Result<()> {
-            let code = format!("__tickAll({}, {});", time as f64, dt as f64);
+            let code = format!("__tickAll({}, {}, {loading});", time as f64, dt as f64);
             let _ = ctx.eval::<Value, _>(code);
             if let Ok(Some(ids)) = ctx.eval::<Option<Vec<i64>>, _>("__solidDirty ? (__solidDirty = false, __notSolid()) : null") {
                 self.not_solid = ids.into_iter().collect();
@@ -1498,14 +1777,13 @@ impl ScriptRuntime {
                             continue;
                         }
                         let _ = fx.set("dirty", false);
-                        let is_vec = fx.get::<_, bool>("isVec").unwrap_or(false);
                         let mut vals = [0.0f32; 4];
-                        let len = if is_vec {
-                            let v = prop_vec3(&fx, "val", [0.0; 3]);
-                            vals[0] = v[0];
-                            vals[1] = v[1];
-                            vals[2] = v[2];
-                            3
+                        let len = if let Ok(v) = fx.get::<_, Object>("val") {
+                            let n = ["x", "y", "z", "w"].iter().take_while(|k| v.contains_key(**k).unwrap_or(false)).count();
+                            for (dst, k) in vals.iter_mut().zip(["x", "y", "z", "w"]).take(n) {
+                                *dst = prop_f32(&v, k, 0.0);
+                            }
+                            n
                         } else {
                             vals[0] = prop_f32(&fx, "val", 0.0);
                             1
@@ -2517,5 +2795,391 @@ export function update() { localStorage.set('up', 1); return log.join('|'); }"#;
         (v[25], v[62]) = (f32::NAN, f32::INFINITY);
         let t = model_triangles(&raw(&v)).unwrap();
         assert!(t[..21].iter().all(|f| *f == 1.0) && t[21..].iter().all(|f| *f == 0.0));
+    }
+
+    /// Layers `a` (2D text, its script exposes `shared.layer`), `b` turned a quarter around Z and twice the size, `c` in `b`, `d` in `c`.
+    fn family(tag: &str, script: &str) -> ScriptRuntime {
+        let (sc, a) = fixture(tag, serde_json::json!([
+            {"id": 11, "name": "a", "text": {"value": "x", "script": script}},
+            {"id": 5, "name": "b", "origin": "10 0 0", "angles": "0 0 1.5707964", "scale": "2 2 2", "text": {"value": "b"}},
+            {"id": 7, "name": "c", "parent": 5, "origin": "1 2 3", "angles": "0.3 -0.4 0.5", "scale": "1 3 0.5", "text": {"value": "c"}},
+            {"id": 8, "name": "d", "parent": 7, "origin": "-4 5 6", "angles": "1 0.2 -2", "text": {"value": "d"}},
+            {"id": 9, "name": "7", "parent": 404, "text": {"value": "e"}}
+        ]));
+        let rt = ScriptRuntime::new(&sc, &a).unwrap();
+        let _ = std::fs::remove_dir_all(&a.dir);
+        rt
+    }
+
+    const KEEP: &str = "export function init(v) { shared.layer = thisLayer; shared.throws = f => { try { f(); } catch (e) { return e.message; } return 'no error'; }; return v; }";
+
+    /// A runtime past its load tick, with `L` as layer `a` and `log` for callbacks.
+    fn tweens(tag: &str) -> ScriptRuntime {
+        let mut rt = family(tag, KEEP);
+        rt.tick(0.0, 0.0);
+        js::<bool>(&rt, "globalThis.L = shared.layer; globalThis.log = []; true");
+        rt
+    }
+
+    fn near(a: &[f64], b: &[f64]) -> bool {
+        a.len() == b.len() && a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-4)
+    }
+
+    #[test]
+    fn animate_keeps_an_explicit_start_for_one_frame_then_interpolates_and_completes_once() {
+        let mut rt = tweens("tween_from");
+        js::<bool>(&rt, "shared.h = engine.animate(L, 'alpha', 1, 3, { seconds: 1, onComplete() { log.push('complete'); } }); shared.same = shared.h.then(() => log.push('then')) === shared.h; true");
+        assert!(js::<bool>(&rt, "shared.same && typeof shared.h === 'function' && L.alpha === 1"), "the start value is set before animate returns");
+        let alpha = |rt: &mut ScriptRuntime, dt: f32| rt.tick(1.0, dt).layers.iter().find(|l| l.id == 11).expect("layer a is watched").alpha;
+        assert_eq!(alpha(&mut rt, 0.5), 1.0, "one frame shows the start value");
+        assert_eq!(alpha(&mut rt, 0.5), 2.0);
+        assert_eq!(js::<i32>(&rt, "log.length"), 0);
+        assert_eq!(alpha(&mut rt, 0.75), 3.0, "the end is exact");
+        assert_eq!(js::<String>(&rt, "log.join()"), "complete,then");
+        assert!(!js::<bool>(&rt, "shared.h()"), "a finished animation cannot be cancelled");
+        assert!(js::<bool>(&rt, "shared.h.then(() => log.push('late')); log.pop() === 'late'"), "late callbacks run at once");
+        js::<bool>(&rt, "L.alpha = 9; true");
+        assert_eq!(alpha(&mut rt, 1.0), 9.0, "nothing writes after the end");
+        assert_eq!(js::<i32>(&rt, "log.length"), 2);
+    }
+
+    #[test]
+    fn animate_easing_curves() {
+        for (easing, want) in [("linear", [0.25, 0.75]), ("easeIn", [0.0625, 0.5625]), ("easeOut", [0.4375, 0.9375]), ("easeInOut", [0.125, 0.875])] {
+            let mut rt = tweens(&format!("tween_{easing}"));
+            js::<bool>(&rt, &format!("shared.o = {{ x: 0 }}; engine.animate(shared.o, 'x', 1, {{ milliseconds: 1000, easing: '{easing}' }}); true"));
+            rt.tick(0.0, 0.25);
+            let mut got = vec![];
+            for _ in 0..2 {
+                rt.tick(0.0, if got.is_empty() { 0.25 } else { 0.5 });
+                got.push(js::<f64>(&rt, "shared.o.x"));
+            }
+            assert!(near(&got, &want), "{easing}: {got:?}");
+        }
+        assert!(js::<bool>(&tweens("tween_consts"), "IEngineAnimationOptions.EASING_EASE_IN_OUT === 'easeInOut'"));
+    }
+
+    #[test]
+    fn animate_waits_for_the_delay_then_reads_the_current_value() {
+        let mut rt = tweens("tween_delay");
+        js::<bool>(&rt, "shared.o = { x: 0 }; engine.animate(shared.o, 'x', 20, { seconds: 1, delay: 500 });
+            shared.reads = 0; shared.v = new Vec2(1, 2); engine.animate(() => { shared.reads++; return shared.v; }, v => { shared.v = v; }, new Vec2(3, 4), { delayseconds: 0.5, delay: 9000, duration: 0 });
+            shared.s = { x: 7 }; engine.animate(shared.s, 'x', 1, 2, { delaymilliseconds: 500, delayseconds: 9, seconds: 0 }); true");
+        rt.tick(0.0, 0.1);
+        rt.tick(0.0, 0.4);
+        assert!(js::<bool>(&rt, "shared.reads === 0 && shared.o.x === 0 && shared.s.x === 7"), "a waiting animation neither reads nor writes");
+        js::<bool>(&rt, "shared.o.x = 10; true");
+        rt.tick(0.0, 0.3);
+        assert!(js::<bool>(&rt, "shared.reads === 1 && shared.v instanceof Vec2 && shared.v.x === 3 && shared.v.y === 4"), "zero duration ends right after the delay");
+        assert_eq!((js::<f64>(&rt, "shared.o.x"), js::<f64>(&rt, "shared.s.x")), (10.0, 1.0), "time past the delay is not carried over");
+        rt.tick(0.0, 0.5);
+        assert_eq!((js::<f64>(&rt, "shared.o.x"), js::<f64>(&rt, "shared.s.x")), (15.0, 2.0));
+    }
+
+    #[test]
+    fn animate_zero_duration() {
+        let mut rt = tweens("tween_zero");
+        js::<bool>(&rt, "shared.a = { x: 0 }; shared.b = { x: 0 };
+            engine.animate(shared.a, 'x', 5, { duration: 0, onComplete() { log.push('a'); } });
+            engine.animate(shared.b, 'x', 1, 5, { duration: 0, onComplete() { log.push('b'); } }); true");
+        assert!(js::<bool>(&rt, "shared.a.x === 0 && shared.b.x === 1"));
+        rt.tick(0.0, 0.1);
+        assert!(js::<bool>(&rt, "shared.a.x === 5 && shared.b.x === 1 && log.join() === 'a'"));
+        rt.tick(0.0, 0.1);
+        assert!(js::<bool>(&rt, "shared.b.x === 5 && log.join() === 'a,b'"));
+    }
+
+    #[test]
+    fn animate_replaces_and_cancels() {
+        let mut rt = tweens("tween_cancel");
+        js::<bool>(&rt, "shared.o = { x: 0, y: 0 }; const opt = n => ({ seconds: 1, onComplete() { log.push(n + ' complete'); }, onCancelled() { log.push(n + ' cancelled'); } });
+            shared.first = engine.animate(shared.o, 'x', 0, 10, opt('first'));
+            shared.other = engine.animate(shared.o, 'y', 0, 10, opt('other'));
+            shared.second = engine.animate(shared.o, 'x', 0, 100, Object.assign(opt('second'), { delay: 500 }));
+            shared.second.then(() => log.push('never'));
+            const get = () => 0, set = () => {};
+            shared.g1 = engine.animate(get, set, 1, opt('g1')); shared.g2 = engine.animate(get, set, 1, opt('g2')); shared.g3 = engine.animate(get, () => {}, 1, opt('g3')); true");
+        assert!(js::<bool>(&rt, "shared.first() === false && log.length === 0"), "a delayed animation replaces at once, and its callback waits");
+        rt.tick(0.0, 0.1);
+        assert_eq!(js::<String>(&rt, "log.join()"), "first cancelled,g1 cancelled");
+        assert!(js::<bool>(&rt, "shared.second() === true && shared.second() === false && shared.o.x === 0"));
+        rt.tick(0.0, 0.5);
+        assert!(js::<bool>(&rt, "shared.o.x === 0 && shared.o.y === 5"));
+        rt.tick(0.0, 0.5);
+        assert_eq!(js::<String>(&rt, "log.slice(2).join()"), "second cancelled,other complete,g2 complete,g3 complete");
+        assert!(js::<bool>(&rt, "shared.second.then(() => log.push('ignored')) === shared.second && !log.includes('ignored')"));
+    }
+
+    #[test]
+    fn animate_failures_cancel_only_that_animation() {
+        let mut rt = tweens("tween_fail");
+        js::<bool>(&rt, "shared.o = { x: 0 }; shared.n = 0;
+            engine.animate(() => 0, () => { throw new Error('setter'); }, 1, { seconds: 1, onComplete() { log.push('bad'); }, onCancelled() { log.push('cancelled'); throw new Error('callback'); } });
+            engine.animate(shared.o, 'x', 0, 1, { seconds: 0, onComplete() { log.push('complete'); } });
+            shared.late = { x: 0 }; engine.animate(shared.late, 'x', 1, { seconds: 1, delay: 100, onCancelled() { log.push('late cancelled'); } }); shared.late.x = 'text'; true");
+        rt.tick(0.0, 0.1);
+        rt.tick(0.0, 0.1);
+        rt.tick(0.0, 0.1);
+        assert_eq!(js::<String>(&rt, "log.join()"), "cancelled,complete,late cancelled");
+        assert_eq!(js::<String>(&rt, "shared.late.x"), "text");
+    }
+
+    #[test]
+    fn animate_vectors_start_from_copies_and_reach_the_renderer() {
+        let mut rt = tweens("tween_vec");
+        js::<bool>(&rt, "shared.from = new Vec3(0, 0, 0); shared.to = new Vec3(10, 20, 30);
+            shared.list = thisScene.enumerateLayers()[2]; engine.animate(shared.list, 'origin', shared.from, shared.to, { seconds: 1 }); shared.from.x = 99; shared.to.x = 99; true");
+        rt.tick(0.0, 0.1);
+        let p = rt.tick(0.0, 0.5);
+        assert_eq!(p.layers.iter().find(|l| l.id == 7).expect("the animated layer is watched").origin, [5.0, 10.0, 15.0]);
+        assert!(js::<bool>(&rt, "shared.list.origin instanceof Vec3"));
+        js::<bool>(&rt, "shared.q = { v: new Vec4(0, 0, 0, 0) }; engine.animate(shared.q, 'v', new Vec4(1, 2, 3, 4), { seconds: 0 }); true");
+        rt.tick(0.0, 0.1);
+        assert!(js::<bool>(&rt, "shared.q.v.w === 4 && shared.q.v.z === 3"));
+    }
+
+    #[test]
+    fn animate_started_in_init_waits_for_the_first_shown_frame() {
+        let mut rt = family("tween_init", "export function init(v) { engine.animate(thisLayer, 'alpha', 0, 1, { seconds: 1 }); return v; }");
+        let alphas: Vec<f32> = [0.0, 0.5, 0.5].iter().map(|&dt| rt.tick(0.0, dt).layers.iter().find(|l| l.id == 11).unwrap().alpha).collect();
+        assert_eq!(alphas, [0.0, 0.0, 0.5]);
+    }
+
+    #[test]
+    fn animate_wins_over_the_value_update_returns() {
+        let (sc, a) = fixture("tween_update", serde_json::json!([{"id": 1, "name": "t", "text": {"value": "x"}, "alpha": {"value": 1, "script": "
+            export function update(v) { if (shared.go) { engine.animate(thisLayer, 'alpha', 0, 1, { seconds: 1 }); shared.go = false; } return 0.75; }"}}]));
+        let mut rt = ScriptRuntime::new(&sc, &a).unwrap();
+        let _ = std::fs::remove_dir_all(&a.dir);
+        rt.tick(0.0, 0.0);
+        js::<bool>(&rt, "shared.go = true");
+        let alphas: Vec<f32> = [0.25, 0.25, 0.25, 0.5, 0.25].iter().map(|&dt| rt.tick(0.0, dt).layers[0].alpha).collect();
+        assert_eq!(alphas, [0.0, 0.25, 0.5, 1.0, 0.75]);
+    }
+
+    #[test]
+    fn animate_refuses_bad_calls() {
+        let rt = tweens("tween_errors");
+        js::<bool>(&rt, "globalThis.o = { x: 0, v: new Vec3(0, 0, 0), t: 'text' }; Object.defineProperty(o, 'ro', { value: 1 }); globalThis.s = { seconds: 1 }; true");
+        for (call, want) in [
+            ("engine.animate()", "engine.animate requires a target and property, or getter and setter, followed by [from,] to and options."),
+            ("engine.animate(o, 'x', 1)", "engine.animate requires a target and property, or getter and setter, followed by [from,] to and options."),
+            ("engine.animate(null, 'x', 1, s)", "engine.animate requires an object and property name, or getter and setter functions."),
+            ("engine.animate(() => 0, 'x', 1, s)", "engine.animate requires an object and property name, or getter and setter functions."),
+            ("engine.animate(o, 'x', 1, undefined)", "Animation options require milliseconds, seconds or duration."),
+            ("engine.animate(o, 'x', 1, {})", "Animation options require milliseconds, seconds or duration."),
+            ("engine.animate(o, 'x', 1, { seconds: -1 })", "Animation duration must be a finite, nonnegative number."),
+            ("engine.animate(o, 'x', 1, { milliseconds: NaN, seconds: 1 })", "Animation duration must be a finite, nonnegative number."),
+            ("engine.animate(o, 'x', 1, { seconds: 1, delay: Infinity })", "Animation delay must be a finite, nonnegative number."),
+            ("engine.animate(o, 'x', 1, { seconds: 1, easing: 'bounce' })", "Animation easing must be linear, easeIn, easeOut or easeInOut."),
+            ("engine.animate(o, 'x', 1, { seconds: 1, onComplete: 1 })", "Animation callbacks must be functions."),
+            ("engine.animate(o, 'x', NaN, s)", "Animation values must be finite."),
+            ("engine.animate(o, 'x', '1', s)", "Animation values must be numbers or Vec2, Vec3 or Vec4 objects."),
+            ("engine.animate(o, 'v', Object.assign(new Vec3(0, 0, 0), { y: NaN }), s)", "Animation vector components must be finite numbers."),
+            ("engine.animate(o, 'x', 0, new Vec3(1, 1, 1), s)", "Animation endpoints must have the same numeric or vector type."),
+            ("engine.animate(o, 'v', 1, s)", "Animation endpoints must match the target property's numeric or vector type."),
+            ("engine.animate(o, 'v', 1, 2, s)", "Animation endpoints must match the target property's numeric or vector type."),
+            ("engine.animate(o, 't', 1, s)", "Animation values must be numbers or Vec2, Vec3 or Vec4 objects."),
+            ("engine.animate(o, 'ro', 2, s)", "The animation property is not writable."),
+            ("engine.animate(L, 'parallaxDepth', new Vec2(1, 1), s)", "The animation property is not writable."),
+            ("engine.animate(o, 'x', 1, s).then(1)", "Animation then requires one callback function."),
+        ] {
+            assert_eq!(js::<String>(&rt, &format!("shared.throws(() => {{ {call}; }})")), want, "{call}");
+        }
+        assert!(js::<bool>(&rt, "o.x === 0 && o.v.x === 0"));
+        let rt = family("tween_global", "let e = ''; try { engine.animate({ x: 0 }, 'x', 1, { seconds: 1 }); } catch (x) { e = x.message; } shared.e = e;\nexport function init(v) { shared.h = engine.animate({ x: 0 }, 'x', 1, { seconds: 1 }); }");
+        assert_eq!(js::<String>(&rt, "shared.e"), "engine.animate must be called from a running script event or callback.");
+        assert_eq!(js::<String>(&rt, "typeof shared.h"), "function");
+    }
+
+    #[test]
+    fn layers_are_found_by_name_index_and_id() {
+        let rt = family("lookup", KEEP);
+        assert!(js::<bool>(&rt, "thisScene.getLayer('b').name === 'b' && thisScene.getLayer(1).name === 'b' && thisScene.getLayer('5').name === 'b' && thisScene.getLayer(0) === shared.layer"));
+        assert!(js::<bool>(&rt, "thisScene.getLayer('7').text === 'e'"), "a name wins over an id");
+        assert!(js::<bool>(&rt, "thisScene.getLayerByID('7').name === 'c' && thisScene.getLayerByID('b') === null && thisScene.getLayerByID('404') === null && thisScene.getLayerByID() === null"));
+        assert!(js::<bool>(&rt, "[-1, 5, 0.5, NaN, 'nope', '', null, undefined, {}, 'constructor'].every(x => thisScene.getLayer(x) === null)"));
+        assert_eq!(js::<String>(&rt, "['a', 'c', '5', '7', 3, thisScene.getLayer('d'), shared.layer, 'nope', 5, -1, null, undefined, {}, thisScene.createLayer()].map(x => thisScene.getLayerIndex(x)).join()"), "0,2,1,4,3,3,0,-1,-1,-1,-1,-1,-1,-1");
+        let mut rt = rt;
+        js::<bool>(&rt, "thisScene.getLayerByID('5').alpha = 0.5; true");
+        assert!(rt.tick(0.0, 0.0).layers.iter().any(|l| l.id == 5 && l.alpha == 0.5));
+    }
+
+    #[test]
+    fn layer_index_follows_script_made_layers() {
+        let (rt, _) = model_script("lookup_models", "const md = make({}); shared.made = thisScene.createLayer({ model: md, name: 'made' }, IScene.BEFORE); shared.md = md");
+        assert_eq!(js::<String>(&rt, "['first', 'made', shared.made, 'own', 'last', shared.md].map(x => thisScene.getLayerIndex(x)).join()"), "0,1,1,2,3,-1");
+        assert!(js::<bool>(&rt, "thisScene.getLayer(1) === shared.made && shared.made.getParent() === null && shared.made.getChildren().length === 0"));
+    }
+
+    #[test]
+    fn layers_know_their_parent_and_children() {
+        let mut rt = family("parents", KEEP);
+        assert!(js::<bool>(&rt, "const n = x => thisScene.getLayer(x); n('c').getParent() === n('b') && n('d').getParent() === n('c') && n('b').getParent() === null && n(4).getParent() === null"));
+        assert_eq!(js::<String>(&rt, "thisScene.enumerateLayers().map(l => l.getChildren().map(c => c.name).join('+')).join()"), ",c,d,,");
+        let ids = |p: &ScriptPatch| p.layers.iter().map(|l| l.id).collect::<HashSet<_>>();
+        let mut rt2 = family("parents_watch", KEEP);
+        js::<bool>(&rt2, "shared.kid = __layers[5].getChildren()[0]; shared.mum = __layers[8].getParent(); true");
+        assert_eq!(ids(&rt2.tick(0.0, 0.0)), HashSet::from([11]), "looking up relatives costs no patches");
+        js::<bool>(&rt2, "shared.kid.alpha = 0.5; true");
+        assert_eq!(ids(&rt2.tick(0.0, 0.0)), HashSet::from([11, 7]));
+        rt.tick(0.0, 0.0);
+    }
+
+    #[test]
+    fn transform_matrix_is_the_world_matrix() {
+        let (sc, a) = fixture("matrix", serde_json::json!([
+            {"id": 5, "name": "b", "origin": "10 0 0", "angles": "0 0 1.5707964", "scale": "2 2 2", "text": {"value": "b"}},
+            {"id": 7, "name": "c", "parent": 5, "origin": "1 2 3", "angles": "0.3 -0.4 0.5", "scale": "1 3 0.5", "text": {"value": "c", "script": "export function update(v) { return v; }"}},
+            {"id": 8, "name": "d", "parent": 7, "origin": "-4 5 6", "angles": "1 0.2 -2", "text": {"value": "d"}}
+        ]));
+        let meta = |id: i64| sc.all_layers.iter().find(|m| m.id == id).unwrap().xform.matrix();
+        let rt = ScriptRuntime::new(&sc, &a).unwrap();
+        let get = |rt: &ScriptRuntime, id: i64| js::<Vec<f64>>(rt, &format!("(() => {{ const m = __layers[{id}].getTransformMatrix(); return m instanceof Mat4 ? m.m : []; }})()"));
+        for (id, want) in [(5, meta(5)), (7, meta(5) * meta(7)), (8, meta(5) * meta(7) * meta(8))] {
+            let want: Vec<f64> = want.to_cols_array().iter().map(|v| *v as f64).collect();
+            assert!(near(&get(&rt, id), &want), "{id}: {:?} != {want:?}", get(&rt, id));
+        }
+        js::<bool>(&rt, "thisScene.getLayer('b').origin = new Vec3(0, 0, 50); true");
+        assert!((get(&rt, 7)[14] - 56.0).abs() < 1e-4, "a write to the parent shows at once");
+        // parents in a circle end instead of hanging
+        let mut sc = sc;
+        sc.all_layers[0].parent = Some(8);
+        let rt = ScriptRuntime::new(&sc, &a).unwrap();
+        assert_eq!(get(&rt, 5).len(), 16);
+        assert!(get(&rt, 5).iter().all(|v| v.is_finite()));
+        let _ = std::fs::remove_dir_all(&a.dir);
+    }
+
+    /// Runs `code` on layer `a` as `L` and returns its angles in degrees as the renderer gets them.
+    fn turned(rt: &mut ScriptRuntime, dt: f32, code: &str) -> [f64; 3] {
+        js::<bool>(rt, &format!("{code}; true"));
+        rt.tick(0.0, dt).layers.iter().find(|l| l.id == 11).unwrap().angles.map(|a| a.to_degrees() as f64)
+    }
+
+    #[test]
+    fn rotate_object_space_turns_around_the_layers_own_axes() {
+        let mut rt = tweens("rotate");
+        assert!(near(&turned(&mut rt, 0.0, "L.rotateObjectSpace(new Vec3(0, 0, Math.PI / 2))"), &[0.0, 0.0, 90.0]));
+        // around the layer's own X, which now points along the parent's Y
+        let got = turned(&mut rt, 0.0, "L.rotateObjectSpace(new Vec3(Math.PI / 6, 0, 0))");
+        assert!(near(&got, &[30.0, 0.0, 90.0]), "{got:?}");
+        let got = turned(&mut rt, 0.0, "L.angles = new Vec3(10, 20, 30); L.rotateObjectSpace(new Vec3(0.1, -0.2, 0.3))");
+        let xf = |a: [f32; 3]| scene::Xform { origin: [0.0; 3], angle: a[2], angles: a, scale: [1.0; 3] }.rotation();
+        let want = xf([10f32, 20.0, 30.0].map(f32::to_radians)) * xf([0.1, -0.2, 0.3]);
+        assert!(xf(got.map(|v| v.to_radians() as f32)).abs_diff_eq(want, 1e-4), "{got:?}");
+        let same = turned(&mut rt, 0.0, "L.rotateObjectSpace(Object.assign(new Vec3(0, 0, 0), { x: NaN })); L.rotateObjectSpace(); L.rotateObjectSpace(null)");
+        assert!(near(&same, &got), "a broken angle changes nothing");
+    }
+
+    #[test]
+    fn look_at_points_the_layers_z_axis_at_the_target() {
+        let mut rt = tweens("lookat");
+        let z_up = |a: [f64; 3]| {
+            let a = a.map(|v| v.to_radians() as f32);
+            let r = scene::Xform { origin: [0.0; 3], angle: a[2], angles: a, scale: [1.0; 3] }.rotation();
+            (r.transform_vector3(glam::Vec3::Z), r.transform_vector3(glam::Vec3::Y))
+        };
+        let v = glam::Vec3::new;
+        let (z, y) = z_up(turned(&mut rt, 0.0, "L.origin = new Vec3(1, 2, 3); L.lookAt(new Vec3(4, 6, 3))"));
+        assert!(z.abs_diff_eq(v(0.6, 0.8, 0.0), 1e-4) && y.abs_diff_eq(v(-0.8, 0.6, 0.0), 1e-4), "{z} {y}");
+        let (z, y) = z_up(turned(&mut rt, 0.0, "L.lookAtYaw(new Vec3(4, 60, 7))"));
+        assert!(z.abs_diff_eq(v(0.6, 0.0, 0.8), 1e-4) && y.abs_diff_eq(v(0.0, 1.0, 0.0), 1e-4), "yaw keeps the layer level: {z} {y}");
+        let (z, y) = z_up(turned(&mut rt, 0.0, "L.lookAt(new Vec3(5, 2, 3), new Vec3(0, 0, 2))"));
+        assert!(z.abs_diff_eq(v(1.0, 0.0, 0.0), 1e-4) && y.abs_diff_eq(v(0.0, 0.0, 1.0), 1e-4), "{z} {y}");
+        let before = turned(&mut rt, 0.0, "");
+        for bad in ["L.origin", "new Vec3(1, 2, 9), new Vec3(0, 0, 1)", "", "null", "new Vec3(5, 5, 5), new Vec3(0, 0, 0)", "Object.assign(new Vec3(1, 1, 1), { y: Infinity })"] {
+            for f in ["lookAt", "lookAtYaw"] {
+                assert!(near(&turned(&mut rt, 0.0, &format!("L.{f}({bad})")), &before), "{f}({bad})");
+            }
+        }
+    }
+
+    #[test]
+    fn smooth_look_at_turns_at_most_the_given_speed() {
+        let mut rt = tweens("lookat_smooth");
+        rt.tick(0.0, 0.5);
+        // from +Z to +X is a quarter turn around Y
+        let turn = "L.lookAtSmooth(new Vec3(10, 0, 0), 60)";
+        assert!(near(&turned(&mut rt, 0.5, turn), &[0.0, 30.0, 0.0]));
+        assert!(near(&turned(&mut rt, 0.5, turn), &[0.0, 60.0, 0.0]));
+        let done = turned(&mut rt, 0.5, turn);
+        assert!((done[1] - 90.0).abs() < 0.05, "{done:?}");
+        assert!((turned(&mut rt, 0.5, turn)[1] - 90.0).abs() < 0.05, "it stays there");
+        let got = turned(&mut rt, 0.5, "L.angles = new Vec3(0, 0, 0); L.lookAtSmooth(new Vec3(10, 0, 0), 0)");
+        assert!(near(&got, &[0.0; 3]));
+        let got = turned(&mut rt, 0.1, "L.lookAtYawSmooth(new Vec3(10, 50, 0), 90)");
+        assert!(near(&got, &[0.0, 45.0, 0.0]), "{got:?}");
+        let got = turned(&mut rt, 0.0, "L.angles = new Vec3(0, 0, 0); L.lookAtYawSmooth(new Vec3(10, 50, 0))");
+        assert!(near(&got, &[0.0, 36.0, 0.0]), "360 degrees a second by default: {got:?}");
+        assert!(near(&turned(&mut rt, 0.0, "L.lookAtSmooth(new Vec3(-10, 0, 0))"), &got), "no time, no turn");
+        for bad in ["-1", "NaN", "Infinity", "'fast'"] {
+            for f in ["lookAtSmooth", "lookAtYawSmooth"] {
+                assert_eq!(js::<String>(&rt, &format!("shared.throws(() => L.{f}(new Vec3(1, 0, 0), {bad}))")), "Turn speed must be a finite non-negative number.");
+            }
+        }
+    }
+
+    #[test]
+    fn set_material_property_reaches_every_pass_of_the_effect() {
+        let (sc, a) = fixture_with("matprop", &[
+            ("effects/t/effect.json", r#"{"passes": [{"material": "materials/t.json"}, {"material": "materials/t.json"}]}"#),
+            ("effects/u/effect.json", r#"{"passes": [{"material": "materials/t.json"}]}"#),
+            ("materials/t.json", r#"{"passes": [{"shader": "t"}]}"#),
+            ("models/i.json", r#"{"material": "materials/t.json"}"#),
+        ], serde_json::json!([{"id": 1, "name": "i", "image": "models/i.json", "size": "8 8", "effects": [
+            {"file": "effects/u/effect.json", "name": "first"},
+            {"file": "effects/t/effect.json", "name": "fx", "passes": [{"constantshadervalues": {"alpha": {"value": 0.5, "script": "export function init(v) { shared.fx = thisLayer.getEffect('fx'); }\nexport function update(v) { shared.seen = v; }"}}}]}
+        ]}]));
+        let mut rt = ScriptRuntime::new(&sc, &a).unwrap();
+        let _ = std::fs::remove_dir_all(&a.dir);
+        rt.tick(0.0, 0.0);
+        let fx = |rt: &mut ScriptRuntime, call: &str| {
+            js::<bool>(rt, &format!("shared.fx.setMaterialProperty({call}); true"));
+            rt.tick(0.1, 0.1).fx.iter().map(|f| (f.obj_id, f.fx_idx, f.pass_idx, f.name.to_lowercase(), f.vals, f.len)).collect::<Vec<_>>()
+        };
+        let both = |name: &str, vals: [f32; 4], len: usize| vec![(1, 1, 0, name.to_string(), vals, len), (1, 1, 1, name.to_string(), vals, len)];
+        assert_eq!(fx(&mut rt, "'tint', new Vec4(1, 2, 3, 4)"), both("tint", [1.0, 2.0, 3.0, 4.0], 4));
+        assert_eq!(fx(&mut rt, "'size', new Vec2(5, 6)"), both("size", [5.0, 6.0, 0.0, 0.0], 2));
+        assert_eq!(fx(&mut rt, "'color', new Vec3(7, 8, 9)"), both("color", [7.0, 8.0, 9.0, 0.0], 3));
+        assert_eq!(fx(&mut rt, "'color', 2"), both("color", [2.0, 0.0, 0.0, 0.0], 1), "the type follows the last value");
+        assert_eq!(fx(&mut rt, "'Alpha', 0.25"), both("alpha", [0.25, 0.0, 0.0, 0.0], 1));
+        rt.tick(0.2, 0.1);
+        assert_eq!(js::<f64>(&rt, "shared.seen"), 0.25, "a script on that constant sees the new value");
+        for bad in ["'tint', NaN", "'tint', 'red'", "'tint', null", "'tint', {}", "'tint'", "undefined, 1", "'tint', Object.assign(new Vec3(1, 1, 1), { z: Infinity })"] {
+            assert!(fx(&mut rt, bad).is_empty(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn resize_screen_is_called_on_changes_but_not_for_the_first_size() {
+        let mut rt = family("resize", "export function init(v) { shared.sizes = []; return v; }\nexport function resizeScreen(size) { shared.sizes.push(size instanceof Vec2, size.x, size.y, engine.screenResolution.x); }");
+        let sizes = |rt: &ScriptRuntime| js::<String>(rt, "shared.sizes.join()");
+        rt.set_screen([1280.0, 1024.0]);
+        rt.set_screen([1280.0, 1024.0]);
+        rt.set_screen([f32::NAN, 0.0]);
+        assert_eq!(sizes(&rt), "");
+        rt.set_screen([800.0, 600.0]);
+        rt.set_screen([800.0, 600.0]);
+        assert_eq!(sizes(&rt), "true,800,600,800");
+        // the first size may be the one the scene already has
+        let mut rt = family("resize_same", "export function init(v) { shared.sizes = []; return v; }\nexport function resizeScreen(size) { shared.sizes.push(size.x); throw new Error('ignored'); }");
+        let first = rt.screen;
+        rt.set_screen(first);
+        rt.set_screen([800.0, 600.0]);
+        assert_eq!(sizes(&rt), "800");
+    }
+
+    #[test]
+    fn media_status_comes_once_after_init_and_properties_carry_a_content_type() {
+        let mut rt = family("media_status", "export function init(v) { shared.log = ['init']; return v; }
+            export function mediaStatusChanged(e) { shared.log.push('status', e.enabled); }
+            export function mediaPropertiesChanged(e) { shared.log.push(typeof e.contentType, e.contentType.length, e.title); }");
+        assert!(rt.uses_media);
+        rt.tick(0.0, 0.0);
+        rt.media(&MediaEvent::Properties { title: "song".into(), artist: String::new(), album: String::new() });
+        assert_eq!(js::<String>(&rt, "shared.log.join()"), "init,status,true,string,0,song");
+        assert!(family("media_status_only", "export function mediaStatusChanged() {}").uses_media);
+        assert!(!family("media_status_none", KEEP).uses_media);
     }
 }
