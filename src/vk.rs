@@ -276,6 +276,10 @@ impl Gpu {
         msaa.resolve_samples(self.msaa_sample_counts)
     }
 
+    pub fn max_ubo_range(&self) -> u64 {
+        unsafe { self._instance.get_physical_device_properties(self.pdev).limits.max_uniform_buffer_range as u64 }
+    }
+
     pub fn surface(&self, display: *mut std::ffi::c_void, wl_surface: *mut std::ffi::c_void) -> R<vk::SurfaceKHR> {
         Ok(unsafe { self.wl_fn.create_wayland_surface(&vk::WaylandSurfaceCreateInfoKHR::default().display(display as _).surface(wl_surface as _), None)? })
     }

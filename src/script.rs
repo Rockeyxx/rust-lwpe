@@ -83,6 +83,8 @@ pub struct ScriptPatch {
     pub fx: Vec<FxPatch>,
     pub anims: Vec<AnimPatch>,
     pub sounds: Vec<(i64, SoundCmd)>,
+    /// Layers that changed parents, and the new one.
+    pub parents: Vec<(i64, Option<i64>)>,
     pub fx_vis: Vec<(i64, usize, bool)>,
     /// Commands scripts sent to keyframe timelines: (track index, command).
     pub timeline: Vec<(usize, Cmd)>,
@@ -245,10 +247,14 @@ globalThis.__watchOnWrite = function(l) {
 };
 // The layer a script means by an index, a name, an ID string or the layer itself, or null.
 globalThis.__findLayer = function(which) {
-  if (typeof which === 'number') return Number.isInteger(which) && which >= 0 && which < globalThis.__order.length ? globalThis.__order[which] : null;
-  if (typeof which === 'string') return globalThis.__layersByName[which] || globalThis.__layers[which] || null;
-  return globalThis.__layerOf.get(which) || null;
+  if (typeof which === 'number') return Number.isInteger(which) && which >= 0 && which < globalThis.__order.length ? __alive(globalThis.__order[which]) : null;
+  if (typeof which === 'string') return __alive(globalThis.__layersByName[which]) || __alive(globalThis.__layers[which]);
+  return __alive(globalThis.__layerOf.get(which));
 };
+// destroyLayer hides a layer from lookups at once; those in __doomed keep their place until the frame's scripts have run.
+globalThis.__gone = new WeakSet();
+globalThis.__doomed = [];
+function __alive(l) { return l && !globalThis.__gone.has(l) ? l : null; }
 // `thisObject` of a script on a layer property: the layer, with a getAnimation() that means that property.
 globalThis.__boundLayer = function(l, getAnimation) {
   const p = globalThis.__markValid(new Proxy(l, { get(t, k) { return k === 'getAnimation' ? getAnimation : t[k]; } }));
@@ -314,9 +320,19 @@ function __constantValue(v) {
   return c.every(Number.isFinite) ? new T(...c) : undefined;
 }
 function __components(v, T) { return ['x', 'y', 'z', 'w'].slice(0, T === Vec2 ? 2 : T === Vec3 ? 3 : 4).map(k => v[k]); }
-globalThis.__fxVis = (objId, fxIdx, v) => globalThis.__fxvByKey[objId + ':' + fxIdx] || (globalThis.__fxvByKey[objId + ':' + fxIdx] = globalThis.__fxvList[globalThis.__fxvList.push(globalThis.__markValid({ objId, fxIdx, _v: v, dirty: false,
+// The passes of each effect of an object as { path, vals() } of their material, or null for a copy; only when a script calls getMaterial.
+globalThis.__fxMaterials = {};
+globalThis.__fxMaterial = function(objId, fxIdx, which) {
+  const all = globalThis.__fxMaterials[objId]?.[fxIdx] || [];
+  const i = typeof which === 'string' ? all.findLastIndex(m => m && m.path.toLowerCase() === which.toLowerCase()) : which;
+  const m = Number.isInteger(i) ? all[i] : null;
+  return m ? m.object || (m.object = globalThis.__fxObject(objId, fxIdx, i, m.vals())) : null;
+};
+globalThis.__fxVis = (objId, fxIdx, v, name) => globalThis.__fxvByKey[objId + ':' + fxIdx] || (globalThis.__fxvByKey[objId + ':' + fxIdx] = globalThis.__fxvList[globalThis.__fxvList.push(globalThis.__markValid({ objId, fxIdx, name, _v: v, dirty: false,
   get visible() { return this._v; }, set visible(x) { if (typeof x === 'boolean' && x !== this._v) { this._v = x; this.dirty = true; } },
   setMaterialProperty(name, v) { globalThis.__setMaterialProperty(this, name, v); },
+  getMaterialCount() { return globalThis.__fxPasses[objId]?.[fxIdx] | 0; },
+  getMaterial(which) { return globalThis.__fxMaterial(objId, fxIdx, which); },
   setShaderConstantValue() {}, getShaderConstantValue() { return 0; } })) - 1]);
 globalThis.__animSlots = Object.create(null);
 globalThis.__animList = [];
@@ -343,7 +359,7 @@ globalThis.engine = {
   isLandscape() { return globalThis.engine.screenResolution.x >= globalThis.engine.screenResolution.y; },
   isScreensaver() { return false; },
   isObjectValid(object) {
-    return object !== null && typeof object === 'object' && globalThis.__validObjects.has(object);
+    return object !== null && typeof object === 'object' && [object, globalThis.__layerOf.get(object) || object].every(o => globalThis.__validObjects.has(o));
   },
   openUserShortcut() {},
   // IAssetHandle is the registered path (lib.sceneScript.d.ts)
@@ -390,17 +406,25 @@ globalThis.thisScene = {
     return l;
   },
   getLayerByID(id) {
-    const l = typeof id === 'string' || typeof id === 'number' ? globalThis.__layers[id] : null;
+    const l = typeof id === 'string' || typeof id === 'number' ? __alive(globalThis.__layers[id]) : null;
     if (!l) return null;
     globalThis.__watchId(l.id);
     return l;
   },
   getLayerIndex(which) { return globalThis.__order.indexOf(globalThis.__findLayer(which)); },
   getLayerCount() {
-    return globalThis.__order.length;
+    return globalThis.__order.length - globalThis.__doomed.length;
   },
   enumerateLayers() {
-    return globalThis.__order.map(l => globalThis.__watchOnWrite(l));
+    return globalThis.__order.filter(__alive).map(l => globalThis.__watchOnWrite(l));
+  },
+  destroyLayer(which) {
+    if (globalThis.__globalScope) throw new Error('destroyLayer cannot be called from global scope.');
+    const l = globalThis.__findLayer(which);
+    if (!l) return false;
+    globalThis.__gone.add(l);
+    globalThis.__doomed.push(l);
+    return true;
   },
   getAnimation(n) { return globalThis.__tlFind(n); },
   getInitialLayerConfig(name) {
@@ -592,10 +616,14 @@ globalThis.__makeLayer = function(id, name, visible, alpha, c, o, s, a, sz, text
     __texDur: [],
     __parent: parent,
     getParent() {
-      const p = l.__parent === null ? undefined : globalThis.__layers[l.__parent];
+      const p = l.__parent === null ? null : __alive(globalThis.__layers[l.__parent]);
       return p ? globalThis.__watchOnWrite(p) : null;
     },
-    getChildren() { return globalThis.__order.filter(c => c.__parent === l.id).map(globalThis.__watchOnWrite); },
+    getChildren() { return globalThis.__order.filter(c => c.__parent === l.id && __alive(c)).map(globalThis.__watchOnWrite); },
+    // rust-lwpe reads no attachments, so naming one does what it does in Wallpaper Engine on a parent without it
+    setParent(parent, attachment, adjustTransforms) {
+      if (!__attach(l, globalThis.__findLayer(parent), attachment === true || adjustTransforms === true)) throw new Error('Invalid parent configuration.');
+    },
     getTransformMatrix() { return globalThis.__worldMatrix(l); },
     rotateObjectSpace(angles) {
       const a = __xyz(angles);
@@ -607,7 +635,7 @@ globalThis.__makeLayer = function(id, name, visible, alpha, c, o, s, a, sz, text
     lookAtYawSmooth(center, turnSpeed, up) { __turn(l, turnSpeed, __aim(l, center, up, true)); },
     getEffect(n) {
       const e = (globalThis.__fxByName[l.id] || {})[n];
-      return e ? globalThis.__fxVis(l.id, e[0], e[1]) : { visible: true, setMaterialProperty(){}, setShaderConstantValue(){}, getShaderConstantValue(){ return 0; } };
+      return e ? globalThis.__fxVis(l.id, e[0], e[1], n) : { visible: true, setMaterialProperty(){}, setShaderConstantValue(){}, getShaderConstantValue(){ return 0; } };
     },
     getTextureAnimation() {
       return l.__ta || (l.__ta = globalThis.__texAnim(l));
@@ -644,6 +672,8 @@ function __layerRotation(l) {
 function __mul3(a, b) {
   return b.map((_, i) => { const c = i - i % 3, r = i % 3; return a[r] * b[c] + a[3 + r] * b[c + 1] + a[6 + r] * b[c + 2]; });
 }
+function __dot(a, b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
+function __cross(a, b) { return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]; }
 function __setRotation(l, r) {
   if (!r) return;
   const z = Math.atan2(r[1], r[0]), y = Math.atan2(-r[2], Math.hypot(r[5], r[8]));
@@ -657,17 +687,15 @@ function __setRotation(l, r) {
 function __aim(l, center, up, yawOnly) {
   const c = __xyz(center), u = up === undefined ? [0, 1, 0] : __xyz(up);
   if (!c || !u) return null;
-  const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-  const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
   const unit = v => { const n = Math.hypot(v[0], v[1], v[2]); return n > 1e-6 ? v.map(x => x / n) : null; };
   const n = unit(u);
   if (!n) return null;
   const o = __toVec3(l.origin, new Vec3(0, 0, 0));
   let d = [c[0] - o.x, c[1] - o.y, c[2] - o.z];
-  if (yawOnly) { const k = dot(n, d); d = d.map((x, i) => x - n[i] * k); }
-  if (!(dot(d, d) > 1.1920929e-7)) return null;
-  const z = unit(d), x = z && unit(cross(n, z));
-  return x && [...x, ...cross(z, x), ...z];
+  if (yawOnly) { const k = __dot(n, d); d = d.map((x, i) => x - n[i] * k); }
+  if (!(__dot(d, d) > 1.1920929e-7)) return null;
+  const z = unit(d), x = z && unit(__cross(n, z));
+  return x && [...x, ...__cross(z, x), ...z];
 }
 // Turns towards rotation `to` by at most `speed` degrees a second, the short way round.
 function __turn(l, speed = 360, to) {
@@ -699,12 +727,43 @@ function __quat(r) {
   const q = all.reduce((best, v, i) => v[i] > best[0] ? [v[i], v] : best, [-1, null])[1], n = Math.hypot(...q);
   return q.map(v => v / n);
 }
+// The layer, its parent and so on to the top; a scene file can make layers parents of each other.
+function __lineage(l) {
+  const out = [];
+  for (; l && !out.includes(l); l = l.__parent === null ? null : globalThis.__layers[l.__parent]) out.push(l);
+  return out;
+}
+// Gives the layer the parent `p`, or none for null, as wallpaper64.exe does. `keep` changes its own transform so that it stays
+// where it is. A layer that would sit inside itself ends up without a parent, and the result is false.
+globalThis.__reparented = new Set();
+function __attach(l, p, keep) {
+  const ok = !__lineage(p).includes(l), old = l.__parent === null ? null : (globalThis.__layers[l.__parent] || null);
+  if (!ok) p = null;
+  if (p === old) return ok;
+  const turn = l => __lineage(l).map(__layerRotation).reduce((m, r) => __mul3(r, m), [1, 0, 0, 0, 1, 0, 0, 0, 1]);
+  const world = l => globalThis.__worldMatrix(l).m, col = (m, i) => m.slice(4 * i, 4 * i + 3);
+  keep = keep && ok && { at: col(world(l), 3), cols: [0, 1, 2].map(i => col(world(l), i)), turn: turn(l) };
+  l.__parent = p ? p.id : null;
+  globalThis.__reparented.add(l);
+  globalThis.__watchId(l.id);
+  if (!keep) return ok;
+  const m = p ? world(p) : new Mat4().m, r = turn(p), [a, b, c] = [0, 1, 2].map(i => col(m, i));
+  const d = keep.at.map((v, i) => v - m[12 + i]), det = __dot(a, __cross(b, c));
+  const vol = Math.hypot(...a) * Math.hypot(...b) * Math.hypot(...c);
+  if (vol > 1e-12 && Math.abs(det) > 1e-6 * vol) {
+    const at = [__dot(d, __cross(b, c)), __dot(a, __cross(d, c)), __dot(a, __cross(b, d))].map(v => v / det);
+    if (at.every(Number.isFinite)) l.origin = new Vec3(...at);
+  }
+  __setRotation(l, __mul3([r[0], r[3], r[6], r[1], r[4], r[7], r[2], r[5], r[8]], keep.turn));
+  l.scale = new Vec3(1, 1, 1);
+  const now = world(l);
+  l.scale = new Vec3(...[0, 1, 2].map(i => { const nc = col(now, i), den = __dot(nc, nc); return den > 1e-12 ? __dot(keep.cols[i], nc) / den : 1; }));
+  return ok;
+}
 // The product of the layer's and its parents' transforms, as a Mat4 (column-major, moves points from the layer to the world).
 globalThis.__worldMatrix = function(layer) {
   let m = null;
-  const seen = new Set(); // a scene file can make layers parents of each other
-  for (let l = layer; l && !seen.has(l); l = l.__parent === null ? null : globalThis.__layers[l.__parent]) {
-    seen.add(l);
+  for (const l of __lineage(layer)) {
     globalThis.__watchId(l.id); // keyframe timelines only write to watched layers
     const r = __layerRotation(l), s = __toVec3(l.scale, new Vec3(1, 1, 1)), o = __toVec3(l.origin, new Vec3(0, 0, 0));
     const own = [r[0] * s.x, r[1] * s.x, r[2] * s.x, 0, r[3] * s.y, r[4] * s.y, r[5] * s.y, 0, r[6] * s.z, r[7] * s.z, r[8] * s.z, 0, o.x, o.y, o.z, 1];
@@ -895,6 +954,30 @@ globalThis.__runTweens = function(each) {
     t.state = 'completed';
   }
 };
+// Takes the layers destroyLayer marked out of the scene; their children stay, without a parent. The renderer still holds what it
+// loaded for them, so they stay watched: hidden, black (so that a lamp goes out) and silent, whatever writes to them.
+globalThis.__bury = function() {
+  const names = globalThis.__layersByName, order = globalThis.__order;
+  for (const l of globalThis.__doomed.splice(0)) {
+    for (const s of globalThis.__scripts) {
+      if (s.layer === l && s.mod._destroy) { try { s.mod._destroy(); } catch(_) {} }
+    }
+    globalThis.__scripts = globalThis.__scripts.filter(s => s.layer !== l);
+    for (const t of globalThis.__tweens.filter(t => t.target === l)) __tweenEnd(t, 'cancelled');
+    for (const c of [...order.filter(c => c.__parent === l.id), l]) __attach(c, null, false);
+    order.splice(order.indexOf(l), 1);
+    for (const n of Object.keys(names).filter(n => names[n] === l)) {
+      names[n] = order.find(o => o.name === n);
+    }
+    globalThis.__validObjects.delete(l);
+    l.stop();
+    l.play = () => {};
+    l.visible = false; // ends __watchOnWrite's stand-ins
+    Object.defineProperty(l, 'visible', { get() { return false; }, set() {} });
+    Object.defineProperty(l, 'color', { get() { return new Vec3(0, 0, 0); }, set() {} });
+    globalThis.__watchId(l.id);
+  }
+};
 globalThis.engine.animate = function(target, key, ...rest) {
   if (globalThis.__globalScope) throw new Error('engine.animate must be called from a running script event or callback.');
   if (rest.length !== 2 && rest.length !== 3) throw new Error('engine.animate requires a target and property, or getter and setter, followed by [from,] to and options.');
@@ -937,6 +1020,7 @@ globalThis.engine.animate = function(target, key, ...rest) {
   if (from && wait === 0) __tweenWrite(t, 0); // when this throws, the one already running goes on
   const old = running(); // looked up again, as a setter can start or cancel animations
   if (old) __tweenEnd(old, 'cancelled');
+  else if (globalThis.__tweens.length >= globalThis.__limits.tweens) throw new Error('Too many animations.');
   if (layer) globalThis.__watchId(layer.id);
   globalThis.__tweens.push(t);
   const handle = () => {
@@ -1032,6 +1116,7 @@ globalThis.__tickAll = function(time, dt, loading) {
       if (t.held && t.from && t.wait === 0) __tweenWrite(t, 0); // update() may have overwritten the start value
       t.held = false;
     });
+    globalThis.__bury();
   }
 };
 "#;
@@ -1352,6 +1437,15 @@ fn fx_values(sc: &Scene, obj_id: i64, fx_idx: usize, pass_idx: usize) -> String 
     out
 }
 
+/// The material file of each pass `scene::load` kept of an effect, None for a copy pass. Empty when the file does not match the passes.
+fn material_paths(assets: &Assets, fx: &scene::EffectSpec) -> Vec<Option<String>> {
+    let j = assets.json_in(Some(&fx.effect_dir), &format!("{}/effect.json", fx.effect_dir));
+    let str_of = |p: &serde_json::Value, k: &str| p.get(k).and_then(serde_json::Value::as_str).map(str::to_string);
+    let passes = j.as_ref().and_then(|j| j.get("passes")).and_then(serde_json::Value::as_array);
+    let paths: Vec<_> = passes.into_iter().flatten().map(|p| str_of(p, "material")).zip(passes.into_iter().flatten()).filter(|(m, p)| m.is_some() || str_of(p, "command").as_deref() == Some("copy")).map(|(m, _)| m).collect();
+    if paths.len() == fx.passes.len() { paths } else { vec![] }
+}
+
 impl ScriptRuntime {
     pub fn new(sc: &Scene, assets: &Assets) -> Result<Self, String> {
         let rt = Runtime::new().map_err(|e| format!("quickjs runtime: {e}"))?;
@@ -1398,6 +1492,22 @@ impl ScriptRuntime {
             eval_str(&format!("globalThis.__fxByName = {};", serde_json::to_string(&fx_names).unwrap_or_else(|_| "{}".into())), "fx names")?;
             let fx_passes: HashMap<i64, Vec<usize>> = fx_layers().map(|(id, fx)| (id, fx.iter().map(|e| e.passes.len()).collect())).collect();
             eval_str(&format!("globalThis.__fxPasses = {};", serde_json::to_string(&fx_passes).unwrap_or_else(|_| "{}".into())), "fx passes")?;
+            if sc.scripts.iter().any(|b| b.source.contains("getMaterial")) {
+                for (id, fx) in fx_layers() {
+                    let mut all = String::new();
+                    for (k, e) in fx.iter().enumerate() {
+                        all.push('[');
+                        for (i, path) in material_paths(assets, e).into_iter().enumerate() {
+                            let _ = match path {
+                                Some(p) => write!(all, "{{ path: {}, vals: () => ({}) }},", serde_json::Value::from(p), fx_values(sc, id, k, i)),
+                                None => write!(all, "null,"),
+                            };
+                        }
+                        all.push_str("],");
+                    }
+                    eval_str(&format!("__fxMaterials[{id}] = [{all}];"), "fx materials")?;
+                }
+            }
             // a 3D scene has no 2D canvas, so canvasSize is (0, 0) there (lib.sceneScript.d.ts)
             let canvas = if sc.ortho { [sc.width, sc.height] } else { [0.0; 2] };
             let cam = sc.camera.unwrap_or(scene::Camera { eye: [0.0; 3], center: [0.0, 0.0, -1.0], up: [0.0, 1.0, 0.0] });
@@ -1412,9 +1522,6 @@ impl ScriptRuntime {
                 "scene init",
             )?;
 
-            for s in sc.sounds.iter().filter(|s| !s.silent) {
-                let _ = eval_str(&format!("if (__layers[{0}]) __layers[{0}].__playing = true;", s.id), "sound state");
-            }
             for m in &sc.all_layers {
                 let nj = serde_json::to_string(&m.name).unwrap_or_else(|_| "\"\"".into());
                 let tj = serde_json::to_string(m.text.as_deref().unwrap_or("")).unwrap_or_else(|_| "\"\"".into());
@@ -1433,6 +1540,10 @@ impl ScriptRuntime {
                     m.parent.map_or("null".into(), |p| p.to_string())
                 );
                 let _ = eval_str(&call, "layer reg");
+            }
+            for s in &sc.sounds {
+                let volume = if s.volume.is_finite() { s.volume } else { 1.0 };
+                let _ = eval_str(&format!("if (__layers[{0}]) Object.assign(__layers[{0}], {{ volume: {volume}, __playing: {1} }});", s.id, !s.silent), "sound state");
             }
 
             if sc.scripts.iter().any(|b| b.source.contains("getAnimation")) && !sc.timelines.is_empty() {
@@ -1500,7 +1611,8 @@ impl ScriptRuntime {
                     }
                     ScriptTarget::FxVisible { obj_id, fx_idx } => {
                         let iv = matches!(b.initial, ScriptVal::Num(n) if n != 0.0);
-                        (3, *obj_id, format!("fxv: __fxVis({obj_id}, {fx_idx}, {iv})"))
+                        let name = fx_layers().find(|(id, _)| id == obj_id).and_then(|(_, fx)| fx.get(*fx_idx)).map_or("", |e| &e.name);
+                        (3, *obj_id, format!("fxv: __fxVis({obj_id}, {fx_idx}, {iv}, {})", serde_json::Value::from(name)))
                     }
                     ScriptTarget::AnimRate { obj_id, anim_idx } => {
                         let iv = match b.initial { ScriptVal::Num(n) => n, _ => 1.0 };
@@ -1509,7 +1621,7 @@ impl ScriptRuntime {
                             2,
                             *obj_id,
                             format!(
-                                "prop: 'rate', anim: (__animSlots[{kj}] || (__animSlots[{kj}] = globalThis.__animList[globalThis.__animList.push({{ objId: {obj_id}, animIdx: {anim_idx}, rate: {iv}, blend: 1.0, dirty: false }}) - 1]))"
+                                "prop: 'rate', anim: (__animSlots[{kj}] || (__animSlots[{kj}] = globalThis.__animList[globalThis.__animList.push({{ objId: {obj_id}, animIdx: {anim_idx}, rate: {iv}, blend: null, dirty: false }}) - 1]))"
                             ),
                         )
                     }
@@ -1520,7 +1632,7 @@ impl ScriptRuntime {
                             2,
                             *obj_id,
                             format!(
-                                "prop: 'blend', anim: (__animSlots[{kj}] || (__animSlots[{kj}] = globalThis.__animList[globalThis.__animList.push({{ objId: {obj_id}, animIdx: {anim_idx}, rate: 1.0, blend: {iv}, dirty: false }}) - 1]))"
+                                "prop: 'blend', anim: (__animSlots[{kj}] || (__animSlots[{kj}] = globalThis.__animList[globalThis.__animList.push({{ objId: {obj_id}, animIdx: {anim_idx}, rate: null, blend: {iv}, dirty: false }}) - 1]))"
                             ),
                         )
                     }
@@ -1563,6 +1675,7 @@ impl ScriptRuntime {
       _update: (typeof update === 'function') ? update : null,
       _applyUser: (typeof applyUserProperties === 'function') ? applyUserProperties : null,
       _applyGeneral: (typeof applyGeneralSettings === 'function') ? applyGeneralSettings : null,
+      _destroy: (typeof destroy === 'function') ? destroy : null,
       _resize: (typeof resizeScreen === 'function') ? resizeScreen : null,
       _on: {{ cursorEnter: typeof cursorEnter === 'function' && cursorEnter, cursorLeave: typeof cursorLeave === 'function' && cursorLeave,
         cursorMove: typeof cursorMove === 'function' && cursorMove, cursorDown: typeof cursorDown === 'function' && cursorDown,
@@ -1743,6 +1856,9 @@ impl ScriptRuntime {
                 .map(|c| (c[0] as i64, match c[1] as u8 { 0 => SoundCmd::Play((c[2] >= 0.0).then_some(c[2] as f32)), 1 => SoundCmd::Pause, _ => SoundCmd::Stop }))
                 .collect();
 
+            let moved: Vec<Vec<Option<i64>>> = ctx.eval("(() => { const r = [...__reparented].map(l => [l.id, l.__parent]); __reparented.clear(); return r; })()").unwrap_or_default();
+            out.parents = moved.iter().filter_map(|m| Some(((*m.first()?)?, *m.get(1)?))).collect();
+
             let cmds: Vec<f64> = ctx.eval("__animCmds.splice(0)").unwrap_or_default();
             out.timeline = cmds
                 .as_chunks::<3>().0.iter()
@@ -1858,11 +1974,13 @@ impl ScriptRuntime {
                             continue;
                         }
                         let _ = an.set("dirty", false);
+                        // null for the one no script is on, which keeps the scene's value
+                        let num = |k: &str| an.get::<_, Option<f64>>(k).ok().flatten().map(|v| v as f32).filter(|v| v.is_finite());
                         out.anims.push(AnimPatch {
                             obj_id: an.get::<_, i64>("objId").unwrap_or(-1),
                             anim_idx: an.get::<_, usize>("animIdx").unwrap_or(0),
-                            rate: Some(prop_f32(&an, "rate", 1.0)),
-                            blend: Some(prop_f32(&an, "blend", 1.0)),
+                            rate: num("rate"),
+                            blend: num("blend"),
                         });
                     }
                 }
@@ -3349,5 +3467,184 @@ export function update() { localStorage.set('up', 1); return log.join('|'); }"#;
             rt.media(&MediaEvent::Thumbnail { primary, secondary: [0.5; 3] });
             assert_eq!(js::<String>(&rt, "shared.c"), want);
         }
+    }
+
+    #[test]
+    fn animate_stays_within_its_limit_when_a_setter_swaps_the_replaced_animation_for_another() {
+        let rt = tweens("tween_limit_setter");
+        js::<bool>(&rt, &format!("shared.s = {{ seconds: 1 }};
+            shared.o = {{ v: 0, get x() {{ return this.v; }}, set x(v) {{ this.v = v; if (shared.old) {{ const old = shared.old; shared.old = null; old(); engine.animate({{ x: 0 }}, 'x', 1, shared.s); }} }} }};
+            const first = engine.animate(shared.o, 'x', 1, shared.s); for (let i = 1; i < {MAX_TWEENS}; i++) engine.animate({{ x: 0 }}, 'x', 1, shared.s); shared.old = first; true"));
+        assert_eq!(js::<usize>(&rt, "__tweens.length"), MAX_TWEENS);
+        assert_eq!(js::<String>(&rt, "shared.throws(() => engine.animate(shared.o, 'x', 5, 6, shared.s))"), "Too many animations.");
+        assert_eq!(js::<usize>(&rt, "__tweens.length"), MAX_TWEENS);
+    }
+
+    #[test]
+    fn sound_layers_start_with_the_scenes_volume_and_playing_state() {
+        let (sc, a) = fixture("sound_state", serde_json::json!([
+            {"id": 1, "name": "t", "text": {"value": "x", "script": "export function init(v) { shared.init = thisScene.getLayer('loud').isPlaying(); return v; }"}},
+            {"id": 2, "name": "loud", "sound": ["sounds/a.mp3"], "volume": 0.25},
+            {"id": 3, "name": "quiet", "sound": ["sounds/a.mp3"], "volume": 0.5, "startsilent": true}
+        ]));
+        let mut rt = ScriptRuntime::new(&sc, &a).unwrap();
+        let _ = std::fs::remove_dir_all(&a.dir);
+        assert!(js::<bool>(&rt, "shared.init === true && __layers[2].isPlaying() && !__layers[3].isPlaying()"));
+        assert_eq!(js::<String>(&rt, "[2, 3].map(i => __layers[i].volume).join()"), "0.25,0.5");
+        js::<bool>(&rt, "__layers[3].play(); true");
+        assert_eq!(rt.tick(0.0, 0.0).sounds, vec![(3, SoundCmd::Play(Some(0.5)))]);
+    }
+
+    #[test]
+    fn a_script_on_an_animations_rate_leaves_its_blend_alone() {
+        let files = [("models/i.json", r#"{"material": "materials/t.json"}"#), ("materials/t.json", r#"{"passes": [{"shader": "t"}]}"#)];
+        let two = |v: f32| serde_json::json!({"value": v, "script": "export function update(v) { return 2; }"});
+        let (sc, a) = fixture_with("anim_rate", &files, serde_json::json!([{"id": 1, "name": "i", "image": "models/i.json", "size": "8 8", "animationlayers": [
+            {"animation": 7, "rate": two(1.0), "blend": 0.25}, {"animation": 8, "rate": 0.5, "blend": two(0.25)}, {"animation": 9, "rate": two(1.0), "blend": two(0.25)}
+        ]}]));
+        let mut rt = ScriptRuntime::new(&sc, &a).unwrap();
+        let _ = std::fs::remove_dir_all(&a.dir);
+        let mut got: Vec<_> = rt.tick(0.0, 0.0).anims.iter().map(|a| (a.anim_idx, a.rate, a.blend)).collect();
+        got.sort_by_key(|a| a.0);
+        assert_eq!(got, [(0, Some(2.0), None), (1, None, Some(2.0)), (2, Some(2.0), Some(2.0))]);
+    }
+
+    #[test]
+    fn effects_hand_out_their_materials() {
+        let (sc, a) = fixture_with("materials", &[
+            ("effects/t/effect.json", r#"{"passes": [{"material": "materials/a.json"}, {"command": "copy", "source": "x", "target": "y"}, {"material": "materials/B.json"}]}"#),
+            ("materials/a.json", r#"{"passes": [{"shader": "t", "constantshadervalues": {"speed": 3}}]}"#),
+            ("materials/B.json", r#"{"passes": [{"shader": "t", "constantshadervalues": {"speed": 4, "tint": "1 2 3"}}]}"#),
+            ("models/i.json", r#"{"material": "materials/a.json"}"#),
+        ], serde_json::json!([{"id": 1, "name": "i", "image": "models/i.json", "size": "8 8", "alpha": {"value": 1, "script": "export function init(v) { shared.fx = thisLayer.getEffect('fx'); shared.m = shared.fx.getMaterial(2); }"},
+            "effects": [{"file": "effects/t/effect.json", "name": "fx", "passes": [{"constantshadervalues": {"speed": 5}}]}]}]));
+        let mut rt = ScriptRuntime::new(&sc, &a).unwrap();
+        let _ = std::fs::remove_dir_all(&a.dir);
+        rt.tick(0.0, 0.0);
+        assert!(js::<bool>(&rt, "shared.fx.name === 'fx' && shared.fx.getMaterialCount() === 3"));
+        assert!(js::<bool>(&rt, "shared.fx.getMaterial(0).speed === 5 && shared.m.speed === 4 && shared.m.tint.z === 3"), "the scene's value comes before the material file's");
+        assert!(js::<bool>(&rt, "engine.isObjectValid(shared.m) && shared.fx.getMaterial(2) === shared.m && shared.fx.getMaterial('materials/b.JSON') === shared.m && shared.fx.getMaterial('materials/a.json') === shared.fx.getMaterial(0)"));
+        assert!(js::<bool>(&rt, "[1, 3, -1, 0.5, NaN, 'nope', '2', null, undefined, {}].every(x => shared.fx.getMaterial(x) === null)"), "a copy pass has no material");
+        js::<bool>(&rt, "shared.m.speed = 9; true");
+        let got: Vec<_> = rt.tick(0.1, 0.1).fx.iter().map(|f| (f.obj_id, f.fx_idx, f.pass_idx, f.name.clone(), f.vals[0], f.len)).collect();
+        assert_eq!(got, [(1, 0, 2, "speed".to_string(), 9.0, 1)]);
+        js::<bool>(&rt, "shared.fx.setMaterialProperty('speed', 6); true");
+        assert_eq!(js::<f64>(&rt, "shared.m.speed"), 6.0);
+    }
+
+    fn world(rt: &ScriptRuntime, id: i64) -> Vec<f64> {
+        js(rt, &format!("__layers[{id}].getTransformMatrix().m"))
+    }
+
+    #[test]
+    fn set_parent_moves_a_layer_in_the_hierarchy() {
+        let mut rt = tweens("set_parent");
+        js::<bool>(&rt, "globalThis.n = x => thisScene.getLayer(x); true");
+        let kept = js::<String>(&rt, "JSON.stringify([n('d').origin, n('d').angles, n('d').scale])");
+        js::<bool>(&rt, "n('d').setParent('b'); true");
+        assert_eq!(js::<String>(&rt, "[n('d').getParent(), ...n('b').getChildren()].map(l => l.name).join()"), "b,c,d", "children stay in scene order");
+        assert!(js::<bool>(&rt, "n('c').getChildren().length === 0"));
+        assert_eq!(js::<String>(&rt, "JSON.stringify([n('d').origin, n('d').angles, n('d').scale])"), kept, "the local transform stays");
+        let p = rt.tick(0.0, 0.0);
+        assert_eq!(p.parents, [(8, Some(5))]);
+        assert!(p.layers.iter().any(|l| l.id == 8), "the renderer updates its place");
+        assert!(rt.tick(0.0, 0.0).parents.is_empty());
+        for (code, want) in [("n('d').setParent(n('c'))", Some(7)), ("n('d').setParent(0)", Some(11)), ("n('d').setParent('5')", Some(5)), ("n('d').setParent('nope')", None), ("n('d').setParent('b'); n('d').setParent(null)", None), ("n('d').setParent('b'); n('d').setParent()", None)] {
+            js::<bool>(&rt, &format!("{code}; true"));
+            assert_eq!(rt.tick(0.0, 0.0).parents.last(), Some(&(8, want)), "{code}");
+            assert_eq!(js::<Option<i64>>(&rt, "n('d').getParent()?.id ?? null"), want, "{code}");
+        }
+        js::<bool>(&rt, "n('d').setParent(null); true");
+        assert!(rt.tick(0.0, 0.0).parents.is_empty(), "nothing changed");
+    }
+
+    #[test]
+    fn set_parent_can_keep_the_layer_in_place() {
+        for (tag, setup, call, parent) in [
+            ("detach", "", "n('d').setParent(null, true)", None),
+            ("up", "", "n('d').setParent('b', true)", Some(5)),
+            ("attachment", "", "n('d').setParent('b', 'hand', true)", Some(5)),
+            ("in", "", "n('a').setParent('b', true)", Some(5)),
+        ] {
+            let mut rt = tweens(&format!("adjust_{tag}"));
+            // uneven scales under a rotation shear, which origin, angles and scale cannot hold
+            js::<bool>(&rt, &format!("globalThis.n = x => thisScene.getLayer(x); n('c').scale = new Vec3(3, 3, 3); n('a').origin = new Vec3(4, 5, 6); n('a').scale = new Vec3(1, 2, 3); {setup}; true"));
+            let id = if tag == "in" { 11 } else { 8 };
+            let before = world(&rt, id);
+            js::<bool>(&rt, &format!("{call}; true"));
+            assert!(near(&world(&rt, id), &before), "{tag}: {:?} != {before:?}", world(&rt, id));
+            assert_eq!(rt.tick(0.0, 0.0).parents, [(id, parent)], "{tag}");
+        }
+        // a parent squashed flat has no inverse: the values stay finite
+        let rt = tweens("adjust_flat");
+        js::<bool>(&rt, "globalThis.n = x => thisScene.getLayer(x); n('b').scale = new Vec3(0, 0, 0); n('a').setParent('b', true); true");
+        assert!(world(&rt, 11).iter().all(|v| v.is_finite()));
+        assert!(js::<bool>(&rt, "['origin', 'angles', 'scale'].every(k => [n('a')[k].x, n('a')[k].y, n('a')[k].z].every(Number.isFinite))"));
+        // a parent with negative scale keeps the child's world orientation by flipping local scale
+        let rt = tweens("adjust_neg_scale");
+        js::<bool>(&rt, "globalThis.n = x => thisScene.getLayer(x); n('b').scale = new Vec3(-1, 1, 1); n('b').angles = new Vec3(0, 0, 0); n('a').origin = new Vec3(4, 5, 6); n('a').angles = new Vec3(0, 0, 0); n('a').scale = new Vec3(1, 2, 3); true");
+        let before = world(&rt, 11);
+        js::<bool>(&rt, "n('a').setParent('b', true); true");
+        assert!(near(&world(&rt, 11), &before), "neg scale: {:?} != {before:?}", world(&rt, 11));
+    }
+
+    #[test]
+    fn set_parent_refuses_circles() {
+        for (tag, call, id) in [("self", "n('b').setParent('b')", 5), ("child", "n('b').setParent('c')", 5), ("grandchild", "n('b').setParent('d', true)", 5), ("nested", "n('c').setParent('d')", 7)] {
+            let mut rt = tweens(&format!("circle_{tag}"));
+            js::<bool>(&rt, "globalThis.n = x => thisScene.getLayer(x); true");
+            assert_eq!(js::<String>(&rt, &format!("shared.throws(() => {call})")), "Invalid parent configuration.", "{tag}");
+            assert!(js::<bool>(&rt, &format!("__layers[{id}].getParent() === null")), "{tag} detaches the layer");
+            assert_eq!(rt.tick(0.0, 0.0).parents, if id == 7 { vec![(7, None)] } else { vec![] }, "{tag}");
+        }
+    }
+
+    #[test]
+    fn destroy_layer_removes_the_layer_after_the_frame() {
+        let (sc, a) = fixture("destroy", serde_json::json!([
+            {"id": 1, "name": "a", "text": {"value": "x", "script": "let l;\nexport function init(v) { shared.log = []; shared.layer = thisLayer; }
+                export function update(v) { if (!shared.go) return; shared.go = false; l = thisScene.getLayer('b');
+                    shared.seen = [thisScene.destroyLayer('b'), thisScene.destroyLayer(l), thisScene.destroyLayer('nope'), thisScene.getLayer('b') === null, thisScene.getLayerByID('2') === null, thisScene.getLayerIndex(l), thisScene.getLayerCount(), thisScene.enumerateLayers().length, engine.isObjectValid(l), thisScene.getLayer('c').getParent() === null].join(); }"}},
+            {"id": 2, "name": "b", "alpha": {"value": 1, "script": "export function update(v) { shared.log.push('update'); }\nexport function destroy() { shared.log.push('destroy ' + thisLayer.name + ' ' + engine.isObjectValid(thisLayer)); }"}, "text": {"value": "y"}},
+            {"id": 3, "name": "c", "parent": 2, "origin": "1 2 3", "text": {"value": "z"}},
+            {"id": 4, "name": "b", "text": {"value": "second"}}
+        ]));
+        let mut rt = ScriptRuntime::new(&sc, &a).unwrap();
+        let _ = std::fs::remove_dir_all(&a.dir);
+        rt.tick(0.0, 0.0);
+        js::<bool>(&rt, "shared.b = __layers[2]; shared.fade = engine.animate(shared.b, 'alpha', 0, { seconds: 1 }); shared.log.length = 0; shared.go = true; true");
+        let p = rt.tick(0.1, 0.1);
+        assert_eq!(js::<String>(&rt, "shared.seen"), "true,false,false,true,true,-1,3,3,true,true", "it is gone for lookups and getParent at once");
+        assert_eq!(js::<String>(&rt, "shared.log.join()"), "update,destroy b true", "its scripts finish the frame");
+        assert!(!p.layers.iter().find(|l| l.id == 2).unwrap().visible);
+        assert_eq!(p.parents, [(3, None)], "children stay, detached");
+        assert!(p.sounds.contains(&(2, SoundCmd::Stop)));
+        assert!(js::<bool>(&rt, "!engine.isObjectValid(shared.b) && __layers[3].getParent() === null && thisScene.getLayer('b').id === 4 && thisScene.getLayerIndex('b') === 2 && shared.fade() === false"));
+        js::<bool>(&rt, "shared.b.visible = true; shared.b.color = new Vec3(1, 1, 1); shared.b.play(); true");
+        let p = rt.tick(0.2, 0.1);
+        let dead = p.layers.iter().find(|l| l.id == 2).unwrap();
+        assert!(!dead.visible && dead.color == [0.0; 3], "nothing brings it back, and a light stays dark");
+        assert!(p.sounds.is_empty() && p.parents.is_empty());
+        assert_eq!(js::<String>(&rt, "shared.log.join()"), "update,destroy b true");
+        assert_eq!(js::<String>(&rt, "globalThis.__globalScope = true; const e = (() => { try { thisScene.destroyLayer('c'); } catch (e) { return e.message; } })(); globalThis.__globalScope = false; e"), "destroyLayer cannot be called from global scope.");
+    }
+
+    #[test]
+    fn a_layer_destroyed_while_loading_is_gone_before_the_first_shown_frame() {
+        let (mut rt, patch) = model_script("destroy_loading", "shared.md = make({}); shared.made = thisScene.createLayer({ model: shared.md }); shared.kept = thisScene.createLayer({ model: shared.md }, 0); thisScene.destroyLayer('first'); thisScene.destroyLayer(shared.made)");
+        assert_eq!(patch.model_layers.iter().map(|l| l.index).collect::<Vec<_>>(), [0, 3], "indexes still count the scene's layers");
+        let hidden: Vec<_> = rt.tick(0.0, 0.1).layers.iter().filter(|l| !l.visible).map(|l| l.id).collect();
+        assert_eq!(hidden.len(), 2, "{hidden:?}");
+        assert_eq!(js::<usize>(&rt, "thisScene.getLayerCount()"), 3);
+    }
+
+    #[test]
+    fn a_listed_layer_stays_hidden_once_destroyed_and_its_timeline_cannot_show_it() {
+        let mut rt = tweens("destroy_listed");
+        js::<bool>(&rt, "shared.d = thisScene.enumerateLayers()[3]; thisScene.destroyLayer(shared.d); true");
+        assert!(js::<bool>(&rt, "thisScene.getLayer('c').getChildren().length === 0"), "doomed child hidden from getChildren immediately");
+        assert!(rt.tick(0.0, 0.1).layers.iter().any(|l| l.id == 8 && !l.visible));
+        js::<bool>(&rt, "shared.d.alpha = 0.5; __layers[8].visible = true; true");
+        assert!(rt.tick(0.0, 0.1).layers.iter().any(|l| l.id == 8 && !l.visible));
     }
 }

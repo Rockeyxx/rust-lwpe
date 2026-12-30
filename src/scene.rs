@@ -467,7 +467,7 @@ pub struct Light {
     pub up: [f32; 3],
     /// A tube light's far end: its control point in world space.
     pub end: [f32; 3],
-    /// The light has `castshadow`, some model casts one, and `limit_shadows` gave it a shadow map.
+    /// The light has `castshadow`, some model or puppet casts one, and `limit_shadows` gave it a shadow map.
     pub shadow: bool,
     /// The near plane of a point or spot light's shadow map.
     pub near: f32,
@@ -500,6 +500,8 @@ pub struct Image {
     pub model: Option<Model>,
     pub shape_quad: bool,
     pub perspective: bool,
+    /// A puppet that draws into the shadow atlas (`image_casts_shadow`). Models have their own flag.
+    pub cast_shadow: bool,
 }
 
 fn collect_layer_scripts(
@@ -835,7 +837,7 @@ fn parse_light(o: &Value, world: &Xform, id: i64) -> Option<Light> {
 /// wallpaper64.exe 0x140190dee packs each kind's shadowed light count into two bits.
 const MAX_SHADOWED: usize = 3;
 
-/// Keeps shadow maps for the first lights of each kind, or for none when no model casts a shadow: an empty shadow map
+/// Keeps shadow maps for the first lights of each kind, or for none when no layer casts a shadow: an empty shadow map
 /// lights every pixel, so the plain shader is the same picture. The shadowed lights move to the front, in order.
 pub(crate) fn limit_shadows(lights: &mut [Light], casters: bool) {
     let mut left = [MAX_SHADOWED; 4];
@@ -845,6 +847,19 @@ pub(crate) fn limit_shadows(lights: &mut [Light], casters: bool) {
         *n = n.saturating_sub(1);
     }
     lights.sort_by_key(|l| !l.shadow);
+}
+
+/// Whether an image layer with `castshadow` can cast. wallpaper64.exe 2.9.23 (0x14026f660) takes only skinned puppets drawn
+/// with `genericimage4`, the shader whose shadow pass skins them, in 2D and 3D scenes alike: a plain image casts nothing.
+fn image_casts_shadow(a: &Assets, model: &Value, mat: &Material) -> bool {
+    mat.shader == "genericimage4"
+        && mat.textures.first().is_some_and(|t| !t.is_empty())
+        && !["fullscreen", "passthrough", "projectlayer"].iter().any(|k| b(model.get(*k), false))
+        && model
+            .get("puppet")
+            .and_then(Value::as_str)
+            .and_then(|p| crate::mdl::parse(&a.read(p)?).ok())
+            .is_some_and(|m| !m.bones.is_empty() && m.meshes.iter().any(|m| !m.verts.is_empty() && !m.indices.is_empty()))
 }
 
 fn prop_matches(val: &Value, cond: &Value) -> bool {
@@ -1209,6 +1224,7 @@ pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>, level: Po
             let effects = parse_effects_scripts(a, &user_props, o, id, &scene_src, Some((&mut scripts, &mut timelines)));
             let anim_layers = parse_anim_layers(o, id, &mut scripts);
             let fullscreen = b(model.get("fullscreen"), false);
+            let cast_shadow = b(o.get("castshadow"), false) && image_casts_shadow(a, &model, &mat);
             layers.push(Layer::Image(Image {
                 id,
                 parent,
@@ -1234,6 +1250,7 @@ pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>, level: Po
                 shape_quad: false,
                 // a 3D scene has no 2D canvas: its layers sit in world space, seen through the scene camera
                 perspective: b(o.get("perspective"), false) || (scene_3d && !fullscreen),
+                cast_shadow,
             }));
         } else if let Some(txt) = obj_text {
             collect_layer_scripts(&mut scripts, id, o, alpha, color, &local_xf);
@@ -1383,6 +1400,7 @@ pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>, level: Po
                 model: Some(Model { mesh: ModelMesh::File(path.into()), depth_test: on("depthtest"), depth_write: on("depthwrite"), cull: pass.get("cullmode").and_then(Value::as_str) != Some("nocull"), cast_shadow: b(o.get("castshadow"), false) }),
                 shape_quad: false,
                 perspective: true,
+                cast_shadow: false,
             }));
         } else if let Some(shape) = o.get("shape").and_then(Value::as_str) {
             if shape != "quad" {
@@ -1434,13 +1452,14 @@ pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>, level: Po
                 model: None,
                 shape_quad: true,
                 perspective: b(o.get("perspective"), false),
+                cast_shadow: false,
             }));
         } else if !["image", "model", "particle", "shape"].iter().any(|k| o.get(*k).is_some()) {
             // a transform layer draws nothing, but its scripts run and move the layers parented to it
             collect_layer_scripts(&mut scripts, id, o, alpha, color, &local_xf);
         }
     }
-    let casters = layers.iter().any(|l| matches!(l, Layer::Image(Image { model: Some(m), .. }) if m.cast_shadow));
+    let casters = layers.iter().any(|l| matches!(l, Layer::Image(i) if i.cast_shadow || i.model.as_ref().is_some_and(|m| m.cast_shadow)));
     limit_shadows(&mut lights, casters);
     let (ambient, skylight) = (vec(g.get("ambientcolor"), [0.3; 3]), vec(g.get("skylightcolor"), [0.3; 3]));
     let (nearz, farz) = clip_planes(&g);
@@ -1526,6 +1545,77 @@ mod tests {
         assert_eq!(lights(true), [(3, true), (5, true), (6, true), (1, false), (2, false), (7, false)]);
         // without a caster the atlas would stay empty and every pixel lit, so the lights keep the plain shader
         assert_eq!(lights(false).iter().filter(|l| l.1).count(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// One skinned triangle, on one bone when `skeleton`.
+    fn puppet_mdl_bytes(skeleton: bool) -> Vec<u8> {
+        let ints = |v: &[u32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        let vert: Vec<u8> = [[0u8; 56].to_vec(), [1.0f32, 0.0, 0.0, 0.0, 0.5, 0.5].iter().flat_map(|v| v.to_le_bytes()).collect()].concat();
+        let mut m = [b"MDLV0014\0".to_vec(), ints(&[0x180_000f, 1, 1]), b"materials/p.json\0".to_vec(), ints(&[0, 0x180_000f, 240])].concat();
+        m.extend([vert.clone(), vert.clone(), vert, ints(&[6]), vec![0, 0, 1, 0, 2, 0]].concat());
+        if skeleton {
+            let bone = [ints(&[1]), b"root\0".to_vec(), ints(&[0, u32::MAX, 0]), b"\0".to_vec()].concat();
+            let end = m.len() + 9 + 4 + bone.len();
+            m.extend([b"MDLS0001\0".to_vec(), ints(&[end as u32]), bone].concat());
+        }
+        m
+    }
+
+    #[test]
+    fn only_skinned_genericimage4_puppets_cast_image_shadows() {
+        let dir = std::env::temp_dir().join(format!("rust_lwpe_image_shadows_{}", std::process::id()));
+        for d in ["models", "materials"] {
+            std::fs::create_dir_all(dir.join(d)).unwrap();
+        }
+        let write = |f: &str, b: &[u8]| std::fs::write(dir.join(f), b).unwrap();
+        write("models/p.mdl", &puppet_mdl_bytes(true));
+        write("models/boneless.mdl", &puppet_mdl_bytes(false));
+        write("models/broken.mdl", &puppet_mdl_bytes(true)[..60]);
+        for (name, body) in [
+            ("puppet", json!({"material": "materials/p.json", "puppet": "models/p.mdl"})),
+            ("quad", json!({"material": "materials/p.json"})),
+            ("oldshader", json!({"material": "materials/old.json", "puppet": "models/p.mdl"})),
+            ("untextured", json!({"material": "materials/bare.json", "puppet": "models/p.mdl"})),
+            ("boneless", json!({"material": "materials/p.json", "puppet": "models/boneless.mdl"})),
+            ("broken", json!({"material": "materials/p.json", "puppet": "models/broken.mdl"})),
+            ("missing", json!({"material": "materials/p.json", "puppet": "models/none.mdl"})),
+            ("fullscreen", json!({"material": "materials/p.json", "puppet": "models/p.mdl", "fullscreen": true})),
+            ("passthrough", json!({"material": "materials/p.json", "puppet": "models/p.mdl", "passthrough": true})),
+            ("projectlayer", json!({"material": "materials/p.json", "puppet": "models/p.mdl", "projectlayer": true})),
+        ] {
+            write(&format!("models/{name}.json"), body.to_string().as_bytes());
+        }
+        write("materials/p.json", br#"{"passes":[{"shader":"genericimage4","textures":["p"]}]}"#);
+        write("materials/old.json", br#"{"passes":[{"shader":"genericimage2","textures":["p"]}]}"#);
+        write("materials/bare.json", br#"{"passes":[{"shader":"genericimage4"}]}"#);
+        // whether the layer casts, and whether the light keeps its shadow map
+        let casts = |image: &str, ortho: bool, extra: Value| {
+            let mut o = json!({"id": 1, "name": "l", "image": format!("models/{image}.json")});
+            o.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            let mut sc = json!({"objects": [{"id": 2, "name": "spot", "light": "lspot", "castshadow": true}, o]});
+            if ortho {
+                sc["general"] = json!({"orthogonalprojection": {"width": 1920, "height": 1080}});
+            }
+            write("scene.json", sc.to_string().as_bytes());
+            let sc = load(&Assets::open(&dir, None).unwrap()).unwrap();
+            assert_eq!(sc.ortho, ortho);
+            let Layer::Image(img) = &sc.layers[0] else { panic!("image layer expected") };
+            (img.cast_shadow, sc.lights[0].shadow)
+        };
+        for ortho in [true, false] {
+            for perspective in [true, false] {
+                let on = casts("puppet", ortho, json!({"castshadow": true, "perspective": perspective}));
+                assert_eq!(on, (true, true), "ortho {ortho}, perspective {perspective}");
+            }
+        }
+        assert_eq!(casts("puppet", true, json!({"castshadow": {"user": "s", "value": true}})), (true, true));
+        // no caster leaves the light without a shadow map, so the scene gets no atlas
+        assert_eq!(casts("puppet", true, json!({"castshadow": false})), (false, false));
+        assert_eq!(casts("puppet", true, json!({})), (false, false), "off when missing");
+        for image in ["quad", "oldshader", "untextured", "boneless", "broken", "missing", "fullscreen", "passthrough", "projectlayer"] {
+            assert_eq!(casts(image, true, json!({"castshadow": true})), (false, false), "{image}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
