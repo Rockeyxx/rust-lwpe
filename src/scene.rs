@@ -469,6 +469,8 @@ pub struct Light {
     pub end: [f32; 3],
     /// The light has `castshadow`, some model or puppet casts one, and `limit_shadows` gave it a shadow map.
     pub shadow: bool,
+    /// The texture a spot light with `usecookie` projects instead of its cone, a name for `tex_path`.
+    pub cookie: Option<String>,
     /// The near plane of a point or spot light's shadow map.
     pub near: f32,
     /// `cascadedistance0..2`: how far ahead of the camera each of a directional light's shadow maps reaches.
@@ -809,6 +811,9 @@ pub struct HdrBloom {
     pub tint: [f32; 3],
 }
 
+/// What wallpaper64.exe 2.8.42 (0x14025d080) projects when a light has `usecookie` but no `cookie` it can load.
+pub(crate) const DEFAULT_COOKIE: &str = "cookie/flashlight1";
+
 /// A light object as wallpaper64.exe packs it for the shader; missing values take its light constructor's defaults.
 fn parse_light(o: &Value, world: &Xform, id: i64) -> Option<Light> {
     let kind = match o.get("light").map(val).and_then(Value::as_str)? {
@@ -833,6 +838,8 @@ fn parse_light(o: &Value, world: &Xform, id: i64) -> Option<Light> {
         up: m.y_axis.truncate().into(),
         end: m.transform_point3(vec(o.get("controlpoint"), [0.0; 3]).into()).into(),
         shadow: kind != LightKind::Tube && b(o.get("castshadow"), false),
+        cookie: (kind == LightKind::Spot && b(o.get("usecookie"), false))
+            .then(|| o.get("cookie").map(val).and_then(Value::as_str).filter(|c| !c.is_empty()).unwrap_or(DEFAULT_COOKIE).to_string()),
         near: if kind == LightKind::Point { f(o.get("lightsourcesize"), 0.0).max(0.05).min(1e6) } else { 0.05 },
         cascades: {
             let mut c = [("cascadedistance0", 3.0), ("cascadedistance1", 10.0), ("cascadedistance2", 100.0)].map(|(k, d)| f(o.get(k), d).max(1e-3).min(1e7));
@@ -847,7 +854,9 @@ fn parse_light(o: &Value, world: &Xform, id: i64) -> Option<Light> {
 const MAX_SHADOWED: usize = 3;
 
 /// Keeps shadow maps for the first lights of each kind, or for none when no layer casts a shadow: an empty shadow map
-/// lights every pixel, so the plain shader is the same picture. The shadowed lights move to the front, in order.
+/// lights every pixel, so the plain shader is the same picture. Only the first cookie light keeps its cookie, the limit
+/// of WE's editor. The lights then sort as wallpaper64.exe's shader loops number them (2.8.42 0x140169e76): shadowed
+/// cookie, cookie, shadowed, plain.
 pub(crate) fn limit_shadows(lights: &mut [Light], casters: bool) {
     let mut left = [MAX_SHADOWED; 4];
     for l in lights.iter_mut().filter(|l| l.shadow) {
@@ -855,7 +864,8 @@ pub(crate) fn limit_shadows(lights: &mut [Light], casters: bool) {
         l.shadow = casters && *n > 0;
         *n = n.saturating_sub(1);
     }
-    lights.sort_by_key(|l| !l.shadow);
+    lights.iter_mut().filter(|l| l.cookie.is_some()).skip(1).for_each(|l| l.cookie = None);
+    lights.sort_by_key(|l| (l.cookie.is_none(), !l.shadow));
 }
 
 /// Whether an image layer with `castshadow` can cast. wallpaper64.exe 2.9.23 (0x14026f660) takes only skinned puppets drawn
@@ -1709,6 +1719,69 @@ mod tests {
         }
         assert_eq!(lights.len(), 3000);
         assert!(lights[..9].iter().all(|l| l.shadow));
+    }
+
+    fn light_at_origin(o: Value, id: i64) -> Light {
+        parse_light(&o, &Xform { origin: [0.0; 3], scale: [1.0; 3], angle: 0.0, angles: [0.0; 3] }, id).unwrap()
+    }
+
+    #[test]
+    fn only_spot_lights_with_usecookie_project_a_texture() {
+        let cookie = |o: Value| light_at_origin(o, 1).cookie;
+        let own = json!({"light": "lspot", "usecookie": true, "cookie": "cookie/window"});
+        assert_eq!(cookie(own.clone()).as_deref(), Some("cookie/window"));
+        for (key, v) in [("usecookie", json!({"user": "c", "value": true})), ("cookie", json!({"user": "t", "value": "cookie/window"}))] {
+            let mut o = own.clone();
+            o[key] = v;
+            assert_eq!(cookie(o).as_deref(), Some("cookie/window"), "user-bound {key}");
+        }
+        assert_eq!(cookie(json!({"light": "lspot", "cookie": "cookie/window"})), None, "off when missing");
+        assert_eq!(cookie(json!({"light": "lspot", "usecookie": false, "cookie": "cookie/window"})), None);
+        for kind in ["lpoint", "ltube", "ldirectional"] {
+            assert_eq!(cookie(json!({"light": kind, "usecookie": true, "cookie": "cookie/window"})), None, "{kind}");
+        }
+        for missing in [Value::Null, json!(""), json!(3)] {
+            assert_eq!(cookie(json!({"light": "lspot", "usecookie": true, "cookie": missing})).as_deref(), Some(DEFAULT_COOKIE), "{missing}");
+        }
+        assert_eq!(cookie(json!({"light": "lspot", "usecookie": true})).as_deref(), Some(DEFAULT_COOKIE));
+    }
+
+    #[test]
+    fn one_spot_light_keeps_its_cookie_and_spot_lights_sort_as_the_shader_loops_do() {
+        let spot = |id: i64, shadow: bool, cookie: bool| light_at_origin(json!({"light": "lspot", "castshadow": shadow, "usecookie": cookie}), id);
+        let order = |mut lights: Vec<Light>, casters: bool| {
+            limit_shadows(&mut lights, casters);
+            lights.iter().map(|l| (l.id, l.shadow, l.cookie.is_some())).collect::<Vec<_>>()
+        };
+        let plain_shadow_cookie = || vec![spot(1, false, false), spot(2, true, false), spot(3, false, true), spot(4, true, true)];
+        // the first cookie light in scene order wins, the others turn into normal lights
+        assert_eq!(order(plain_shadow_cookie(), true), [(3, false, true), (2, true, false), (4, true, false), (1, false, false)]);
+        let mut lights = plain_shadow_cookie();
+        lights.swap(2, 3);
+        assert_eq!(order(lights.clone(), true), [(4, true, true), (2, true, false), (1, false, false), (3, false, false)]);
+        // without a caster the cookie stays and its shadow goes
+        assert_eq!(order(lights, false), [(4, false, true), (1, false, false), (2, false, false), (3, false, false)]);
+        assert_eq!(order((0..1000).map(|i| spot(i, true, true)).collect(), true).iter().filter(|l| l.2).count(), 1);
+    }
+
+    #[test]
+    fn cookie_paths_stay_inside_the_wallpaper_and_assets() {
+        let root = std::env::temp_dir().join(format!("rust_lwpe_cookie_{}", std::process::id()));
+        let wallpaper = root.join("wallpaper");
+        std::fs::create_dir_all(wallpaper.join("materials/cookie")).unwrap();
+        std::fs::write(wallpaper.join("materials/cookie/window.tex"), b"inside").unwrap();
+        std::fs::write(root.join("secret.tex"), b"outside").unwrap();
+        let a = Assets::open(&wallpaper, None).unwrap();
+        let read = |cookie: &str| {
+            let name = light_at_origin(json!({"light": "lspot", "usecookie": true, "cookie": cookie}), 1).cookie.unwrap();
+            a.read(&tex_path(&name))
+        };
+        let absolute = root.join("secret").to_str().unwrap().to_string();
+        assert_eq!(read("cookie/window").as_deref(), Some(&b"inside"[..]));
+        for escape in ["../../secret", "cookie/../../../secret", absolute.as_str()] {
+            assert_eq!(read(escape), None, "{escape}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

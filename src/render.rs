@@ -2317,12 +2317,25 @@ impl Renderer {
                         combos.insert(key.into(), n as i32);
                     }
                 }
-                for (kind, key) in [(LightKind::Point, "LIGHTS_POINT_SHADOW"), (LightKind::Spot, "LIGHTS_SPOT_SHADOW"), (LightKind::Directional, "LIGHTS_DIRECTIONAL_SHADOW")] {
-                    let n = sc.lights.iter().filter(|l| l.shadow && l.kind == kind).count();
+                let lights = |kind, shadow, cookie| sc.lights.iter().filter(|l| l.kind == kind && l.shadow == shadow && l.cookie.is_some() == cookie).count();
+                for (kind, cookie, key) in [
+                    (LightKind::Point, false, "LIGHTS_POINT_SHADOW"),
+                    (LightKind::Spot, false, "LIGHTS_SPOT_SHADOW"),
+                    (LightKind::Directional, false, "LIGHTS_DIRECTIONAL_SHADOW"),
+                    (LightKind::Spot, true, "LIGHTS_SPOT_SHADOW_COOKIE"),
+                ] {
+                    let n = lights(kind, true, cookie);
                     if n > 0 {
                         // every lit material receives, as in WE; quality 2 is its Shadows setting Medium (9-tap PCF)
                         combos.extend([(key.into(), n as i32), ("LIGHTS_SHADOW_MAPPING".into(), 1), ("LIGHTS_SHADOW_MAPPING_QUALITY".into(), 2)]);
                     }
+                }
+                let n = lights(LightKind::Spot, false, true);
+                if n > 0 {
+                    combos.insert("LIGHTS_SPOT_COOKIE".into(), n as i32);
+                }
+                if light_cookie(&sc.lights).is_some() {
+                    combos.insert("LIGHTS_COOKIE".into(), 1);
                 }
             }
             let skinned = k == 0 && puppet_data.is_some();
@@ -2734,6 +2747,13 @@ impl Renderer {
         }
         if name == "_rt_shadowAtlas" {
             return Some(TexRef::ShadowAtlas);
+        }
+        if name == "_alias_lightCookie" {
+            let cookie = light_cookie(&self.lights)?.to_string();
+            // WE's default also stands in for a cookie it cannot load (wallpaper64.exe 2.8.42 0x14025d1a6)
+            let i = self.texture(gpu, assets, cache, &cookie).or_else(|| self.texture(gpu, assets, cache, scene::DEFAULT_COOKIE))?;
+            cache.insert(cookie, i);
+            return Some(TexRef::Asset(i));
         }
         if name.starts_with("_alias_") {
             return None;
@@ -4083,10 +4103,12 @@ impl Renderer {
             let par_vp: Vec<Mat4> = pars.iter().map(|s| view_proj * *s).collect();
             let anchors: Vec<Mat4> = (0..self.draws.len()).map(|di| self.anchor_shift(di)).collect();
             let mut shadow_proj = vec![];
-            if let Some(sh) = &self.shadow {
+            if self.shadow.is_some() || light_cookie(&self.lights).is_some() {
                 let cam = shader::ShadowCam { eye: persp.eye, forward: persp.up.cross(persp.right), ortho: self.ortho };
                 let proj = shader::shadow_projections(&self.lights, &cam);
-                self.shadow_pass(d, cb, sh, &shadow_views(&self.lights, &proj), &anchors, time);
+                if let Some(sh) = &self.shadow {
+                    self.shadow_pass(d, cb, sh, &shadow_views(&self.lights, &proj), &anchors, time);
+                }
                 shadow_proj = proj.iter().flat_map(Mat4::to_cols_array).collect();
             }
             begin_scene(d, &mut scene_cleared, &mut in_scene_rp, &mut msaa_dirty);
@@ -4975,6 +4997,11 @@ fn frame_uv(f: &tex::Frame, atlases: &[(u32, u32)]) -> [f32; 4] {
     [f.x / w, f.y / h, f.w / w, f.h / h]
 }
 
+/// The texture `_alias_lightCookie` names: `scene::limit_shadows` leaves at most one light with a cookie.
+fn light_cookie(lights: &[Light]) -> Option<&str> {
+    lights.iter().find_map(|l| l.cookie.as_deref())
+}
+
 fn is_render_target<T>(name: &str, fbos: &HashMap<String, T>) -> bool {
     name.starts_with("_rt_") || fbos.contains_key(name)
 }
@@ -5141,9 +5168,11 @@ fn tex_frame(frames: &[([f32; 4], f32, u32)], manual: Option<usize>, time: f32) 
 /// wallpaper64.exe 2.9.23's: 0x14018a9dd for spot lights and cascades, 0x140188e38 for point lights.
 fn shadow_views(lights: &[Light], proj: &[Mat4]) -> Vec<ShadowView> {
     let tile = shader::SHADOW_TILE as f32;
-    let flat = proj.iter().enumerate().map(|(k, m)| ShadowView { vp: shadow_caster_vp(*m, 0.0005), rect: [k as f32 * tile, 0.0, tile, tile] });
+    let tiles = shader::projection_tiles(lights);
+    let first_point = tiles.iter().flatten().count();
+    let flat = proj.iter().zip(tiles).filter_map(|(m, k)| Some(ShadowView { vp: shadow_caster_vp(*m, 0.0005), rect: [k? as f32 * tile, 0.0, tile, tile] }));
     let points = lights.iter().filter(|l| l.shadow && l.kind == LightKind::Point).enumerate().flat_map(|(k, l)| {
-        let x = (proj.len() + k) as f32 * tile;
+        let x = (first_point + k) as f32 * tile;
         shader::point_shadow_matrices(l).into_iter().enumerate().map(move |(face, m)| {
             let [fx, fy, w, h] = shader::point_shadow_face_rect(face).map(|v| v * tile);
             ShadowView { vp: shadow_caster_vp(m, 0.001), rect: [x + fx, fy, w, h] }
@@ -5343,7 +5372,7 @@ fn check_mip_sizes(fmt: vk::Format, mips: &[tex::Mip]) -> R<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{bone_slots, clear_stray_bones, ortho_depth, ortho_eye, layer_view, pass_transform, PerspView, caster_push, tex_frame, BoneSlots, CasterPush, SHADOW_IMAGE_FRAG, SHADOW_IMAGE_VERT, SKINNED_ATTRIBUTES, custom_view_proj_3d, proj_3d, event_to_parent, image_model, is_morph_slot, keep_full_texture_path, layer_brightness, layer_color, layer_local_persp, layer_writes, normal_matrix, particle_cursor_local, particle_mvp, pass0_blend, passthrough_blend, persp_front_face, persp_mvp_shaken, resolve_shape_quad_points, scene_auto_projection, shadow_atlas_size, shadow_scissor, shadow_views, ShadowView, shape_quad_verts, texture_uv_and_res, Align, bloom_sizes, hdr_bloom_sizes, hdr_passes, hdr_threshold, front_face, model_view_proj, model_view_proj_3d, scene_camera, shake_offset, shake_offset_3d, anchor_offset, scene_insets, EffectFailed, PosTex, Scaling, image_rect, cover, edge_blits, strip_layout, frame_uv, is_render_target, mip_count, scene_scratch, PassDst, TexRef, rgba_mips, screen_footprint, Cursor, cursor_events, cursor_world, layer_local, parallax_offset, parallax_step, persp_mvp, place, pointer_uv, refit, retry_without_failing_effects, write_field_slice};
+    use super::{light_cookie, bone_slots, clear_stray_bones, ortho_depth, ortho_eye, layer_view, pass_transform, PerspView, caster_push, tex_frame, BoneSlots, CasterPush, SHADOW_IMAGE_FRAG, SHADOW_IMAGE_VERT, SKINNED_ATTRIBUTES, custom_view_proj_3d, proj_3d, event_to_parent, image_model, is_morph_slot, keep_full_texture_path, layer_brightness, layer_color, layer_local_persp, layer_writes, normal_matrix, particle_cursor_local, particle_mvp, pass0_blend, passthrough_blend, persp_front_face, persp_mvp_shaken, resolve_shape_quad_points, scene_auto_projection, shadow_atlas_size, shadow_scissor, shadow_views, ShadowView, shape_quad_verts, texture_uv_and_res, Align, bloom_sizes, hdr_bloom_sizes, hdr_passes, hdr_threshold, front_face, model_view_proj, model_view_proj_3d, scene_camera, shake_offset, shake_offset_3d, anchor_offset, scene_insets, EffectFailed, PosTex, Scaling, image_rect, cover, edge_blits, strip_layout, frame_uv, is_render_target, mip_count, scene_scratch, PassDst, TexRef, rgba_mips, screen_footprint, Cursor, cursor_events, cursor_world, layer_local, parallax_offset, parallax_step, persp_mvp, place, pointer_uv, refit, retry_without_failing_effects, write_field_slice};
     use crate::scene::{self, Blend, HdrBloom, Light, LightKind};
     use crate::tex::TextureResolution;
     use ash::vk;
@@ -5959,9 +5988,29 @@ mod tests {
             up: [0.0, 1.0, 0.0],
             end: [0.0; 3],
             shadow: true,
+            cookie: None,
             near: 0.05,
             cascades: [300.0, 1000.0, 5000.0],
         }
+    }
+
+    #[test]
+    fn a_cookie_without_a_shadow_leaves_the_atlas_to_the_lights_that_cast() {
+        let cookie = Light { shadow: false, cookie: Some("cookie/window".into()), ..shadowed_light(LightKind::Spot) };
+        let spot = Light { origin: [0.0, 0.0, 500.0], ..shadowed_light(LightKind::Spot) };
+        let cam = shader::ShadowCam { eye: Vec3::ZERO, forward: Vec3::NEG_Z, ortho: true };
+        let draws = |lights: &[Light]| shadow_views(lights, &shader::shadow_projections(lights, &cam)).iter().map(|v| (v.rect, v.vp)).collect::<Vec<_>>();
+        let casts = [spot.clone(), shadowed_light(LightKind::Point)];
+        assert_eq!(draws(&[cookie.clone(), casts[0].clone(), casts[1].clone()]), draws(&casts));
+        assert_eq!(draws(&[cookie]), []);
+    }
+
+    #[test]
+    fn the_cookie_alias_names_the_cookie_lights_texture() {
+        let mut lights = vec![shadowed_light(LightKind::Point), shadowed_light(LightKind::Spot)];
+        assert_eq!(light_cookie(&lights), None);
+        lights[1].cookie = Some("cookie/window".into());
+        assert_eq!(light_cookie(&lights), Some("cookie/window"));
     }
 
     #[test]
