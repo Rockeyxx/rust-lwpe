@@ -7,7 +7,7 @@ use crate::playlist::{self, DayNightPeriod, DayNightSource, Playlist};
 use crate::script::SoundCmd;
 use crate::screens::{self, Group, Mode, Region, ScreenInfo, Split};
 use crate::tex::TextureResolution;
-use crate::vk::{Gpu, Msaa, R, Swapchain, Texture};
+use crate::vk::{Gpu, Msaa, R, Swapchain, Texture, VramUsage};
 use crate::wl::{LayerLevel, Surface, Wl};
 use ash::vk;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -195,6 +195,34 @@ fn fixed_step(clock: f32, end: f32) -> f32 {
     if end - clock < 1e-4 { 0.0 } else { (end - clock).min(1.0 / 30.0) }
 }
 
+type Overrides = HashMap<String, serde_json::Value>;
+
+/// What a group plays. It outlives its GPU resources: a stop, or GPU memory running out, frees those
+/// and sets `stopped`, and what is here by the time it ends is loaded.
+#[derive(Default)]
+struct Shown {
+    current: Option<String>,
+    loaded: Option<(PathBuf, Option<PathBuf>)>,
+    /// Transient preset overrides for the active playlist entry (not written to disk).
+    preset_overrides: Option<Overrides>,
+    stopped: bool,
+}
+
+impl Shown {
+    fn set(&mut self, dir: &Path, assets: Option<&Path>, preset: Option<&Overrides>, stopped: bool) {
+        self.current = Some(dir.file_name().unwrap_or_default().to_string_lossy().into_owned());
+        self.loaded = Some((dir.to_owned(), assets.map(Path::to_owned)));
+        self.preset_overrides = preset.cloned();
+        self.stopped = stopped;
+    }
+
+    /// The wallpaper to load to end a stop.
+    fn to_restart(&self) -> Option<(PathBuf, Option<PathBuf>, Option<Overrides>)> {
+        let (dir, assets) = self.loaded.clone().filter(|_| self.stopped)?;
+        Some((dir, assets, self.preset_overrides.clone()))
+    }
+}
+
 /// What one group has loaded: today's single-screen engine state, per group.
 struct Wallpaper {
     renderer: Renderer,
@@ -212,16 +240,12 @@ struct Wallpaper {
     muted: bool,
     paused_at: Option<Instant>,
     frozen: Vec<i32>,
-    loaded: Option<(PathBuf, Option<PathBuf>)>,
-    /// Transient preset overrides for the active playlist entry (not written to disk).
-    preset_overrides: Option<HashMap<String, serde_json::Value>>,
+    shown: Shown,
     /// Whether video wallpapers loop (false when a playlist enables `videosequence`).
     video_loop: bool,
-    stopped: bool,
     tracks: Vec<crate::sound::Track>,
     sound: Option<crate::sound::Player>,
     sound_on: HashMap<i64, Option<f32>>,
-    current: Option<String>,
 }
 
 impl Wallpaper {
@@ -242,14 +266,11 @@ impl Wallpaper {
             muted: false,
             paused_at: None,
             frozen: Vec::new(),
-            loaded: None,
-            preset_overrides: None,
+            shown: Shown::default(),
             video_loop: true,
-            stopped: false,
             tracks: Vec::new(),
             sound: None,
             sound_on: HashMap::new(),
-            current: None,
         }
     }
 
@@ -423,7 +444,7 @@ pub struct Engine {
     sleep: (Option<Instant>, HashMap<String, bool>),
     pub pause_vram: bool,
     vram_check: Option<Instant>,
-    vram_paused: bool,
+    vram: VramGuard,
     assets: Option<PathBuf>,
     /// Monitor key -> wallpaper id, as saved in screens.json.
     pub saved: HashMap<String, String>,
@@ -562,7 +583,7 @@ fn playlist_step(list: &Playlist, at: usize, day: f64, weekday: u8, period: DayN
 /// - Ignores `None` or zero-budget readings (keeps current state unchanged).
 /// - Enters paused when `used >= 95%` of budget OR `remaining < 256 MiB`.
 /// - Exits paused only when `used <= 85%` of budget AND (`remaining >= 512 MiB` or total budget `<= 512 MiB`).
-pub(crate) fn next_vram_paused(currently_paused: bool, usage: Option<crate::vk::VramUsage>) -> bool {
+pub(crate) fn next_vram_paused(currently_paused: bool, usage: Option<VramUsage>) -> bool {
     let Some(u) = usage.filter(|u| u.budget_bytes > 0) else {
         return currently_paused;
     };
@@ -578,6 +599,66 @@ pub(crate) fn next_vram_paused(currently_paused: bool, usage: Option<crate::vk::
         let free_low = remaining < VRAM_PAUSE_MIN_FREE_BYTES;
         pct_high || free_low
     }
+}
+
+/// What a GPU memory reading asks of the engine. The user is notified on `Unload` only.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum VramStep {
+    Keep,
+    Unload,
+    Reload,
+}
+
+/// Whether GPU memory ran out and every wallpaper is unloaded.
+#[derive(Default)]
+struct VramGuard {
+    exhausted: bool,
+    /// What unloading freed. Loading the same wallpapers again takes it back.
+    freed: u64,
+}
+
+impl VramGuard {
+    fn step(&mut self, enabled: bool, usage: Option<VramUsage>) -> VramStep {
+        if !enabled {
+            return VramStep::Keep;
+        }
+        let mut exhausted = next_vram_paused(self.exhausted, usage);
+        if self.exhausted && !exhausted {
+            // Below the limits only because the wallpapers are gone: loading them would run out again.
+            let reloaded = usage.map(|u| VramUsage { used_bytes: u.used_bytes.saturating_add(self.freed), ..u });
+            exhausted = next_vram_paused(false, reloaded);
+        }
+        if exhausted == self.exhausted {
+            return VramStep::Keep;
+        }
+        *self = VramGuard { exhausted, freed: 0 };
+        if exhausted { VramStep::Unload } else { VramStep::Reload }
+    }
+
+    /// Note what the unload freed, from the readings around it.
+    fn unloaded(&mut self, before: Option<VramUsage>, after: Option<VramUsage>) {
+        // Free memory rather than use: a driver may count only this process's use, not a web helper's.
+        let free = |u: VramUsage| u.budget_bytes.saturating_sub(u.used_bytes);
+        self.freed = before.zip(after).map_or(0, |(b, a)| free(a).saturating_sub(free(b)));
+    }
+}
+
+/// Wallpaper Engine's `ui_browse_alert_vram_exhausted`, as a desktop notification.
+fn vram_notification() -> std::process::Command {
+    let mut cmd = std::process::Command::new("notify-send");
+    cmd.args([
+        "--app-name=rust-lwpe",
+        "--urgency=critical",
+        "Video memory exhausted",
+        "Your video memory is exhausted and the wallpapers have been disabled until your system has enough resources again. This feature can be turned off in the settings.",
+    ]);
+    cmd
+}
+
+/// Run `cmd` without waiting for it. A thread reaps it; a missing program is ignored.
+fn run_detached(mut cmd: std::process::Command) {
+    use std::process::Stdio;
+    let _ = std::thread::Builder::new().spawn(move || cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status());
 }
 
 fn next_item<'a>(items: &'a [String], current: Option<&str>) -> Option<&'a str> {
@@ -669,7 +750,7 @@ impl Engine {
             sleep: (None, HashMap::new()),
             pause_vram: false,
             vram_check: None,
-            vram_paused: false,
+            vram: VramGuard::default(),
             assets: None,
             saved: HashMap::new(),
             playlists: HashMap::new(),
@@ -734,7 +815,7 @@ impl Engine {
             sleep: (None, HashMap::new()),
             pause_vram: false,
             vram_check: None,
-            vram_paused: false,
+            vram: VramGuard::default(),
             assets: None,
             saved: HashMap::new(),
             playlists: HashMap::new(),
@@ -891,7 +972,7 @@ impl Engine {
         }
         for ((run, g), flipped) in kept.into_iter().zip(fresh.drain(..)).zip(fresh_flips.drain(..)) {
             let mut run = run.unwrap();
-            let fresh = run.w.current.is_none() && run.w.loaded.is_none();
+            let fresh = run.w.shown.current.is_none() && run.w.shown.loaded.is_none();
             let resized = out_size(&run.group, &old_regions, &self.screens) != out_size(&g, &self.regions, &self.screens);
             let moved = run.group.members.iter().map(|m| m.0).ne(g.members.iter().map(|m| m.0));
             let flip_changed = run.flipped != flipped;
@@ -911,9 +992,9 @@ impl Engine {
             if fresh {
                 self.restore(gi, true);
             } else if (resized || (web && (moved || flip_changed)))
-                && let Some((dir, assets)) = self.groups[gi].w.loaded.clone()
+                && let Some((dir, assets)) = self.groups[gi].w.shown.loaded.clone()
             {
-                let preset = self.groups[gi].w.preset_overrides.clone();
+                let preset = self.groups[gi].w.shown.preset_overrides.clone();
                 if let Err(e) = self.load_group(gi, &dir, assets.as_deref(), preset.as_ref()) {
                     eprintln!("rust-lwpe: could not reload {}: {e}", dir.display());
                 }
@@ -950,10 +1031,12 @@ impl Engine {
     }
 
     /// Shared groups and split regions draw into an offscreen picture; an unsplit lone screen draws straight into its swapchain.
+    /// While GPU memory is exhausted no group has a picture; recovery fits them all again.
     fn fit_picture(&mut self, gi: usize) -> R<()> {
+        let exhausted = self.is_vram_paused();
         let gpu = self.gpu.as_ref().expect("gpu");
         let run = &mut self.groups[gi];
-        let want = group_needs_picture(&run.group, &self.regions).then(|| group_picture_size(&run.group, &self.regions, &self.screens));
+        let want = (!exhausted && group_needs_picture(&run.group, &self.regions)).then(|| group_picture_size(&run.group, &self.regions, &self.screens));
         if run.picture.as_ref().map(|t| [t.width, t.height]) != want {
             if let Some(t) = run.picture.take() {
                 unsafe { gpu.device.device_wait_idle()? };
@@ -1020,7 +1103,7 @@ impl Engine {
     pub fn restore_all(&mut self, assets: Option<&Path>) {
         self.assets = assets.map(Path::to_owned);
         for gi in 0..self.groups.len() {
-            if self.groups[gi].w.current.is_none() {
+            if self.groups[gi].w.shown.current.is_none() {
                 self.restore(gi, true);
             }
         }
@@ -1070,8 +1153,11 @@ impl Engine {
         (mode, flip, muted)
     }
 
+    /// Show a wallpaper on group `gi`. While GPU memory is exhausted this only checks that it can
+    /// play and notes it, stopped, for recovery to load.
     fn load_group(&mut self, gi: usize, dir: &Path, global_assets: Option<&Path>, preset_overrides: Option<&HashMap<String, serde_json::Value>>) -> R<()> {
         let t0 = Instant::now();
+        let exhausted = self.is_vram_paused();
         let out = self.out_size(gi);
         let (fps, level, post_processing, texture_resolution, msaa) = (self.fps, self.layer_level, self.post_processing, self.texture_resolution, self.msaa);
         let audio_output_device = self.audio_output_device.clone();
@@ -1107,12 +1193,17 @@ impl Engine {
         w.renderer.grade = crate::ctl::grade(&overrides, global_assets);
         w.mouse = kind != "video" && kind != "web" && crate::ctl::mouse(&overrides);
         let custom = crate::ctl::custom_sound(&overrides);
+        let path = content.join(&file);
+        if matches!(kind.as_str(), "video" | "web") && !path.is_file() {
+            return Err(format!("{kind} file missing: {}", path.display()).into());
+        }
         match kind.as_str() {
+            "video" | "web" if exhausted => {}
+            _ if exhausted => {
+                let assets = Assets::open(&content, global_assets.map(Path::to_owned))?;
+                scene::load_with_props(&assets, &overrides, post_processing)?;
+            }
             "video" => {
-                let path = content.join(&file);
-                if !path.is_file() {
-                    return Err(format!("video file missing: {}", path.display()).into());
-                }
                 w.renderer.load_video_with_loop(gpu, &path, fps, w.rate, w.video_loop)?;
                 w.renderer.load_grade(gpu)?;
                 if !muted {
@@ -1122,10 +1213,6 @@ impl Engine {
                 w.dirty = true;
             }
             "web" => {
-                let path = content.join(&file);
-                if !path.is_file() {
-                    return Err(format!("web file missing: {}", path.display()).into());
-                }
                 w.renderer.unload(gpu);
                 let id = dir.file_name().unwrap_or_default().to_string_lossy().into_owned();
                 let props_file = if overrides.is_empty() {
@@ -1180,16 +1267,15 @@ impl Engine {
                 w.dirty = true;
             }
         }
-        if let Some(path) = custom.filter(|_| !muted) {
+        if let Some(path) = custom.filter(|_| !muted && !exhausted) {
             w.tracks = crate::sound::video_track(&path);
         }
         w.start = Instant::now();
         w.last = w.start;
         w.clock = 0.0;
-        w.current = Some(dir.file_name().unwrap_or_default().to_string_lossy().into_owned());
-        w.loaded = Some((dir.to_owned(), global_assets.map(Path::to_owned)));
-        w.preset_overrides = preset_overrides.cloned();
-        w.stopped = false;
+        w.shown.set(dir, global_assets, preset_overrides, exhausted);
+        // What the unload freed says nothing about the size of what will load now.
+        self.vram.freed = 0;
         run.pic_ready = false;
         let out_ids: HashSet<u32> = member_outs.into_iter().map(|(_, o)| o).collect();
         for out_id in out_ids {
@@ -1222,7 +1308,7 @@ impl Engine {
     /// wallpaper runs in its own process).
     fn transition_from(&mut self, gi: usize, list: &Playlist) -> Option<(Texture, u8)> {
         let mode = playlist::resolve_transition(list, playlist::random())?;
-        if (self.pause_vram && self.vram_paused) || self.groups[gi].w.paused_at.is_some() {
+        if self.is_vram_paused() || self.groups[gi].w.paused_at.is_some() {
             return None;
         }
         let extent = self.draw_extent(gi)?;
@@ -1380,7 +1466,7 @@ impl Engine {
     fn remember(&mut self, gi: usize) -> String {
         let key = self.forget(gi);
         let run = &self.groups[gi];
-        if let Some(id) = run.w.current.clone() {
+        if let Some(id) = run.w.shown.current.clone() {
             self.saved.insert(key.clone(), id);
         }
         if let Some(p) = &run.playlist {
@@ -1480,8 +1566,8 @@ impl Engine {
     fn take_base(&mut self, gi: usize) -> Base {
         let run = &mut self.groups[gi];
         run.load.base.take().unwrap_or_else(|| Base {
-            loaded: run.w.loaded.clone(),
-            preset_overrides: run.w.preset_overrides.clone(),
+            loaded: run.w.shown.loaded.clone(),
+            preset_overrides: run.w.shown.preset_overrides.clone(),
             video_loop: run.w.video_loop,
             playlist: run.playlist.take(),
         })
@@ -1614,7 +1700,7 @@ impl Engine {
     }
 
     pub fn is_vram_paused(&self) -> bool {
-        self.pause_vram && self.vram_paused
+        self.pause_vram && self.vram.exhausted
     }
 
     pub fn set_paused(&mut self, name: Option<&str>, mode: crate::ctl::Switch) -> R<bool> {
@@ -1686,13 +1772,13 @@ impl Engine {
     fn ensure_tracks(&mut self, gi: usize) {
         let is_muted = self.group_muted(&self.groups[gi]);
         let w = &self.groups[gi].w;
-        if is_muted || w.stopped || !w.tracks.is_empty() {
+        if is_muted || w.shown.stopped || !w.tracks.is_empty() {
             return;
         }
-        let Some((dir, global_assets)) = w.loaded.clone() else { return };
+        let Some((dir, global_assets)) = w.shown.loaded.clone() else { return };
         let (kind, file, _) = crate::ctl::project_meta(&dir);
         let content = crate::ctl::content_dir(&dir);
-        let overrides = playlist::merge_overrides(self.wallpaper_props(&dir), w.preset_overrides.as_ref());
+        let overrides = playlist::merge_overrides(self.wallpaper_props(&dir), w.shown.preset_overrides.as_ref());
         let tracks = if let Some(path) = crate::ctl::custom_sound(&overrides) {
             crate::sound::video_track(&path)
         } else {
@@ -1732,9 +1818,9 @@ impl Engine {
         self.groups[gi].w.dirty = true;
         self.mark_group_outputs_dirty(gi);
         if !self.groups[gi].w.web.is_empty()
-            && let Some((dir, assets)) = self.groups[gi].w.loaded.clone()
+            && let Some((dir, assets)) = self.groups[gi].w.shown.loaded.clone()
         {
-            let preset = self.groups[gi].w.preset_overrides.clone();
+            let preset = self.groups[gi].w.shown.preset_overrides.clone();
             self.load_group(gi, &dir, assets.as_deref(), preset.as_ref())?;
         }
         Ok((next, key))
@@ -1904,8 +1990,8 @@ impl Engine {
                 p.checked = Instant::now();
             }
             let next = p.list.next_index(p.at, 0.0, 0, p.period, playlist::random());
-            if next == p.at && self.groups[gi].w.current.is_some() {
-                let id = self.groups[gi].w.current.clone().unwrap_or_default();
+            if next == p.at && self.groups[gi].w.shown.current.is_some() {
+                let id = self.groups[gi].w.shown.current.clone().unwrap_or_default();
                 self.groups[gi].playlist = Some(p);
                 return Ok(id);
             }
@@ -1914,7 +2000,7 @@ impl Engine {
                     p.at = i;
                     p.since = Instant::now();
                     self.groups[gi].w.paused = false;
-                    let id = self.groups[gi].w.current.clone().unwrap_or_default();
+                    let id = self.groups[gi].w.shown.current.clone().unwrap_or_default();
                     self.groups[gi].playlist = Some(p);
                     self.save_shown(gi);
                     return Ok(id);
@@ -1926,7 +2012,7 @@ impl Engine {
             }
         }
         let ids: Vec<String> = crate::ctl::items().into_iter().filter(crate::ctl::Item::supported).map(|i| i.id).collect();
-        let next_id = next_item(&ids, self.groups[gi].w.current.as_deref()).ok_or("no supported wallpapers found")?.to_string();
+        let next_id = next_item(&ids, self.groups[gi].w.shown.current.as_deref()).ok_or("no supported wallpapers found")?.to_string();
         let dir = crate::ctl::resolve(&next_id)?;
         let assets = self.assets.clone();
         self.groups[gi].w.video_loop = true;
@@ -1979,7 +2065,7 @@ impl Engine {
         run.w.renderer.unload(gpu);
         run.w.mouse = false;
         run.pic_ready = false;
-        (run.w.current, run.w.loaded, run.w.preset_overrides, run.w.stopped, run.w.dirty) = (None, None, None, false, true);
+        (run.w.shown, run.w.dirty) = (Shown::default(), true);
         run.playlist = None;
         let outs: HashSet<u32> = self.groups[gi].group.members.iter().filter_map(|m| self.region_output_id(m.0)).collect();
         for out_id in outs {
@@ -2043,7 +2129,7 @@ impl Engine {
                     "mode": mode,
                     "of": of,
                     "anchor": g.and_then(|g| name(g.group.members[0].0)),
-                    "playing": g.and_then(|g| g.w.current.clone()),
+                    "playing": g.and_then(|g| g.w.shown.current.clone()),
                     "playlist": g.and_then(|g| g.playlist.as_ref().map(|p| p.name.clone())),
                     "paused": g.is_some_and(|g| g.w.paused),
                     "vram_paused": self.is_vram_paused(),
@@ -2067,7 +2153,7 @@ impl Engine {
         let infos = self.infos();
         let Some(fi) = screens::first(&infos) else { return (None, [0, 0]) };
         let r = &self.regions[fi];
-        let playing = self.groups.iter().find(|g| g.group.members.iter().any(|m| m.0 == r.info.id)).and_then(|g| g.w.current.clone());
+        let playing = self.groups.iter().find(|g| g.group.members.iter().any(|m| m.0 == r.info.id)).and_then(|g| g.w.shown.current.clone());
         let ext = self.screens.get(&r.output_id).map(Screen::extent).unwrap_or_default();
         let size = if r.split.is_active() {
             let [_, _, w, h] = r.split.cell_rect_u32(r.col, r.row, ext);
@@ -2081,15 +2167,83 @@ impl Engine {
     fn stop_group(&mut self, gi: usize) {
         let gpu = self.gpu.as_ref().expect("gpu");
         let run = &mut self.groups[gi];
-        if !run.w.stopped && run.w.current.is_some() {
+        if !run.w.shown.stopped && run.w.shown.current.is_some() {
             kill_web(run, &mut self.wl, &self.screens, &self.regions);
             run.w.drop_sound();
             run.w.renderer.unload(gpu);
             run.pic_ready = false;
-            run.w.stopped = true;
+            run.w.shown.stopped = true;
             self.mark_group_outputs_dirty(gi);
             trim();
         }
+    }
+
+    /// Load a stopped group's wallpaper again. Returns whether it did; a failure is reported once and not retried.
+    fn restart(&mut self, gi: usize) -> bool {
+        let Some((dir, assets, preset)) = self.groups[gi].w.shown.to_restart() else { return false };
+        let res = self.load_group(gi, &dir, assets.as_deref(), preset.as_ref());
+        if let Err(e) = &res {
+            eprintln!("rust-lwpe: could not restart {}: {e}", dir.display());
+            self.groups[gi].w.shown.stopped = false;
+        }
+        res.is_ok()
+    }
+
+    /// Every `VRAM_POLL_INTERVAL`, look whether GPU memory ran out, and if so unload every wallpaper.
+    /// Returns whether it just recovered, so the wallpapers have to load again.
+    fn check_vram(&mut self) -> R<bool> {
+        if !self.pause_vram || self.vram_check.is_some_and(|t| t.elapsed() < VRAM_POLL_INTERVAL) {
+            return Ok(false);
+        }
+        self.vram_check = Some(Instant::now());
+        let usage = self.gpu.as_ref().and_then(Gpu::vram_usage);
+        let mib = usage.map(|u| format!(" ({} / {} MiB)", u.used_bytes / MIB, u.budget_bytes / MIB)).unwrap_or_default();
+        match self.vram.step(self.pause_vram, usage) {
+            VramStep::Keep => Ok(false),
+            VramStep::Unload => {
+                eprintln!("rust-lwpe: warning: VRAM exhausted{mib}; unloading wallpapers until memory frees up");
+                run_detached(vram_notification());
+                for gi in 0..self.groups.len() {
+                    // Thaw first: a frozen helper's children would outlive it.
+                    self.groups[gi].w.set_paused(false);
+                    self.stop_group(gi);
+                    self.fit_picture(gi)?;
+                }
+                // The screens keep the last frame shown.
+                self.screens.values_mut().for_each(|sc| sc.dirty = false);
+                let after = self.gpu.as_ref().and_then(Gpu::vram_usage);
+                self.vram.unloaded(usage, after);
+                Ok(false)
+            }
+            VramStep::Reload => {
+                eprintln!("rust-lwpe: VRAM recovered{mib}; loading wallpapers again");
+                for gi in 0..self.groups.len() {
+                    self.fit_picture(gi)?;
+                }
+                Ok(true)
+            }
+        }
+    }
+
+    /// After GPU memory recovered, load what group `gi` is to show. A paused group gets its textures
+    /// back and stays paused; one that a rule stops stays unloaded.
+    fn reload(&mut self, gi: usize, action: Action) -> R<()> {
+        let effective = effective_action(action, self.groups[gi].w.paused, false);
+        if effective == Action::Stop || !self.restart(gi) || effective < Action::Pause {
+            return Ok(());
+        }
+        let run = &mut self.groups[gi];
+        // Its picture is new. Without a frame in it, a split screen would show the group black. A video
+        // has no frame yet.
+        let scene = run.w.shown.loaded.as_ref().is_some_and(|(dir, _)| !matches!(crate::ctl::project_meta(dir).0.as_str(), "video" | "web"));
+        if scene && run.picture.is_some() {
+            if run.w.renderer.animated {
+                run.w.renderer.update(self.gpu.as_ref().expect("gpu"), 0.0);
+            }
+            self.draw_picture(gi)?;
+        }
+        self.groups[gi].w.set_paused(true);
+        Ok(())
     }
 
     fn dispatch(&mut self) -> R<()> {
@@ -2127,7 +2281,6 @@ impl Engine {
                 resized_outputs.push(id);
             }
         }
-        let vram_usage = (self.pause_vram && self.vram_check.is_none_or(|t| t.elapsed() >= VRAM_POLL_INTERVAL)).then(|| gpu.vram_usage());
         if !resized_outputs.is_empty() {
             let affected: Vec<usize> = self
                 .groups
@@ -2194,27 +2347,7 @@ impl Engine {
             }
             self.sleep.0 = Some(Instant::now());
         }
-        if let Some(usage) = vram_usage {
-            let next = next_vram_paused(self.vram_paused, usage);
-            if next != self.vram_paused {
-                self.vram_paused = next;
-                match (next, usage) {
-                    (true, Some(u)) => eprintln!(
-                        "rust-lwpe: warning: VRAM exhausted ({} / {} MiB); pausing wallpapers until memory frees up",
-                        u.used_bytes / MIB,
-                        u.budget_bytes / MIB
-                    ),
-                    (false, Some(u)) => eprintln!(
-                        "rust-lwpe: VRAM recovered ({} / {} MiB); resuming wallpapers",
-                        u.used_bytes / MIB,
-                        u.budget_bytes / MIB
-                    ),
-                    (true, None) => eprintln!("rust-lwpe: warning: VRAM exhausted; pausing wallpapers until memory frees up"),
-                    (false, None) => eprintln!("rust-lwpe: VRAM recovered; resuming wallpapers"),
-                }
-            }
-            self.vram_check = Some(Instant::now());
-        }
+        let recovered = self.check_vram()?;
         let need_loud = self.rules.audio > Action::Mute || (self.rules.audio == Action::Mute && !self.muted);
         if self.listener.is_none() && self.application_rules.iter().any(|r| r.condition == crate::ctl::AppCondition::Audio) {
             self.listener = Some(crate::sound::Listener::start_with(need_loud));
@@ -2230,6 +2363,9 @@ impl Engine {
         let mut sleep = Duration::from_millis(250);
         for gi in 0..self.groups.len() {
             let action = self.group_action(gi, &audio_apps, loud, battery);
+            if recovered {
+                self.reload(gi, action)?;
+            }
             sleep = sleep.min(self.tick_group(gi, action, fps)?);
         }
         let pic_outputs: Vec<u32> = self
@@ -2269,7 +2405,7 @@ impl Engine {
 
     fn tick_group(&mut self, gi: usize, action: Action, fps: f32) -> R<Duration> {
         let idle = Duration::from_millis(250);
-        let vram_paused = self.pause_vram && self.vram_paused;
+        let vram_paused = self.is_vram_paused();
         let base_muted = self.group_muted(&self.groups[gi]);
         let w = &mut self.groups[gi].w;
         let effective = effective_action(action, w.paused, vram_paused);
@@ -2291,7 +2427,6 @@ impl Engine {
                 (true, _) => {}
                 (_, Action::Stop) => self.stop_group(gi),
                 _ => {
-                    let vram_paused = self.vram_paused;
                     w.set_paused(true);
                     if !vram_paused {
                         self.tick_playlist(gi, true);
@@ -2302,16 +2437,7 @@ impl Engine {
         }
         w.set_paused(false);
         self.tick_playlist(gi, false);
-        let w = &mut self.groups[gi].w;
-        if w.stopped
-            && let Some((dir, assets)) = w.loaded.clone()
-        {
-            let preset = w.preset_overrides.clone();
-            if let Err(e) = self.load_group(gi, &dir, assets.as_deref(), preset.as_ref()) {
-                eprintln!("rust-lwpe: could not restart {}: {e}", dir.display());
-                self.groups[gi].w.stopped = false;
-            }
-        }
+        self.restart(gi);
         let w = &mut self.groups[gi].w;
         if !w.web.is_empty() {
             w.web.retain_mut(|ch| match ch.try_wait() {
@@ -2335,7 +2461,7 @@ impl Engine {
                     .is_some_and(|sc| self.wl.frame_done(&sc.surface))
             });
         let has_picture = self.groups[gi].picture.is_some();
-        let has_wallpaper = self.groups[gi].w.current.is_some();
+        let has_wallpaper = self.groups[gi].w.shown.current.is_some();
         let w = &mut self.groups[gi].w;
         if (animated || transitioning || w.dirty) && ready {
             if !should_render_picture(has_picture, has_wallpaper) {
@@ -2364,8 +2490,7 @@ impl Engine {
             w.sync_sound();
             w.dirty = false;
         }
-        if !self.vram_paused
-            && self.groups[gi].playlist.as_ref().is_some_and(|p| p.list.video_sequence)
+        if self.groups[gi].playlist.as_ref().is_some_and(|p| p.list.video_sequence)
             && self.groups[gi].w.renderer.video_ended()
         {
             let (day, weekday) = match self.groups[gi].playlist.as_ref().map(|p| p.list.mode) {
@@ -2638,7 +2763,6 @@ mod tests {
 
     #[test]
     fn vram_hysteresis_handles_enter_exit_and_edge_cases() {
-        use crate::vk::VramUsage;
         let u = |used_mib: u64, budget_mib: u64| {
             Some(VramUsage { used_bytes: used_mib * MIB, budget_bytes: budget_mib * MIB })
         };
@@ -2678,6 +2802,95 @@ mod tests {
         assert!(!next_vram_paused(false, huge));
         let full = Some(VramUsage { used_bytes: u64::MAX, budget_bytes: u64::MAX });
         assert!(next_vram_paused(false, full));
+    }
+
+    /// A reading of a 10000 MiB budget.
+    fn used(mib: u64) -> Option<VramUsage> {
+        Some(VramUsage { used_bytes: mib * MIB, budget_bytes: 10_000 * MIB })
+    }
+
+    #[test]
+    fn running_out_of_vram_unloads_once_and_recovery_reloads_once() {
+        let mut g = VramGuard::default();
+        assert_eq!(g.step(true, used(5000)), VramStep::Keep);
+        assert_eq!(g.step(true, used(9500)), VramStep::Unload);
+        for mib in [9900, 9500, 8501] {
+            assert_eq!(g.step(true, used(mib)), VramStep::Keep, "{mib}: still exhausted");
+        }
+        assert_eq!(g.step(true, None), VramStep::Keep);
+        assert!(g.exhausted);
+        assert_eq!(g.step(true, used(8500)), VramStep::Reload);
+        assert_eq!(g.step(true, used(8500)), VramStep::Keep);
+        assert!(!g.exhausted);
+    }
+
+    #[test]
+    fn the_user_is_notified_once_per_time_vram_runs_out() {
+        let mut g = VramGuard::default();
+        let steps: Vec<VramStep> = [9600, 9700, 5000, 5000, 9600, 9600, 5000].map(|mib| g.step(true, used(mib))).to_vec();
+        assert_eq!(steps.iter().filter(|s| **s == VramStep::Unload).count(), 2, "{steps:?}");
+        assert_eq!(steps.iter().filter(|s| **s == VramStep::Reload).count(), 2, "{steps:?}");
+    }
+
+    #[test]
+    fn vram_running_out_is_ignored_while_the_setting_is_off() {
+        let mut g = VramGuard::default();
+        for mib in [5000, 9500, 10_000, 12_000, 5000] {
+            assert_eq!(g.step(false, used(mib)), VramStep::Keep, "{mib}");
+        }
+        assert!(!g.exhausted);
+    }
+
+    #[test]
+    fn memory_the_wallpapers_freed_themselves_does_not_bring_them_back() {
+        let mut g = VramGuard::default();
+        assert_eq!(g.step(true, used(9600)), VramStep::Unload);
+        g.unloaded(used(9600), used(8000));
+        // 80% used, but loading the 1600 MiB again would run out again.
+        assert_eq!(g.step(true, used(8000)), VramStep::Keep);
+        assert_eq!(g.step(true, used(7901)), VramStep::Keep);
+        // Another program freed enough for them to fit.
+        assert_eq!(g.step(true, used(7800)), VramStep::Reload);
+
+        // The budget a driver reports can shrink with what other programs use, and grow back.
+        let r = |used, budget| Some(VramUsage { used_bytes: used * MIB, budget_bytes: budget * MIB });
+        assert_eq!(g.step(true, r(600, 800)), VramStep::Unload);
+        g.unloaded(r(600, 800), r(10, 800));
+        assert_eq!(g.step(true, r(10, 800)), VramStep::Keep);
+        assert_eq!(g.step(true, r(10, 900)), VramStep::Reload);
+
+        // A reading that failed around the unload leaves the plain limits.
+        assert_eq!(g.step(true, used(9600)), VramStep::Unload);
+        g.unloaded(used(9600), None);
+        assert_eq!(g.step(true, used(8500)), VramStep::Reload);
+    }
+
+    #[test]
+    fn what_is_asked_for_while_vram_is_out_is_what_recovery_loads() {
+        let preset: Overrides = HashMap::from([("speed".to_string(), serde_json::json!(2))]);
+        let mut shown = Shown::default();
+        assert!(shown.to_restart().is_none(), "nothing to bring back on an idle screen");
+        shown.set(Path::new("/w/1"), None, None, false);
+        assert!(shown.to_restart().is_none(), "loaded");
+        // What `stop_group` leaves behind: the wallpaper is still the group's.
+        shown.stopped = true;
+        assert_eq!(shown.to_restart(), Some(("/w/1".into(), None, None)));
+        shown.set(Path::new("/w/2"), None, None, true);
+        shown.set(Path::new("/w/3"), Some(Path::new("/assets")), Some(&preset), true);
+        assert_eq!(shown.current.as_deref(), Some("3"), "status names the latest");
+        assert_eq!(shown.to_restart(), Some(("/w/3".into(), Some("/assets".into()), Some(preset))));
+        shown.set(Path::new("/w/3"), None, None, false);
+        assert!(shown.to_restart().is_none());
+    }
+
+    #[test]
+    fn the_vram_notification_says_what_wallpaper_engine_says() {
+        let cmd = vram_notification();
+        assert_eq!(cmd.get_program(), "notify-send");
+        let args: Vec<&str> = cmd.get_args().filter_map(|a| a.to_str()).collect();
+        assert_eq!(args[..2], ["--app-name=rust-lwpe", "--urgency=critical"]);
+        assert_eq!(args.len(), 4, "a title and a message");
+        assert!(args[3].starts_with("Your video memory is exhausted and the wallpapers have been disabled until your system has enough resources again."));
     }
 
     #[test]
