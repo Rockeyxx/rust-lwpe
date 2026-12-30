@@ -154,7 +154,7 @@ pub enum MediaEvent {
     Playback(u8),
     Properties { title: String, artist: String, album: String, album_artist: String, genres: String },
     Timeline { position: f64, duration: f64 },
-    Thumbnail { primary: [f32; 3], secondary: [f32; 3] },
+    Thumbnail { primary: [f32; 3], secondary: [f32; 3], tertiary: [f32; 3] },
 }
 
 pub struct Art {

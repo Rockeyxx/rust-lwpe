@@ -1785,7 +1785,7 @@ impl Renderer {
                     *last = i;
                 }
                 media::Msg::Art(a) => {
-                    evs.push(MediaEvent::Thumbnail { primary: a.primary, secondary: a.secondary });
+                    evs.push(MediaEvent::Thumbnail { primary: a.primary, secondary: a.secondary, tertiary: a.tertiary });
                     art = Some(a);
                 }
             }

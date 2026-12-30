@@ -2038,7 +2038,7 @@ impl ScriptRuntime {
                 ),
             ),
             MediaEvent::Timeline { position, duration } => ("mediaTimelineChanged", format!("{{ position: {position}, duration: {duration} }}")),
-            MediaEvent::Thumbnail { primary, secondary } => ("mediaThumbnailChanged", format!("{{ hasThumbnail: true, primaryColor: {}, secondaryColor: {}, highContrastColor: {} }}", v3(primary), v3(secondary), v3(&media::high_contrast(*primary)))),
+            MediaEvent::Thumbnail { primary, secondary, tertiary } => ("mediaThumbnailChanged", format!("{{ hasThumbnail: true, primaryColor: {}, secondaryColor: {}, tertiaryColor: {}, textColor: {}, highContrastColor: {} }}", v3(primary), v3(secondary), v3(tertiary), v3(&media::text_color(*primary, *secondary, *tertiary)), v3(&media::high_contrast(*primary)))),
         };
         let _ = self.ctx.with(|ctx| ctx.eval::<Value, _>(format!("__media('{name}', {obj});")).map(|_| ()));
     }
@@ -2515,7 +2515,7 @@ mod tests {
         assert_eq!(multiply.len(), 4);
         let mut rt = ScriptRuntime::new(&sc, &a).unwrap();
         rt.tick(0.0, 0.0);
-        rt.media(&MediaEvent::Thumbnail { primary: [1.0; 3], secondary: [0.0; 3] });
+        rt.media(&MediaEvent::Thumbnail { primary: [1.0; 3], secondary: [0.0; 3], tertiary: [0.0; 3] });
         let cmds = rt.tick(0.1, 0.1).timeline;
         let want: Vec<(usize, Cmd)> = multiply.iter().flat_map(|&i| [(i, Cmd::Stop), (i, Cmd::Play)]).collect();
         let mut got = cmds.clone();
@@ -2607,12 +2607,12 @@ mod tests {
         assert_eq!(fx0, Some(Some(false)));
         let mut rt = ScriptRuntime::new(&sc, &a).expect("3451208575");
         let _ = rt.tick(0.0, 0.0);
-        rt.media(&MediaEvent::Thumbnail { primary: [1.0; 3], secondary: [0.0; 3] });
+        rt.media(&MediaEvent::Thumbnail { primary: [1.0; 3], secondary: [0.0; 3], tertiary: [0.0; 3] });
         let p = rt.tick(0.1, 0.1);
         assert!(p.fx_vis.contains(&(460, 0, true)), "{:?}", p.fx_vis);
         assert!(p.fx_vis.contains(&(460, 1, true)), "{:?}", p.fx_vis);
         assert!(rt.tick(1.2, 1.1).fx_vis.contains(&(460, 1, false)));
-        rt.media(&MediaEvent::Thumbnail { primary: [0.0; 3], secondary: [1.0; 3] });
+        rt.media(&MediaEvent::Thumbnail { primary: [0.0; 3], secondary: [1.0; 3], tertiary: [1.0; 3] });
         let p = rt.tick(1.3, 0.1);
         assert!(p.fx_vis.contains(&(460, 1, true)), "second cover change: {:?}", p.fx_vis);
     }
@@ -3752,9 +3752,18 @@ export function update() { localStorage.set('up', 1); return log.join('|'); }"#;
             export function mediaThumbnailChanged(e) { const c = e.highContrastColor; shared.c = [c instanceof Vec3, c.x, c.y, c.z].join(); }");
         rt.tick(0.0, 0.0);
         for (primary, want) in [([1.0, 1.0, 0.0], "true,0,0,0"), ([0.0, 0.0, 0.5], "true,1,1,1")] {
-            rt.media(&MediaEvent::Thumbnail { primary, secondary: [0.5; 3] });
+            rt.media(&MediaEvent::Thumbnail { primary, secondary: [0.5; 3], tertiary: [0.5; 3] });
             assert_eq!(js::<String>(&rt, "shared.c"), want);
         }
+    }
+
+    #[test]
+    fn media_thumbnail_carries_tertiary_and_text_colors() {
+        let mut rt = family("media_thumb_text", "export function init(v) { return v; }
+            export function mediaThumbnailChanged(e) { shared.c = [e.tertiaryColor, e.textColor].map(c => [c instanceof Vec3, c.x, c.y, c.z].join()).join(';'); }");
+        rt.tick(0.0, 0.0);
+        rt.media(&MediaEvent::Thumbnail { primary: [0.0; 3], secondary: [0.125; 3], tertiary: [1.0, 1.0, 0.5] });
+        assert_eq!(js::<String>(&rt, "shared.c"), "true,1,1,0.5;true,1,1,0.5");
     }
 
     #[test]
