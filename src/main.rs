@@ -1,4 +1,7 @@
 mod audio;
+// not used until scene.rs and render.rs play camera paths
+#[allow(dead_code)]
+mod camera_path;
 mod ctl;
 mod engine;
 mod mdl;
