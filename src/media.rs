@@ -163,6 +163,7 @@ pub struct Art {
     pub rgba: Vec<u8>,
     pub primary: [f32; 3],
     pub secondary: [f32; 3],
+    pub tertiary: [f32; 3],
 }
 
 pub enum Msg {
@@ -221,7 +222,11 @@ pub fn events(prev: &MediaInfo, cur: &MediaInfo) -> Vec<MediaEvent> {
     out
 }
 
-pub fn accent(rgba: &[u8]) -> ([f32; 3], [f32; 3]) {
+/// The primary, secondary and tertiary colors of RGBA art, as sRGB in `[0.0, 1.0]`: the most
+/// common color, then the next most common ones that differ clearly from those before them. A
+/// missing color repeats the one before it; art with no opaque pixel is all black. WE's exact
+/// extraction is not yet confirmed.
+pub fn accent(rgba: &[u8]) -> [[f32; 3]; 3] {
     let mut bins = vec![([0u64; 3], 0u64); 4096];
     for p in rgba.as_chunks::<4>().0.iter().filter(|p| p[3] >= 128) {
         let b = &mut bins[(p[0] as usize >> 4) << 8 | (p[1] as usize >> 4) << 4 | p[2] as usize >> 4];
@@ -232,21 +237,42 @@ pub fn accent(rgba: &[u8]) -> ([f32; 3], [f32; 3]) {
     let mut by_count: Vec<_> = bins.iter().filter(|b| b.1 > 0).collect();
     by_count.sort_by_key(|b| std::cmp::Reverse(b.1));
     let primary = by_count.first().map_or([0.0; 3], |b| mean(b));
-    let far = |c: [f32; 3]| (0..3).map(|i| (c[i] - primary[i]).powi(2)).sum::<f32>() > 0.0625;
-    let secondary = by_count.iter().map(|b| mean(b)).find(|&c| far(c)).unwrap_or(primary);
-    (primary, secondary)
+    let far = |a: [f32; 3], b: [f32; 3]| (0..3).map(|i| (a[i] - b[i]).powi(2)).sum::<f32>() > 0.0625;
+    let mut distinct = by_count.iter().map(|b| mean(b)).filter(|&c| far(c, primary));
+    let secondary = distinct.next().unwrap_or(primary);
+    let tertiary = distinct.find(|&c| far(c, secondary)).unwrap_or(secondary);
+    [primary, secondary, tertiary]
+}
+
+/// A color for text on `primary`: the secondary color, else the tertiary, else black or white,
+/// whichever first has enough contrast. WE documents this contract but not its threshold, so
+/// [`MIN_TEXT_CONTRAST`] and trying the secondary first are not yet confirmed.
+pub fn text_color(primary: [f32; 3], secondary: [f32; 3], tertiary: [f32; 3]) -> [f32; 3] {
+    [secondary, tertiary].map(sane).into_iter().find(|&c| contrast(c, primary) >= MIN_TEXT_CONTRAST).unwrap_or_else(|| high_contrast(primary))
+}
+
+/// The lowest contrast ratio [`text_color`] accepts: WCAG 2.1 AA for body text.
+const MIN_TEXT_CONTRAST: f32 = 4.5;
+
+/// An untrusted color as finite sRGB in `[0.0, 1.0]`.
+fn sane(c: [f32; 3]) -> [f32; 3] {
+    c.map(|v| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 })
+}
+
+/// WCAG 2.1 contrast ratio between two sRGB colors, from 1 to 21.
+fn contrast(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let lum = |c| {
+        let [r, g, b] = sane(c).map(|v| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) });
+        0.2126 * r + 0.7152 * g + 0.0722 * b
+    };
+    let (a, b) = (lum(a), lum(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
 
 /// Black or white, whichever has the higher WCAG 2.1 contrast ratio with an sRGB color
 /// (ties return white; WE's exact contrast formula is not yet confirmed).
 pub fn high_contrast(c: [f32; 3]) -> [f32; 3] {
-    let [r, g, b] = c.map(|v| {
-        let v = if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
-        if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
-    });
-    let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-    let (on_black, on_white) = ((lum + 0.05) / 0.05, 1.05 / (lum + 0.05));
-    if on_black > on_white { [0.0; 3] } else { [1.0; 3] }
+    if contrast([0.0; 3], c) > contrast([1.0; 3], c) { [0.0; 3] } else { [1.0; 3] }
 }
 
 pub fn art_path(url: &str) -> Option<PathBuf> {
@@ -272,8 +298,8 @@ fn load_art(url: &str) -> Option<Art> {
     };
     let img = image::load_from_memory(&bytes).ok()?;
     let img = if img.width() > 512 || img.height() > 512 { img.thumbnail(512, 512) } else { img }.into_rgba8();
-    let (primary, secondary) = accent(&img);
-    Some(Art { w: img.width(), h: img.height(), rgba: img.into_raw(), primary, secondary })
+    let [primary, secondary, tertiary] = accent(&img);
+    Some(Art { w: img.width(), h: img.height(), rgba: img.into_raw(), primary, secondary, tertiary })
 }
 
 fn busctl(args: &[&str]) -> Option<String> {
@@ -431,14 +457,68 @@ mod tests {
         }
     }
 
+    fn art(parts: &[([u8; 4], usize)]) -> Vec<u8> {
+        parts.iter().flat_map(|&(c, n)| std::iter::repeat_n(c, n).flatten()).collect()
+    }
+
+    const RED: [u8; 4] = [255, 0, 0, 255];
+    const GREEN: [u8; 4] = [0, 255, 0, 255];
+    const BLUE: [u8; 4] = [0, 0, 255, 255];
+    const R: [f32; 3] = [1.0, 0.0, 0.0];
+    const G: [f32; 3] = [0.0, 1.0, 0.0];
+    const B: [f32; 3] = [0.0, 0.0, 1.0];
+
     #[test]
-    fn accent_colors_are_the_two_most_common() {
-        let px = |c: [u8; 3], n| std::iter::repeat_n([c[0], c[1], c[2], 255], n).flatten();
-        let rgba: Vec<u8> = px([250, 10, 10], 30).chain(px([10, 10, 250], 10)).chain(px([12, 12, 248], 5)).collect();
-        let (p, s) = accent(&rgba);
-        assert!(p[0] > 0.9 && p[2] < 0.1 && s[2] > 0.9 && s[0] < 0.1, "{p:?} {s:?}");
-        let (p, s) = accent(&px([0, 255, 0], 4).collect::<Vec<u8>>());
-        assert_eq!(p, s);
+    fn accent_colors_are_the_most_common_distinct_ones() {
+        assert_eq!(accent(&art(&[(BLUE, 10), (RED, 30), (GREEN, 20)])), [R, G, B]);
+        // equal counts still give one fixed answer, whatever the pixel order
+        assert_eq!(accent(&art(&[(RED, 5), (GREEN, 5), (BLUE, 5)])), accent(&art(&[(BLUE, 5), (GREEN, 5), (RED, 5)])));
+        // a common near-copy of the primary or the secondary is not a third color
+        let near_red = [230, 0, 0, 255];
+        let near_blue = [0, 0, 220, 255];
+        assert_eq!(accent(&art(&[(RED, 40), (near_red, 30), (BLUE, 20), (near_blue, 15), (GREEN, 5)])), [R, B, G]);
+    }
+
+    #[test]
+    fn accent_falls_back_when_the_art_has_fewer_colors() {
+        assert_eq!(accent(&art(&[(RED, 9)])), [R; 3]);
+        assert_eq!(accent(&art(&[(RED, 9), (BLUE, 3)])), [R, B, B]);
+        assert_eq!(accent(&art(&[(RED, 9), (BLUE, 3), ([0, 0, 220, 255], 1)])), [R, B, B]);
+        // no art, a cut pixel, and fully transparent art
+        for none in [vec![], vec![255, 0, 0], art(&[([255, 0, 0, 0], 4)])] {
+            assert_eq!(accent(&none), [[0.0; 3]; 3]);
+        }
+    }
+
+    #[test]
+    fn text_color_prefers_an_art_color_that_reads_on_the_primary() {
+        let (black, white) = ([0.0; 3], [1.0; 3]);
+        let (navy, cream, gray) = ([0.0, 0.0, 0.3], [1.0, 0.95, 0.8], [0.3; 3]);
+        for (primary, secondary, tertiary, want) in [
+            (navy, cream, G, cream),
+            (navy, gray, cream, cream),
+            (cream, navy, gray, navy),
+            (navy, gray, gray, white),
+            (cream, white, G, black),
+            (navy, navy, navy, white),
+            (cream, cream, cream, black),
+            (black, black, black, white),
+        ] {
+            assert_eq!(text_color(primary, secondary, tertiary), want, "{primary:?} {secondary:?} {tertiary:?}");
+        }
+    }
+
+    #[test]
+    fn text_color_is_always_readable_finite_and_in_range() {
+        let levels = [0.0, 0.2, 0.4, 0.46, 0.5, 0.7, 1.0, -3.0, 7.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY];
+        let colors: Vec<[f32; 3]> = levels.iter().flat_map(|&a| levels.map(|b| [a, b, 0.5])).chain(levels.map(|v| [v; 3])).collect();
+        for &primary in &colors {
+            for &other in &colors {
+                let text = text_color(primary, other, [0.5; 3]);
+                assert!(text.iter().all(|v| (0.0..=1.0).contains(v)), "{primary:?} {other:?} -> {text:?}");
+                assert!(contrast(text, primary) >= MIN_TEXT_CONTRAST, "{primary:?} {other:?} -> {text:?}");
+            }
+        }
     }
 
     #[test]
