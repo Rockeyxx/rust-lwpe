@@ -221,8 +221,9 @@ pub fn light_uniforms(lights: &[Light]) -> Vec<(&'static str, Vec<f32>)> {
     let tiles = shadow_tiles(lights);
     let points = lights.iter().filter(|l| l.shadow && l.kind == LightKind::Point);
     let flat = tiles - points.clone().count();
-    for k in 0..flat {
-        push("g_LFeature_ShadowProjectionTransform", shadow_tile(k, tiles as f32));
+    for tile in projection_tiles(lights) {
+        // the shader reads no transform for a cookie without a shadow
+        push("g_LFeature_ShadowProjectionTransform", tile.map_or([0.0, 0.0, 1.0, 1.0], |k| shadow_tile(k, tiles as f32)));
     }
     for (k, l) in points.enumerate() {
         push("g_LFeature_ShadowPointProjection", point_shadow_projection(l));
@@ -285,7 +286,7 @@ fn light_perspective(l: &Light, h: f32) -> Mat4 {
     Mat4::from_cols(Vec4::new(h, 0.0, 0.0, 0.0), Vec4::new(0.0, h, 0.0, 0.0), Vec4::new(0.0, 0.0, r, -1.0), Vec4::new(0.0, 0.0, r * near, 0.0))
 }
 
-/// A shadowed spot light's world-to-shadow-clip matrix, as wallpaper64.exe 0x14025d420 builds it: a square
+/// A shadowed or cookie spot light's world-to-clip matrix, as wallpaper64.exe 0x14025d420 builds it: a square
 /// perspective with fov twice the outer cone.
 pub fn spot_shadow_matrix(l: &Light) -> Mat4 {
     // a cone of 90 degrees or more has no such perspective
@@ -312,10 +313,21 @@ pub fn cascade_matrices(l: &Light, cam: &ShadowCam) -> [Mat4; 3] {
     })
 }
 
-/// The `g_LFeature_ShadowProjection` matrices: one per shadowed spot light, then three per directional light.
+/// The lights of one kind with entries in `g_LFeature_ShadowProjection`: a cookie is projected as a shadow map is.
+fn projected(lights: &[Light], kind: LightKind) -> impl Iterator<Item = &Light> {
+    lights.iter().filter(move |l| l.kind == kind && (l.shadow || l.cookie.is_some()))
+}
+
+/// The `g_LFeature_ShadowProjection` matrices: one per shadowed or cookie spot light, then three per directional light.
 pub fn shadow_projections(lights: &[Light], cam: &ShadowCam) -> Vec<Mat4> {
-    let of = |kind| lights.iter().filter(move |l| l.shadow && l.kind == kind);
-    of(LightKind::Spot).map(spot_shadow_matrix).chain(of(LightKind::Directional).flat_map(|l| cascade_matrices(l, cam))).collect()
+    projected(lights, LightKind::Spot).map(spot_shadow_matrix).chain(projected(lights, LightKind::Directional).flat_map(|l| cascade_matrices(l, cam))).collect()
+}
+
+/// The atlas tile of each `shadow_projections` matrix; a cookie without a shadow has none.
+pub fn projection_tiles(lights: &[Light]) -> Vec<Option<usize>> {
+    let mut next = 0..;
+    let cascades = projected(lights, LightKind::Directional).flat_map(|_| [true; 3]);
+    projected(lights, LightKind::Spot).map(|l| l.shadow).chain(cascades).map(|shadow| if shadow { next.next() } else { None }).collect()
 }
 
 /// `projectionScale` of CalculateProjectedCoordsPoint: each face sees 94 degrees at WE's Shadows setting Low or Medium
@@ -364,12 +376,22 @@ pub fn shadow_tile(k: usize, n: f32) -> [f32; 4] {
     [k as f32 / n, 0.0, 1.0 / n, 1.0]
 }
 
-/// The combos wallpaper64.exe sets to a scene's light counts; the last three count the lights with a shadow map.
-const LIGHT_COMBOS: [&str; 7] = ["LIGHTS_POINT", "LIGHTS_SPOT", "LIGHTS_TUBE", "LIGHTS_DIRECTIONAL", "LIGHTS_SPOT_SHADOW", "LIGHTS_POINT_SHADOW", "LIGHTS_DIRECTIONAL_SHADOW"];
+/// The combos wallpaper64.exe sets to a scene's light counts: every light of a kind, then those with a shadow map or a
+/// cookie. A spot light with both counts only in the last.
+const LIGHT_COMBOS: [&str; 9] = [
+    "LIGHTS_POINT",
+    "LIGHTS_SPOT",
+    "LIGHTS_TUBE",
+    "LIGHTS_DIRECTIONAL",
+    "LIGHTS_SPOT_SHADOW",
+    "LIGHTS_POINT_SHADOW",
+    "LIGHTS_DIRECTIONAL_SHADOW",
+    "LIGHTS_SPOT_COOKIE",
+    "LIGHTS_SPOT_SHADOW_COOKIE",
+];
 
-/// PerformLighting_V1 for a scene's light counts (`LIGHT_COMBOS`), built from the templates in wallpaper64.exe without
-/// their cookie variants.
-fn lighting_v1([np, ns, nt, nd, nss, nps, nds]: [usize; 7]) -> String {
+/// PerformLighting_V1 for a scene's light counts (`LIGHT_COMBOS`), built from the templates in wallpaper64.exe.
+fn lighting_v1([np, ns, nt, nd, nss, nps, nds, nsc, nssc]: [usize; 9]) -> String {
     if np + ns + nt + nd == 0 {
         return "vec3 PerformLighting_V1(vec3 worldPos, vec3 albedo, vec3 normal, vec3 viewDir,\n\
                 vec3 specularTint, vec3 baseReflectance, float roughness, float metallic) { return vec3(0.0); }\n"
@@ -397,9 +419,13 @@ fn lighting_v1([np, ns, nt, nd, nss, nps, nds]: [usize; 7]) -> String {
         }
     }
     s += "vec3 PerformLighting_V1(vec3 worldPos, vec3 color, vec3 normal, vec3 viewVector, vec3 specularTint, vec3 ambient, float roughness, float metallic)\n{\n\tvec3 light = CAST3(0.0);\n";
-    let (nss, nps, nds) = (nss.min(ns), nps.min(np), nds.min(nd));
-    if nss + nds > 0 {
-        let n = nss + 3 * nds;
+    // the spot lights run in this order, each loop going on from the last one's index
+    let shadow_cookies = nssc.min(ns);
+    let cookies = shadow_cookies + nsc.min(ns - shadow_cookies);
+    let spots = cookies + nss.min(ns - cookies);
+    let (nps, nds) = (nps.min(np), nds.min(nd));
+    if spots + nds > 0 {
+        let n = spots + 3 * nds;
         s += &format!("uniform mat4 g_LFeature_ShadowProjection[{n}];\nuniform vec4 g_LFeature_ShadowProjectionTransform[{n}];\n");
     }
     if nps > 0 {
@@ -411,11 +437,11 @@ fn lighting_v1([np, ns, nt, nd, nss, nps, nds]: [usize; 7]) -> String {
         "vec4 projectedCoords = CalculateProjectedCoordsPoint(worldPos, g_LPoint_Origin[i].xyz, CAST2({scale:.7}), g_LFeature_ShadowPointProjection[i], g_LFeature_ShadowPointProjectionTransform[i]);\n\
         float shadowFactor = PerformPointShadowMapping(projectedCoords, g_LFeature_ShadowPointProjectionTransform[i], g_LFeature_ShadowPointProjection[i], 0.0, CAST2(0.0), CAST3(0.0), CAST3(0.0));\n"
     );
-    let spot = "vec3 projectedCoords = CalculateProjectedCoords(worldPos, g_LFeature_ShadowProjection[i]);\n\
-        float shadowFactor = PerformShadowMapping(projectedCoords, g_LFeature_ShadowProjectionTransform[i], CAST4(0.0), 0.0, CAST2(0.0), CAST3(0.0), CAST3(0.0));\n";
+    let project = "vec3 projectedCoords = CalculateProjectedCoords(worldPos, g_LFeature_ShadowProjection[i]);\n";
+    let spot = "float shadowFactor = PerformShadowMapping(projectedCoords, g_LFeature_ShadowProjectionTransform[i], CAST4(0.0), 0.0, CAST2(0.0), CAST3(0.0), CAST3(0.0));\n";
     // `.w` is 1 outside a cascade: take the next one there, and fade to lit at the last one's edge
     let directional = format!(
-        "int p1 = {nss} + i * 3;\n\
+        "int p1 = {spots} + i * 3;\n\
         vec4 projectedCoords1 = CalculateProjectedCoordsCascades(worldPos, g_LFeature_ShadowProjection[p1]);\n\
         vec4 projectedCoords2 = CalculateProjectedCoordsCascades(worldPos, g_LFeature_ShadowProjection[p1 + 1]);\n\
         vec4 projectedCoords3 = CalculateProjectedCoordsCascades(worldPos, g_LFeature_ShadowProjection[p1 + 2]);\n\
@@ -425,15 +451,30 @@ fn lighting_v1([np, ns, nt, nd, nss, nps, nds]: [usize; 7]) -> String {
         float shadowFactor = max(projectedCoords3.w, PerformDirectionalShadowMapping(projectedCoords1.xyz, g_LFeature_ShadowProjectionTransform[projectionIndex], CAST4(0.0), CAST2(0.0), CAST3(0.0), CAST3(0.0)));\n\
         shadowFactor = mix(shadowFactor, 1.0, projectedCoords2.w * CalculateLastShadowCascadeFade(projectedCoords3.xy));\n"
     );
-    let shadows = [(nps, point.as_str()), (nss, spot), (0, ""), (nds, directional.as_str())];
-    for ((n, _, body), (first, factor)) in kinds.iter().zip(shadows).filter(|k| k.0 .0 > 0) {
-        if first > 0 {
-            let shadowed = body.replace("light += ", &format!("{factor}light += ")).replace("metallic, 1.0);", "metallic, shadowFactor);");
-            s += &format!("\tfor (int i = 0; i < {first}; ++i) {{\n{shadowed}\n\t}}\n");
-        }
-        if first < *n {
-            s += &format!("\tfor (int i = {first}; i < {n}; ++i) {{\n{body}\n\t}}\n");
-        }
+    let shadowed = |body: &str, factor: &str| body.replace("light += ", &format!("{factor}light += ")).replace("metallic, 1.0);", "metallic, shadowFactor);");
+    let [point_body, spot_body, tube_body, directional_body] = kinds.map(|k| k.2);
+    // the cookie stands in for the cone, except in shaders that declare no sampler for it (fluidsimulation_combine)
+    let cookie_body = spot_body.replace("rgb * spotCookie", "rgb * colorCookie").replace(
+        "light += ",
+        &format!(
+            "{project}#ifdef COOKIE_SAMPLER\n\
+            vec3 colorCookie = texSample2D(COOKIE_SAMPLER, projectedCoords.xy).rgb;\n\
+            #else\nvec3 colorCookie = CAST3(spotCookie);\n#endif\nlight += "
+        ),
+    );
+    let loops = [
+        (0, nps, shadowed(point_body, &point)),
+        (nps, np, point_body.into()),
+        (0, shadow_cookies, shadowed(&cookie_body, spot)),
+        (shadow_cookies, cookies, cookie_body),
+        (cookies, spots, shadowed(spot_body, &format!("{project}{spot}"))),
+        (spots, ns, spot_body.into()),
+        (0, nt, tube_body.into()),
+        (0, nds, shadowed(directional_body, &directional)),
+        (nds, nd, directional_body.into()),
+    ];
+    for (from, to, body) in loops.iter().filter(|(from, to, _)| from < to) {
+        s += &format!("\tfor (int i = {from}; i < {to}; ++i) {{\n{body}\n\t}}\n");
     }
     s + "\treturn light;\n}\n"
 }
@@ -537,7 +578,7 @@ fn read_shader(a: &Assets, effect_dir: Option<&str>, name: &str, ext: &str) -> R
     Err(format!("shader not found: shaders/{clean}.{ext}"))
 }
 
-fn expand_includes(a: &Assets, effect_dir: Option<&str>, src: &str, depth: usize, lights: [usize; 7]) -> String {
+fn expand_includes(a: &Assets, effect_dir: Option<&str>, src: &str, depth: usize, lights: [usize; 9]) -> String {
     if depth >= 16 {
         return src.to_string();
     }
@@ -1661,9 +1702,14 @@ mod tests {
             up: [0.0, 1.0, 0.0],
             end: [0.0; 3],
             shadow,
+            cookie: None,
             near: 0.05,
             cascades: [3.0, 10.0, 100.0],
         }
+    }
+
+    fn cookie_light(shadow: bool) -> Light {
+        Light { cookie: Some("cookie/window".into()), ..light(LightKind::Spot, shadow) }
     }
 
     const CAM: ShadowCam = ShadowCam { eye: Vec3::new(1.0, 2.0, 3.0), forward: Vec3::NEG_Z, ortho: false };
@@ -1714,16 +1760,106 @@ mod tests {
 
     #[test]
     fn only_lights_with_a_shadow_map_are_dimmed_by_it() {
+        let v1 = |[np, ns, nt, nd, nss, nps, nds]: [usize; 7]| lighting_v1([np, ns, nt, nd, nss, nps, nds, 0, 0]);
         let dimmed = |n: [usize; 7]| {
-            let s = lighting_v1(n);
+            let s = v1(n);
             (s.matches("metallic, shadowFactor);").count(), s.matches("metallic, 1.0);").count())
         };
         assert_eq!(dimmed([1, 1, 1, 1, 0, 0, 0]), (0, 4));
         assert_eq!(dimmed([1, 1, 1, 1, 1, 1, 1]), (3, 1));
         assert_eq!(dimmed([4, 4, 1, 4, 3, 3, 3]), (3, 4));
         // directional cascades follow the spot lights' projections
-        assert!(lighting_v1([0, 2, 0, 1, 2, 0, 1]).contains("int p1 = 2 + i * 3;"));
-        assert!(!lighting_v1([1, 1, 1, 1, 0, 0, 0]).contains("g_LFeature"));
+        assert!(v1([0, 2, 0, 1, 2, 0, 1]).contains("int p1 = 2 + i * 3;"));
+        assert!(!v1([1, 1, 1, 1, 0, 0, 0]).contains("g_LFeature"));
+    }
+
+    #[test]
+    fn cookie_spot_lights_run_first_and_share_the_projection_array() {
+        // point, spot, tube, directional, shadowed spot, point, directional, cookie spot, shadowed cookie spot
+        let loops = |s: &str| {
+            s.split("\tfor (int i = ").skip(1).map(|b| (b.split(';').next().unwrap().to_string(), b.contains("COOKIE_SAMPLER, projectedCoords.xy"), b.contains("shadowFactor);"))).collect::<Vec<_>>()
+        };
+        let l = |first: &str, cookie, shadow| (first.to_string(), cookie, shadow);
+        let s = lighting_v1([0, 4, 0, 1, 2, 0, 1, 0, 1]);
+        assert_eq!(loops(&s), [l("0", true, true), l("1", false, true), l("3", false, false), l("0", false, true)]);
+        assert!(s.contains("g_LFeature_ShadowProjection[6]") && s.contains("int p1 = 3 + i * 3;"), "{s}");
+        let s = lighting_v1([0, 4, 0, 1, 2, 0, 1, 1, 0]);
+        assert_eq!(loops(&s), [l("0", true, false), l("1", false, true), l("3", false, false), l("0", false, true)]);
+        assert!(s.contains("g_LFeature_ShadowProjection[6]") && s.contains("int p1 = 3 + i * 3;"), "{s}");
+        // counts a scene cannot have never index past the light arrays
+        assert!(lighting_v1([0, 1, 0, 0, 3, 0, 0, 3, 3]).contains("g_LFeature_ShadowProjection[1]"));
+        assert!(!lighting_v1([1, 2, 1, 1, 1, 1, 1, 0, 0]).contains("COOKIE"));
+    }
+
+    #[test]
+    fn cookie_shaders_compile_with_the_cookie_sampler() {
+        let Some(a) = we_assets() else { return };
+        // spot, directional, shadowed spot, shadowed directional, cookie spot, shadowed cookie spot
+        let mixes: [[i32; 6]; 6] = [[1, 0, 0, 0, 1, 0], [1, 0, 0, 0, 0, 1], [3, 0, 1, 0, 1, 0], [3, 1, 1, 1, 0, 1], [4, 1, 3, 1, 1, 0], [2, 1, 0, 1, 1, 0]];
+        let keys = ["LIGHTS_SPOT", "LIGHTS_DIRECTIONAL", "LIGHTS_SPOT_SHADOW", "LIGHTS_DIRECTIONAL_SHADOW", "LIGHTS_SPOT_COOKIE", "LIGHTS_SPOT_SHADOW_COOKIE"];
+        for shader in ["generic4", "genericimage4"] {
+            for m in mixes {
+                let mut combos: Vec<(String, i32)> = keys.iter().zip(m).filter(|c| c.1 > 0).map(|(k, n)| (k.to_string(), n)).collect();
+                combos.extend([("LIGHTING".into(), 1), ("LIGHTS_COOKIE".into(), 1)]);
+                let shadows = m[2] + m[3] + m[5] > 0;
+                if shadows {
+                    combos.extend([("LIGHTS_SHADOW_MAPPING".into(), 1), ("LIGHTS_SHADOW_MAPPING_QUALITY".into(), 2)]);
+                }
+                let c = compile_shader(&a, None, shader, &combos, &[(0, 0)], 0, 0).unwrap_or_else(|e| panic!("{shader} {m:?}: {e}"));
+                let ty = |n: &str| c.ubo_fields.iter().find(|f| f.name == n).map(|f| f.ty.clone());
+                assert_eq!(ty("g_LFeature_ShadowProjection"), Some(UniformTy::Mat4Arr((m[2] + 3 * m[3] + m[4] + m[5]) as usize)), "{shader} {m:?}");
+                assert!(c.default_textures.contains(&(7, "_alias_lightCookie".into())), "{shader} {m:?}");
+                assert_eq!(c.default_textures.contains(&(6, "_rt_shadowAtlas".into())), shadows, "{shader} {m:?}");
+            }
+            let c = compile_shader(&a, None, shader, &[("LIGHTING".into(), 1), ("LIGHTS_SPOT".into(), 1)], &[(0, 0)], 0, 0).unwrap();
+            assert!(c.default_textures.iter().all(|(_, n)| n != "_alias_lightCookie"), "{shader}");
+        }
+    }
+
+    #[test]
+    fn the_default_cookie_loads_and_clamps() {
+        let Some(a) = we_assets() else { return };
+        let raw = a.read(&crate::scene::tex_path(crate::scene::DEFAULT_COOKIE)).expect("WE ships the default cookie");
+        // its dark edge fills everything outside the cone, behind the light too, only when the sampler clamps
+        let mut images = 0;
+        let t = crate::tex::parse_each_with_skip(&raw, false, |_, mips| {
+            images += usize::from(!mips.is_empty());
+            Ok(())
+        });
+        assert!(t.is_ok_and(|t| t.flags & crate::tex::FLAG_CLAMP != 0) && images == 1);
+    }
+
+    #[test]
+    fn shaders_without_a_cookie_sampler_light_a_cookie_light_as_a_cone() {
+        let Some(a) = we_assets() else { return };
+        let combos = [("LIGHTING".into(), 1), ("LIGHTS_SPOT".into(), 1), ("LIGHTS_SPOT_COOKIE".into(), 1), ("LIGHTS_COOKIE".into(), 1)];
+        for (dir, s) in [(None, "genericimage2"), (None, "genericimage3"), (None, "generic3"), (Some("effects/fluidsimulation"), "effects/fluidsimulation_combine")] {
+            let c = compile_shader(&a, dir, s, &combos, &[(0, 0)], 0, 0).unwrap_or_else(|e| panic!("{s}: {e}"));
+            assert!(c.default_textures.iter().all(|(_, n)| n != "_alias_lightCookie"), "{s}");
+        }
+    }
+
+    #[test]
+    fn cookie_projections_line_up_with_their_shadow_tiles() {
+        let sun = || light(LightKind::Directional, true);
+        let (spot, point) = (|s| light(LightKind::Spot, s), || light(LightKind::Point, true));
+        let transforms = |lights: &[Light], name: &str| light_uniforms(lights).into_iter().find(|(n, _)| *n == name).map(|(_, v)| v.chunks(4).map(|t| t[0]).collect::<Vec<_>>()).unwrap_or_default();
+        let near = |got: Vec<f32>, want: &[f32]| assert!(got.len() == want.len() && got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-6), "{got:?} != {want:?}");
+
+        // a cookie without a shadow has a projection but no tile, so the lights after it keep the tiles they are drawn to
+        let lights = [cookie_light(false), spot(true), spot(false), sun(), point()];
+        let proj = shadow_projections(&lights, &CAM);
+        assert_eq!((proj.len(), proj[0], proj[1]), (5, spot_shadow_matrix(&lights[0]), spot_shadow_matrix(&lights[1])));
+        assert_eq!(projection_tiles(&lights), [None, Some(0), Some(1), Some(2), Some(3)]);
+        assert_eq!(shadow_tiles(&lights), 5);
+        near(transforms(&lights, "g_LFeature_ShadowProjectionTransform")[1..].to_vec(), &[0.0, 0.2, 0.4, 0.6]);
+        near(transforms(&lights, "g_LFeature_ShadowPointProjectionTransform"), &[0.8]);
+
+        let lights = [cookie_light(true), spot(true), spot(false)];
+        assert_eq!(projection_tiles(&lights), [Some(0), Some(1)]);
+        near(transforms(&lights, "g_LFeature_ShadowProjectionTransform"), &[0.0, 0.5]);
+        assert_eq!((shadow_tiles(&[cookie_light(false)]), projection_tiles(&[cookie_light(false)])), (0, vec![None]));
+        assert_eq!(projection_tiles(&[spot(false), light(LightKind::Point, false)]), []);
     }
 
     #[test]

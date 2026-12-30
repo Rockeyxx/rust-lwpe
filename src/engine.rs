@@ -12,6 +12,7 @@ use crate::wl::{LayerLevel, Surface, Wl};
 use ash::vk;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::process::Child;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
@@ -250,7 +251,8 @@ struct Wallpaper {
     /// Seconds on the test clock (`test_time`).
     clock: f32,
     dirty: bool,
-    web: Vec<std::process::Child>,
+    web: Vec<Child>,
+    /// What the first of `web`, the one with the sound, was last told.
     web_muted: bool,
     mouse: bool,
     volume: f32,
@@ -325,6 +327,14 @@ impl Wallpaper {
     }
 
     fn sync_sound(&mut self) {
+        for sp in std::mem::take(&mut self.renderer.sound_props) {
+            for (s, _) in self.tracks.iter_mut().filter(|t| t.0.id == sp.id) {
+                (s.mode, s.mintime, s.maxtime) = (sp.mode.clone(), sp.mintime, sp.maxtime);
+            }
+            if let Some(p) = self.sound.as_mut() {
+                p.set_props(sp);
+            }
+        }
         for (id, c) in std::mem::take(&mut self.renderer.sound_cmds) {
             match c {
                 SoundCmd::Play(v) => self.sound_on.insert(id, v),
@@ -560,6 +570,23 @@ fn web_pages(g: &Group, regions: &[Region]) -> Result<Vec<WebPage>, String> {
     Ok(pages)
 }
 
+/// The outputs a group is on, each once however many of its regions share it.
+fn member_outputs(g: &Group, regions: &[Region]) -> Vec<u32> {
+    let mut outputs = Vec::new();
+    for r in g.members.iter().filter_map(|m| regions.iter().find(|r| r.info.id == m.0)) {
+        if !outputs.contains(&r.output_id) {
+            outputs.push(r.output_id);
+        }
+    }
+    outputs
+}
+
+/// Whether a group needs `composite_output` on its outputs: for its picture, or to paint black where its
+/// web page was, as nothing else draws there.
+fn needs_composite(has_picture: bool, kind: &str, helpers: usize) -> bool {
+    has_picture || (kind == "web" && helpers == 0)
+}
+
 fn group_picture_size(g: &Group, regions: &[Region], screens: &HashMap<u32, Screen>) -> [u32; 2] {
     let [w, h] = out_size(g, regions, screens);
     [(w.round() as u32).max(1), (h.round() as u32).max(1)]
@@ -613,8 +640,9 @@ fn apply_split_map(splits: &mut HashMap<String, Split>, phys_key: &str, info: &S
     }
 }
 
-fn should_render_picture(has_picture: bool, has_wallpaper: bool) -> bool {
-    !has_picture || has_wallpaper
+/// A web wallpaper without helpers has nothing to render: `composite_output` draws its screens black.
+fn should_render_picture(has_picture: bool, has_wallpaper: bool, web: bool) -> bool {
+    !web && (!has_picture || has_wallpaper)
 }
 
 fn remove_aliases<T>(map: &mut HashMap<String, T>, key: &str, s: &ScreenInfo) {
@@ -1000,8 +1028,7 @@ impl Engine {
     }
 
     fn mark_group_outputs_dirty(&mut self, gi: usize) {
-        let outs: Vec<u32> = self.groups[gi].group.members.iter().filter_map(|m| self.region_output_id(m.0)).collect();
-        for out_id in outs {
+        for out_id in member_outputs(&self.groups[gi].group, &self.regions) {
             if let Some(sc) = self.screens.get_mut(&out_id) {
                 sc.dirty = true;
             }
@@ -1063,9 +1090,20 @@ impl Engine {
         }
     }
 
-    fn output_has_picture_group(&self, output_id: u32) -> bool {
+    /// Group `gi`'s web helpers are gone and nothing else plays: take its screens back and have them drawn black.
+    fn reclaim_screens(&mut self, gi: usize) {
+        if let Err(e) = self.fit_picture(gi) {
+            eprintln!("rust-lwpe: could not take a web wallpaper's screens back: {e}");
+        }
+        for out_id in member_outputs(&self.groups[gi].group, &self.regions) {
+            self.sync_output_mouse(out_id);
+        }
+        self.mark_group_outputs_dirty(gi);
+    }
+
+    fn output_needs_composite(&self, output_id: u32) -> bool {
         self.groups.iter().any(|g| {
-            g.picture.is_some() && g.group.members.iter().any(|m| self.region_output_id(m.0) == Some(output_id))
+            needs_composite(g.picture.is_some(), &g.w.shown.kind, g.w.web.len()) && g.group.members.iter().any(|m| self.region_output_id(m.0) == Some(output_id))
         })
     }
 
@@ -1220,7 +1258,7 @@ impl Engine {
         let exhausted = self.is_vram_paused();
         let gpu = self.gpu.as_ref().expect("gpu");
         let run = &mut self.groups[gi];
-        let is_web = !run.w.web.is_empty();
+        let is_web = run.w.shown.kind == "web";
         let want = (!exhausted && group_needs_picture(&run.group, &self.regions, is_web)).then(|| group_picture_size(&run.group, &self.regions, &self.screens));
         if run.picture.as_ref().map(|t| [t.width, t.height]) != want {
             if let Some(t) = run.picture.take() {
@@ -1338,28 +1376,74 @@ impl Engine {
         (mode, flip, muted)
     }
 
-    /// Show a wallpaper on group `gi`. One that fails `check_playable` leaves the group as it was.
+    /// The helpers for a web wallpaper on group `gi`; none for other kinds, which have no pages.
+    fn start_web(&self, gi: usize, dir: &Path, global_assets: Option<&Path>, play: &Playable, overrides: &Overrides, muted: bool) -> R<Vec<Child>> {
+        if play.pages.is_empty() {
+            return Ok(Vec::new());
+        }
+        let id = dir.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let props_file = if overrides.is_empty() {
+            None
+        } else {
+            let mut keys: Vec<_> = overrides.iter().collect();
+            keys.sort_by_key(|(k, _)| *k);
+            let hash_bytes = serde_json::to_vec(&keys).unwrap_or_default();
+            let json_bytes = serde_json::to_vec(overrides).unwrap_or_default();
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            std::hash::Hasher::write(&mut h, &hash_bytes);
+            let hash = std::hash::Hasher::finish(&h);
+            crate::shader::cache_dir("web").map(|d| d.join(format!("{id}-{hash:016x}.json"))).filter(|f| {
+                let parent = f.parent().unwrap_or(f);
+                let tmp = parent.join(format!(".{id}-{hash:016x}-{}.tmp", std::process::id()));
+                std::fs::create_dir_all(parent).is_ok()
+                    && std::fs::write(&tmp, &json_bytes).is_ok()
+                    && std::fs::rename(&tmp, f).is_ok()
+            })
+        };
+        let dirs = crate::web::dir_props(&play.content, overrides);
+        let grade = crate::ctl::grade(overrides, global_assets);
+        let volume = if crate::ctl::custom_sound(overrides).is_some() { 0.0 } else { crate::ctl::volume(overrides) };
+        let (level, device) = (self.layer_level, self.audio_output_device.as_deref());
+        start_helpers(&play.pages, muted, |page, has_sound| {
+            let Some(sc) = self.screens.get(&page.output) else { return Ok(None) };
+            let name = self.wl.state.outputs.get(&sc.surface.id).map(|o| o.info.name.as_str());
+            let volume = if has_sound { volume } else { 0.0 };
+            let mut member_grade = grade.clone();
+            if self.groups[gi].flipped.contains(&page.region) {
+                member_grade.flip = !member_grade.flip;
+            }
+            match page.rect {
+                Some(rect) => crate::web::spawn_rect(&play.path, name, level, rect, props_file.as_deref(), volume, &member_grade, &dirs, device),
+                None => crate::web::spawn(&play.path, name, level, props_file.as_deref(), volume, &member_grade, &dirs, device),
+            }
+            .map(Some)
+        })
+    }
+
+    /// Show a wallpaper on group `gi`. One that fails `check_playable`, or whose web helpers do not all
+    /// start, leaves the group as it was.
     /// While GPU memory is exhausted this only checks it and notes it, stopped, for recovery to load.
     fn load_group(&mut self, gi: usize, dir: &Path, global_assets: Option<&Path>, preset_overrides: Option<&HashMap<String, serde_json::Value>>) -> R<()> {
         let t0 = Instant::now();
         let exhausted = self.is_vram_paused();
         let out = self.out_size(gi);
-        let (fps, level, post_processing, texture_resolution, msaa) = (self.fps, self.layer_level, self.post_processing, self.texture_resolution, self.msaa);
-        let audio_output_device = self.audio_output_device.clone();
+        let (fps, post_processing, texture_resolution, msaa) = (self.fps, self.post_processing, self.texture_resolution, self.msaa);
         let audio_input = self.audio_input.clone();
         let props = self.wallpaper_props(dir);
         let muted = self.group_muted(&self.groups[gi]);
         let pages = web_pages(&self.groups[gi].group, &self.regions);
-        let out_ids: HashSet<u32> = self.groups[gi].group.members.iter().filter_map(|m| self.region_output_id(m.0)).collect();
+        let out_ids = member_outputs(&self.groups[gi].group, &self.regions);
         let gpu = self.gpu.as_ref().ok_or("no gpu")?;
         let overrides = playlist::merge_overrides(props, preset_overrides);
-        let Playable { kind, file, content, path, scene, pages } = check_playable(dir, global_assets, &overrides, self.window_mode, pages, post_processing)?;
+        let play = check_playable(dir, global_assets, &overrides, self.window_mode, pages, post_processing)?;
+        // Before the group changes, as this can fail too.
+        let web = if exhausted { Vec::new() } else { self.start_web(gi, dir, global_assets, &play, &overrides, muted)? };
+        let Playable { kind, file, path, scene, .. } = play;
         let recording_enabled = self.recording_enabled;
         let run = &mut self.groups[gi];
         run.w.set_paused(false);
         kill_web(run);
         run.w.drop_sound();
-        let flipped = &run.flipped;
         let w = &mut run.w;
         w.volume = crate::ctl::volume(&overrides);
         w.rate = crate::ctl::rate(&overrides);
@@ -1396,41 +1480,7 @@ impl Engine {
             }
             (_, None) => {
                 w.renderer.unload(gpu);
-                let id = dir.file_name().unwrap_or_default().to_string_lossy().into_owned();
-                let props_file = if overrides.is_empty() {
-                    None
-                } else {
-                    let mut keys: Vec<_> = overrides.iter().collect();
-                    keys.sort_by_key(|(k, _)| *k);
-                    let hash_bytes = serde_json::to_vec(&keys).unwrap_or_default();
-                    let json_bytes = serde_json::to_vec(&overrides).unwrap_or_default();
-                    let mut h = std::collections::hash_map::DefaultHasher::new();
-                    std::hash::Hasher::write(&mut h, &hash_bytes);
-                    let hash = std::hash::Hasher::finish(&h);
-                    crate::shader::cache_dir("web").map(|d| d.join(format!("{id}-{hash:016x}.json"))).filter(|f| {
-                        let parent = f.parent().unwrap_or(f);
-                        let tmp = parent.join(format!(".{id}-{hash:016x}-{}.tmp", std::process::id()));
-                        std::fs::create_dir_all(parent).is_ok()
-                            && std::fs::write(&tmp, &json_bytes).is_ok()
-                            && std::fs::rename(&tmp, f).is_ok()
-                    })
-                };
-                let dirs = crate::web::dir_props(&content, &overrides);
-                w.web_muted = false;
-                for (k, page) in pages.iter().enumerate() {
-                    let Some(sc) = self.screens.get(&page.output) else { continue };
-                    let name = self.wl.state.outputs.get(&sc.surface.id).map(|o| o.info.name.as_str());
-                    let volume = if custom.is_some() || k > 0 { 0.0 } else { w.volume };
-                    let mut member_grade = w.renderer.grade.clone();
-                    if flipped.contains(&page.region) {
-                        member_grade.flip = !member_grade.flip;
-                    }
-                    let child = match page.rect {
-                        Some(rect) => crate::web::spawn_rect(&path, name, level, rect, props_file.as_deref(), volume, &member_grade, &dirs, audio_output_device.as_deref())?,
-                        None => crate::web::spawn(&path, name, level, props_file.as_deref(), volume, &member_grade, &dirs, audio_output_device.as_deref())?,
-                    };
-                    w.web.push(child);
-                }
+                (w.web, w.web_muted) = (web, muted);
                 eprintln!("rust-lwpe: loaded web {} ({file}) in {:?}", dir.display(), t0.elapsed());
                 w.dirty = false;
             }
@@ -1446,6 +1496,9 @@ impl Engine {
         self.fit_picture(gi)?;
         for out_id in out_ids {
             self.sync_output_mouse(out_id);
+        }
+        if self.groups[gi].w.shown.kind == "web" && self.groups[gi].w.web.is_empty() {
+            self.mark_group_outputs_dirty(gi);
         }
         trim();
         Ok(())
@@ -2255,13 +2308,7 @@ impl Engine {
         run.pic_ready = false;
         (run.w.shown, run.w.dirty) = (Shown::default(), true);
         run.playlist = None;
-        let outs: HashSet<u32> = self.groups[gi].group.members.iter().filter_map(|m| self.region_output_id(m.0)).collect();
-        for out_id in outs {
-            self.sync_output_mouse(out_id);
-            if let Some(sc) = self.screens.get_mut(&out_id) {
-                sc.dirty = true;
-            }
-        }
+        self.reclaim_screens(gi);
         trim();
     }
 
@@ -2357,14 +2404,15 @@ impl Engine {
         let run = &mut self.groups[gi];
         if !run.w.shown.stopped && run.w.shown.current.is_some() {
             let had_web = !run.w.web.is_empty();
+            // Thaw first: a frozen helper's children would outlive it.
+            run.w.set_paused(false);
             kill_web(run);
             run.w.drop_sound();
             run.w.renderer.unload(gpu);
             run.pic_ready = false;
             run.w.shown.stopped = true;
             if had_web {
-                let outs: Vec<u32> = self.groups[gi].group.members.iter().filter_map(|m| self.region_output_id(m.0)).collect();
-                for out_id in outs {
+                for out_id in member_outputs(&self.groups[gi].group, &self.regions) {
                     self.sync_output_mouse(out_id);
                 }
             }
@@ -2578,7 +2626,7 @@ impl Engine {
             .screens
             .keys()
             .copied()
-            .filter(|&id| self.output_has_picture_group(id))
+            .filter(|&id| self.output_needs_composite(id))
             .collect();
         for out_id in pic_outputs {
             if self.screens.get(&out_id).is_some_and(|sc| sc.dirty && self.wl.frame_done(&sc.surface)) {
@@ -2655,11 +2703,8 @@ impl Engine {
                 }
                 _ => true,
             });
-            if w.web.len() < before {
-                let outs: Vec<u32> = self.groups[gi].group.members.iter().filter_map(|m| self.region_output_id(m.0)).collect();
-                for out_id in outs {
-                    self.sync_output_mouse(out_id);
-                }
+            if w.web.is_empty() && before > 0 {
+                self.reclaim_screens(gi);
             }
             return Ok(idle);
         }
@@ -2676,9 +2721,10 @@ impl Engine {
             });
         let has_picture = self.groups[gi].picture.is_some();
         let has_wallpaper = self.groups[gi].w.shown.current.is_some();
+        let web = self.groups[gi].w.shown.kind == "web";
         let w = &mut self.groups[gi].w;
         if (animated || transitioning || w.dirty) && ready {
-            if !should_render_picture(has_picture, has_wallpaper) {
+            if !should_render_picture(has_picture, has_wallpaper, web) {
                 self.groups[gi].pic_ready = false;
                 self.groups[gi].w.dirty = false;
                 self.mark_group_outputs_dirty(gi);
@@ -2898,14 +2944,35 @@ fn check_playable(dir: &Path, global_assets: Option<&Path>, overrides: &Override
     Ok(Playable { kind, file, content, path, scene, pages })
 }
 
-fn kill_web(run: &mut GroupRun) {
-    if run.w.web.is_empty() {
-        return;
+/// Start a web helper per page: all of them, or on an error none. `spawn` is told whether the helper is
+/// the one that plays the sound, and returns None for a page whose screen is gone. A helper starts
+/// unmuted, so `muted` is sent to the one with the sound.
+fn start_helpers<T>(pages: &[T], muted: bool, mut spawn: impl FnMut(&T, bool) -> R<Option<Child>>) -> R<Vec<Child>> {
+    let mut started: Vec<Child> = Vec::new();
+    for page in pages {
+        match spawn(page, started.is_empty()) {
+            Ok(child) => started.extend(child),
+            Err(e) => {
+                end_helpers(&mut started);
+                return Err(e);
+            }
+        }
     }
-    for mut child in run.w.web.drain(..) {
+    if let Some(first) = started.first_mut().filter(|_| muted) {
+        crate::web::set_muted(first, true);
+    }
+    Ok(started)
+}
+
+fn end_helpers(helpers: &mut Vec<Child>) {
+    for mut child in helpers.drain(..) {
         let _ = child.kill();
         let _ = child.wait();
     }
+}
+
+fn kill_web(run: &mut GroupRun) {
+    end_helpers(&mut run.w.web);
 }
 
 impl Drop for Engine {
@@ -3281,6 +3348,70 @@ mod tests {
         assert_eq!(pages(off, off, serde_json::json!({"B": {"mode": "extend", "of": "A"}})), Ok(vec![page(1, 1, None), page(2, 2, None)]));
     }
 
+    fn piped(cmd: &str, arg: &str) -> Child {
+        std::process::Command::new(cmd).arg(arg).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().unwrap()
+    }
+
+    #[test]
+    fn a_web_helper_that_fails_to_start_takes_the_others_down() {
+        let mut pids = Vec::new();
+        let res = start_helpers(&[1, 2, 3], false, |&page, _| {
+            if page == 3 {
+                return Err("no helper".into());
+            }
+            let child = piped("sleep", "60");
+            pids.push(child.id() as i32);
+            Ok(Some(child))
+        });
+        let running: Vec<i32> = pids.iter().copied().filter(|p| Path::new(&format!("/proc/{p}")).exists()).collect();
+        signal_all(&running, 9);
+        assert_eq!(res.unwrap_err().to_string(), "no helper");
+        assert_eq!((pids.len(), running), (2, vec![]));
+    }
+
+    #[test]
+    fn the_first_web_helper_that_starts_has_the_sound_and_the_groups_mute() {
+        // Which pages were to have sound, and what each helper started was told on stdin.
+        let start = |muted: bool, gone: &[u32]| {
+            let mut sound = Vec::new();
+            let helpers = start_helpers(&[1, 2, 3], muted, |&page, has_sound| {
+                if gone.contains(&page) {
+                    return Ok(None);
+                }
+                sound.extend(has_sound.then_some(page));
+                Ok(Some(piped("cat", "-")))
+            });
+            let told: Vec<String> = helpers.unwrap().into_iter().map(|c| String::from_utf8(c.wait_with_output().unwrap().stdout).unwrap()).collect();
+            (sound, told.join(","))
+        };
+        assert_eq!(start(false, &[]), (vec![1], ",,".into()));
+        assert_eq!(start(true, &[]), (vec![1], "1,,".into()));
+        assert_eq!(start(false, &[1]), (vec![2], ",".into()));
+        assert_eq!(start(true, &[1, 2]), (vec![3], "1".into()));
+        assert_eq!(start(true, &[1, 2, 3]), (vec![], "".into()));
+    }
+
+    #[test]
+    fn a_group_over_several_cells_of_a_monitor_is_on_it_once() {
+        let ext = || serde_json::json!({"mode": "extend", "of": "A#1"});
+        let outputs = |displays| {
+            let (regions, groups) = split_groups(Split { cols: 2, rows: 2 }, Split::unsplit(), displays);
+            member_outputs(&groups[0], &regions)
+        };
+        assert_eq!(outputs(serde_json::json!({"A#2": ext(), "A#3": ext(), "A#4": ext(), "B": {"mode": "own"}})), vec![1]);
+        assert_eq!(outputs(serde_json::json!({"A#2": ext(), "B": {"mode": "duplicate", "of": "A#1"}})), vec![1, 2]);
+    }
+
+    #[test]
+    fn a_web_wallpaper_without_a_helper_is_painted_black() {
+        assert!(needs_composite(false, "web", 0));
+        assert!(!needs_composite(false, "web", 1));
+        // Others draw straight into the screen, or have a picture; a stopped one keeps its last frame.
+        assert!(!needs_composite(false, "scene", 0));
+        assert!(!needs_composite(false, "", 0));
+        assert!(needs_composite(true, "scene", 0));
+    }
+
     #[test]
     fn a_changed_span_moves_the_web_page() {
         let quarters = Split { cols: 2, rows: 2 };
@@ -3478,9 +3609,11 @@ mod tests {
         apply_split_map(&mut splits, "Acme UW", &info, Split::unsplit());
         assert!(splits.is_empty());
 
-        assert!(should_render_picture(false, false));
-        assert!(should_render_picture(true, true));
-        assert!(!should_render_picture(true, false));
+        assert!(should_render_picture(false, false, false));
+        assert!(should_render_picture(true, true, false));
+        assert!(!should_render_picture(true, false, false));
+        // drawn straight into the swapchain, a split's dead web cell would cover the other cells
+        assert!(!should_render_picture(false, true, true));
     }
 
     #[test]

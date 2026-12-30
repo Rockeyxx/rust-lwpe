@@ -6,7 +6,7 @@ use crate::mdl;
 use crate::media::{self, MediaEvent, MediaInfo};
 use crate::particles::{self, Inst, ParticleEvent, Sim};
 use crate::scene::{self, Assets, Blend, Bloom, HdrBloom, Layer, Light, LightKind, Material, ModelMesh, ParticleChild, ParticleChildKind, Scene, Xform};
-use crate::script::{MODEL_VERTEX_FLOATS, ModelLayer, ScriptPatch, ScriptRuntime, SoundCmd};
+use crate::script::{MODEL_VERTEX_FLOATS, ModelLayer, ScriptPatch, ScriptRuntime, SoundCmd, SoundPatch};
 use crate::shader::{self, CompiledShader, UboField, UniformTy};
 use crate::tex::{self, Format, TextureResolution};
 use crate::text;
@@ -1056,6 +1056,7 @@ pub struct Renderer {
     pub animated: bool,
     pub uses_pointer: bool,
     pub sound_cmds: Vec<(i64, SoundCmd)>,
+    pub sound_props: Vec<SoundPatch>,
     media: Option<(Receiver<media::Msg>, MediaInfo)>,
     media_tex: Vec<(usize, bool)>,
     media_art: Option<media::Art>,
@@ -1297,6 +1298,7 @@ impl Renderer {
                 animated: false,
                 uses_pointer: false,
                 sound_cmds: vec![],
+                sound_props: vec![],
                 media: None,
                 media_tex: vec![],
                 media_art: None,
@@ -1761,6 +1763,11 @@ impl Renderer {
                 .collect();
             if let Some(rt) = self.scripts.as_mut() {
                 rt.set_tex_frames(&frames);
+                let sizes: Vec<_> = self.draws_by_id.iter().filter_map(|(&id, idxs)| idxs.iter().find_map(|&i| match &self.draws[i] {
+                    Draw::ImageLayer { text_state: Some(_), base_size, .. } => Some((id, *base_size)),
+                    _ => None,
+                })).collect();
+                rt.set_text_sizes(&sizes);
             }
         }
         let uses_audio = self.draws.iter().any(|d| matches!(d, Draw::ImageLayer { passes, .. } if passes.iter().any(|p| p.dyn_f.has_audio())))
@@ -1785,7 +1792,7 @@ impl Renderer {
                     *last = i;
                 }
                 media::Msg::Art(a) => {
-                    evs.push(MediaEvent::Thumbnail { primary: a.primary, secondary: a.secondary });
+                    evs.push(MediaEvent::Thumbnail { primary: a.primary, secondary: a.secondary, tertiary: a.tertiary });
                     art = Some(a);
                 }
             }
@@ -2317,12 +2324,25 @@ impl Renderer {
                         combos.insert(key.into(), n as i32);
                     }
                 }
-                for (kind, key) in [(LightKind::Point, "LIGHTS_POINT_SHADOW"), (LightKind::Spot, "LIGHTS_SPOT_SHADOW"), (LightKind::Directional, "LIGHTS_DIRECTIONAL_SHADOW")] {
-                    let n = sc.lights.iter().filter(|l| l.shadow && l.kind == kind).count();
+                let lights = |kind, shadow, cookie| sc.lights.iter().filter(|l| l.kind == kind && l.shadow == shadow && l.cookie.is_some() == cookie).count();
+                for (kind, cookie, key) in [
+                    (LightKind::Point, false, "LIGHTS_POINT_SHADOW"),
+                    (LightKind::Spot, false, "LIGHTS_SPOT_SHADOW"),
+                    (LightKind::Directional, false, "LIGHTS_DIRECTIONAL_SHADOW"),
+                    (LightKind::Spot, true, "LIGHTS_SPOT_SHADOW_COOKIE"),
+                ] {
+                    let n = lights(kind, true, cookie);
                     if n > 0 {
                         // every lit material receives, as in WE; quality 2 is its Shadows setting Medium (9-tap PCF)
                         combos.extend([(key.into(), n as i32), ("LIGHTS_SHADOW_MAPPING".into(), 1), ("LIGHTS_SHADOW_MAPPING_QUALITY".into(), 2)]);
                     }
+                }
+                let n = lights(LightKind::Spot, false, true);
+                if n > 0 {
+                    combos.insert("LIGHTS_SPOT_COOKIE".into(), n as i32);
+                }
+                if light_cookie(&sc.lights).is_some() {
+                    combos.insert("LIGHTS_COOKIE".into(), 1);
                 }
             }
             let skinned = k == 0 && puppet_data.is_some();
@@ -2735,6 +2755,13 @@ impl Renderer {
         if name == "_rt_shadowAtlas" {
             return Some(TexRef::ShadowAtlas);
         }
+        if name == "_alias_lightCookie" {
+            let cookie = light_cookie(&self.lights)?.to_string();
+            // WE's default also stands in for a cookie it cannot load (wallpaper64.exe 2.8.42 0x14025d1a6)
+            let i = self.texture(gpu, assets, cache, &cookie).or_else(|| self.texture(gpu, assets, cache, scene::DEFAULT_COOKIE))?;
+            cache.insert(cookie, i);
+            return Some(TexRef::Asset(i));
+        }
         if name.starts_with("_alias_") {
             return None;
         }
@@ -2939,6 +2966,7 @@ impl Renderer {
         self.scripts = None;
         self.timelines = None;
         self.sound_cmds.clear();
+        self.sound_props.clear();
         self.media = None;
         self.media_tex.clear();
         self.media_art = None;
@@ -3044,6 +3072,7 @@ impl Renderer {
 
     fn apply_patch(&mut self, gpu: &Gpu, patch: &ScriptPatch) {
         self.sound_cmds.extend_from_slice(&patch.sounds);
+        self.sound_props.extend_from_slice(&patch.sound_props);
         for (id, verts) in &patch.model_verts {
             let Some(m) = self.script_models.get_mut(id) else { continue };
             if verts.len() <= m.capacity {
@@ -3105,6 +3134,30 @@ impl Renderer {
         if !patch.parents.is_empty() {
             self.rebuild_draw_roots();
         }
+        for (id, new) in &patch.alignments {
+            dirty_ids.push(*id);
+            for &di in self.draws_by_id.get(id).into_iter().flatten() {
+                if let Draw::ImageLayer { alignment, .. } = &mut self.draws[di] {
+                    alignment.clone_from(new);
+                }
+            }
+        }
+        // the new layout comes first, so that a text that changes too is drawn with it
+        let mut text_sizes = vec![];
+        for tp in &patch.texts {
+            dirty_ids.push(tp.id);
+            let new_text = patch.layers.iter().rev().find(|l| l.id == tp.id).and_then(|l| l.text.as_ref());
+            for &di in self.draws_by_id.get(&tp.id).into_iter().flatten() {
+                if let Draw::ImageLayer { text_state: Some(tr), base_size, passes, .. } = &mut self.draws[di] {
+                    tp.apply(&mut tr.spec, &mut tr.anchor);
+                    if let Some(t) = new_text {
+                        tr.current.clone_from(t);
+                    }
+                    redraw_text(gpu, &mut self.texs, tr, base_size, passes);
+                    text_sizes.push((tp.id, *base_size));
+                }
+            }
+        }
         for lp in &patch.layers {
             dirty_ids.push(lp.id);
             if let Some(meta) = self.meta_state.get_mut(&lp.id) {
@@ -3154,22 +3207,8 @@ impl Renderer {
                             if let Some(tr) = text_state.as_mut() {
                                 if tr.current != *new_txt {
                                     tr.current = new_txt.clone();
-                                    let (nw, nh, rgba) = text::rasterize(tr.font.as_ref(), &tr.spec, &tr.current);
-                                    if swap_image(gpu, &mut self.texs[tr.tex_idx], nw, nh, &rgba) {
-                                        let old = base_size.map(|v| v.round().max(1.0) as u32);
-                                        *base_size = [nw as f32, nh as f32];
-                                        for p in passes.iter_mut() {
-                                            if let PassDst::Scratch(w, h, _) | PassDst::Named(_, w, h, _) = &mut p.dst {
-                                                refit(w, h, old, [nw, nh]);
-                                            }
-                                            for t in p.slots.iter_mut().flatten() {
-                                                if let TexRef::Scratch(w, h, _) | TexRef::Named(_, w, h, _) = t {
-                                                    refit(w, h, old, [nw, nh]);
-                                                }
-                                            }
-                                            p.desc_gen = u64::MAX;
-                                        }
-                                    }
+                                    redraw_text(gpu, &mut self.texs, tr, base_size, passes);
+                                    text_sizes.push((lp.id, *base_size));
                                 }
                             }
                         }
@@ -3196,6 +3235,10 @@ impl Renderer {
                     }
                 }
             }
+        }
+
+        if let Some(rt) = self.scripts.as_mut().filter(|_| !text_sizes.is_empty()) {
+            rt.set_text_sizes(&text_sizes);
         }
 
         if lights_dirty && !self.ubo_ptr.is_null() {
@@ -3998,6 +4041,9 @@ impl Renderer {
             tl_patch.fx.extend(patch.fx);
             tl_patch.anims = patch.anims;
             tl_patch.sounds = patch.sounds;
+            tl_patch.sound_props = patch.sound_props;
+            tl_patch.texts = patch.texts;
+            tl_patch.alignments = patch.alignments;
             tl_patch.parents = patch.parents;
             tl_patch.fx_vis = patch.fx_vis;
             (tl_patch.camera, tl_patch.fov) = (patch.camera, patch.fov);
@@ -4083,10 +4129,12 @@ impl Renderer {
             let par_vp: Vec<Mat4> = pars.iter().map(|s| view_proj * *s).collect();
             let anchors: Vec<Mat4> = (0..self.draws.len()).map(|di| self.anchor_shift(di)).collect();
             let mut shadow_proj = vec![];
-            if let Some(sh) = &self.shadow {
+            if self.shadow.is_some() || light_cookie(&self.lights).is_some() {
                 let cam = shader::ShadowCam { eye: persp.eye, forward: persp.up.cross(persp.right), ortho: self.ortho };
                 let proj = shader::shadow_projections(&self.lights, &cam);
-                self.shadow_pass(d, cb, sh, &shadow_views(&self.lights, &proj), &anchors, time);
+                if let Some(sh) = &self.shadow {
+                    self.shadow_pass(d, cb, sh, &shadow_views(&self.lights, &proj), &anchors, time);
+                }
                 shadow_proj = proj.iter().flat_map(Mat4::to_cols_array).collect();
             }
             begin_scene(d, &mut scene_cleared, &mut in_scene_rp, &mut msaa_dirty);
@@ -4975,6 +5023,11 @@ fn frame_uv(f: &tex::Frame, atlases: &[(u32, u32)]) -> [f32; 4] {
     [f.x / w, f.y / h, f.w / w, f.h / h]
 }
 
+/// The texture `_alias_lightCookie` names: `scene::limit_shadows` leaves at most one light with a cookie.
+fn light_cookie(lights: &[Light]) -> Option<&str> {
+    lights.iter().find_map(|l| l.cookie.as_deref())
+}
+
 fn is_render_target<T>(name: &str, fbos: &HashMap<String, T>) -> bool {
     name.starts_with("_rt_") || fbos.contains_key(name)
 }
@@ -5038,6 +5091,27 @@ fn refit(w: &mut u32, h: &mut u32, old: [u32; 2], new: [u32; 2]) {
     }
     let s = (old[0] / *w).max(1);
     (*w, *h) = ((new[0] / s).max(1), (new[1] / s).max(1));
+}
+
+/// Draws a text layer's picture again after its text or layout changed, and fits its passes to the new size.
+fn redraw_text(gpu: &Gpu, texs: &mut [GpuTex], tr: &TextRender, base_size: &mut [f32; 2], passes: &mut [ShaderPass]) {
+    let (nw, nh, rgba) = text::rasterize(tr.font.as_ref(), &tr.spec, &tr.current);
+    if !swap_image(gpu, &mut texs[tr.tex_idx], nw, nh, &rgba) {
+        return;
+    }
+    let old = base_size.map(|v| v.round().max(1.0) as u32);
+    *base_size = [nw as f32, nh as f32];
+    for p in passes {
+        if let PassDst::Scratch(w, h, _) | PassDst::Named(_, w, h, _) = &mut p.dst {
+            refit(w, h, old, [nw, nh]);
+        }
+        for t in p.slots.iter_mut().flatten() {
+            if let TexRef::Scratch(w, h, _) | TexRef::Named(_, w, h, _) = t {
+                refit(w, h, old, [nw, nh]);
+            }
+        }
+        p.desc_gen = u64::MAX;
+    }
 }
 
 fn swap_image(gpu: &Gpu, gt: &mut GpuTex, w: u32, h: u32, rgba: &[u8]) -> bool {
@@ -5141,9 +5215,11 @@ fn tex_frame(frames: &[([f32; 4], f32, u32)], manual: Option<usize>, time: f32) 
 /// wallpaper64.exe 2.9.23's: 0x14018a9dd for spot lights and cascades, 0x140188e38 for point lights.
 fn shadow_views(lights: &[Light], proj: &[Mat4]) -> Vec<ShadowView> {
     let tile = shader::SHADOW_TILE as f32;
-    let flat = proj.iter().enumerate().map(|(k, m)| ShadowView { vp: shadow_caster_vp(*m, 0.0005), rect: [k as f32 * tile, 0.0, tile, tile] });
+    let tiles = shader::projection_tiles(lights);
+    let first_point = tiles.iter().flatten().count();
+    let flat = proj.iter().zip(tiles).filter_map(|(m, k)| Some(ShadowView { vp: shadow_caster_vp(*m, 0.0005), rect: [k? as f32 * tile, 0.0, tile, tile] }));
     let points = lights.iter().filter(|l| l.shadow && l.kind == LightKind::Point).enumerate().flat_map(|(k, l)| {
-        let x = (proj.len() + k) as f32 * tile;
+        let x = (first_point + k) as f32 * tile;
         shader::point_shadow_matrices(l).into_iter().enumerate().map(move |(face, m)| {
             let [fx, fy, w, h] = shader::point_shadow_face_rect(face).map(|v| v * tile);
             ShadowView { vp: shadow_caster_vp(m, 0.001), rect: [x + fx, fy, w, h] }
@@ -5343,7 +5419,7 @@ fn check_mip_sizes(fmt: vk::Format, mips: &[tex::Mip]) -> R<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{bone_slots, clear_stray_bones, ortho_depth, ortho_eye, layer_view, pass_transform, PerspView, caster_push, tex_frame, BoneSlots, CasterPush, SHADOW_IMAGE_FRAG, SHADOW_IMAGE_VERT, SKINNED_ATTRIBUTES, custom_view_proj_3d, proj_3d, event_to_parent, image_model, is_morph_slot, keep_full_texture_path, layer_brightness, layer_color, layer_local_persp, layer_writes, normal_matrix, particle_cursor_local, particle_mvp, pass0_blend, passthrough_blend, persp_front_face, persp_mvp_shaken, resolve_shape_quad_points, scene_auto_projection, shadow_atlas_size, shadow_scissor, shadow_views, ShadowView, shape_quad_verts, texture_uv_and_res, Align, bloom_sizes, hdr_bloom_sizes, hdr_passes, hdr_threshold, front_face, model_view_proj, model_view_proj_3d, scene_camera, shake_offset, shake_offset_3d, anchor_offset, scene_insets, EffectFailed, PosTex, Scaling, image_rect, cover, edge_blits, strip_layout, frame_uv, is_render_target, mip_count, scene_scratch, PassDst, TexRef, rgba_mips, screen_footprint, Cursor, cursor_events, cursor_world, layer_local, parallax_offset, parallax_step, persp_mvp, place, pointer_uv, refit, retry_without_failing_effects, write_field_slice};
+    use super::{light_cookie, bone_slots, clear_stray_bones, ortho_depth, ortho_eye, layer_view, pass_transform, PerspView, caster_push, tex_frame, BoneSlots, CasterPush, SHADOW_IMAGE_FRAG, SHADOW_IMAGE_VERT, SKINNED_ATTRIBUTES, custom_view_proj_3d, proj_3d, event_to_parent, image_model, is_morph_slot, keep_full_texture_path, layer_brightness, layer_color, layer_local_persp, layer_writes, normal_matrix, particle_cursor_local, particle_mvp, pass0_blend, passthrough_blend, persp_front_face, persp_mvp_shaken, resolve_shape_quad_points, scene_auto_projection, shadow_atlas_size, shadow_scissor, shadow_views, ShadowView, shape_quad_verts, texture_uv_and_res, Align, bloom_sizes, hdr_bloom_sizes, hdr_passes, hdr_threshold, front_face, model_view_proj, model_view_proj_3d, scene_camera, shake_offset, shake_offset_3d, anchor_offset, scene_insets, EffectFailed, PosTex, Scaling, image_rect, cover, edge_blits, strip_layout, frame_uv, is_render_target, mip_count, scene_scratch, PassDst, TexRef, rgba_mips, screen_footprint, Cursor, cursor_events, cursor_world, layer_local, parallax_offset, parallax_step, persp_mvp, place, pointer_uv, refit, retry_without_failing_effects, write_field_slice};
     use crate::scene::{self, Blend, HdrBloom, Light, LightKind};
     use crate::tex::TextureResolution;
     use ash::vk;
@@ -5959,9 +6035,29 @@ mod tests {
             up: [0.0, 1.0, 0.0],
             end: [0.0; 3],
             shadow: true,
+            cookie: None,
             near: 0.05,
             cascades: [300.0, 1000.0, 5000.0],
         }
+    }
+
+    #[test]
+    fn a_cookie_without_a_shadow_leaves_the_atlas_to_the_lights_that_cast() {
+        let cookie = Light { shadow: false, cookie: Some("cookie/window".into()), ..shadowed_light(LightKind::Spot) };
+        let spot = Light { origin: [0.0, 0.0, 500.0], ..shadowed_light(LightKind::Spot) };
+        let cam = shader::ShadowCam { eye: Vec3::ZERO, forward: Vec3::NEG_Z, ortho: true };
+        let draws = |lights: &[Light]| shadow_views(lights, &shader::shadow_projections(lights, &cam)).iter().map(|v| (v.rect, v.vp)).collect::<Vec<_>>();
+        let casts = [spot.clone(), shadowed_light(LightKind::Point)];
+        assert_eq!(draws(&[cookie.clone(), casts[0].clone(), casts[1].clone()]), draws(&casts));
+        assert_eq!(draws(&[cookie]), []);
+    }
+
+    #[test]
+    fn the_cookie_alias_names_the_cookie_lights_texture() {
+        let mut lights = vec![shadowed_light(LightKind::Point), shadowed_light(LightKind::Spot)];
+        assert_eq!(light_cookie(&lights), None);
+        lights[1].cookie = Some("cookie/window".into());
+        assert_eq!(light_cookie(&lights), Some("cookie/window"));
     }
 
     #[test]

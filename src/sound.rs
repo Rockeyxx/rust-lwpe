@@ -1,4 +1,5 @@
 use crate::scene::{Assets, Sound};
+use crate::script::SoundPatch;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::io::{Read, Write};
@@ -6,7 +7,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -20,6 +21,8 @@ pub struct Player {
 
 struct Chan {
     track: Track,
+    /// What a script changed, which the thread takes up when the sound that plays ends.
+    props: Arc<Mutex<Option<SoundPatch>>>,
     stop: Arc<AtomicBool>,
     done: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
@@ -106,7 +109,7 @@ impl Player {
         let chans = tracks
             .iter()
             .map(|t| {
-                let c = Chan { track: t.clone(), stop: Arc::default(), done: Arc::default(), thread: None, started: Instant::now(), offset: 0.0 };
+                let c = Chan { track: t.clone(), props: Arc::default(), stop: Arc::default(), done: Arc::default(), thread: None, started: Instant::now(), offset: 0.0 };
                 (t.0.id, c)
             })
             .collect();
@@ -127,13 +130,23 @@ impl Player {
         let Some(c) = self.chans.get_mut(&id) else { return };
         c.halt();
         (c.stop, c.done, c.started) = (Arc::default(), Arc::default(), Instant::now());
+        let props = Arc::clone(&c.props);
         let (stop, done, (s, files), offset) = (Arc::clone(&c.stop), Arc::clone(&c.done), c.track.clone(), c.offset);
         let (mute, pids) = (Arc::clone(&self.mute), Arc::clone(&self.pids));
         let vol = volume.unwrap_or(s.volume) * master;
         c.thread = Some(thread::spawn(move || {
-            play(&s, &files, vol, device.as_deref(), &stop, &mute, offset, &pids);
+            play(s, &files, vol, device.as_deref(), &stop, &mute, offset, &pids, &props);
             done.store(true, Ordering::Relaxed);
         }));
+    }
+
+    pub fn set_props(&mut self, sp: SoundPatch) {
+        if let Some(c) = self.chans.get_mut(&sp.id) {
+            (c.track.0.mode, c.track.0.mintime, c.track.0.maxtime) = (sp.mode.clone(), sp.mintime, sp.maxtime);
+            if let Ok(mut p) = c.props.lock() {
+                *p = Some(sp);
+            }
+        }
     }
 
     pub fn pids(&self) -> Vec<i32> {
@@ -175,7 +188,7 @@ pub struct Listener {
     loud: Arc<AtomicU8>,
     apps: Arc<Mutex<Vec<String>>>,
     sample_loudness: Arc<AtomicBool>,
-    sample_gen: Arc<std::sync::atomic::AtomicU64>,
+    sample_gen: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -414,7 +427,8 @@ fn ffmpeg_args(file: &Path, volume: f32, looped: bool, offset: f32) -> Vec<Strin
     a
 }
 
-fn play(s: &Sound, files: &[PathBuf], volume: f32, device: Option<&str>, stop: &AtomicBool, mute: &AtomicBool, mut offset: f32, pids: &Mutex<Vec<i32>>) {
+#[allow(clippy::too_many_arguments)]
+fn play(mut s: Sound, files: &[PathBuf], volume: f32, device: Option<&str>, stop: &AtomicBool, mute: &AtomicBool, mut offset: f32, pids: &Mutex<Vec<i32>>, props: &Mutex<Option<SoundPatch>>) {
     let mut seed = Instant::now().elapsed().subsec_nanos() as u64 ^ std::process::id() as u64;
     let mut rand = move || {
         seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
@@ -426,7 +440,7 @@ fn play(s: &Sound, files: &[PathBuf], volume: f32, device: Option<&str>, stop: &
     while !stop.load(Ordering::Relaxed) {
         let looped = s.mode == "loop" && files.len() == 1;
         let file = if s.mode == "random" { &files[(rand() * files.len() as f32) as usize % files.len()] } else { &files[i % files.len()] };
-        if !run_once(file, volume, looped, std::mem::take(&mut offset), active_device, stop, mute, pids) {
+        if !run_once(file, volume, looped, std::mem::take(&mut offset), active_device, stop, mute, pids, props) {
             if !stop.load(Ordering::Relaxed) && active_device.is_some() && !retried_default {
                 eprintln!("rust-lwpe: audio output device {} failed; falling back to default sink", active_device.unwrap_or_default());
                 active_device = None;
@@ -434,6 +448,9 @@ fn play(s: &Sound, files: &[PathBuf], volume: f32, device: Option<&str>, stop: &
                 continue;
             }
             return;
+        }
+        if let Some(p) = props.lock().ok().and_then(|mut p| p.take()) {
+            (s.mode, s.mintime, s.maxtime) = (p.mode, p.mintime, p.maxtime);
         }
         if s.mode == "single" {
             return;
@@ -501,7 +518,24 @@ impl Drop for Pids<'_> {
     }
 }
 
-fn run_once(file: &Path, volume: f32, looped: bool, offset: f32, device: Option<&str>, stop: &AtomicBool, mute: &AtomicBool, pids: &Mutex<Vec<i32>>) -> bool {
+/// Bytes of PCM in one pass of `file`, 0 when it does not decode.
+fn decoded_len(file: &Path) -> u64 {
+    let mut cmd = Command::new("ffmpeg");
+    let Ok(mut dec) = die_with_parent(cmd.args(ffmpeg_args(file, 1.0, false, 0.0)).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null())).spawn() else { return 0 };
+    let n = dec.stdout.take().and_then(|mut pcm| std::io::copy(&mut pcm, &mut std::io::sink()).ok()).unwrap_or(0);
+    let _ = dec.wait();
+    n
+}
+
+/// How many of the next `n` bytes belong to the pass that plays, when it ends within them.
+fn left_of_pass(played: u64, n: usize, pass: u64) -> Option<usize> {
+    let left = pass - played.checked_rem(pass)?;
+    (left <= n as u64).then_some(left as usize)
+}
+
+/// Plays `file`, `looped` without an end until a pending `props` turns the loop off: then the pass that plays is the last.
+#[allow(clippy::too_many_arguments)]
+fn run_once(file: &Path, volume: f32, looped: bool, offset: f32, device: Option<&str>, stop: &AtomicBool, mute: &AtomicBool, pids: &Mutex<Vec<i32>>, props: &Mutex<Option<SoundPatch>>) -> bool {
     let spawn = |cmd: &mut Command| die_with_parent(cmd.stderr(Stdio::null())).spawn().ok();
     let mut mine = Pids(pids, Vec::new());
     let Some(mut dec) = spawn(Command::new("ffmpeg").args(ffmpeg_args(file, volume, looped, offset)).stdin(Stdio::null()).stdout(Stdio::piped())) else { return false };
@@ -517,19 +551,41 @@ fn run_once(file: &Path, volume: f32, looped: bool, offset: f32, device: Option<
     let Some(mut out) = sink.stdin.take() else { return end(&mut [dec, sink]) };
     unsafe { fcntl(out.as_raw_fd(), 1031, 4096) };
     let (mut buf, mut gain, mut eof) = ([0u8; 1920], 0.0f32, false);
+    let mut played = (offset * 48000.0) as u64 * 4;
+    let mut pass: Option<Arc<AtomicU64>> = None;
     loop {
         let stopping = stop.load(Ordering::Relaxed);
         if stopping && gain == 0.0 {
             break;
         }
-        let n = read_full(&mut pcm, &mut buf);
+        let mut n = read_full(&mut pcm, &mut buf);
         if n == 0 {
             eof = true;
             break;
         }
+        let mut last = false;
+        if looped && props.lock().is_ok_and(|p| p.as_ref().is_some_and(|p| p.mode != "loop")) {
+            // measured on its own thread, as it can take longer than the sink's buffer lasts
+            let pass = pass.get_or_insert_with(|| {
+                let (len, file) = (Arc::new(AtomicU64::new(0)), file.to_owned());
+                let measured = Arc::clone(&len);
+                thread::spawn(move || measured.store(decoded_len(&file), Ordering::Relaxed));
+                len
+            });
+            if let Some(left) = left_of_pass(played, n, pass.load(Ordering::Relaxed)) {
+                (n, last) = (left, true);
+            }
+        }
+        played += n as u64;
         ramp(&mut buf[..n], &mut gain, if stopping || mute.load(Ordering::Relaxed) { 0.0 } else { 1.0 });
         if out.write_all(&buf[..n]).is_err() {
             break;
+        }
+        if last {
+            drop(out);
+            let _ = dec.kill();
+            let _ = dec.wait();
+            return sink.wait().is_ok_and(|s| s.success());
         }
     }
     drop(out);
@@ -580,6 +636,16 @@ mod tests {
         ramp(&mut pcm, &mut gain, 0.0);
         assert!(l(&pcm, 0) > 9900 && l(&pcm, 480) == 0 && l(&pcm, 1199) == 0);
         assert_eq!(gain, 0.0);
+    }
+
+    #[test]
+    fn a_loop_that_is_turned_off_stops_where_the_file_ends() {
+        assert_eq!(left_of_pass(0, 1920, 0), None, "not measured yet");
+        assert_eq!(left_of_pass(0, 1920, 10_000), None);
+        assert_eq!(left_of_pass(9_600, 1920, 10_000), Some(400));
+        assert_eq!(left_of_pass(29_600, 1920, 10_000), Some(400), "in a later pass");
+        assert_eq!(left_of_pass(8_080, 1920, 10_000), Some(1920));
+        assert_eq!(left_of_pass(10_000, 1920, 10_000), None, "the next pass has begun");
     }
 
     #[test]
