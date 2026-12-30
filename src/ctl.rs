@@ -1008,9 +1008,10 @@ pub fn send(cmd: &str, as_json: bool) -> R<()> {
 fn status_lines(v: &Value) -> Vec<String> {
     let layer = v["layer"].as_str().unwrap_or("?");
     let vram_note = if v["vram_paused"] == true { " (paused: VRAM exhausted)" } else { "" };
+    let rec_note = if v["recording"] == false { " (audio recording off)" } else { "" };
     let mut out = vec![match v.get("playing").and_then(Value::as_str) {
-        Some(id) => format!("playing {id} on {} ({layer})  rss {} kB  private_dirty {} kB{vram_note}", v["output"].as_str().unwrap_or("default screen"), v["rss_kb"], v["private_dirty_kb"]),
-        None => format!("idle ({layer})  rss {} kB  private_dirty {} kB{vram_note}", v["rss_kb"], v["private_dirty_kb"]),
+        Some(id) => format!("playing {id} on {} ({layer})  rss {} kB  private_dirty {} kB{vram_note}{rec_note}", v["output"].as_str().unwrap_or("default screen"), v["rss_kb"], v["private_dirty_kb"]),
+        None => format!("idle ({layer})  rss {} kB  private_dirty {} kB{vram_note}{rec_note}", v["rss_kb"], v["private_dirty_kb"]),
     }];
     for s in v.get("screens").and_then(Value::as_array).into_iter().flatten() {
         let (name, key) = (s["name"].as_str().unwrap_or("?"), s["key"].as_str().unwrap_or(""));
@@ -1055,6 +1056,17 @@ fn parse_toggle_cmd(line: &str) -> Result<(Switch, Option<&str>), String> {
         return Err(format!("{cmd}: unexpected argument {extra:?}"));
     }
     Ok((toggle, output))
+}
+
+/// `recording [on|off|toggle]`; it applies to every screen, so it takes no output.
+#[allow(dead_code)]
+fn parse_recording_cmd(line: &str) -> Result<Switch, String> {
+    let mut it = line.split_whitespace().skip(1);
+    let mode = it.next();
+    if let Some(extra) = it.next() {
+        return Err(format!("recording: unexpected argument {extra:?}"));
+    }
+    Switch::parse(mode).ok_or_else(|| format!("recording takes on, off or toggle, not {:?}", mode.unwrap_or_default()))
 }
 
 /// `playlist <screen|-> <name>`; the name may hold spaces.
@@ -2408,6 +2420,31 @@ mod tests {
         assert!(parse_toggle_cmd("pause bogus").is_err());
         assert!(parse_toggle_cmd("pause on DP-1 extra").is_err());
         assert!(parse_toggle_cmd("pause").is_err());
+    }
+
+    #[test]
+    fn recording_command_parses_mode_and_rejects_outputs() {
+        assert_eq!(parse_recording_cmd("recording\n"), Ok(Switch::Toggle));
+        assert_eq!(parse_recording_cmd("recording toggle\n"), Ok(Switch::Toggle));
+        assert_eq!(parse_recording_cmd("recording on\n"), Ok(Switch::On));
+        assert_eq!(parse_recording_cmd("recording off"), Ok(Switch::Off));
+        assert_eq!(parse_recording_cmd("recording loud"), Err("recording takes on, off or toggle, not \"loud\"".into()));
+        assert_eq!(parse_recording_cmd("recording on DP-1"), Err("recording: unexpected argument \"DP-1\"".into()));
+    }
+
+    #[test]
+    fn status_notes_audio_recording_only_when_off() {
+        let line = |extra: Value| {
+            let mut v = json!({"playing": "42", "output": null, "layer": "background", "rss_kb": 1, "private_dirty_kb": 2});
+            v.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            status_lines(&v).remove(0)
+        };
+        let base = "playing 42 on default screen (background)  rss 1 kB  private_dirty 2 kB";
+        assert_eq!(line(json!({})), base, "a daemon without the field");
+        assert_eq!(line(json!({"recording": true})), base);
+        assert_eq!(line(json!({"recording": false})), format!("{base} (audio recording off)"));
+        assert_eq!(line(json!({"recording": false, "vram_paused": true})), format!("{base} (paused: VRAM exhausted) (audio recording off)"));
+        assert_eq!(line(json!({"recording": false, "playing": null})), "idle (background)  rss 1 kB  private_dirty 2 kB (audio recording off)");
     }
 
     #[test]

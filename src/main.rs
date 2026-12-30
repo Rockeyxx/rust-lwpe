@@ -32,6 +32,7 @@ const USAGE: &str = "usage: rust-lwpe <command>
   stop [--output NAME]          tell the daemon to show nothing (on one screen)
   pause [on|off|toggle] [--output NAME]   pause or resume wallpapers (default: toggle)
   mute [on|off|toggle] [--output NAME]    mute or unmute wallpaper sound (default: toggle)
+  recording [on|off|toggle]     turn audio recording for sound-reactive wallpapers on or off (default: toggle)
   copy <FROM> <TO>              copy a display's wallpaper and playlist to another display
   swap <A> <B>                  swap two displays' wallpapers and playlists
   flip [on|off|toggle] --output NAME   flip a duplicate (clone) display horizontally (default: toggle)
@@ -84,6 +85,13 @@ fn main() {
         },
         (Some("stop"), _) => ctl::send(format!("stop {}", opt(&args, "--output").unwrap_or_default()).trim_end(), json),
         (Some(c @ ("pause" | "mute")), _) => match toggle_cmd(c, &args) {
+            Ok(cmd) => ctl::send(&cmd, json),
+            Err(e) => {
+                eprintln!("rust-lwpe: {e}");
+                std::process::exit(2);
+            }
+        },
+        (Some("recording"), _) => match recording_cmd(&args) {
             Ok(cmd) => ctl::send(&cmd, json),
             Err(e) => {
                 eprintln!("rust-lwpe: {e}");
@@ -175,6 +183,13 @@ fn toggle_cmd(cmd: &str, args: &[String]) -> Result<String, String> {
         Some(out) => format!("{cmd} {} {out}", t.as_str()),
         None => format!("{cmd} {}", t.as_str()),
     })
+}
+
+fn recording_cmd(args: &[String]) -> Result<String, String> {
+    if args.iter().any(|a| a == "--output") {
+        return Err("recording applies to every screen and takes no --output".into());
+    }
+    toggle_cmd("recording", args)
 }
 
 fn flip_cmd(args: &[String]) -> Result<String, String> {
@@ -596,6 +611,20 @@ mod tests {
         assert!(toggle_cmd("pause", &s(&["pause", "--output"])).is_err());
         assert!(toggle_cmd("mute", &s(&["mute", "loud"])).is_err());
         assert!(toggle_cmd("pause", &s(&["pause", "on", "extra"])).is_err());
+    }
+
+    #[test]
+    fn cli_builds_recording_command_without_output() {
+        assert_eq!(recording_cmd(&s(&["recording"])), Ok("recording toggle".into()));
+        assert_eq!(recording_cmd(&s(&["recording", "toggle"])), Ok("recording toggle".into()));
+        assert_eq!(recording_cmd(&s(&["recording", "on", "--json"])), Ok("recording on".into()));
+        assert_eq!(recording_cmd(&s(&["recording", "--json", "off"])), Ok("recording off".into()));
+        let global = "recording applies to every screen and takes no --output";
+        assert_eq!(recording_cmd(&s(&["recording", "--output", "DP-1"])), Err(global.into()));
+        assert_eq!(recording_cmd(&s(&["recording", "on", "--output"])), Err(global.into()));
+        assert!(recording_cmd(&s(&["recording", "loud"])).is_err());
+        assert!(recording_cmd(&s(&["recording", "on", "DP-1"])).is_err());
+        assert!(recording_cmd(&s(&["recording", "on", "--output=DP-1"])).is_err());
     }
 
     #[test]
