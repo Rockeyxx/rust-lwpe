@@ -127,8 +127,27 @@ fn build_args_with(mut args: Vec<String>, output: Option<&str>, html: &Path, pro
     args
 }
 
+fn layer_args(layer: LayerLevel) -> Vec<String> {
+    vec!["--layer".to_string(), layer.as_str().to_string()]
+}
+
 pub fn build_args(html: &Path, output: Option<&str>, layer: LayerLevel, props: Option<&Path>, volume: f32, grade: &Grade, dirs: &[DirProp]) -> Vec<String> {
-    let mode = vec!["--layer".to_string(), if layer == LayerLevel::Background { "background" } else { "bottom" }.to_string()];
+    build_args_with(layer_args(layer), output, html, props, volume, grade, dirs)
+}
+
+/// The farthest left or top edge of a region, as in the helper.
+const MAX_RECT_POS: u32 = 32768;
+
+fn valid_rect([x, y, w, h]: [u32; 4]) -> bool {
+    x <= MAX_RECT_POS && y <= MAX_RECT_POS && (1..=MAX_WINDOW_SIZE).contains(&w) && (1..=MAX_WINDOW_SIZE).contains(&h)
+}
+
+/// `rect` is `[x, y, w, h]` inside `output`, as `Split::cell_rect_u32` returns it.
+#[allow(clippy::too_many_arguments)]
+pub fn build_rect_args(html: &Path, output: Option<&str>, layer: LayerLevel, rect: [u32; 4], props: Option<&Path>, volume: f32, grade: &Grade, dirs: &[DirProp]) -> Vec<String> {
+    let [x, y, w, h] = rect;
+    let mut mode = layer_args(layer);
+    mode.extend(["--rect".to_string(), format!("{x},{y},{w}x{h}")]);
     build_args_with(mode, output, html, props, volume, grade, dirs)
 }
 
@@ -156,6 +175,15 @@ fn spawn_with_args(args: Vec<String>, audio_output_device: Option<&str>) -> R<Ch
 
 pub fn spawn(html: &Path, output: Option<&str>, layer: LayerLevel, props: Option<&Path>, volume: f32, grade: &Grade, dirs: &[DirProp], audio_output_device: Option<&str>) -> R<Child> {
     spawn_with_args(build_args(html, output, layer, props, volume, grade, dirs), audio_output_device)
+}
+
+/// Play a page in one region of a split screen.
+#[allow(dead_code, clippy::too_many_arguments)]
+pub fn spawn_rect(html: &Path, output: Option<&str>, layer: LayerLevel, rect: [u32; 4], props: Option<&Path>, volume: f32, grade: &Grade, dirs: &[DirProp], audio_output_device: Option<&str>) -> R<Child> {
+    if !valid_rect(rect) {
+        return Err(format!("invalid web region {rect:?} (x and y must be 0..={MAX_RECT_POS}, width and height 1..={MAX_WINDOW_SIZE})").into());
+    }
+    spawn_with_args(build_rect_args(html, output, layer, rect, props, volume, grade, dirs), audio_output_device)
 }
 
 pub fn spawn_window(html: &Path, size: (u32, u32), props: Option<&Path>, volume: f32, grade: &Grade, dirs: &[DirProp], audio_output_device: Option<&str>) -> R<Child> {
@@ -254,8 +282,82 @@ mod tests {
         let flip = Grade { flip: true, ..Grade::default() };
         let a = build_args(Path::new("/tmp/index.html"), None, LayerLevel::Bottom, None, 0.5, &flip, &[]);
         assert_eq!(a[3], volume_js(0.5) + &grade_js(&flip).unwrap());
-        let a = build_args(Path::new("/tmp/index.html"), None, LayerLevel::Above, None, 1.0, &none, &[]);
-        assert_eq!(a[..2], ["--layer", "bottom"]);
+        for level in [LayerLevel::Background, LayerLevel::Bottom, LayerLevel::Above] {
+            let a = build_args(Path::new("/tmp/index.html"), None, level, None, 1.0, &none, &[]);
+            assert_eq!(a, ["--layer", level.as_str(), "/tmp/index.html"]);
+        }
+    }
+
+    #[test]
+    fn build_rect_args_places_the_page_in_a_cell_of_the_output() {
+        let none = Grade::default();
+        let html = Path::new("/tmp/index.html");
+        let a = build_rect_args(html, Some("DP-1"), LayerLevel::Above, [960, 0, 960, 1080], None, 1.0, &none, &[]);
+        assert_eq!(a, ["--layer", "above", "--rect", "960,0,960x1080", "--output", "DP-1", "/tmp/index.html"]);
+
+        let flip = Grade { flip: true, ..Grade::default() };
+        let dirs = [DirProp { key: "all".into(), path: PathBuf::from("/pics"), exts: IMAGE_EXTS, fetchall: true }];
+        let a = build_rect_args(html, Some("HDMI-A-1"), LayerLevel::Background, [0, 540, 33, 1], Some(Path::new("/tmp/p.json")), 0.5, &flip, &dirs);
+        let script = volume_js(0.5) + &grade_js(&flip).unwrap() + &dirs_js(&dirs);
+        assert_eq!(
+            a,
+            [
+                "--layer", "background", "--rect", "0,540,33x1", "--script", script.as_str(), "--output", "HDMI-A-1",
+                "--props", "/tmp/p.json", "--dir", "all", "/pics", IMAGE_EXTS, "/tmp/index.html",
+            ]
+        );
+    }
+
+    #[test]
+    fn rects_are_bounded_like_the_helper() {
+        for ok in [[0, 0, 1, 1], [32768, 32768, MAX_WINDOW_SIZE, MAX_WINDOW_SIZE], [1280, 720, 1280, 720]] {
+            assert!(valid_rect(ok), "{ok:?}");
+        }
+        let bad = [
+            [0, 0, 0, 1],
+            [0, 0, 1, 0],
+            [0, 0, MAX_WINDOW_SIZE + 1, 1],
+            [0, 0, 1, MAX_WINDOW_SIZE + 1],
+            [32769, 0, 1, 1],
+            [0, 32769, 1, 1],
+            [u32::MAX; 4],
+        ];
+        for rect in bad {
+            assert!(!valid_rect(rect), "{rect:?}");
+            let err = spawn_rect(Path::new("/tmp/index.html"), Some("DP-1"), LayerLevel::Above, rect, None, 1.0, &Grade::default(), &[], None).unwrap_err();
+            assert!(err.to_string().contains("invalid web region"), "{rect:?}: {err}");
+        }
+    }
+
+    /// The helper checks its arguments before it opens a display. The display named here does not
+    /// exist, so a rect accepted by mistake fails instead of showing on the desktop.
+    #[test]
+    fn helper_rejects_bad_rects() {
+        let Some(bin) = option_env!("LWPE_WEB_HELPER").filter(|s| !s.is_empty()) else { return };
+        let run = |args: &[&str]| {
+            let out = Command::new(bin).args(args).env("WAYLAND_DISPLAY", "lwpe-none").output().unwrap();
+            (out.status.code(), String::from_utf8_lossy(&out.stderr).into_owned())
+        };
+        // A good rect without a page: usage error, but no complaint about the rect.
+        for good in ["0,0,1x1", "32768,32768,8192x8192", "960,0,960x1080"] {
+            let (code, err) = run(&["--rect", good]);
+            assert!(code == Some(2) && !err.contains("--rect"), "{good}: {code:?} {err}");
+        }
+        let bad = [
+            "", "0,0,0x1", "0,0,1x0", "0,0,8193x1", "0,0,1x8193", "32769,0,1x1", "0,32769,1x1", "-1,0,1x1", "+1,0,1x1", " 0,0,1x1", "0,0,1x1 ",
+            "0,0,1x1x", "0,0,1x1,", "0,0,1", "0,0,1x", "0,0", "0x0,1x1", "0,0,1,1", "0,0,1X1", "a,0,1x1", "4294967296,0,1x1", "0,0,4294967297x1",
+            "99999999999999999999,0,1x1",
+        ];
+        for rect in bad {
+            let (code, err) = run(&["--rect", rect, "/tmp/index.html"]);
+            assert!(code == Some(2) && err.contains("invalid --rect"), "{rect:?}: {code:?} {err}");
+        }
+        let (code, err) = run(&["/tmp/index.html", "--rect"]);
+        assert!(code == Some(2) && err.contains("--rect requires"), "{code:?} {err}");
+        for args in [["--rect", "0,0,64x64", "--window", "64x64", "/tmp/index.html"], ["--window", "64x64", "--rect", "0,0,64x64", "/tmp/index.html"]] {
+            let (code, err) = run(&args);
+            assert!(code == Some(2) && err.contains("cannot be combined"), "{code:?} {err}");
+        }
     }
 
     #[test]
