@@ -3,6 +3,7 @@
 use crate::audio::Spectrum;
 use crate::media::{self, MediaEvent};
 use crate::scene::{self, Assets, Image, Layer, Scene, ScriptTarget, ScriptVal};
+use crate::text::{HAlign, TextSpec, VAlign};
 use crate::timeline::{self, Cmd, Player};
 use rquickjs::{Array, Context, Ctx, Object, Runtime, TypedArray, Value};
 use std::collections::{HashMap, HashSet};
@@ -44,6 +45,36 @@ pub enum SoundCmd {
     Play(Option<f32>),
     Pause,
     Stop,
+}
+
+/// How a text layer is laid out after a script changed it. Lengths are bounded, whatever the script wrote.
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
+pub struct TextPatch {
+    pub id: i64,
+    spec: TextSpec,
+    anchor: String,
+}
+
+impl TextPatch {
+    /// Puts the script's values in place of the layer's own; only `font_path` stays.
+    #[allow(dead_code)]
+    pub fn apply(&self, spec: &mut TextSpec, anchor: &mut String) {
+        let font_path = std::mem::take(&mut spec.font_path);
+        *spec = TextSpec { font_path, ..self.spec.clone() };
+        anchor.clone_from(&self.anchor);
+    }
+}
+
+/// A sound layer's `playbackmode`, `mintime` and `maxtime` (seconds) after a script changed one of them. Wallpaper Engine
+/// reads them when a sound ends, so a change leaves what plays alone.
+#[derive(Clone, Debug, PartialEq)]
+#[allow(dead_code)]
+pub struct SoundPatch {
+    pub id: i64,
+    pub mode: String,
+    pub mintime: f32,
+    pub maxtime: f32,
 }
 
 /// Floats per vertex of the one format script geometry may use: POSITION (3), then UV_VEC4 (4).
@@ -101,6 +132,13 @@ pub struct ScriptPatch {
     pub freed_models: Vec<i64>,
     /// After `thisScene.sortLayer`: the ids of all layers, script-made ones too, in draw order.
     pub order: Option<Vec<i64>>,
+    #[allow(dead_code)]
+    pub texts: Vec<TextPatch>,
+    #[allow(dead_code)]
+    pub sound_props: Vec<SoundPatch>,
+    /// Image layers with a new `alignment`.
+    #[allow(dead_code)]
+    pub alignments: Vec<(i64, String)>,
 }
 
 pub struct ScriptRuntime {
@@ -302,7 +340,7 @@ globalThis.__fxObject = function(objId, fxIdx, passIdx, vals, bound) {
   }));
 };
 globalThis.__fxvList = [];
-globalThis.__fxByName = {};
+globalThis.__fxByName = Object.create(null); // no Object.prototype here or in its entries: effects can be called `toString`
 globalThis.__fxvByKey = {};
 globalThis.__fxPasses = {}; // how many passes each effect of an object has
 globalThis.__setMaterialProperty = function(e, name, v) {
@@ -569,7 +607,10 @@ globalThis.__replaceData = function(m, arg) {
   let verts = null;
   if (s) {
     if (s.vertexFormat !== undefined && String(s.vertexFormat) !== globalThis.__modelFormat) throw new Error('Only the vertex format POSITION, UV_VEC4 is supported.');
-    if (s.material !== undefined && s.material !== m.material && (!m.first || typeof s.material !== 'string' || s.material === '')) throw new Error('Material cannot be changed once the scene has loaded.');
+    if (s.material !== undefined && s.material !== m.material) {
+      if (!m.first) throw new Error('Material cannot be changed once the scene has loaded.');
+      if (typeof s.material !== 'string' || s.material === '') throw new Error('Material missing.');
+    }
     if (s.vertexBuffer !== undefined || m.size === 0) verts = globalThis.__modelVerts(s.vertexBuffer, globalThis.__limits.floats);
     if (s.material !== undefined) m.material = s.material;
     if (s.isVertexBufferDynamic !== undefined) m.dynamic = !!s.isVertexBufferDynamic;
@@ -671,6 +712,59 @@ globalThis.createScriptProperties = function() {
   };
   return b;
 };
+// Properties that only one kind of layer has and that reach the renderer apart from the watched ones. Each has a function from what
+// a script writes, and the value before, to the value kept. As in wallpaper64.exe, numbers are 32-bit, a name that is not one of the
+// property's means the first of them, vectors are handed out as copies, and writing the same value again changes nothing.
+function __numProp(v, old) { const n = typeof v === 'number' ? Math.fround(v) : NaN; return Number.isFinite(n) ? n : old; }
+function __nameProp(...names) { return (v, old) => typeof v !== 'string' ? old : names.includes(v) ? v : names[0]; }
+function __vecProp(size) {
+  return (v, old) => {
+    const p = __toVec3(v, null), c = p ? [p.x, p.y, p.z].slice(0, size).map(Math.fround) : [NaN];
+    return c.every(Number.isFinite) ? c : old;
+  };
+}
+globalThis.__layerProps = {
+  text: {
+    pointsize: __numProp, padding: __vecProp(2), horizontalalign: __nameProp('left', 'center', 'right'), verticalalign: __nameProp('center', 'top', 'bottom'),
+    anchor: __nameProp('none', 'center', 'top', 'topright', 'right', 'bottomright', 'bottom', 'bottomleft', 'left', 'topleft'),
+    limitwidth: __toBool, maxwidth: __numProp, limitrows: __toBool, maxrows: (v, old) => Math.trunc(__numProp(v, old)), limituseellipsis: __toBool,
+    blockalign: __toBool, opaquebackground: __toBool, backgroundcolor: __vecProp(3)
+  },
+  sound: { playbackmode: __nameProp('loop', 'random', 'single'), mintime: __numProp, maxtime: __numProp },
+  image: { alignment: __nameProp('center', 'top', 'topright', 'right', 'bottomright', 'bottom', 'bottomleft', 'left', 'topleft') }
+};
+globalThis.__changedProps = new Set();
+// One prototype per kind, so that a layer only holds its values.
+globalThis.__layerProtos = {};
+for (const kind in __layerProps) {
+  __layerProtos[kind] = {};
+  for (const [name, keep] of Object.entries(__layerProps[kind])) {
+    Object.defineProperty(__layerProtos[kind], name, {
+      get() { const v = this.__props.vals[name]; return Array.isArray(v) ? new (v.length === 2 ? Vec2 : Vec3)(...v) : v; },
+      set(v) {
+        const p = this.__props, old = p.vals[name];
+        v = keep(v, old);
+        if (String(v) === String(old)) return;
+        p.vals[name] = v;
+        globalThis.__changedProps.add(p);
+      },
+      enumerable: true, configurable: true
+    });
+  }
+}
+globalThis.__giveProps = function(id, kind, vals) {
+  const l = globalThis.__layers[id];
+  if (!l || l.__props) return; // objects of a scene can share an id
+  for (const n in vals) if (typeof vals[n] === 'string') vals[n] = __layerProps[kind][n](vals[n]);
+  Object.defineProperty(l, '__props', { value: { id, kind, vals } });
+  Object.setPrototypeOf(l, __layerProtos[kind]);
+};
+globalThis.__takeProps = function() {
+  if (globalThis.__changedProps.size === 0) return null;
+  const out = [...globalThis.__changedProps].map(p => [p.id, p.kind, p.vals]);
+  globalThis.__changedProps.clear();
+  return JSON.stringify(out);
+};
 globalThis.__solidDirty = false;
 globalThis.__notSolid = () => __scripts.filter(s => s.layer.solid === false && Object.values(s.mod._on).some(Boolean)).map(s => s.layer.id);
 globalThis.__makeLayer = function(id, name, visible, alpha, c, o, s, a, sz, text, solid, pd, parent = null) {
@@ -706,8 +800,8 @@ globalThis.__makeLayer = function(id, name, visible, alpha, c, o, s, a, sz, text
     lookAtYawSmooth(center, turnSpeed, up) { __turn(l, turnSpeed, __aim(l, center, up, true)); },
     getEffect(n) {
       if (typeof n === 'number') return globalThis.__fxAt(l.id, n);
-      const e = (globalThis.__fxByName[l.id] || {})[n];
-      return e ? globalThis.__fxVis(l.id, e[0], e[1], n) : { visible: true, setMaterialProperty(){}, setShaderConstantValue(){}, getShaderConstantValue(){ return 0; } };
+      const e = globalThis.__fxByName[l.id]?.[n];
+      return e ? globalThis.__fxVis(l.id, e[0], e[1], n) : { visible: true, setMaterialProperty(){}, getMaterialCount(){ return 0; }, getMaterial(){ return null; }, setShaderConstantValue(){}, getShaderConstantValue(){ return 0; } };
     },
     getEffectCount() { return globalThis.__fxInfo[l.id]?.length ?? 0; },
     getTextureAnimation() {
@@ -1178,15 +1272,18 @@ globalThis.__tickAll = function(time, dt, loading) {
   globalThis.__timers = keep;
   for (const ta of globalThis.__texOwn) ta._tick(dt);
   globalThis.__updating = true;
-  for (const s of globalThis.__scripts) {
-    if (s.mod._update) {
-      try {
-        const r = s.mod._update(__readSlot(s));
-        if (r !== undefined && r !== null) __writeSlot(s, r);
-      } catch(_) {}
+  try {
+    for (const s of globalThis.__scripts) {
+      if (s.mod._update) {
+        try {
+          const r = s.mod._update(__readSlot(s));
+          if (r !== undefined && r !== null) __writeSlot(s, r);
+        } catch(_) {}
+      }
     }
+  } finally {
+    globalThis.__updating = false;
   }
-  globalThis.__updating = false;
   globalThis.__runTweens(t => __tweenStep(t, dt));
   // the load tick is not shown, so what it holds stays held for the first frame that is
   if (!loading) {
@@ -1331,13 +1428,120 @@ fn skip_space(mut s: &str) -> &str {
     }
 }
 
-/// The name a declaration such as `async function* f` makes.
+/// The name a function or class declaration such as `async function* f` makes.
 fn declared_name(mut s: &str) -> Option<&str> {
     loop {
         let (word, rest) = s.split_at(word_len(s));
         match word {
-            "async" | "function" | "class" | "let" | "var" | "const" => s = skip_space(skip_space(rest).trim_start_matches('*')),
+            "async" | "function" | "class" => s = skip_space(skip_space(rest).trim_start_matches('*')),
             _ => return (!word.is_empty()).then_some(word),
+        }
+    }
+}
+
+/// What follows the expression at the start of `s`: a `,` or `;`, a bracket that it did not open, or the end of its line.
+fn skip_value(mut s: &str) -> &str {
+    let mut open = vec![]; // the brackets around this place; true for a template's `${`
+    let mut last = '='; // the character before, without spaces; a word is `a` and a string or the like `)`
+    while let Some(c) = s.chars().next() {
+        let regex = last != 'a' && !matches!(last, ')' | ']' | '}');
+        let comment = s.starts_with("//") || s.starts_with("/*");
+        let mut len = word_len(s);
+        if len > 0 {
+            last = 'a';
+        } else if literal_len(s, regex) > 0 {
+            len = literal_len(s, regex);
+            if !comment {
+                last = ')';
+            }
+        } else {
+            len = c.len_utf8();
+            let mut template = c == '`';
+            match c {
+                ',' | ';' if open.is_empty() => return s,
+                // a line's end ends the expression, unless an operator before or after it goes on
+                '\n' if open.is_empty() && matches!(last, 'a' | ')' | ']' | '}') && !skip_space(s).starts_with(|c| ",.+-*/%&|^<>?:=([`".contains(c)) => return s,
+                '(' | '[' | '{' => open.push(false),
+                ')' | ']' | '}' => match open.pop() {
+                    Some(hole) => template = hole,
+                    None => return s,
+                },
+                _ => {}
+            }
+            if template {
+                len += template_len(&s[len..]);
+                if s[..len].ends_with("${") {
+                    open.push(true);
+                }
+                last = if s[..len].ends_with("${") { '(' } else { ')' };
+            } else if !c.is_whitespace() {
+                last = if matches!(c, '+' | '-') && last == c { ')' } else { c };
+            }
+        }
+        s = &s[len..];
+    }
+    s
+}
+
+/// The names that what follows `let`, `var` or `const` declares, those in `{ a, b: c }` and `[d]` patterns too.
+fn bound_names(mut s: &str) -> Vec<&str> {
+    let mut names = vec![];
+    let mut open = vec![]; // the brackets of the patterns around this place
+    let mut value = false; // after the `:` of a pattern's member
+    loop {
+        s = skip_space(s);
+        s = s.strip_prefix("...").map_or(s, skip_space);
+        let key = open.last() == Some(&'{') && !std::mem::take(&mut value);
+        let mut name = "";
+        match s.chars().next() {
+            Some('}' | ']') if open.pop().is_some() => s = &s[1..],
+            Some(',') if !open.is_empty() => {}
+            Some('[') if key => s = skip_value(&s[1..]).strip_prefix(']').unwrap_or(""),
+            Some(c @ ('{' | '[')) => {
+                open.push(c);
+                s = &s[1..];
+                continue;
+            }
+            _ => {
+                let len = word_len(s);
+                name = &s[..len];
+                s = &s[if len > 0 { len } else { literal_len(s, false) }..];
+            }
+        }
+        s = skip_space(s);
+        if key && let Some(rest) = s.strip_prefix(':') {
+            value = true;
+            s = rest;
+            continue;
+        }
+        if !name.is_empty() && !name.starts_with(|c: char| c.is_ascii_digit()) {
+            names.push(name);
+        }
+        if let Some(rest) = s.strip_prefix('=') {
+            s = skip_space(skip_value(rest));
+        }
+        if let Some(rest) = s.strip_prefix(',') {
+            s = rest;
+        } else if open.is_empty() || !s.starts_with(['}', ']']) {
+            return names;
+        }
+    }
+}
+
+/// `s` up to the first of `ends`, without comments, and what starts at that character.
+fn until<'a>(mut s: &'a str, ends: &[char]) -> Option<(String, &'a str)> {
+    let mut out = String::new();
+    loop {
+        let c = s.chars().next()?;
+        if ends.contains(&c) {
+            return Some((out, s));
+        }
+        if s.starts_with("//") || s.starts_with("/*") {
+            out.push(' ');
+            s = &s[literal_len(s, false)..];
+        } else {
+            out.push(c);
+            s = &s[c.len_utf8()..];
         }
     }
 }
@@ -1360,35 +1564,18 @@ fn module_of(s: &str) -> Option<(String, &str)> {
 }
 
 /// What follows the keyword `export`: the rest of the script and what to write in place of the module syntax before it.
-/// Strips `//` and `/* */` comments from a JS import clause.
-fn strip_js_comments(src: &str) -> String {
-    let mut s = src;
-    let mut out = String::with_capacity(src.len());
-    while let Some(c) = s.chars().next() {
-        if s.starts_with("//") {
-            s = s.find('\n').map_or("", |i| &s[i..]);
-        } else if s.starts_with("/*") {
-            s = s.find("*/").map_or("", |i| &s[i + 2..]);
-        } else {
-            let n = c.len_utf8();
-            out.push_str(&s[..n]);
-            s = &s[n..];
-        }
-    }
-    out
-}
-
 /// `renamed` collects the names an export list gives, to be set when the script has run. None when this is no export.
 fn strip_export<'a>(s: &'a str, exports: &mut Vec<String>, renamed: &mut String) -> Option<(&'a str, String)> {
     let s = skip_space(s);
     if let Some(list) = s.strip_prefix('{') {
-        let (list, rest) = list.split_once('}')?;
+        let (list, rest) = until(list, &['}'])?;
+        let rest = &rest[1..];
         let (module, rest) = match skip_space(rest).strip_prefix("from").and_then(module_of) {
             Some((module, rest)) => (Some(module), rest),
             None => (None, rest),
         };
         let mut inline = Vec::new();
-        for (from, to) in module_names(list).filter(|n| n.1 != "default") {
+        for (from, to) in module_names(&list).filter(|n| n.1 != "default") {
             if module.is_some() {
                 inline.push(format!("{from}: {to}"));
             } else if from != to {
@@ -1405,21 +1592,24 @@ fn strip_export<'a>(s: &'a str, exports: &mut Vec<String>, renamed: &mut String)
     let (word, rest) = s.split_at(word_len(s));
     let default = word == "default";
     let decl = if default { skip_space(rest) } else { s };
-    let declares = matches!(&decl[..word_len(decl)], "async" | "function" | "class" | "let" | "var" | "const");
-    match declared_name(decl).filter(|_| declares) {
-        Some(name) => exports.push(name.to_string()),
-        None if default => return Some((decl, "var __default = ".into())),
-        None if !declares => return None,
-        None => {}
+    let (keyword, after) = decl.split_at(word_len(decl));
+    let names = match keyword {
+        "let" | "var" | "const" => bound_names(after),
+        "async" | "function" | "class" => declared_name(decl).into_iter().collect(),
+        _ if default => vec![],
+        _ => return None,
+    };
+    if default && names.is_empty() {
+        return Some((decl, "var __default = ".into()));
     }
+    exports.extend(names.into_iter().map(str::to_string));
     Some((decl, String::new()))
 }
 
 /// The same for the keyword `import`. Wallpaper Engine's modules have no default export, so importing one makes nothing.
 fn strip_import(s: &str) -> Option<(&str, String)> {
     let s = skip_space(s);
-    let (raw_clause, from) = s.split_at(s.find(['\'', '"'])?);
-    let clause = strip_js_comments(raw_clause);
+    let (clause, from) = until(s, &['\'', '"'])?;
     if clause.contains(|c: char| !c.is_alphanumeric() && !c.is_whitespace() && !"_$*{},".contains(c)) {
         return None;
     }
@@ -1656,6 +1846,82 @@ fn is_material_path(p: &str) -> bool {
         && !p.bytes().any(|b| b < 0x20 || b == 0x7f)
 }
 
+/// The numbers behind the rows limit of the text layers that have it switched off, which `TextSpec` leaves out. One bound to a
+/// wallpaper option has its saved value.
+fn unused_max_rows(assets: &Assets) -> HashMap<i64, f32> {
+    let scene = assets.json(&assets.scene_file).unwrap_or_default();
+    let objects = scene.get("objects").and_then(serde_json::Value::as_array);
+    objects.into_iter().flatten().filter_map(|o| Some((o.get("id")?.as_i64()?, scene::f(Some(o.get("maxrows")?), 1.0)))).collect()
+}
+
+/// Gives the layers the properties of their kind (`__layerProps`), with the scene's values.
+fn layer_props(sc: &Scene, assets: &Assets) -> String {
+    use serde_json::json;
+    let reads = |name: &str| sc.scripts.iter().any(|b| b.source.contains(name));
+    let num = |v: f32| if v.is_finite() { v } else { 0.0 };
+    let aligns = reads("alignment"); // a scene can have thousands of images
+    let rows = if reads("maxrows") || reads("limitrows") { unused_max_rows(assets) } else { HashMap::new() };
+    let mut out = String::new();
+    let mut give = |id: i64, kind: &str, vals: serde_json::Value| _ = write!(out, "__giveProps({id}, '{kind}', {vals});");
+    for l in &sc.layers {
+        match l {
+            Layer::Text(t) => {
+                let s = &t.spec;
+                give(t.id, "text", json!({
+                    "pointsize": num(s.point_size), "padding": s.padding.map(num),
+                    "horizontalalign": match s.halign { HAlign::Left => "left", HAlign::Center => "center", HAlign::Right => "right" },
+                    "verticalalign": match s.valign { VAlign::Top => "top", VAlign::Center => "center", VAlign::Bottom => "bottom" },
+                    "anchor": t.anchor, "limitwidth": s.limit_width, "maxwidth": num(s.max_width), "limitrows": s.max_rows.is_some(),
+                    "maxrows": s.max_rows.map_or_else(|| num(rows.get(&t.id).copied().unwrap_or(1.0)).trunc(), |n| n as f32),
+                    "limituseellipsis": s.ellipsis, "blockalign": s.block_align, "opaquebackground": s.opaque_bg, "backgroundcolor": s.bg_color.map(num),
+                }));
+            }
+            Layer::Image(i) if aligns && i.model.is_none() => give(i.id, "image", json!({ "alignment": i.alignment })),
+            _ => {}
+        }
+    }
+    for s in &sc.sounds {
+        give(s.id, "sound", json!({ "playbackmode": s.mode, "mintime": num(s.mintime), "maxtime": num(s.maxtime) }));
+    }
+    out
+}
+
+/// Moves the layer properties scripts changed, as `__takeProps` gives them, into `out`. A script can reach the values behind the
+/// properties, so nothing about them is certain.
+fn take_layer_props(json: &str, out: &mut ScriptPatch) {
+    use serde_json::Value;
+    for (id, kind, v) in serde_json::from_str::<Vec<(i64, String, Value)>>(json).unwrap_or_default() {
+        let bounded = |n: Option<&Value>, lo: f32, hi: f32| n.and_then(Value::as_f64).map_or(lo, |n| (n as f32).clamp(lo, hi));
+        let num = |k: &str, lo: f32, hi: f32| bounded(v.get(k), lo, hi);
+        let on = |k: &str| v.get(k).and_then(Value::as_bool).unwrap_or(false);
+        let name = |k: &str, def: &str| v.get(k).and_then(Value::as_str).unwrap_or(def).to_string();
+        let part = |k: &str, i: usize, hi: f32| bounded(v.get(k).and_then(|a| a.get(i)), 0.0, hi);
+        match kind.as_str() {
+            "text" => out.texts.push(TextPatch {
+                id,
+                anchor: name("anchor", "none"),
+                // `text::rasterize` draws no text larger than 512 pixels and no picture over 4096
+                spec: TextSpec {
+                    font_path: String::new(),
+                    point_size: num("pointsize", 0.0, 512.0),
+                    halign: match name("horizontalalign", "").as_str() { "left" => HAlign::Left, "right" => HAlign::Right, _ => HAlign::Center },
+                    valign: match name("verticalalign", "").as_str() { "top" => VAlign::Top, "bottom" => VAlign::Bottom, _ => VAlign::Center },
+                    padding: [0, 1].map(|i| part("padding", i, 4096.0)),
+                    limit_width: on("limitwidth"),
+                    max_width: num("maxwidth", 0.0, 65536.0),
+                    max_rows: on("limitrows").then(|| num("maxrows", 1.0, 65536.0) as usize),
+                    ellipsis: on("limituseellipsis"),
+                    opaque_bg: on("opaquebackground"),
+                    bg_color: [0, 1, 2].map(|i| part("backgroundcolor", i, 1.0)),
+                    block_align: on("blockalign"),
+                },
+            }),
+            "sound" => out.sound_props.push(SoundPatch { id, mode: name("playbackmode", "loop"), mintime: num("mintime", 0.0, 86400.0), maxtime: num("maxtime", 0.0, 86400.0) }),
+            _ => out.alignments.push((id, name("alignment", "center"))),
+        }
+    }
+}
+
 /// Moves the geometry scripts made or changed since the last tick into `out`; layers only on the first tick.
 fn take_models(ctx: &Ctx, loading: bool, out: &mut ScriptPatch) -> rquickjs::Result<()> {
     let mut seen_models = std::collections::HashSet::new();
@@ -1687,7 +1953,7 @@ fn fx_values(sc: &Scene, obj_id: i64, fx_idx: usize, pass_idx: usize) -> String 
     for l in &sc.layers {
         match l {
             Layer::Particles(p) if p.id == obj_id && fx_idx == scene::INSTANCE_PASS => {
-                defaults = "alpha: 1, size: 1, count: 1, speed: 1, lifetime: 1, rate: 1, colorn: new Vec3(1, 1, 1),";
+                defaults = "alpha: 1, size: 1, count: 1, speed: 1, lifetime: 1, rate: 1, brightness: 1, colorn: new Vec3(1, 1, 1),";
                 vals.extend(p.over.as_object().into_iter().flatten().filter(|(k, _)| *k != "id").map(|(k, v)| (k.as_str(), scene::val(v))));
             }
             Layer::Image(Image { id, effects, material, .. }) if *id == obj_id => {
@@ -1773,7 +2039,9 @@ impl ScriptRuntime {
             let fx_names: HashMap<i64, HashMap<&str, (usize, bool)>> = fx_layers()
                 .map(|(id, fx)| (id, fx.iter().enumerate().filter_map(|(k, e)| Some((e.name.as_str(), (k, e.visible?)))).collect()))
                 .collect();
-            eval_str(&format!("globalThis.__fxByName = {};", serde_json::to_string(&fx_names).unwrap_or_else(|_| "{}".into())), "fx names")?;
+            // parsed, as in an object literal the key `__proto__` would set the prototype
+            let names_json = serde_json::to_string(&fx_names).unwrap_or_else(|_| "{}".into());
+            eval_str(&format!("for (const [id, names] of Object.entries(JSON.parse({}))) __fxByName[id] = Object.assign(Object.create(null), names);", serde_json::Value::from(names_json)), "fx names")?;
             let fx_info: HashMap<i64, Vec<(&str, Option<bool>)>> = fx_layers().map(|(id, fx)| (id, fx.iter().map(|e| (e.name.as_str(), e.visible)).collect())).collect();
             eval_str(&format!("globalThis.__fxInfo = {};", serde_json::to_string(&fx_info).unwrap_or_else(|_| "{}".into())), "fx info")?;
             let fx_passes: HashMap<i64, Vec<usize>> = fx_layers().map(|(id, fx)| (id, fx.iter().map(|e| e.passes.len()).collect())).collect();
@@ -1831,6 +2099,7 @@ impl ScriptRuntime {
                 let volume = if s.volume.is_finite() { s.volume } else { 1.0 };
                 let _ = eval_str(&format!("if (__layers[{0}]) Object.assign(__layers[{0}], {{ volume: {volume}, __playing: {1} }});", s.id, !s.silent), "sound state");
             }
+            eval_str(&layer_props(sc, assets), "layer properties")?;
 
             if sc.scripts.iter().any(|b| b.source.contains("getAnimation")) && !sc.timelines.is_empty() {
                 let owner = timeline::owners(&sc.timelines);
@@ -2090,6 +2359,17 @@ impl ScriptRuntime {
         let _ = self.ctx.with(|ctx| ctx.eval::<Value, _>(code).map(|_| ()));
     }
 
+    /// The pixel sizes the renderer gave text layers, padding included, for `ITextLayer.size`.
+    #[allow(dead_code)]
+    pub fn set_text_sizes(&mut self, sizes: &[(i64, [f32; 2])]) {
+        let code: String = sizes
+            .iter()
+            .filter(|(_, s)| s.iter().all(|v| v.is_finite()))
+            .map(|(id, [w, h])| format!("if (__layers[{id}]) __layers[{id}].size = new Vec2({w}, {h});"))
+            .collect();
+        let _ = self.ctx.with(|ctx| ctx.eval::<Value, _>(code).map(|_| ()));
+    }
+
     /// Hand this frame's timeline values to the scripts that can see them, before `tick`:
     /// watched layers then reach the renderer through their JS snapshot, so they leave `patch`.
     pub fn sync_timelines(&mut self, player: &Player, vals: &[(usize, [f32; 4])], patch: &mut ScriptPatch) {
@@ -2144,6 +2424,10 @@ impl ScriptRuntime {
 
             let moved: Vec<Vec<Option<i64>>> = ctx.eval("(() => { const r = [...__reparented].map(l => [l.id, l.__parent]); __reparented.clear(); return r; })()").unwrap_or_default();
             out.parents = moved.iter().filter_map(|m| Some(((*m.first()?)?, *m.get(1)?))).collect();
+
+            if let Ok(Some(json)) = ctx.eval::<Option<String>, _>("__takeProps()") {
+                take_layer_props(&json, &mut out);
+            }
 
             out.order = ctx.eval("__orderDirty ? (__orderDirty = false, __order.map(l => l.id)) : null").unwrap_or_default();
 
@@ -4037,6 +4321,242 @@ export function update() { localStorage.set('up', 1); return log.join('|'); }"#;
     }
 
     #[test]
+    fn effects_named_like_object_members_are_only_themselves() {
+        let names = ["__proto__", "toString"];
+        let fx: Vec<_> = names.iter().map(|n| serde_json::json!({"file": "effects/t/effect.json", "name": n})).collect();
+        let (sc, a) = fixture_with("fxproto", &[
+            ("effects/t/effect.json", r#"{"passes": [{"material": "materials/t.json"}]}"#),
+            ("materials/t.json", r#"{"passes": [{"shader": "t"}]}"#),
+            ("models/i.json", r#"{"material": "materials/t.json"}"#),
+        ], serde_json::json!([
+            {"id": 1, "name": "i", "image": "models/i.json", "size": "8 8", "alpha": {"value": 1, "script": "export function init(v) { shared.l = thisLayer; shared.fx = [thisLayer.getEffect('__proto__'), thisLayer.getEffect('toString')]; }"}, "effects": fx},
+            {"id": 2, "name": "plain", "text": {"value": "x"}}
+        ]));
+        let rt = ScriptRuntime::new(&sc, &a).unwrap();
+        let _ = std::fs::remove_dir_all(&a.dir);
+        assert!(js::<bool>(&rt, "['__proto__', 'toString'].every((n, i) => shared.l.getEffect(n) === shared.l.getEffect(i) && shared.l.getEffect(n).getMaterialCount() === 1)"));
+        // the stand-in for a missing effect has no materials, on a layer without effects too
+        for n in ["constructor", "valueOf", "hasOwnProperty", "0", "missing"] {
+            assert!(js::<bool>(&rt, &format!("[shared.l, thisScene.getLayer('plain'), __layers[2]].every(l => {{ const e = l.getEffect('{n}'); return e.visible === true && e.getMaterialCount() === 0 && e.getMaterial(0) === null && e.getMaterial('x') === null; }})")), "{n}");
+        }
+        assert!(js::<bool>(&rt, "thisScene.getLayer('plain').getEffect('__proto__').getMaterialCount() === 0 && ({}).fxIdx === undefined"));
+    }
+
+    #[test]
+    fn a_failed_update_loop_does_not_leave_update_running() {
+        let (mut rt, _) = model_script("updating", "shared.md = make({}); shared.throws = throws; shared.tri = tri");
+        js::<bool>(&rt, "globalThis.kept = __scripts; globalThis.__scripts = null; true");
+        rt.tick(0.1, 0.1);
+        js::<bool>(&rt, "globalThis.__scripts = kept; true");
+        assert_eq!(js::<String>(&rt, "shared.throws(() => shared.md.replaceData({ vertexBuffer: shared.tri(1) }))"), "no error");
+    }
+
+    /// A 2D text layer `t` with every layout property set, `plain` with none, two sounds, an image and a particle system.
+    fn props_scene(tag: &str, script: &str) -> ScriptRuntime {
+        let (sc, a) = fixture_with(tag, &[
+            ("materials/t.json", r#"{"passes": [{"shader": "t"}]}"#),
+            ("models/i.json", r#"{"material": "materials/t.json"}"#),
+            ("particles/p.json", "{}"),
+        ], serde_json::json!([
+            {"id": 1, "name": "t", "pointsize": 14, "padding": "24 8", "horizontalalign": "right", "verticalalign": "top", "anchor": "topright", "limitwidth": true, "maxwidth": 300.5,
+                "limitrows": false, "maxrows": 3, "limituseellipsis": true, "blockalign": true, "opaquebackground": true, "backgroundcolor": "0.25 0.5 1",
+                "text": {"value": "x", "script": script}},
+            {"id": 2, "name": "plain", "text": {"value": "y"}},
+            {"id": 3, "name": "loop", "sound": ["sounds/a.mp3"]},
+            {"id": 4, "name": "random", "sound": ["sounds/a.mp3"], "playbackmode": "random", "mintime": 2, "maxtime": 6.5},
+            {"id": 5, "name": "image", "image": "models/i.json", "size": "8 8", "alignment": "topleft"},
+            {"id": 6, "name": "particle", "particle": "particles/p.json", "instanceoverride": {"id": 9, "size": 2}}
+        ]));
+        let rt = ScriptRuntime::new(&sc, &a).unwrap();
+        let _ = std::fs::remove_dir_all(&a.dir);
+        js::<bool>(&rt, "globalThis.T = __layers[1]; globalThis.P = __layers[2]; globalThis.S = __layers[3]; globalThis.R = __layers[4]; globalThis.I = __layers[5]; globalThis.text = l => [l.pointsize, l.padding.x, l.padding.y, l.horizontalalign, l.verticalalign, l.anchor, l.limitwidth, l.maxwidth, l.limitrows, l.maxrows, l.limituseellipsis, l.blockalign, l.opaquebackground, l.backgroundcolor.x, l.backgroundcolor.y, l.backgroundcolor.z].join(); true");
+        rt
+    }
+
+    const KEEP_ALIGNMENT: &str = "export function init(v) { shared.unused = l => [l.alignment, l.maxrows]; return v; }";
+
+    fn text_spec() -> (TextSpec, String) {
+        let spec = TextSpec { font_path: "fonts/own.ttf".into(), point_size: 1.0, halign: HAlign::Left, valign: VAlign::Top, padding: [0.0; 2], limit_width: false, max_width: 1.0, max_rows: None, ellipsis: false, opaque_bg: false, bg_color: [0.0; 3], block_align: false };
+        (spec, String::new())
+    }
+
+    #[test]
+    fn text_layers_start_with_the_scenes_layout() {
+        let mut rt = props_scene("text_read", KEEP_ALIGNMENT);
+        assert_eq!(js::<String>(&rt, "text(T)"), "14,24,8,right,top,topright,true,300.5,false,3,true,true,true,0.25,0.5,1");
+        assert_eq!(js::<String>(&rt, "text(P)"), "24,32,32,center,center,none,false,500,false,1,false,false,false,0,0,0");
+        assert!(js::<bool>(&rt, "T.padding instanceof Vec2 && T.backgroundcolor instanceof Vec3 && T.playbackmode === undefined && S.pointsize === undefined && I.pointsize === undefined && T.alignment === undefined"));
+        // reading changes nothing, and neither does writing to the copy a vector property hands out
+        js::<bool>(&rt, "T.padding.x = 99; T.backgroundcolor.x = 0; true");
+        assert_eq!(js::<String>(&rt, "[T.padding.x, T.backgroundcolor.x].join()"), "24,0.25");
+        let p = rt.tick(0.0, 0.0);
+        assert!(p.texts.is_empty() && p.sound_props.is_empty() && p.alignments.is_empty());
+    }
+
+    #[test]
+    fn objects_that_share_an_id_do_not_stop_the_scripts() {
+        let (sc, a) = fixture("props_dup", serde_json::json!([
+            {"name": "a", "text": {"value": "x", "script": "export function init(v) { shared.r = thisLayer.pointsize; return v; }"}},
+            {"name": "b", "pointsize": 9, "text": {"value": "y"}},
+            {"name": "c", "sound": ["sounds/a.mp3"]}
+        ]));
+        let rt = ScriptRuntime::new(&sc, &a);
+        let _ = std::fs::remove_dir_all(&a.dir);
+        assert!(js::<bool>(&rt.unwrap(), "typeof shared.r === 'number'"));
+    }
+
+    #[test]
+    fn scripts_change_how_text_is_laid_out() {
+        let mut rt = props_scene("text_write", KEEP_ALIGNMENT);
+        js::<bool>(&rt, "T.pointsize = 20; T.padding = new Vec2(1, 2); T.horizontalalign = 'left'; T.verticalalign = 'bottom'; T.anchor = 'bottom'; T.limitwidth = false; T.maxwidth = 64; T.limitrows = true; T.limituseellipsis = false; T.blockalign = false; T.opaquebackground = false; T.backgroundcolor = new Vec3(1, 0, 0.5); true");
+        let p = rt.tick(0.1, 0.1);
+        assert_eq!(p.texts.iter().map(|t| t.id).collect::<Vec<_>>(), [1], "one patch for all of a layer's changes");
+        let (mut spec, mut anchor) = text_spec();
+        p.texts[0].apply(&mut spec, &mut anchor);
+        assert_eq!((spec.font_path.as_str(), anchor.as_str()), ("fonts/own.ttf", "bottom"));
+        assert_eq!((spec.point_size, spec.padding, spec.halign, spec.valign), (20.0, [1.0, 2.0], HAlign::Left, VAlign::Bottom));
+        assert_eq!((spec.limit_width, spec.max_width, spec.max_rows), (false, 64.0, Some(3)), "limitrows brings back the scene's maxrows");
+        assert_eq!((spec.ellipsis, spec.block_align, spec.opaque_bg, spec.bg_color), (false, false, false, [1.0, 0.0, 0.5]));
+        assert!(rt.tick(0.2, 0.1).texts.is_empty());
+        js::<bool>(&rt, "T.pointsize = 20; T.padding = new Vec2(1, 2); T.anchor = 'bottom'; T.limitrows = 1; true");
+        assert!(rt.tick(0.3, 0.1).texts.is_empty(), "the same value again is no change");
+        js::<bool>(&rt, "T.limitrows = false; T.maxrows = 7.9; true");
+        let p = rt.tick(0.4, 0.1);
+        p.texts[0].apply(&mut spec, &mut anchor);
+        assert_eq!((spec.max_rows, js::<f64>(&rt, "T.maxrows")), (None, 7.0));
+    }
+
+    #[test]
+    fn bad_text_layout_values_do_no_harm() {
+        let mut rt = props_scene("text_bad", KEEP_ALIGNMENT);
+        let before = js::<String>(&rt, "text(T)");
+        js::<bool>(&rt, "for (const v of [NaN, Infinity, -Infinity, 1e300, undefined, null, {}, 'big', [], () => 1]) { T.pointsize = v; T.maxwidth = v; T.maxrows = v; } for (const v of [undefined, null, { x: NaN, y: 1 }, { x: 1, y: Infinity }, 1e300]) { T.padding = v; T.backgroundcolor = v; } for (const v of [undefined, null, 7, {}, true]) { T.horizontalalign = v; T.verticalalign = v; T.anchor = v; } true");
+        assert_eq!(js::<String>(&rt, "text(T)"), before);
+        assert!(rt.tick(0.1, 0.1).texts.is_empty());
+        // wallpaper64.exe takes a name it does not know as the first of that property's names
+        js::<bool>(&rt, "T.horizontalalign = 'RIGHT'; T.verticalalign = 'constructor'; T.anchor = ''; true");
+        assert_eq!(js::<String>(&rt, "[T.horizontalalign, T.verticalalign, T.anchor].join()"), "left,center,none");
+        // numbers out of range stay readable, but the renderer gets ones it can draw
+        js::<bool>(&rt, "T.pointsize = -5; T.padding = new Vec2(1e30, -1); T.maxwidth = 1e30; T.limitrows = true; T.maxrows = -2; T.backgroundcolor = new Vec3(9, -9, 0.5); true");
+        assert_eq!(js::<String>(&rt, "[T.pointsize, T.maxrows, T.backgroundcolor.x].join()"), "-5,-2,9");
+        let (mut spec, mut anchor) = text_spec();
+        rt.tick(0.2, 0.1).texts[0].apply(&mut spec, &mut anchor);
+        assert_eq!((spec.point_size, spec.padding, spec.max_width, spec.max_rows, spec.bg_color), (0.0, [4096.0, 0.0], 65536.0, Some(1), [1.0, 0.0, 0.5]));
+        // a script that reaches the values behind the properties cannot send anything else either
+        js::<bool>(&rt, "Object.assign(T.__props.vals, { pointsize: 'x', padding: 7, horizontalalign: {}, anchor: 5, maxrows: null, backgroundcolor: [1] }); T.limitwidth = false; true");
+        rt.tick(0.3, 0.1).texts[0].apply(&mut spec, &mut anchor);
+        assert_eq!((spec.point_size, spec.padding, spec.halign, anchor.as_str(), spec.max_rows, spec.bg_color), (0.0, [0.0; 2], HAlign::Center, "none", Some(1), [1.0, 0.0, 0.0]));
+    }
+
+    #[test]
+    fn text_layout_changes_work_wherever_scripts_run() {
+        let mut rt = props_scene("text_places", "
+            export function init(v) { thisLayer.pointsize = 15; return v; }
+            export function update(v) { if (engine.runtime === 1) { thisObject.getAnimation(); thisObject.pointsize = 16; } return v; }");
+        let size = |p: ScriptPatch| p.texts.iter().map(|t| (t.id, t.spec.point_size)).collect::<Vec<_>>();
+        assert_eq!(size(rt.tick(0.0, 0.0)), [(1, 15.0)], "init's change comes with the load tick");
+        assert_eq!(size(rt.tick(1.0, 0.1)), [(1, 16.0)], "through the thisObject of a script that uses getAnimation");
+        js::<bool>(&rt, "thisScene.enumerateLayers()[1].pointsize = 30; true");
+        assert_eq!(size(rt.tick(2.0, 0.1)), [(2, 30.0)]);
+        js::<bool>(&rt, "engine.animate(T, 'pointsize', 0, 20, { seconds: 1 }); true");
+        rt.tick(3.0, 0.5);
+        assert_eq!(size(rt.tick(3.5, 0.5)), [(1, 10.0)]);
+    }
+
+    #[test]
+    fn text_layers_report_the_size_they_are_drawn_at() {
+        let mut rt = props_scene("text_size", KEEP_ALIGNMENT);
+        rt.set_text_sizes(&[(1, [312.0, 40.0]), (404, [1.0, 1.0]), (2, [f32::NAN, 5.0])]);
+        assert_eq!(js::<String>(&rt, "[T.size.x, T.size.y, Number.isFinite(P.size.x), T.size instanceof Vec2].join()"), "312,40,true,true");
+    }
+
+    #[test]
+    fn long_names_shrink_to_fit_in_an_installed_scene() {
+        let Some((_, a)) = load_ws("3860990311") else { return };
+        // its script only runs with the name switched on
+        let sc = scene::load_with_props(&a, &HashMap::from([("nickligado".to_string(), true.into())]), Default::default()).unwrap();
+        let mut rt = ScriptRuntime::new(&sc, &a).unwrap();
+        rt.tick(0.0, 0.0);
+        let id = js::<i64>(&rt, "thisScene.getLayer('Nick').id");
+        assert_eq!(js::<f64>(&rt, "thisScene.getLayer('Nick').pointsize"), 14.0);
+        // 2048 px of text at size 14, 740 allowed
+        rt.set_text_sizes(&[(id, [2048.0, 100.0])]);
+        let p = rt.tick(0.1, 0.1);
+        assert_eq!(p.texts.iter().filter(|t| t.id == id).map(|t| t.spec.point_size).collect::<Vec<_>>(), [5.0]);
+    }
+
+    #[test]
+    fn scripts_change_how_sounds_repeat() {
+        let mut rt = props_scene("sound_props", KEEP_ALIGNMENT);
+        assert_eq!(js::<String>(&rt, "[S, R].map(s => [s.playbackmode, s.mintime, s.maxtime]).join()"), "loop,1,5,random,2,6.5");
+        js::<bool>(&rt, "S.playbackmode = 'random'; S.mintime = 0.5; S.maxtime = 2; R.maxtime = 6.5; true");
+        assert_eq!(rt.tick(0.1, 0.1).sound_props, [SoundPatch { id: 3, mode: "random".into(), mintime: 0.5, maxtime: 2.0 }]);
+        js::<bool>(&rt, "R.playbackmode = 'shuffle'; for (const v of [NaN, '3', null, undefined, Infinity]) R.mintime = v; R.maxtime = -4; true");
+        assert_eq!(js::<String>(&rt, "[R.playbackmode, R.mintime, R.maxtime].join()"), "loop,2,-4");
+        assert_eq!(rt.tick(0.2, 0.1).sound_props, [SoundPatch { id: 4, mode: "loop".into(), mintime: 2.0, maxtime: 0.0 }], "a wait is never negative");
+        js::<bool>(&rt, "R.maxtime = 1e30; true");
+        assert_eq!(rt.tick(0.3, 0.1).sound_props[0].maxtime, 86400.0);
+        assert!(rt.tick(0.4, 0.1).sound_props.is_empty());
+    }
+
+    #[test]
+    fn scripts_change_an_images_alignment() {
+        let mut rt = props_scene("alignment", KEEP_ALIGNMENT);
+        assert_eq!(js::<String>(&rt, "I.alignment"), "topleft");
+        js::<bool>(&rt, "I.alignment = 'bottomright'; true");
+        assert_eq!(rt.tick(0.1, 0.1).alignments, [(5, "bottomright".to_string())]);
+        js::<bool>(&rt, "I.alignment = 'bottomright'; I.alignment = null; true");
+        assert!(rt.tick(0.2, 0.1).alignments.is_empty());
+        js::<bool>(&rt, "I.alignment = 'middle'; true");
+        assert_eq!(rt.tick(0.3, 0.1).alignments, [(5, "center".to_string())]);
+    }
+
+    #[test]
+    fn particle_brightness_starts_at_one() {
+        let mut rt = props_scene("particle_brightness", "export function init(v) { shared.i = thisScene.getLayer('particle').instance; shared.seen = [shared.i.brightness, shared.i.size].join(); return v; }");
+        assert_eq!(js::<String>(&rt, "shared.seen"), "1,2");
+        js::<bool>(&rt, "shared.i.brightness *= 3; true");
+        assert_eq!(rt.tick(0.1, 0.1).fx.iter().map(|f| (f.obj_id, f.fx_idx, f.name.as_str(), f.vals[0])).collect::<Vec<_>>(), [(6, scene::INSTANCE_PASS, "brightness", 3.0)]);
+    }
+
+    #[test]
+    fn exports_of_whole_declarations_and_commented_lists() {
+        for (script, want) in [
+            ("export let a = 1, b = 2;", "a b"),
+            ("export const { a, b: c, d = f(1, 2), ...e } = o, g = 1;", "a c d e g"),
+            ("export var [a, , { b: [c = [1, 2]] = [] }, ...d] = o;", "a c d"),
+            ("export const { ['x' + y]: a, 'b c': d, 1: e } = o;", "a d e"),
+            ("export let a = f(1, [2, 3], { x: 4, y }), b = `,${ [1, `}`, 2] },`, c = ', d', e = /[,/], f/g, g;", "a b c e g"),
+            ("export let a = (1, 2) / 3, b = x => { let q, r; }, c", "a b c"),
+            ("export let a = 1\nlet x = 2, y = 3;", "a"),
+            ("export let a\nf(), y", "a"),
+            ("export let a = 1 // one, two\n , b = 2 +\n 3, c = o\n .p, d /* e, f */ = i++\nx, y", "a b c d"),
+            ("export let a = () => {}\nx, y", "a"),
+            ("export async function* a(b, c) {} export class D extends E {}", "a D"),
+            ("export { a, // not this, nor }\n b as c /* as d } */, e /* x */ as /* y */ f };", "a c f"),
+            ("export let", ""), ("export const {", ""), ("export const { a", "a"), ("export let a = '", "a"), ("export let a = `${", "a"), ("export const { a: 1 } = o", ""),
+        ] {
+            let mut names = vec![];
+            strip_es_module(script, Some(&mut names));
+            assert_eq!(names.join(" "), want, "{script}");
+        }
+        // patterns are walked, not recursed into
+        strip_es_module(&format!("export const {}", "[{a:".repeat(200_000)), Some(&mut vec![]));
+        assert_eq!(run_script("export_const", "export const { x, y } = { x: 1, y: 2 }; export let a = 3, b = 4; export function init(v) { shared.r = [x, y, a, b].join(); }"), "1,2,3,4");
+        assert_eq!(run_script("export_comment", "function go(v) { shared.r = 5; }\nexport { /* } */ go as init // , x }\n};"), "5");
+        assert_eq!(run_script("import_comment", "import { mix /* it's \"it\" */ as m } from 'WEMath'; export function init(v) { shared.r = m(0, 4, 0.5); }"), "2");
+    }
+
+    #[test]
+    fn modules_hand_out_every_name_a_declaration_makes() {
+        let (sc, a) = fixture_with("module_names", &[("scripts/jsmodules/wemath.js", "export const deg2rad = 2, { rad2deg, mix: lerp } = { rad2deg: 3, mix: () => 4 };\nexport { lerp as /* the old name */ mix };")],
+            serde_json::json!([{"id": 1, "name": "t", "text": {"value": "x", "script": "import * as M from 'WEMath'; export function init(v) { shared.r = [M.deg2rad, M.rad2deg, M.lerp(), M.mix()].join(); }"}}]));
+        let rt = ScriptRuntime::new(&sc, &a).unwrap();
+        let _ = std::fs::remove_dir_all(&a.dir);
+        assert_eq!(js::<String>(&rt, "shared.r"), "2,3,4,4");
+    }
+
+    #[test]
     fn sort_layer_moves_a_layer_to_an_index() {
         let mut rt = tweens("sort");
         let order = |rt: &ScriptRuntime| js::<String>(rt, "thisScene.enumerateLayers().map(l => l.name).join('')");
@@ -4115,6 +4635,10 @@ export function update() { localStorage.set('up', 1); return log.join('|'); }"#;
         let (_, patch) = model_script("replace_loading", "const md = make({}); md.applyData({ vertexBuffer: tri(1) }); md.replaceData({ vertexBuffer: tri(2).fill(4), material: 'materials/n.json' }); thisScene.createLayer(md)");
         assert_eq!(patch.models, [ModelData { id: 1, material: "materials/n.json".into(), verts: vec![4.0; 42] }]);
         assert!(patch.model_verts.is_empty());
+        // while loading any material can be named, so only a missing one is refused; afterwards none can
+        let (rt, _) = model_script("replace_material", "shared.md = make({}); shared.throws = throws; shared.r = ['', null, 7].map(material => throws(() => shared.md.replaceData({ material }))).join('|')");
+        assert_eq!(js::<String>(&rt, "shared.r"), ["Material missing."; 3].join("|"));
+        assert_eq!(js::<String>(&rt, "['', null, 'materials/n.json'].map(material => shared.throws(() => shared.md.replaceData({ material }))).join('|')"), ["Material cannot be changed once the scene has loaded."; 3].join("|"));
 
         let (sc, a) = fixture("replace_update", serde_json::json!([{"id": 1, "name": "t", "text": {"value": "x", "script": "
             let md; const shape = () => ({ vertexBuffer: new Float32Array(21), vertexFormat: ['position', 'uvVec4'], material: 'materials/m.json' });
