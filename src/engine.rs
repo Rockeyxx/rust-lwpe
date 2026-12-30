@@ -2393,6 +2393,8 @@ impl Engine {
         let run = &mut self.groups[gi];
         if !run.w.shown.stopped && run.w.shown.current.is_some() {
             let had_web = !run.w.web.is_empty();
+            // Thaw first: a frozen helper's children would outlive it.
+            run.w.set_paused(false);
             kill_web(run);
             run.w.drop_sound();
             run.w.renderer.unload(gpu);
