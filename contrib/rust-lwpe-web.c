@@ -11,18 +11,19 @@
 
 #define MIN_WINDOW_SIZE 64
 #define MAX_WINDOW_SIZE 8192
+#define MAX_RECT_POS 32768
 
-static int parse_side(const char **p, int *out) {
+static int parse_int(const char **p, int min, int max, int *out) {
     const char *s = *p;
     int v = 0;
     if (*s < '0' || *s > '9') return 0;
     while (*s >= '0' && *s <= '9') {
         int d = *s - '0';
-        if (v > (MAX_WINDOW_SIZE - d) / 10) return 0;
+        if (v > (max - d) / 10) return 0;
         v = v * 10 + d;
         s++;
     }
-    if (v < MIN_WINDOW_SIZE) return 0;
+    if (v < min) return 0;
     *p = s;
     *out = v;
     return 1;
@@ -32,28 +33,37 @@ static int parse_window_size(const char *s, int *out_w, int *out_h) {
     if (!s || !s[0]) return 0;
     int w = 0, h = 0;
     const char *p = s;
-    if (!parse_side(&p, &w)) return 0;
+    if (!parse_int(&p, MIN_WINDOW_SIZE, MAX_WINDOW_SIZE, &w)) return 0;
     if (*p != 'x' && *p != 'X') return 0;
     p++;
-    if (!parse_side(&p, &h)) return 0;
+    if (!parse_int(&p, MIN_WINDOW_SIZE, MAX_WINDOW_SIZE, &h)) return 0;
     if (*p != '\0') return 0;
     *out_w = w;
     *out_h = h;
     return 1;
 }
 
+/* `X,Y,WxH` inside the output, in logical pixels. A split cell may be smaller than MIN_WINDOW_SIZE. */
+static int parse_rect(const char *p, GdkRectangle *r) {
+    return parse_int(&p, 0, MAX_RECT_POS, &r->x) && *p++ == ','
+        && parse_int(&p, 0, MAX_RECT_POS, &r->y) && *p++ == ','
+        && parse_int(&p, 1, MAX_WINDOW_SIZE, &r->width) && *p++ == 'x'
+        && parse_int(&p, 1, MAX_WINDOW_SIZE, &r->height) && *p == '\0';
+}
+
 static gboolean on_stdin(gint fd, GIOCondition cond, gpointer wv) {
+    (void)cond;
     char c;
     if (read(fd, &c, 1) != 1) return G_SOURCE_REMOVE;
     webkit_web_view_set_is_muted(WEBKIT_WEB_VIEW(wv), c == '1');
     return G_SOURCE_CONTINUE;
 }
 
-static void select_output(GtkWindow *win, const char *name) {
-    if (!name || !name[0]) return;
+static int select_output(GtkWindow *win, const char *name) {
+    if (!name || !name[0]) return 1;
     GdkDisplay *dpy = gdk_display_get_default();
     GdkScreen *scr = gdk_screen_get_default();
-    if (!dpy || !scr) return;
+    if (!dpy || !scr) return 0;
     int n = gdk_display_get_n_monitors(dpy);
     for (int i = 0; i < n; i++) {
 #pragma GCC diagnostic push
@@ -63,10 +73,11 @@ static void select_output(GtkWindow *win, const char *name) {
         if (plug && strcmp(plug, name) == 0) {
             gtk_layer_set_monitor(win, gdk_display_get_monitor(dpy, i));
             g_free(plug);
-            return;
+            return 1;
         }
         g_free(plug);
     }
+    return 0;
 }
 
 static const char *PRELUDE =
@@ -206,13 +217,16 @@ int main(int argc, char **argv) {
     const char *extra_js = NULL;
     int window_mode = 0;
     int win_w = 0, win_h = 0;
+    int rect_mode = 0;
+    GdkRectangle rect = {0, 0, 0, 0};
     GtkLayerShellLayer layer = GTK_LAYER_SHELL_LAYER_BACKGROUND;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--output") == 0 && i + 1 < argc) {
             output = argv[++i];
         } else if (strcmp(argv[i], "--layer") == 0 && i + 1 < argc) {
             const char *lvl = argv[++i];
-            if (strcmp(lvl, "bottom") == 0) {
+            /* "above" is the bottom layer too, as in wl.rs: over the desktop's own wallpaper, under windows */
+            if (strcmp(lvl, "bottom") == 0 || strcmp(lvl, "above") == 0) {
                 layer = GTK_LAYER_SHELL_LAYER_BOTTOM;
             } else if (strcmp(lvl, "background") == 0) {
                 layer = GTK_LAYER_SHELL_LAYER_BACKGROUND;
@@ -228,6 +242,17 @@ int main(int argc, char **argv) {
                 return 2;
             }
             window_mode = 1;
+        } else if (strcmp(argv[i], "--rect") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "rust-lwpe-web: --rect requires X,Y,WxH (X,Y 0..=%d, W,H 1..=%d)\n", MAX_RECT_POS, MAX_WINDOW_SIZE);
+                return 2;
+            }
+            const char *val = argv[++i];
+            if (!parse_rect(val, &rect)) {
+                fprintf(stderr, "rust-lwpe-web: invalid --rect '%s' (expected X,Y,WxH, X,Y 0..=%d, W,H 1..=%d)\n", val, MAX_RECT_POS, MAX_WINDOW_SIZE);
+                return 2;
+            }
+            rect_mode = 1;
         } else if (strcmp(argv[i], "--script") == 0 && i + 1 < argc) {
             extra_js = argv[++i];
         } else if (strcmp(argv[i], "--props") == 0 && i + 1 < argc) {
@@ -243,6 +268,10 @@ int main(int argc, char **argv) {
         } else {
             html_path = argv[i];
         }
+    }
+    if (window_mode && rect_mode) {
+        fprintf(stderr, "rust-lwpe-web: --rect cannot be combined with --window\n");
+        return 2;
     }
     if (!html_path) return 2;
 
@@ -267,8 +296,18 @@ int main(int argc, char **argv) {
         gtk_layer_set_exclusive_zone(GTK_WINDOW(win), -1);
         gtk_layer_set_keyboard_mode(GTK_WINDOW(win), GTK_LAYER_SHELL_KEYBOARD_MODE_NONE);
         gtk_layer_set_namespace(GTK_WINDOW(win), "rust-lwpe-web");
-        for (int e = 0; e < 4; e++) gtk_layer_set_anchor(GTK_WINDOW(win), e, TRUE);
-        select_output(GTK_WINDOW(win), output);
+        for (int e = 0; e < 4; e++) gtk_layer_set_anchor(GTK_WINDOW(win), e, !rect_mode || e == GTK_LAYER_SHELL_EDGE_LEFT || e == GTK_LAYER_SHELL_EDGE_TOP);
+        if (rect_mode) {
+            gtk_layer_set_margin(GTK_WINDOW(win), GTK_LAYER_SHELL_EDGE_LEFT, rect.x);
+            gtk_layer_set_margin(GTK_WINDOW(win), GTK_LAYER_SHELL_EDGE_TOP, rect.y);
+            gtk_window_set_resizable(GTK_WINDOW(win), FALSE);
+            gtk_window_set_default_size(GTK_WINDOW(win), rect.width, rect.height);
+            gtk_widget_set_size_request(win, rect.width, rect.height);
+        }
+        if (!select_output(GTK_WINDOW(win), output) && rect_mode) {
+            fprintf(stderr, "rust-lwpe-web: output '%s' not found\n", output);
+            return 1;
+        }
     }
 
     WebKitUserContentManager *ucm = webkit_user_content_manager_new();

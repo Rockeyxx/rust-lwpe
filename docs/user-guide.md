@@ -34,6 +34,7 @@ How to use rust-lwpe once it is installed. Installation is in the [README](../RE
 | `rust-lwpe stop [--output NAME]` | show nothing on the first screen or on screen NAME |
 | `rust-lwpe pause [on\|off\|toggle] [--output NAME]` | pause or resume wallpapers (default: toggle), on all screens or on screen NAME |
 | `rust-lwpe mute [on\|off\|toggle] [--output NAME]` | mute or unmute wallpaper sound (default: toggle), on all screens or on screen NAME (per-screen mute is saved in `settings.json`) |
+| `rust-lwpe recording [on\|off\|toggle]` | enable or disable global audio recording (`parec`) for audio-reactive wallpapers (default: toggle; runtime only) |
 | `rust-lwpe copy <FROM> <TO>` | copy a display's wallpaper and playlist to another display (sets TO to `own`) |
 | `rust-lwpe swap <A> <B>` | swap the wallpapers and playlists of two `own` displays |
 | `rust-lwpe flip [on\|off\|toggle] --output NAME` | flip a `duplicate` (clone) display horizontally (default: toggle) |
@@ -134,6 +135,8 @@ Global capture settings live under **Settings > Audio recording** (`audioinputde
 - **Recording device** (`audioinputdevice`, default `"default"`): picks any PulseAudio/PipeWire source listed by `pactl list short sources`, or **Default** (`@DEFAULT_MONITOR@`). Invalid, empty, or flag-like values fall back to **Default**.
 - **Recording volume** (`audioinputvolume`, `0` to `200`, default `50`): scales the captured spectrum linearly by `volume / 50` (so `50` is `1.0x`, `100` is `2.0x`, and `200` is `4.0x`).
 - **Recording threshold** (`audioinputthreshold`, `0` to `10` in steps of `0.1`, default `0`): zeroes the spectrum when the capture buffer peak falls strictly below `threshold * 0.001`. `0` disables gating.
+
+`rust-lwpe recording [on|off|toggle]` toggles global audio capture at runtime (suitable for a compositor key binding). Turning recording off stops `parec`, zeroes shader and script audio buffers on the next frame, and leaves the separate **Other app playing audio** playback rule running. `rust-lwpe status` includes `"recording"` in JSON and prints `(audio recording off)` when disabled.
 
 ## Web wallpaper folders and files
 
@@ -250,12 +253,12 @@ If your GPU does not support the requested sample count for both color and depth
 
 ## Pause when VRAM is exhausted
 
-**Settings > Pause when VRAM is exhausted** (`pause_vram` in `settings.json`, off by default) checks device-local GPU video memory roughly every 2 seconds and pauses active wallpapers when VRAM is nearly full, without stopping the daemon or breaking CLI/IPC commands:
+**Settings > Pause when VRAM is exhausted** (`pause_vram` in `settings.json`, off by default) checks device-local GPU video memory roughly every 2 seconds and unloads active wallpapers' GPU resources, offscreen pictures, web helpers, and sound when VRAM is nearly full, without stopping the daemon or breaking CLI/IPC commands:
 
-- **Pause**: when usage reaches **95%** of the reported budget/total, or less than **256 MiB** remains.
-- **Resume**: once usage drops to **85%** or less **and** at least **512 MiB** remains.
+- **Unload**: when usage reaches **95%** of the reported budget/total, or less than **256 MiB** remains. A single non-blocking desktop notification is sent via `notify-send` if installed (one per exhaustion episode, matching Wallpaper Engine's alert text; ignored silently if `notify-send` is missing).
+- **Reload**: once usage drops to **85%** or less **and** at least **512 MiB** remains with room for the unloaded wallpapers (with a retry backoff if the estimate was skewed by another app freeing memory).
 
-It queries `VK_EXT_memory_budget` on the open Vulkan device when advertised, and falls back to Linux DRM sysfs (`mem_info_vram_used` / `mem_info_vram_total` under `/sys/class/drm/card*/device/`) for the matching vendor and device IDs. No extra thread or subprocess is spawned, and nothing is polled when the setting is off. If neither source is available (or total budget is zero), the wallpaper is never paused falsely. Warnings are logged to stderr on enter and recovery, and `rust-lwpe status` reports `vram_paused` (plus `(VRAM exhausted)` in text output). It is inactive in `rust-lwpe run --window` mode.
+It queries `VK_EXT_memory_budget` on the open Vulkan device when advertised, and falls back to Linux DRM sysfs (`mem_info_vram_used` / `mem_info_vram_total` under `/sys/class/drm/card*/device/`) for the matching vendor and device IDs. Nothing is polled when the setting is off. If neither source is available (or total budget is zero), wallpapers are never unloaded falsely. Warnings are logged to stderr on unload and recovery, and `rust-lwpe status` keeps the active wallpaper IDs while reporting `vram_paused` (plus `(paused: VRAM exhausted)` in text output). Any wallpaper requested while VRAM is exhausted is checked and loaded once memory recovers. It is inactive in `rust-lwpe run --window` mode.
 
 ## Mouse
 

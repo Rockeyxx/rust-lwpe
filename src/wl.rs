@@ -437,6 +437,47 @@ impl Wl {
         s.wl.commit();
     }
 
+    pub fn set_input_rects(&mut self, s: &Surface, rects: &[[u32; 4]]) {
+        if s.is_window() {
+            return;
+        }
+        let region = self.compositor.create_region(&self.queue.handle(), ());
+        if self.level.takes_mouse() {
+            for &[x, y, w, h] in rects {
+                if w > 0 && h > 0 {
+                    region.add(x as i32, y as i32, w as i32, h as i32);
+                }
+            }
+        }
+        s.wl.set_input_region(Some(&region));
+        region.destroy();
+        s.wl.commit();
+    }
+
+    pub fn set_opaque_rects(&mut self, s: &Surface, rects: Option<&[[u32; 4]]>) {
+        if s.is_window() {
+            return;
+        }
+        match rects {
+            None => s.wl.set_opaque_region(None),
+            Some(list) => {
+                let region = self.compositor.create_region(&self.queue.handle(), ());
+                for &[x, y, w, h] in list {
+                    if w > 0 && h > 0 {
+                        region.add(x as i32, y as i32, w as i32, h as i32);
+                    }
+                }
+                s.wl.set_opaque_region(Some(&region));
+                region.destroy();
+            }
+        }
+        s.wl.commit();
+    }
+
+    pub fn is_hidden(&self, s: &Surface) -> bool {
+        !s.is_window() && self.state.outputs.get(&s.id).is_some_and(|o| o.hidden)
+    }
+
     /// Ask for a frame callback; the compositor stops sending them while the output is hidden.
     pub fn request_frame(&mut self, s: &Surface) {
         if s.is_window() {
@@ -469,9 +510,13 @@ impl Wl {
         if s.is_window() {
             return Ok(());
         }
-        if let Some(o) = self.state.outputs.get_mut(&s.id) {
-            (o.configured, o.hidden) = (None, false);
+        let Some(o) = self.state.outputs.get_mut(&s.id) else {
+            return Ok(());
+        };
+        if !o.hidden {
+            return Ok(());
         }
+        (o.configured, o.hidden) = (None, false);
         s.wl.commit();
         while self.state.outputs.get(&s.id).is_some_and(|o| o.configured.is_none() && !o.closed) {
             self.queue.blocking_dispatch(&mut self.state)?;

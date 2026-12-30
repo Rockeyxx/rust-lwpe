@@ -615,6 +615,36 @@ pub fn clear_dst_black(d: &ash::Device, cb: vk::CommandBuffer, dst: vk::Image) {
     unsafe { d.cmd_clear_color_image(cb, dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &color, &[color_range(1)]) };
 }
 
+pub fn clear_dst_transparent(d: &ash::Device, cb: vk::CommandBuffer, dst: vk::Image) {
+    let color = vk::ClearColorValue { float32: [0.0, 0.0, 0.0, 0.0] };
+    unsafe { d.cmd_clear_color_image(cb, dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &color, &[color_range(1)]) };
+}
+
+pub fn clear_dst_rect_black(d: &ash::Device, cb: vk::CommandBuffer, dst_view: vk::ImageView, dst: vk::Image, rect: [u32; 4]) {
+    if rect[2] == 0 || rect[3] == 0 {
+        return;
+    }
+    barrier(d, cb, dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, 1);
+    let att = [vk::RenderingAttachmentInfo::default()
+        .image_view(dst_view)
+        .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+        .load_op(vk::AttachmentLoadOp::CLEAR)
+        .store_op(vk::AttachmentStoreOp::STORE)
+        .clear_value(vk::ClearValue { color: vk::ClearColorValue { float32: [0.0, 0.0, 0.0, 1.0] } })];
+    let info = vk::RenderingInfo::default()
+        .render_area(vk::Rect2D {
+            offset: vk::Offset2D { x: rect[0] as i32, y: rect[1] as i32 },
+            extent: vk::Extent2D { width: rect[2], height: rect[3] },
+        })
+        .layer_count(1)
+        .color_attachments(&att);
+    unsafe {
+        d.cmd_begin_rendering(cb, &info);
+        d.cmd_end_rendering(cb);
+    }
+    barrier(d, cb, dst, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, vk::ImageLayout::TRANSFER_DST_OPTIMAL, 1);
+}
+
 pub fn copy_image(
     d: &ash::Device,
     cb: vk::CommandBuffer,
@@ -667,10 +697,15 @@ pub struct Swapchain {
     pub views: Vec<vk::ImageView>,
     pub format: vk::Format,
     pub extent: vk::Extent2D,
+    pub transparent: bool,
 }
 
 impl Swapchain {
     pub fn new(gpu: &Gpu, surface: vk::SurfaceKHR, width: u32, height: u32) -> R<Self> {
+        Self::new_with_alpha(gpu, surface, width, height, false)
+    }
+
+    pub fn new_with_alpha(gpu: &Gpu, surface: vk::SurfaceKHR, width: u32, height: u32, want_transparent: bool) -> R<Self> {
         let d = &gpu.device;
         unsafe {
             let caps = gpu.surface_fn.get_physical_device_surface_capabilities(gpu.pdev, surface)?;
@@ -687,6 +722,8 @@ impl Swapchain {
             };
             // Two images: a wallpaper never needs triple buffering.
             let count = caps.min_image_count.max(2).min(if caps.max_image_count == 0 { u32::MAX } else { caps.max_image_count });
+            let transparent = want_transparent && caps.supported_composite_alpha.contains(vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED);
+            let alpha = if transparent { vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED } else { vk::CompositeAlphaFlagsKHR::OPAQUE };
             let swapchain = gpu.swap_fn.create_swapchain(
                 &vk::SwapchainCreateInfoKHR::default()
                     .surface(surface)
@@ -702,7 +739,7 @@ impl Swapchain {
                             | if gpu.swap_sampled { vk::ImageUsageFlags::SAMPLED } else { vk::ImageUsageFlags::empty() },
                     )
                     .pre_transform(vk::SurfaceTransformFlagsKHR::IDENTITY)
-                    .composite_alpha(vk::CompositeAlphaFlagsKHR::OPAQUE)
+                    .composite_alpha(alpha)
                     .present_mode(vk::PresentModeKHR::FIFO)
                     .clipped(true),
                 None,
@@ -717,7 +754,7 @@ impl Swapchain {
                     )
                 })
                 .collect::<Result<_, _>>()?;
-            Ok(Swapchain { swapchain, images, views, format: format.format, extent })
+            Ok(Swapchain { swapchain, images, views, format: format.format, extent, transparent })
         }
     }
 
