@@ -1059,14 +1059,14 @@ fn parse_toggle_cmd(line: &str) -> Result<(Switch, Option<&str>), String> {
 }
 
 /// `recording [on|off|toggle]`; it applies to every screen, so it takes no output.
-#[allow(dead_code)]
 fn parse_recording_cmd(line: &str) -> Result<Switch, String> {
     let mut it = line.split_whitespace().skip(1);
     let mode = it.next();
+    let sw = Switch::parse(mode).ok_or_else(|| format!("recording takes on, off or toggle, not {:?}", mode.unwrap_or_default()))?;
     if let Some(extra) = it.next() {
         return Err(format!("recording: unexpected argument {extra:?}"));
     }
-    Switch::parse(mode).ok_or_else(|| format!("recording takes on, off or toggle, not {:?}", mode.unwrap_or_default()))
+    Ok(sw)
 }
 
 /// `playlist <screen|-> <name>`; the name may hold spaces.
@@ -1281,6 +1281,10 @@ fn handle(eng: &mut Engine, s: UnixStream, assets: Option<&Path>, output: Option
             },
             Err(e) => json!({"error": e}),
         },
+        (Some("recording"), ..) => match parse_recording_cmd(&line) {
+            Ok(mode) => json!({"ok": true, "recording": eng.set_recording(mode)}),
+            Err(e) => json!({"error": e}),
+        },
         (Some("flip"), ..) => match parse_toggle_cmd(&line).and_then(|(mode, name)| {
             let screen = name.ok_or_else(|| "usage: flip <on|off|toggle> <output>".to_string())?;
             eng.set_flip(screen, mode).map_err(|e| e.to_string())
@@ -1333,6 +1337,7 @@ fn handle(eng: &mut Engine, s: UnixStream, assets: Option<&Path>, output: Option
             "paused": eng.all_paused(),
             "vram_paused": eng.is_vram_paused(),
             "muted": eng.is_muted(),
+            "recording": eng.is_recording(),
             "fps": fps,
             "layer": layer.as_str(),
             "pid": std::process::id(),
@@ -2430,6 +2435,7 @@ mod tests {
         assert_eq!(parse_recording_cmd("recording off"), Ok(Switch::Off));
         assert_eq!(parse_recording_cmd("recording loud"), Err("recording takes on, off or toggle, not \"loud\"".into()));
         assert_eq!(parse_recording_cmd("recording on DP-1"), Err("recording: unexpected argument \"DP-1\"".into()));
+        assert_eq!(parse_recording_cmd("recording --output DP-1"), Err("recording takes on, off or toggle, not \"--output\"".into()));
     }
 
     #[test]
@@ -2442,6 +2448,8 @@ mod tests {
         let base = "playing 42 on default screen (background)  rss 1 kB  private_dirty 2 kB";
         assert_eq!(line(json!({})), base, "a daemon without the field");
         assert_eq!(line(json!({"recording": true})), base);
+        assert_eq!(line(json!({"recording": "false"})), base);
+        assert_eq!(line(json!({"recording": 0})), base);
         assert_eq!(line(json!({"recording": false})), format!("{base} (audio recording off)"));
         assert_eq!(line(json!({"recording": false, "vram_paused": true})), format!("{base} (paused: VRAM exhausted) (audio recording off)"));
         assert_eq!(line(json!({"recording": false, "playing": null})), "idle (background)  rss 1 kB  private_dirty 2 kB (audio recording off)");

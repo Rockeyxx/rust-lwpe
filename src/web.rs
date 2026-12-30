@@ -127,8 +127,41 @@ fn build_args_with(mut args: Vec<String>, output: Option<&str>, html: &Path, pro
     args
 }
 
+/// Resolve and contain a web wallpaper's main HTML file inside its wallpaper content directory.
+pub fn resolve_web_html(dir: &Path) -> R<PathBuf> {
+    use std::path::Component;
+    let (_, file, _) = crate::ctl::project_meta(dir);
+    if file.is_empty() {
+        return Err("web file missing: project.json has empty file".into());
+    }
+    let rel = Path::new(&file);
+    if rel.is_absolute()
+        || rel.components().any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
+    {
+        return Err(format!("web file escapes wallpaper directory: {file}").into());
+    }
+    let content = crate::ctl::content_dir(dir);
+    let canon_content = content
+        .canonicalize()
+        .map_err(|e| format!("wallpaper directory missing ({}): {e}", content.display()))?;
+    let path = content.join(rel);
+    let canon_path = path
+        .canonicalize()
+        .map_err(|e| format!("web file missing ({}): {e}", path.display()))?;
+    if !canon_path.starts_with(&canon_content) {
+        return Err(format!("web file escapes wallpaper directory: {file}").into());
+    }
+    if !canon_path.is_file() {
+        return Err(format!("web file missing: {}", canon_path.display()).into());
+    }
+    Ok(canon_path)
+}
+
 fn layer_args(layer: LayerLevel) -> Vec<String> {
-    vec!["--layer".to_string(), layer.as_str().to_string()]
+    // Emit "bottom" for Above so older standalone rust-lwpe-web binaries stay on the bottom layer
+    // instead of silently ignoring "above" and falling back to background.
+    let name = if layer == LayerLevel::Background { "background" } else { "bottom" };
+    vec!["--layer".to_string(), name.to_string()]
 }
 
 pub fn build_args(html: &Path, output: Option<&str>, layer: LayerLevel, props: Option<&Path>, volume: f32, grade: &Grade, dirs: &[DirProp]) -> Vec<String> {
@@ -142,7 +175,8 @@ fn valid_rect([x, y, w, h]: [u32; 4]) -> bool {
     x <= MAX_RECT_POS && y <= MAX_RECT_POS && (1..=MAX_WINDOW_SIZE).contains(&w) && (1..=MAX_WINDOW_SIZE).contains(&h)
 }
 
-/// `rect` is `[x, y, w, h]` inside `output`, as `Split::cell_rect_u32` returns it.
+/// `rect` is `[x, y, w, h]` inside `output` in output-local logical pixels
+/// (for example `Split::cell_rect_i32(col, row, [0, 0], logical_size)`).
 #[allow(clippy::too_many_arguments)]
 pub fn build_rect_args(html: &Path, output: Option<&str>, layer: LayerLevel, rect: [u32; 4], props: Option<&Path>, volume: f32, grade: &Grade, dirs: &[DirProp]) -> Vec<String> {
     let [x, y, w, h] = rect;
@@ -177,8 +211,8 @@ pub fn spawn(html: &Path, output: Option<&str>, layer: LayerLevel, props: Option
     spawn_with_args(build_args(html, output, layer, props, volume, grade, dirs), audio_output_device)
 }
 
-/// Play a page in one region of a split screen.
-#[allow(dead_code, clippy::too_many_arguments)]
+/// Play a page in one region of a split screen (output-local logical pixels).
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_rect(html: &Path, output: Option<&str>, layer: LayerLevel, rect: [u32; 4], props: Option<&Path>, volume: f32, grade: &Grade, dirs: &[DirProp], audio_output_device: Option<&str>) -> R<Child> {
     if !valid_rect(rect) {
         return Err(format!("invalid web region {rect:?} (x and y must be 0..={MAX_RECT_POS}, width and height 1..={MAX_WINDOW_SIZE})").into());
@@ -282,9 +316,13 @@ mod tests {
         let flip = Grade { flip: true, ..Grade::default() };
         let a = build_args(Path::new("/tmp/index.html"), None, LayerLevel::Bottom, None, 0.5, &flip, &[]);
         assert_eq!(a[3], volume_js(0.5) + &grade_js(&flip).unwrap());
-        for level in [LayerLevel::Background, LayerLevel::Bottom, LayerLevel::Above] {
+        for (level, expected) in [
+            (LayerLevel::Background, "background"),
+            (LayerLevel::Bottom, "bottom"),
+            (LayerLevel::Above, "bottom"),
+        ] {
             let a = build_args(Path::new("/tmp/index.html"), None, level, None, 1.0, &none, &[]);
-            assert_eq!(a, ["--layer", level.as_str(), "/tmp/index.html"]);
+            assert_eq!(a, ["--layer", expected, "/tmp/index.html"]);
         }
     }
 
@@ -293,7 +331,7 @@ mod tests {
         let none = Grade::default();
         let html = Path::new("/tmp/index.html");
         let a = build_rect_args(html, Some("DP-1"), LayerLevel::Above, [960, 0, 960, 1080], None, 1.0, &none, &[]);
-        assert_eq!(a, ["--layer", "above", "--rect", "960,0,960x1080", "--output", "DP-1", "/tmp/index.html"]);
+        assert_eq!(a, ["--layer", "bottom", "--rect", "960,0,960x1080", "--output", "DP-1", "/tmp/index.html"]);
 
         let flip = Grade { flip: true, ..Grade::default() };
         let dirs = [DirProp { key: "all".into(), path: PathBuf::from("/pics"), exts: IMAGE_EXTS, fetchall: true }];
@@ -358,6 +396,49 @@ mod tests {
             let (code, err) = run(&args);
             assert!(code == Some(2) && err.contains("cannot be combined"), "{code:?} {err}");
         }
+        // Regression checks for parse_int reuse in --window and --layer above alias.
+        for bad_win in ["63x64", "64x63", "8193x64", "64x8193"] {
+            let (code, err) = run(&["--window", bad_win, "/tmp/index.html"]);
+            assert!(code == Some(2) && err.contains("invalid --window"), "{bad_win}: {code:?} {err}");
+        }
+        for good_win in ["64x64", "64X64"] {
+            let (code, err) = run(&["--window", good_win]);
+            assert!(code == Some(2) && !err.contains("--window"), "{good_win}: {code:?} {err}");
+        }
+        for level in ["background", "bottom", "above"] {
+            let (code, err) = run(&["--layer", level]);
+            assert!(code == Some(2) && err.is_empty(), "{level}: {code:?} {err}");
+        }
+    }
+
+    #[test]
+    fn resolve_web_html_rejects_traversal_and_resolves_inside_dir() {
+        let root = std::env::temp_dir().join(format!("rust_lwpe_web_resolve_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let wp = root.join("wp");
+        std::fs::create_dir_all(&wp).unwrap();
+        std::fs::write(wp.join("index.html"), "<h1>ok</h1>").unwrap();
+        std::fs::write(root.join("escape.html"), "<h1>no</h1>").unwrap();
+
+        std::fs::write(wp.join("project.json"), r#"{"type":"web","file":"index.html"}"#).unwrap();
+        assert_eq!(resolve_web_html(&wp).unwrap(), wp.join("index.html").canonicalize().unwrap());
+
+        std::fs::write(wp.join("project.json"), r#"{"type":"web","file":"../escape.html"}"#).unwrap();
+        assert!(resolve_web_html(&wp).is_err());
+
+        std::fs::write(wp.join("project.json"), r#"{"type":"web","file":"/etc/hosts"}"#).unwrap();
+        assert!(resolve_web_html(&wp).is_err());
+
+        std::fs::write(wp.join("project.json"), r#"{"type":"web","file":""}"#).unwrap();
+        assert!(resolve_web_html(&wp).is_err());
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join("escape.html"), wp.join("link.html")).unwrap();
+            std::fs::write(wp.join("project.json"), r#"{"type":"web","file":"link.html"}"#).unwrap();
+            assert!(resolve_web_html(&wp).is_err());
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

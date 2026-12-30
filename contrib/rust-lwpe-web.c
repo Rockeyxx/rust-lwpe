@@ -59,11 +59,11 @@ static gboolean on_stdin(gint fd, GIOCondition cond, gpointer wv) {
     return G_SOURCE_CONTINUE;
 }
 
-static void select_output(GtkWindow *win, const char *name) {
-    if (!name || !name[0]) return;
+static int select_output(GtkWindow *win, const char *name) {
+    if (!name || !name[0]) return 1;
     GdkDisplay *dpy = gdk_display_get_default();
     GdkScreen *scr = gdk_screen_get_default();
-    if (!dpy || !scr) return;
+    if (!dpy || !scr) return 0;
     int n = gdk_display_get_n_monitors(dpy);
     for (int i = 0; i < n; i++) {
 #pragma GCC diagnostic push
@@ -73,10 +73,11 @@ static void select_output(GtkWindow *win, const char *name) {
         if (plug && strcmp(plug, name) == 0) {
             gtk_layer_set_monitor(win, gdk_display_get_monitor(dpy, i));
             g_free(plug);
-            return;
+            return 1;
         }
         g_free(plug);
     }
+    return 0;
 }
 
 static const char *PRELUDE =
@@ -303,7 +304,10 @@ int main(int argc, char **argv) {
             gtk_window_set_default_size(GTK_WINDOW(win), rect.width, rect.height);
             gtk_widget_set_size_request(win, rect.width, rect.height);
         }
-        select_output(GTK_WINDOW(win), output);
+        if (!select_output(GTK_WINDOW(win), output) && rect_mode) {
+            fprintf(stderr, "rust-lwpe-web: output '%s' not found\n", output);
+            return 1;
+        }
     }
 
     WebKitUserContentManager *ucm = webkit_user_content_manager_new();

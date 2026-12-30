@@ -298,7 +298,7 @@ globalThis.__setMaterialProperty = function(e, name, v) {
   const val = __constantValue(v);
   if (typeof name !== 'string' || val === undefined) return;
   // scripts can call this on anything
-  const passes = globalThis.__fxPasses[e?.objId]?.[e?.fxIdx] | 0;
+  const passes = Object.hasOwn(globalThis.__fxPasses, e?.objId) ? (globalThis.__fxPasses[e.objId]?.[e?.fxIdx] | 0) : 0;
   // the renderer skips the passes whose material has no such value
   for (let pass = 0; pass < passes; pass++) {
     const s = __scriptFxSlot(e.objId, e.fxIdx, pass, name, val);

@@ -158,9 +158,13 @@ impl Screen {
     }
 
     fn recreate(&mut self, gpu: &Gpu, (w, h): (u32, u32)) -> R<()> {
+        self.recreate_with_alpha(gpu, (w, h), self.sc.transparent)
+    }
+
+    fn recreate_with_alpha(&mut self, gpu: &Gpu, (w, h): (u32, u32), want_transparent: bool) -> R<()> {
         unsafe { gpu.device.device_wait_idle()? };
         self.sc.destroy(gpu);
-        self.sc = Swapchain::new(gpu, self.vk_surface, w, h)?;
+        self.sc = Swapchain::new_with_alpha(gpu, self.vk_surface, w, h, want_transparent)?;
         if self.rendered.len() != self.sc.images.len() {
             unsafe { self.rendered.drain(..).for_each(|s| gpu.device.destroy_semaphore(s, None)) };
             self.rendered = semaphores(gpu, self.sc.images.len())?;
@@ -439,6 +443,7 @@ pub struct Engine {
     pub msaa: Msaa,
     pub audio_output_device: Option<String>,
     pub audio_input: crate::audio::AudioInputSettings,
+    recording_enabled: bool,
     muted: bool,
     rules: Rules,
     pub application_rules: Vec<ApplicationRule>,
@@ -502,8 +507,28 @@ fn out_size(g: &Group, regions: &[Region], screens: &HashMap<u32, Screen>) -> [f
     [size[0] as f32, size[1] as f32]
 }
 
-fn group_needs_picture(g: &Group, regions: &[Region]) -> bool {
-    g.shared || g.members.iter().any(|m| regions.iter().any(|r| r.info.id == m.0 && r.split.is_active()))
+fn group_needs_picture(g: &Group, regions: &[Region], is_web: bool) -> bool {
+    !is_web && (g.shared || g.members.iter().any(|m| regions.iter().any(|r| r.info.id == m.0 && r.split.is_active())))
+}
+
+fn group_member_rects(g: &Group, regions: &[Region], screens: &HashMap<u32, Screen>) -> Vec<(u32, [u32; 4])> {
+    g.members
+        .iter()
+        .filter_map(|m| {
+            let r = regions.iter().find(|r| r.info.id == m.0)?;
+            let ext = screens.get(&r.output_id).map(Screen::extent).unwrap_or(g.picture);
+            Some((r.output_id, r.split.cell_rect_u32(r.col, r.row, ext)))
+        })
+        .collect()
+}
+
+fn web_member_rect(r: &Region, sc: &Screen, wl_size: Option<[i32; 2]>) -> [u32; 4] {
+    if let Some([lw, lh]) = wl_size.filter(|s| s[0] > 0 && s[1] > 0) {
+        let ([x, y], [w, h]) = r.split.cell_rect_i32(r.col, r.row, [0, 0], [lw, lh]);
+        [x.max(0) as u32, y.max(0) as u32, w.max(1) as u32, h.max(1) as u32]
+    } else {
+        r.split.cell_rect_u32(r.col, r.row, sc.extent())
+    }
 }
 
 fn group_picture_size(g: &Group, regions: &[Region], screens: &HashMap<u32, Screen>) -> [u32; 2] {
@@ -813,6 +838,7 @@ impl Engine {
             msaa: Default::default(),
             audio_output_device: None,
             audio_input: Default::default(),
+            recording_enabled: true,
             muted: true,
             rules: Rules { focused: Action::Run, maximized: Action::Run, fullscreen: Action::Run, audio: Action::Run, battery: Action::Run, sleep: Action::Run },
             application_rules: Vec::new(),
@@ -878,6 +904,7 @@ impl Engine {
             msaa: Default::default(),
             audio_output_device: None,
             audio_input: Default::default(),
+            recording_enabled: true,
             muted: true,
             rules: Rules { focused: Action::Run, maximized: Action::Run, fullscreen: Action::Run, audio: Action::Run, battery: Action::Run, sleep: Action::Run },
             application_rules: Vec::new(),
@@ -952,12 +979,58 @@ impl Engine {
         }
     }
 
+    fn sync_output_surfaces(&mut self, output_id: u32) -> R<()> {
+        if self.window_mode {
+            return Ok(());
+        }
+        let out_regions: Vec<&Region> = self.regions.iter().filter(|r| r.output_id == output_id).collect();
+        let mut has_web = false;
+        let mut has_non_web = false;
+        let mut non_web_rects = Vec::new();
+        let mut mouse_rects = Vec::new();
+        let mut want_mouse = false;
+        let Some(ext) = self.screens.get(&output_id).map(Screen::extent) else { return Ok(()) };
+        for r in &out_regions {
+            let group = self.groups.iter().find(|g| g.group.members.iter().any(|m| m.0 == r.info.id));
+            let is_web = group.is_some_and(|g| !g.w.web.is_empty());
+            if is_web {
+                has_web = true;
+            } else {
+                has_non_web = true;
+                let rect = r.split.cell_rect_u32(r.col, r.row, ext);
+                non_web_rects.push(rect);
+                if group.is_some_and(|g| g.w.mouse) {
+                    want_mouse = true;
+                    mouse_rects.push(rect);
+                }
+            }
+        }
+        let Some(sc) = self.screens.get_mut(&output_id) else { return Ok(()) };
+        if has_web && !has_non_web {
+            self.wl.hide(&sc.surface);
+            return Ok(());
+        }
+        let want_transparent = has_web && has_non_web;
+        if sc.sc.transparent != want_transparent
+            && let Some(gpu) = self.gpu.as_ref()
+        {
+            sc.recreate_with_alpha(gpu, (ext[0], ext[1]), want_transparent)?;
+            sc.dirty = true;
+        }
+        self.wl.show(&sc.surface)?;
+        if want_transparent {
+            self.wl.set_opaque_rects(&sc.surface, Some(&non_web_rects));
+            self.wl.set_input_rects(&sc.surface, &mouse_rects);
+        } else {
+            self.wl.set_opaque_rects(&sc.surface, None);
+            self.wl.set_mouse(&sc.surface, want_mouse);
+        }
+        Ok(())
+    }
+
     fn sync_output_mouse(&mut self, output_id: u32) {
-        let want = self.groups.iter().any(|g| {
-            g.w.mouse && g.group.members.iter().any(|m| self.region_output_id(m.0) == Some(output_id))
-        });
-        if let Some(sc) = self.screens.get(&output_id) {
-            self.wl.set_mouse(&sc.surface, want);
+        if let Err(e) = self.sync_output_surfaces(output_id) {
+            eprintln!("rust-lwpe: could not update output surface: {e}");
         }
     }
 
@@ -1049,7 +1122,7 @@ impl Engine {
             let mut run = run.unwrap();
             let fresh = run.w.shown.current.is_none() && run.w.shown.loaded.is_none();
             let resized = out_size(&run.group, &old_regions, &self.screens) != out_size(&g, &self.regions, &self.screens);
-            let moved = run.group.members.iter().map(|m| m.0).ne(g.members.iter().map(|m| m.0));
+            let moved = group_member_rects(&run.group, &old_regions, &self.screens) != group_member_rects(&g, &self.regions, &self.screens);
             let flip_changed = run.flipped != flipped;
             let web = !run.w.web.is_empty();
             run.group = g;
@@ -1074,8 +1147,10 @@ impl Engine {
                     eprintln!("rust-lwpe: could not reload {}: {e}", dir.display());
                     // Its web helper still covers the screens as they were, a new split's other regions too.
                     let run = &mut self.groups[gi];
-                    run.w.set_paused(false);
-                    kill_web(run, &mut self.wl, &self.screens, &self.regions);
+                    if !run.w.web.is_empty() {
+                        run.w.set_paused(false);
+                        kill_web(run);
+                    }
                 }
             }
         }
@@ -1100,7 +1175,7 @@ impl Engine {
     fn drop_group(&mut self, mut run: GroupRun) {
         let gpu = self.gpu.as_ref().expect("gpu");
         run.w.set_paused(false);
-        kill_web(&mut run, &mut self.wl, &self.screens, &self.regions);
+        kill_web(&mut run);
         run.w.drop_sound();
         run.w.renderer.unload(gpu);
         if let Some(t) = run.picture.take() {
@@ -1115,7 +1190,8 @@ impl Engine {
         let exhausted = self.is_vram_paused();
         let gpu = self.gpu.as_ref().expect("gpu");
         let run = &mut self.groups[gi];
-        let want = (!exhausted && group_needs_picture(&run.group, &self.regions)).then(|| group_picture_size(&run.group, &self.regions, &self.screens));
+        let is_web = !run.w.web.is_empty();
+        let want = (!exhausted && group_needs_picture(&run.group, &self.regions, is_web)).then(|| group_picture_size(&run.group, &self.regions, &self.screens));
         if run.picture.as_ref().map(|t| [t.width, t.height]) != want {
             if let Some(t) = run.picture.take() {
                 unsafe { gpu.device.device_wait_idle()? };
@@ -1244,6 +1320,7 @@ impl Engine {
         let props = self.wallpaper_props(dir);
         let muted = self.group_muted(&self.groups[gi]);
         let has_split = self.groups[gi].group.members.iter().any(|m| self.regions.iter().any(|r| r.info.id == m.0 && r.split.is_active()));
+        let extended_split = has_split && self.groups[gi].group.members.len() > 1;
         let member_outs: Vec<(u32, u32)> = self.groups[gi]
             .group
             .members
@@ -1252,10 +1329,11 @@ impl Engine {
             .collect();
         let gpu = self.gpu.as_ref().ok_or("no gpu")?;
         let overrides = playlist::merge_overrides(props, preset_overrides);
-        let Playable { kind, file, content, path, scene } = check_playable(dir, global_assets, &overrides, self.window_mode, has_split, post_processing)?;
+        let Playable { kind, file, content, path, scene } = check_playable(dir, global_assets, &overrides, self.window_mode, extended_split, post_processing)?;
+        let recording_enabled = self.recording_enabled;
         let run = &mut self.groups[gi];
         run.w.set_paused(false);
-        kill_web(run, &mut self.wl, &self.screens, &self.regions);
+        kill_web(run);
         run.w.drop_sound();
         let flipped = &run.flipped;
         let w = &mut run.w;
@@ -1271,6 +1349,7 @@ impl Engine {
                 w.renderer.texture_resolution = texture_resolution;
                 w.renderer.msaa = msaa;
                 w.renderer.audio_input = audio_input;
+                w.renderer.set_audio_recording(recording_enabled);
                 w.renderer.load(gpu, &sc, &assets, out, fps)?;
                 w.renderer.load_grade(gpu)?;
                 if !muted {
@@ -1316,14 +1395,21 @@ impl Engine {
                 w.web_muted = false;
                 for (k, &(reg_id, out_id)) in member_outs.iter().enumerate() {
                     let Some(sc) = self.screens.get(&out_id) else { continue };
-                    self.wl.hide(&sc.surface);
-                    let name = self.wl.state.outputs.get(&sc.surface.id).map(|o| o.info.name.clone());
+                    let out_info = self.wl.state.outputs.get(&sc.surface.id).map(|o| (o.info.name.clone(), o.info.size));
+                    let name = out_info.as_ref().map(|(n, _)| n.as_str());
                     let volume = if custom.is_some() || k > 0 { 0.0 } else { w.volume };
                     let mut member_grade = w.renderer.grade.clone();
                     if flipped.contains(&reg_id) {
                         member_grade.flip = !member_grade.flip;
                     }
-                    w.web.push(crate::web::spawn(&path, name.as_deref(), level, props_file.as_deref(), volume, &member_grade, &dirs, audio_output_device.as_deref())?);
+                    let child = match self.regions.iter().find(|r| r.info.id == reg_id && r.split.is_active()) {
+                        Some(region) => {
+                            let rect = web_member_rect(region, sc, out_info.as_ref().map(|(_, s)| *s));
+                            crate::web::spawn_rect(&path, name, level, rect, props_file.as_deref(), volume, &member_grade, &dirs, audio_output_device.as_deref())?
+                        }
+                        None => crate::web::spawn(&path, name, level, props_file.as_deref(), volume, &member_grade, &dirs, audio_output_device.as_deref())?,
+                    };
+                    w.web.push(child);
                 }
                 eprintln!("rust-lwpe: loaded web {} ({file}) in {:?}", dir.display(), t0.elapsed());
                 w.dirty = false;
@@ -1337,6 +1423,7 @@ impl Engine {
         w.clock = 0.0;
         w.shown.set(dir, kind, global_assets, preset_overrides, exhausted);
         run.pic_ready = false;
+        self.fit_picture(gi)?;
         let out_ids: HashSet<u32> = member_outs.into_iter().map(|(_, o)| o).collect();
         for out_id in out_ids {
             self.sync_output_mouse(out_id);
@@ -1759,6 +1846,28 @@ impl Engine {
         self.muted
     }
 
+    pub fn is_recording(&self) -> bool {
+        self.recording_enabled
+    }
+
+    pub fn set_recording(&mut self, mode: crate::ctl::Switch) -> bool {
+        let on = mode.apply(self.recording_enabled);
+        self.recording_enabled = on;
+        for g in &mut self.groups {
+            if !on {
+                if let Some(pid) = g.w.renderer.audio_pid() {
+                    g.w.frozen.retain(|&p| p != pid);
+                }
+                g.w.renderer.set_audio_recording(false);
+                g.w.dirty = true;
+            } else if g.w.paused_at.is_none() {
+                g.w.renderer.set_audio_recording(true);
+                g.w.dirty = true;
+            }
+        }
+        on
+    }
+
     pub fn is_vram_paused(&self) -> bool {
         self.pause_vram && self.vram.exhausted
     }
@@ -2120,7 +2229,7 @@ impl Engine {
         let run = &mut self.groups[gi];
         run.w.set_paused(false);
         run.w.paused = false;
-        kill_web(run, &mut self.wl, &self.screens, &self.regions);
+        kill_web(run);
         run.w.drop_sound();
         run.w.renderer.unload(gpu);
         run.w.mouse = false;
@@ -2228,11 +2337,18 @@ impl Engine {
         let gpu = self.gpu.as_ref().expect("gpu");
         let run = &mut self.groups[gi];
         if !run.w.shown.stopped && run.w.shown.current.is_some() {
-            kill_web(run, &mut self.wl, &self.screens, &self.regions);
+            let had_web = !run.w.web.is_empty();
+            kill_web(run);
             run.w.drop_sound();
             run.w.renderer.unload(gpu);
             run.pic_ready = false;
             run.w.shown.stopped = true;
+            if had_web {
+                let outs: Vec<u32> = self.groups[gi].group.members.iter().filter_map(|m| self.region_output_id(m.0)).collect();
+                for out_id in outs {
+                    self.sync_output_mouse(out_id);
+                }
+            }
             self.mark_group_outputs_dirty(gi);
             trim();
         }
@@ -2252,7 +2368,11 @@ impl Engine {
     /// Every `VRAM_POLL_INTERVAL`, look whether GPU memory ran out, and if so unload every wallpaper.
     /// Returns whether it just recovered, or the setting was turned off, so the wallpapers have to load again.
     fn check_vram(&mut self) -> R<bool> {
-        let due = if self.pause_vram { self.vram_check.is_none_or(|t| t.elapsed() >= VRAM_POLL_INTERVAL) } else { self.vram.exhausted };
+        if !self.pause_vram && !self.vram.exhausted {
+            self.vram = VramGuard::default();
+            return Ok(false);
+        }
+        let due = if self.pause_vram { self.vram_check.is_none_or(|t| t.elapsed() >= VRAM_POLL_INTERVAL) } else { true };
         if !due {
             return Ok(false);
         }
@@ -2503,10 +2623,12 @@ impl Engine {
             return Ok(idle);
         }
         w.set_paused(false);
+        w.renderer.set_audio_recording(self.recording_enabled);
         self.tick_playlist(gi, false);
         self.restart(gi);
         let w = &mut self.groups[gi].w;
         if !w.web.is_empty() {
+            let before = w.web.len();
             w.web.retain_mut(|ch| match ch.try_wait() {
                 Ok(Some(st)) => {
                     eprintln!("rust-lwpe: web helper exited unexpectedly ({st})");
@@ -2514,6 +2636,12 @@ impl Engine {
                 }
                 _ => true,
             });
+            if w.web.len() < before {
+                let outs: Vec<u32> = self.groups[gi].group.members.iter().filter_map(|m| self.region_output_id(m.0)).collect();
+                for out_id in outs {
+                    self.sync_output_mouse(out_id);
+                }
+            }
             return Ok(idle);
         }
         let animated = w.renderer.animated;
@@ -2643,11 +2771,19 @@ impl Engine {
         let gpu = self.gpu.as_ref().expect("gpu");
         let d = &gpu.device;
         let Some(sc) = self.screens.get(&out_id) else { return Ok(()) };
+        if self.wl.is_hidden(&sc.surface) {
+            return Ok(());
+        }
         let out_regions: Vec<Region> = self.regions.iter().filter(|r| r.output_id == out_id).cloned().collect();
-        let all_ready = !out_regions.is_empty()
-            && out_regions.iter().all(|r| {
+        let non_web_regions: Vec<&Region> = out_regions
+            .iter()
+            .filter(|r| !self.groups.iter().any(|g| !g.w.web.is_empty() && g.group.members.iter().any(|m| m.0 == r.info.id)))
+            .collect();
+        let all_ready = !non_web_regions.is_empty()
+            && non_web_regions.iter().all(|r| {
                 self.groups.iter().any(|g| g.pic_ready && g.picture.is_some() && g.group.members.iter().any(|m| m.0 == r.info.id))
             });
+        let transparent = sc.sc.transparent;
         unsafe {
             d.wait_for_fences(&[sc.fence], true, u64::MAX)?;
             let i = match gpu.swap_fn.acquire_next_image(sc.sc.swapchain, u64::MAX, sc.acquired, vk::Fence::null()) {
@@ -2660,14 +2796,21 @@ impl Engine {
                 }
             };
             let dst = sc.sc.images[i as usize];
+            let dst_view = sc.sc.views[i as usize];
             d.reset_fences(&[sc.fence])?;
             d.reset_command_buffer(sc.cb, vk::CommandBufferResetFlags::empty())?;
             d.begin_command_buffer(sc.cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))?;
             crate::vk::barrier(d, sc.cb, dst, vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL, 1);
-            if !all_ready {
+            if transparent {
+                crate::vk::clear_dst_transparent(d, sc.cb, dst);
+                for r in &non_web_regions {
+                    let dst_rect = r.split.cell_rect_u32(r.col, r.row, [sc.sc.extent.width, sc.sc.extent.height]);
+                    crate::vk::clear_dst_rect_black(d, sc.cb, dst_view, dst, dst_rect);
+                }
+            } else if !all_ready {
                 crate::vk::clear_dst_black(d, sc.cb, dst);
             }
-            for r in &out_regions {
+            for r in &non_web_regions {
                 let Some(run) = self.groups.iter().find(|g| g.group.members.iter().any(|m| m.0 == r.info.id)) else { continue };
                 let (Some(pic), true) = (run.picture.as_ref(), run.pic_ready) else { continue };
                 let Some(mi) = run.group.members.iter().position(|m| m.0 == r.info.id) else { continue };
@@ -2710,43 +2853,38 @@ struct Playable {
 }
 
 /// Everything about a wallpaper that can be found wrong without touching a group or the GPU.
-fn check_playable(dir: &Path, global_assets: Option<&Path>, overrides: &Overrides, window_mode: bool, has_split: bool, post_processing: scene::PostProcessing) -> R<Playable> {
+fn check_playable(dir: &Path, global_assets: Option<&Path>, overrides: &Overrides, window_mode: bool, extended_split: bool, post_processing: scene::PostProcessing) -> R<Playable> {
     let (kind, file, _) = crate::ctl::project_meta(dir);
     if window_mode && kind == "web" {
         return Err("--window is not supported for web wallpapers".into());
     }
-    if has_split && kind == "web" {
-        return Err("web wallpapers are not supported on split monitor regions yet".into());
+    if extended_split && kind == "web" {
+        return Err("extended web wallpapers across multiple split regions are not supported yet".into());
     }
     let content = crate::ctl::content_dir(dir);
-    let path = content.join(&file);
-    let scene = if matches!(kind.as_str(), "video" | "web") {
-        if !path.is_file() {
-            return Err(format!("{kind} file missing: {}", path.display()).into());
+    let (path, scene) = if kind == "web" {
+        (crate::web::resolve_web_html(dir)?, None)
+    } else if kind == "video" {
+        let p = content.join(&file);
+        if !p.is_file() {
+            return Err(format!("video file missing: {}", p.display()).into());
         }
-        None
+        (p, None)
     } else {
         let assets = Assets::open(&content, global_assets.map(Path::to_owned))?;
         let sc = scene::load_with_props(&assets, overrides, post_processing)?;
-        Some((assets, sc))
+        (content.join(&file), Some((assets, sc)))
     };
     Ok(Playable { kind, file, content, path, scene })
 }
 
-fn kill_web(run: &mut GroupRun, wl: &mut Wl, screens: &HashMap<u32, Screen>, regions: &[Region]) {
+fn kill_web(run: &mut GroupRun) {
     if run.w.web.is_empty() {
         return;
     }
     for mut child in run.w.web.drain(..) {
         let _ = child.kill();
         let _ = child.wait();
-    }
-    for m in &run.group.members {
-        if let Some(out_id) = regions.iter().find(|r| r.info.id == m.0).map(|r| r.output_id)
-            && let Some(sc) = screens.get(&out_id).filter(|sc| wl.state.outputs.get(&sc.surface.id).is_some_and(|o| !o.closed))
-        {
-            let _ = wl.show(&sc.surface);
-        }
     }
 }
 
@@ -2755,7 +2893,7 @@ impl Drop for Engine {
         if let Some(gpu) = self.gpu.as_ref() {
             for run in &mut self.groups {
                 run.w.set_paused(false);
-                kill_web(run, &mut self.wl, &self.screens, &self.regions);
+                kill_web(run);
                 run.w.renderer.unload(gpu);
             }
             for (_, sc) in self.screens.drain() {

@@ -1,8 +1,8 @@
 # Wallpaper Engine features in rust-lwpe
 
-This list compares rust-lwpe with Wallpaper Engine 2.8.42 (its settings, its SceneScript API and the scenes in one Workshop library). It was last counted for v1.15.0.
+This list compares rust-lwpe with Wallpaper Engine 2.8.42 (its settings, its SceneScript API and the scenes in one Workshop library). It was last counted after Batch 12 (unreleased after v1.15.1).
 
-In v1.15.0: 58 features, 40 done, 9 partly done and 9 missing, so 77% is done and 23% is still to do. Most of the missing features are app settings; the scene features that installed wallpapers use are mostly done.
+After Batch 12 (unreleased after v1.15.1): 58 features, 41 done, 8 partly done and 9 missing, so 78% is done and 22% is still to do. Most of the missing features are app settings; the scene features that installed wallpapers use are mostly done.
 
 Each feature counts as 1 when it is done, as 0.5 when only part of it is done, and as 0 when it is missing. Not counted: Windows-only settings, the editor, browsing the Workshop (Steam does that), application wallpapers, Take screenshot and the wallpaper and lock screen image.
 
@@ -20,7 +20,7 @@ Each feature counts as 1 when it is done, as 0.5 when only part of it is done, a
 | Video in scenes | done | |
 | Mouse input and camera parallax | done | |
 | User options of a wallpaper | done | |
-| SceneScript | partly | 398 of the 626 API members exist (`createModelData`, `applyData`, `registerAsset` added; `createLayer` builds dynamic `POSITION + UV_VEC4` model layers) |
+| SceneScript | partly | 413 of the 626 API members exist (by name; includes `createModelData`, `applyData`, `registerAsset`, `createLayer` model layers, `engine.animate`, layer lookup/transform/look-at helpers, `setMaterialProperty`, `resizeScreen`, `mediaStatusChanged`, `contentType`; some interfaces still lack runtime objects) |
 | Keyframe animation (timelines) | done | |
 | Bloom (standard, and HDR at Post-processing Ultra) | done | |
 | Camera shake and zoom | partly | custom 3D `scene.json` cameras (`eye`/`center`/`up`, `nearz`/`farz`) and WE 3D shake math (`0x140199580`) are built; synthetic 3D shake shifted geometry (not yet checked side-by-side in WE), and non-ortho scenes without a valid camera keep the pixel-distance fallback |
@@ -61,11 +61,11 @@ Each feature counts as 1 when it is done, as 0.5 when only part of it is done, a
 | Display asleep rule | done | |
 | Application rules | partly | `play`/`mute`/`pause`/`stop`/`loadwallpaper`/`loadplaylist`/`loadprofile` matching window `app_id` (`running`, `focused`, `maximized`, `fullscreen`, including unfocused `maximized`/`fullscreen` while keeping global rules focus-gated) or uncorked, unmuted `pactl` stream names (`audio`, works without a window, 5 s hold, skips `parec` when global audio is `play`; `play` does not exempt from the global `audio` rule); no non-audio headless processes |
 | Multiple monitors (own wallpaper, duplicate, extend) | done | |
-| Monitor splits | partly | equal `cols×rows` grid splits (1..=4 per axis); no arbitrary split lines or web wallpapers in split regions |
+| Monitor splits | partly | equal `cols×rows` grid splits (1..=4 per axis), including single-cell and duplicated web wallpapers alongside scenes and videos; no arbitrary split lines or extended web wallpapers across multiple split cells |
 | More display actions (mute one display, copy, swap, flip a clone) | done | |
 | Profiles | done | |
 | Local presets | done | |
-| Hotkeys | partly | compositor key bindings via CLI (`play`, `playlist`, `profile`, `stop`, `pause`, `mute`, `next`); no built-in global grab or toggle audio recording |
+| Hotkeys | partly | compositor key bindings via CLI (`play`, `playlist`, `profile`, `stop`, `pause`, `mute`, `recording`, `next`); no built-in global grab |
 | Tray menu | missing | |
 | Start at login | done | |
 | FPS limit | done | |
@@ -76,5 +76,5 @@ Each feature counts as 1 when it is done, as 0.5 when only part of it is done, a
 | Audio recording settings | done | |
 | Audio output device | partly | routes scene, video and custom sound via `pacat --device=<sink>` and passes `PULSE_SINK` to the web helper (PulseAudio / `pipewire-pulse` only; native `pipewiresink` is unaffected; WE itself only has an on/off toggle and reload-on-change setting) |
 | Process priority | done | |
-| Pause when GPU memory runs out | partly | pauses active playback with hysteresis via `VK_EXT_memory_budget` (DRM sysfs fallback) rather than unloading GPU textures; no desktop alert dialog (logs to stderr and reports `vram_paused` in `status`) |
+| Pause when GPU memory runs out | done | unloads active wallpapers' GPU resources, pictures, web helpers and sound on exhaustion with hysteresis, anti-oscillation backoff, and one-shot `notify-send` alert; reloads on recovery |
 | Play in a window | done | |

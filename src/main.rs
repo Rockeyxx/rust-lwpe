@@ -186,7 +186,7 @@ fn toggle_cmd(cmd: &str, args: &[String]) -> Result<String, String> {
 }
 
 fn recording_cmd(args: &[String]) -> Result<String, String> {
-    if args.iter().any(|a| a == "--output") {
+    if args.iter().any(|a| a == "--output" || a.starts_with("--output=")) {
         return Err("recording applies to every screen and takes no --output".into());
     }
     toggle_cmd("recording", args)
@@ -408,38 +408,9 @@ fn write_temp_props(id: &str, overrides: &std::collections::HashMap<String, serd
     Ok(Some(tmp))
 }
 
-fn resolve_web_html(dir: &std::path::Path) -> R<std::path::PathBuf> {
-    use std::path::{Component, Path};
-    let (_, file, _) = ctl::project_meta(dir);
-    if file.is_empty() {
-        return Err("web file missing: project.json has empty file".into());
-    }
-    let rel = Path::new(&file);
-    if rel.is_absolute()
-        || rel.components().any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
-    {
-        return Err(format!("web file escapes wallpaper directory: {file}").into());
-    }
-    let content = ctl::content_dir(dir);
-    let canon_content = content
-        .canonicalize()
-        .map_err(|e| format!("wallpaper directory missing ({}): {e}", content.display()))?;
-    let path = content.join(rel);
-    let canon_path = path
-        .canonicalize()
-        .map_err(|e| format!("web file missing ({}): {e}", path.display()))?;
-    if !canon_path.starts_with(&canon_content) {
-        return Err(format!("web file escapes wallpaper directory: {file}").into());
-    }
-    if !canon_path.is_file() {
-        return Err(format!("web file missing: {}", canon_path.display()).into());
-    }
-    Ok(canon_path)
-}
-
 fn run_web_window(id: &str, dir: &std::path::Path, sound_cfg: &ctl::Settings, size: (u32, u32)) -> R<()> {
     let content = ctl::content_dir(dir);
-    let html = resolve_web_html(dir)?;
+    let html = web::resolve_web_html(dir)?;
     let overrides = ctl::load_wallpaper_props(dir);
     let volume = ctl::volume(&overrides);
     let grade = ctl::grade(&overrides, ctl::assets().as_deref());
@@ -684,6 +655,7 @@ mod tests {
 
     #[test]
     fn resolve_web_html_checks_project_file() {
+        use crate::web::resolve_web_html;
         let dir = std::env::temp_dir().join(format!("rust_lwpe_web_html_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();

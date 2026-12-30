@@ -998,6 +998,9 @@ pub struct Renderer {
     pub texture_resolution: TextureResolution,
     pub msaa: Msaa,
     pub audio_input: AudioInputSettings,
+    recording: bool,
+    audio_wanted: bool,
+    audio_zero_pending: bool,
     halve_textures: bool,
     msaa_samples: vk::SampleCountFlags,
     insets: [f32; 4],
@@ -1237,6 +1240,9 @@ impl Renderer {
                 texture_resolution: TextureResolution::default(),
                 msaa: Msaa::default(),
                 audio_input: AudioInputSettings::default(),
+                recording: true,
+                audio_wanted: false,
+                audio_zero_pending: false,
                 halve_textures: false,
                 msaa_samples: vk::SampleCountFlags::TYPE_1,
                 insets: [0.0; 4],
@@ -1729,10 +1735,9 @@ impl Renderer {
         }
         let uses_audio = self.draws.iter().any(|d| matches!(d, Draw::ImageLayer { passes, .. } if passes.iter().any(|p| p.dyn_f.has_audio())))
             || self.scripts.as_ref().is_some_and(ScriptRuntime::has_audio_buffers);
-        if uses_audio && crate::ctl::audio(&sc.user_props) {
-            self.animated = true;
-            self.audio = Some(AudioMonitor::start(&self.audio_input));
-        }
+        self.audio_wanted = uses_audio && crate::ctl::audio(&sc.user_props);
+        self.audio_zero_pending = false;
+        self.animated |= self.audio_wanted;
         if self.scripts.as_ref().is_some_and(|rt| rt.uses_media) || !self.media_tex.is_empty() {
             self.animated = true;
             self.media = Some((media::start(), MediaInfo::default()));
@@ -2754,6 +2759,17 @@ impl Renderer {
         self.format
     }
 
+    pub fn audio_pid(&self) -> Option<i32> {
+        self.audio.as_ref().and_then(AudioMonitor::pid)
+    }
+
+    pub fn set_audio_recording(&mut self, on: bool) {
+        self.recording = on;
+        if !on && self.audio.take().is_some() {
+            self.audio_zero_pending = true;
+        }
+    }
+
     pub fn pids(&self) -> Vec<i32> {
         let players = self.video.iter().chain(self.video_texs.iter().map(|v| &v.st)).filter_map(|v| v.player.pid());
         let converts = self.video_texs.iter().filter_map(|v| v.convert.as_ref().map(|c| c.0.id() as i32));
@@ -2836,6 +2852,8 @@ impl Renderer {
             }
         }
         self.audio = None;
+        self.audio_wanted = false;
+        self.audio_zero_pending = false;
         self.scripts = None;
         self.timelines = None;
         self.sound_cmds.clear();
@@ -3766,7 +3784,16 @@ impl Renderer {
         let screen_pointer = self.pointer.map_or([0.5, 0.5], |p| pointer_uv(p, rect));
         let pointer = if self.grade.flip { [1.0 - screen_pointer[0], screen_pointer[1]] } else { screen_pointer };
         let (pointer_last, pointer_state) = (std::mem::replace(&mut self.pointer_last, pointer), [self.pointer_down as u8 as f32]);
-        let audio_sp = self.audio.as_mut().map(|a| a.update(dt).clone());
+        if self.audio_wanted && self.recording && self.audio.is_none() {
+            self.audio = Some(AudioMonitor::start(&self.audio_input));
+        }
+        let audio_sp = if let Some(a) = self.audio.as_mut() {
+            Some(a.update(dt).clone())
+        } else if std::mem::take(&mut self.audio_zero_pending) {
+            Some(crate::audio::Spectrum::default())
+        } else {
+            None
+        };
         let media_evs = self.poll_media(gpu);
         let tl_vals = self.timelines.as_mut().map(|p| p.advance(dt));
         let mut tl_patch = match (&self.timelines, &tl_vals) {
