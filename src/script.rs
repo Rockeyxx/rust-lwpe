@@ -136,6 +136,7 @@ if (typeof Vec4 !== 'undefined') {
 }
 // ILocalStorage as scenescript64.dll does it: keys must be strings, values are kept as JSON, a missing key reads
 // undefined, and set(key, undefined) removes the key from the screen location whatever its location argument says.
+globalThis.__globalScope = false;
 globalThis.localStorage = globalThis.localstorage = (function() {
   const LIMIT = 100000; // bytes of serialized values per location (lib.sceneScript.d.ts); the same again for keys
   const empty = () => ({ items: new Map(), values: 0, keys: 0 });
@@ -173,8 +174,9 @@ globalThis.localStorage = globalThis.localstorage = (function() {
       return e ? JSON.parse(e.json) : undefined;
     },
     set(k, v, loc) {
+      if (globalThis.__globalScope) throw new Error('LocalStorageSet cannot be called from global scope.');
       k = key(k);
-      if (v === undefined) { drop(stores.screen, k); return; }
+      if (v === undefined) { drop(stores[bucket(loc)], k); return; }
       const json = JSON.stringify(v) ?? 'null';
       const s = stores[bucket(loc)], old = s.items.get(k);
       const size = bytes(json), keySize = old ? old.keySize : bytes(k);
@@ -1243,7 +1245,10 @@ impl ScriptRuntime {
   globalThis.__seedProps = {seed_json};
   const __layer = __layers[{layer_id}] || thisScene.createLayer();
   const __slot = {{ {prop_setup} }};
-  const __mod = (function(thisLayer, thisObject, __sp{scene_param}) {{
+  globalThis.__globalScope = true;
+  let __mod;
+  try {{
+    __mod = (function(thisLayer, thisObject, __sp{scene_param}) {{
 {body}
     return {{
       _init: (typeof init === 'function') ? init : null,
@@ -1259,7 +1264,8 @@ impl ScriptRuntime {
         mediaThumbnailChanged: typeof mediaThumbnailChanged === 'function' && mediaThumbnailChanged }},
       _sp: (typeof scriptProperties !== 'undefined') ? scriptProperties : (__sp || {{}})
     }};
-  }})(__layer, {this_obj}, globalThis.__seedProps{scene_arg});
+    }})(__layer, {this_obj}, globalThis.__seedProps{scene_arg});
+  }} finally {{ globalThis.__globalScope = false; }}
   globalThis.__seedProps = null;
   globalThis.__scripts.push({{ kind: {kind}, layer: __layer, ...__slot, mod: __mod }});
   if (Object.values(__mod._on).some(Boolean)) __watchId(__layer.id);
@@ -2174,8 +2180,24 @@ export function update(v) {
         for call in ["localStorage.get(1)", "localStorage.get()", "localStorage.set(1, 'x')", "localStorage.set(null, 'x')", "localStorage.delete({})"] {
             assert!(js::<bool>(&rt, &format!("(() => {{ try {{ {call}; return false; }} catch (e) {{ return e instanceof TypeError; }} }})()")), "{call}");
         }
-        // as in WE, set(key, undefined) removes from the screen location only
-        assert!(js::<bool>(&rt, "localStorage.set('u', 1); localStorage.set('u', 2, 'global'); localStorage.set('u', undefined, 'global'); localStorage.get('u') === undefined && localStorage.get('u', 'global') === 2"));
+        // verified in live WE 2.9.23: set(key, undefined, 'global') does not delete the screen key
+        assert!(js::<bool>(&rt, "localStorage.set('u', 1); localStorage.set('u', 2, 'global'); localStorage.set('u', undefined, 'global'); localStorage.get('u') === 1 && localStorage.get('u', 'global') === undefined"));
+    }
+
+    #[test]
+    fn local_storage_set_throws_from_global_scope() {
+        let script = r#"'use strict';
+let log = [];
+try { localStorage.set('top', 1); log.push('TOP=OK'); } catch (e) { log.push('TOP=' + e.message); }
+export function init() { localStorage.set('i', 1); log.push('INIT'); return log.join('|'); }
+export function applyUserProperties() { localStorage.set('u', 1); log.push('USER'); }
+export function applyGeneralSettings() { localStorage.set('g', 1); log.push('GEN'); }
+export function update() { localStorage.set('up', 1); return log.join('|'); }"#;
+        let (sc, a) = fixture("storage_global_scope", serde_json::json!([{ "id": 1, "text": { "value": "", "script": script } }]));
+        let mut rt = ScriptRuntime::new(&sc, &a).unwrap();
+        let out = rt.tick(0.0, 0.0).layers.into_iter().find(|l| l.id == 1).and_then(|l| l.text).unwrap_or_default();
+        assert_eq!(out, "TOP=LocalStorageSet cannot be called from global scope.|INIT|USER|GEN");
+        assert!(js::<bool>(&rt, "localStorage.get('top') === undefined && localStorage.get('i') === 1 && localStorage.get('u') === 1 && localStorage.get('g') === 1 && localStorage.get('up') === 1"));
     }
 
     #[test]
