@@ -205,7 +205,6 @@ impl Sim {
                 let p = vec(Some(v), cps[i].pos);
                 if p.iter().all(|c| c.is_finite()) {
                     cps[i].pos = p;
-                    cps[i].script_override = true;
                 }
             }
             if let Some(v) = over.get(&format!("controlpointangle{i}")) {

@@ -99,12 +99,21 @@ pub fn screen_size(tex: [u32; 2], scale: f32) -> [u32; 2] {
 }
 
 pub fn texture_args(input: &str, size: [u32; 2], fps: f32, seek: f32, hw: bool) -> Vec<String> {
+    texture_args_with_rate(input, size, fps, seek, 1.0, hw)
+}
+
+pub fn texture_args_with_rate(input: &str, size: [u32; 2], fps: f32, seek: f32, rate: f32, hw: bool) -> Vec<String> {
     let mut a: Vec<String> = ["-nostdin", "-loglevel", "error"].map(String::from).into();
     if hw {
         a.extend(["-hwaccel", "auto"].map(String::from));
     }
     a.extend(["-stream_loop".into(), "-1".into(), "-ss".into(), seek.to_string(), "-i".into(), input.into()]);
-    a.extend(["-an".into(), "-vf".into(), format!("scale={}:{},fps={fps}", size[0], size[1])]);
+    let vf = if (rate - 1.0).abs() <= 1e-4 || !rate.is_finite() || rate <= 0.0 {
+        format!("scale={}:{},fps={fps}", size[0], size[1])
+    } else {
+        format!("setpts=PTS/{rate},scale={}:{},fps={fps}", size[0], size[1])
+    };
+    a.extend(["-an".into(), "-vf".into(), vf]);
     a.extend(["-pix_fmt", "nv12", "-f", "rawvideo", "pipe:1"].map(String::from));
     a
 }

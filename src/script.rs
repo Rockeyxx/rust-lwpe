@@ -40,6 +40,9 @@ pub struct AnimPatch {
     pub blend: Option<f32>,
     pub visible: Option<bool>,
     pub additive: Option<bool>,
+    /// `Some(true)` = play, `Some(false)` = pause; combined with `reset = true` for `stop()`.
+    pub playing: Option<bool>,
+    pub reset: bool,
 }
 
 /// A new `fov` or `zoom` of a camera layer.
@@ -1022,19 +1025,19 @@ function __ensureStatics(target, statics) {
 if (typeof AnimationEvent === 'undefined') {
   globalThis.AnimationEvent = class AnimationEvent {};
 }
-__ensureStatics(globalThis.AnimationEvent, { LIFECYCLE_ENTER: 'enter', LIFECYCLE_EXIT: 'exit' });
-if (typeof globalThis.CameraEvent === 'undefined') {
+__ensureStatics(AnimationEvent, { LIFECYCLE_ENTER: 'enter', LIFECYCLE_EXIT: 'exit' });
+if (typeof CameraEvent === 'undefined') {
   globalThis.CameraEvent = class CameraEvent {};
 }
-__ensureStatics(globalThis.CameraEvent, {
+__ensureStatics(CameraEvent, {
   TYPE_PATH_STARTED: 'pathstarted', TYPE_PATH_COMPLETED: 'pathcompleted',
   TYPE_ALL_PATHS_COMPLETED: 'allpathscompleted',
   TYPE_CAMERA_ACTIVATED: 'cameraactivated', TYPE_CAMERA_DEACTIVATED: 'cameradeactivated'
 });
-if (typeof globalThis.ICamera === 'undefined') globalThis.ICamera = {};
-__ensureStatics(globalThis.ICamera, { QUEUE_RANDOM: 'random', QUEUE_SEQUENTIAL: 'sequential' });
+if (typeof ICamera === 'undefined') globalThis.ICamera = {};
+__ensureStatics(ICamera, { QUEUE_RANDOM: 'random', QUEUE_SEQUENTIAL: 'sequential' });
 if (typeof IMaterial === 'undefined') globalThis.IMaterial = {};
-__ensureStatics(globalThis.IMaterial, {
+__ensureStatics(IMaterial, {
   BLEND_NORMAL: 'normal', BLEND_TRANSLUCENT: 'translucent', BLEND_ADDITIVE: 'additive',
   BLEND_ALPHA_TO_COVERAGE: 'alphatocoverage', BLEND_SCREEN: 'screen', BLEND_MULTIPLY: 'multiply',
   BLEND_SUBTRACTIVE: 'subtractive', BLEND_EXCLUSION: 'exclusion', BLEND_LIGHTEN: 'lighten',
@@ -1046,11 +1049,11 @@ __ensureStatics(globalThis.IMaterial, {
   CULL_NORMAL: 'normal', CULL_NO_CULL: 'nocull'
 });
 if (typeof IAnimationLayer === 'undefined') globalThis.IAnimationLayer = {};
-__ensureStatics(globalThis.IAnimationLayer, { REQUEST_POLICY_QUEUE: 'queue', REQUEST_POLICY_FORCE: 'force' });
+__ensureStatics(IAnimationLayer, { REQUEST_POLICY_QUEUE: 'queue', REQUEST_POLICY_FORCE: 'force' });
 if (typeof ISoundLayer === 'undefined') globalThis.ISoundLayer = {};
-__ensureStatics(globalThis.ISoundLayer, { PLAYBACK_LOOP: 'loop', PLAYBACK_RANDOM: 'random', PLAYBACK_SINGLE: 'single' });
+__ensureStatics(ISoundLayer, { PLAYBACK_LOOP: 'loop', PLAYBACK_RANDOM: 'random', PLAYBACK_SINGLE: 'single' });
 if (typeof ITextLayer === 'undefined') globalThis.ITextLayer = {};
-__ensureStatics(globalThis.ITextLayer, {
+__ensureStatics(ITextLayer, {
   DEPTH_TEST_DISABLED: 'disabled', DEPTH_TEST_ENABLED: 'enabled',
   HORIZONTAL_ALIGN_LEFT: 'left', HORIZONTAL_ALIGN_CENTER: 'center', HORIZONTAL_ALIGN_RIGHT: 'right',
   VERTICAL_ALIGN_CENTER: 'center', VERTICAL_ALIGN_TOP: 'top', VERTICAL_ALIGN_BOTTOM: 'bottom',
@@ -1059,13 +1062,13 @@ __ensureStatics(globalThis.ITextLayer, {
   ANCHOR_BOTTOM_LEFT: 'bottomleft', ANCHOR_LEFT: 'left', ANCHOR_TOP_LEFT: 'topleft'
 });
 if (typeof IImageLayer === 'undefined') globalThis.IImageLayer = {};
-__ensureStatics(globalThis.IImageLayer, {
+__ensureStatics(IImageLayer, {
   ALIGN_CENTER: 'center', ALIGN_TOP: 'top', ALIGN_TOP_RIGHT: 'topright', ALIGN_RIGHT: 'right',
   ALIGN_BOTTOM_RIGHT: 'bottomright', ALIGN_BOTTOM: 'bottom', ALIGN_BOTTOM_LEFT: 'bottomleft',
   ALIGN_LEFT: 'left', ALIGN_TOP_LEFT: 'topleft'
 });
 if (typeof ILightLayer === 'undefined') globalThis.ILightLayer = {};
-__ensureStatics(globalThis.ILightLayer, {
+__ensureStatics(ILightLayer, {
   TYPE_POINT: 'lpoint', TYPE_SPOT: 'lspot', TYPE_TUBE: 'ltube', TYPE_DIRECTIONAL: 'ldirectional'
 });
 globalThis.__camStates = new Map();
@@ -1893,8 +1896,15 @@ globalThis.__setupParticle = function(id, vals) {
   if (!l) return;
   l.__isParticle = true;
   if (l.__playing === undefined) l.__playing = true;
-  const inst = globalThis.__fxObject(id, -2, 0, vals);
-  Object.defineProperty(l, 'instance', { value: inst, writable: false, enumerable: true, configurable: true });
+  let inst = null;
+  Object.defineProperty(l, 'instance', {
+    get() {
+      if (!inst) inst = globalThis.__fxObject(id, -2, 0, typeof vals === 'function' ? vals() : vals);
+      return inst;
+    },
+    enumerable: true,
+    configurable: true
+  });
   l.emitParticles = function(count) {
     const raw = count === undefined ? 1 : Number(count);
     if (!Number.isFinite(raw) || raw <= 0) return;
@@ -1910,15 +1920,16 @@ globalThis.__videoCmds = [];
 function __pushVideoCmd(id, op, val) {
   if (globalThis.__videoCmds.length < 64) globalThis.__videoCmds.push([id, op, val]);
 }
-globalThis.__setupVideoTexture = function(id, duration) {
+globalThis.__setupVideoTexture = function(id, duration, synced = false) {
   const l = globalThis.__layers[id];
   if (!l) return;
   const dur = Number.isFinite(duration) && duration >= 0 ? duration : 0;
   if (l.__vtState) {
     l.__vtState.duration = dur;
+    if (synced) l.__vtState.synced = true;
     return;
   }
-  const st = { id, duration: dur, rate: 1, loop: true, playing: true, time: 0, endedCbs: [] };
+  const st = { id, duration: dur, rate: 1, loop: true, playing: true, time: 0, synced: !!synced, endedCbs: [] };
   const vt = {
     get duration() { return st.duration; },
     get rate() { return st.rate; },
@@ -1960,6 +1971,7 @@ globalThis.__setupVideoTexture = function(id, duration) {
 globalThis.__stepVideos = function(dt) {
   if (!(dt > 0)) return;
   for (const st of globalThis.__videos) {
+    if (st.synced) continue;
     const l = globalThis.__layers[st.id];
     if (!l || !__alive(l)) continue;
     if (!st.playing || !(st.duration > 0) || !(st.rate > 0)) continue;
@@ -1979,6 +1991,7 @@ globalThis.__syncVideo = function(id, time, ended) {
   const l = globalThis.__layers[id];
   if (!l || !l.__vtState) return;
   const st = l.__vtState;
+  st.synced = true;
   if (Number.isFinite(time)) st.time = st.duration > 0 ? Math.max(0, Math.min(st.duration, time)) : Math.max(0, time);
   if (ended) {
     if (!st.loop) st.playing = false;
@@ -2026,7 +2039,7 @@ globalThis.__setupAnimLayers = function(id, rawLayers) {
       blendin: !!raw.blendin,
       blendout: !!raw.blendout,
       blendtime: Number.isFinite(raw.blendtime) && raw.blendtime >= 0 ? raw.blendtime : 0,
-      playing: raw.visible !== false,
+      playing: true,
       frame: 0,
       statemachine: smName,
       targets,
@@ -2035,9 +2048,13 @@ globalThis.__setupAnimLayers = function(id, rawLayers) {
       reqDepth: 0,
       endedCbs: []
     };
-    const markAnim = () => {
-      if (globalThis.__animLayerDirty.size < 256 || globalThis.__animLayerDirty.has(id + ':' + idx)) {
-        globalThis.__animLayerDirty.set(id + ':' + idx, [id, idx, st.playing ? st.rate : 0, st.blend, st.visible, st.additive]);
+    const markAnim = (playCmd = null, reset = false) => {
+      const k = id + ':' + idx;
+      if (globalThis.__animLayerDirty.size < 256 || globalThis.__animLayerDirty.has(k)) {
+        const prev = globalThis.__animLayerDirty.get(k);
+        const effPlay = playCmd !== null ? playCmd : (prev ? prev[6] : null);
+        const effReset = reset || (prev ? prev[7] : false);
+        globalThis.__animLayerDirty.set(k, [id, idx, st.rate, st.blend, st.visible, st.additive, effPlay, effReset]);
       }
     };
     const al = {
@@ -2052,9 +2069,9 @@ globalThis.__setupAnimLayers = function(id, rawLayers) {
       get blendin() { return st.blendin; }, set blendin(v) { st.blendin = !!v; },
       get blendout() { return st.blendout; }, set blendout(v) { st.blendout = !!v; },
       get blendtime() { return st.blendtime; }, set blendtime(v) { const n = Number(v); if (Number.isFinite(n) && n >= 0) st.blendtime = n; },
-      play() { if (!st.playing) { st.playing = true; markAnim(); } },
-      pause() { if (st.playing) { st.playing = false; markAnim(); } },
-      stop() { st.playing = false; st.frame = 0; markAnim(); },
+      play() { st.playing = true; markAnim(true, false); },
+      pause() { st.playing = false; markAnim(false, false); },
+      stop() { st.playing = false; st.frame = 0; markAnim(false, true); },
       isPlaying() { return st.playing; },
       getFrame() { return st.frame; },
       setFrame(f) { const n = Number(f); if (Number.isFinite(n)) st.frame = Math.max(0, Math.min(st.frameCount, n)); },
@@ -4173,17 +4190,27 @@ impl ScriptRuntime {
                     .collect();
                 eval_str(&format!("globalThis.__tl = {};", serde_json::Value::from(reg)), "timelines")?;
             }
+            let wants_video_tex = sc.scripts.iter().any(|b| b.source.contains("getVideoTexture"));
             for l in &sc.layers {
                 match l {
                     Layer::Particles(p) => {
                         let vals = fx_values(sc, p.id, scene::INSTANCE_PASS, 0);
-                        eval_str(&format!("__setupParticle({0}, {vals});", p.id), "particle instance")?;
+                        eval_str(&format!("__setupParticle({0}, () => ({vals}));", p.id), "particle instance")?;
                     }
                     Layer::Image(img) => {
                         if let Some(tex) = img.material.textures.first() {
                             let low = tex.to_ascii_lowercase();
-                            if low.ends_with(".mp4") || low.ends_with(".webm") || low.ends_with(".mov") || low.ends_with(".mkv") {
-                                eval_str(&format!("__setupVideoTexture({}, 0);", img.id), "video texture")?;
+                            let is_vid_ext = low.ends_with(".mp4") || low.ends_with(".webm") || low.ends_with(".mov") || low.ends_with(".mkv");
+                            let is_vid_tex = !is_vid_ext
+                                && wants_video_tex
+                                && !tex.is_empty()
+                                && !tex.starts_with("_rt_")
+                                && assets
+                                    .read(&scene::tex_path(tex))
+                                    .and_then(|raw| crate::tex::video_range(&raw).ok().flatten())
+                                    .is_some();
+                            if is_vid_ext || is_vid_tex {
+                                eval_str(&format!("__setupVideoTexture({}, 0, {is_vid_tex});", img.id), "video texture")?;
                             }
                         }
                     }
@@ -4408,11 +4435,24 @@ impl ScriptRuntime {
         let _ = self.ctx.with(|ctx| ctx.eval::<Value, _>(code).map(|_| ()));
     }
 
-    /// Register video textures `(layer_id, duration_seconds)` for `IImageLayer.getVideoTexture()` / `IVideoTexture`.
+    /// Register renderer-backed video texture layers `(layer_id, duration_seconds)` with `synced = true` so the
+    /// renderer owns the clock and ended callbacks do not double-fire.
+    pub fn set_video_textures_managed(&mut self, videos: &[(i64, f32)]) {
+        let code: String = videos
+            .iter()
+            .map(|(id, dur)| format!("__setupVideoTexture({id}, {}, true);", if dur.is_finite() && *dur >= 0.0 { *dur } else { 0.0 }))
+            .collect();
+        if !code.is_empty() {
+            let _ = self.ctx.with(|ctx| ctx.eval::<Value, _>(code).map(|_| ()));
+        }
+    }
+
+    /// Register standalone video textures `(layer_id, duration_seconds)` (JS clock active; used by unit tests).
+    #[cfg(test)]
     pub fn set_video_textures(&mut self, videos: &[(i64, f32)]) {
         let code: String = videos
             .iter()
-            .map(|(id, dur)| format!("__setupVideoTexture({id}, {});", if dur.is_finite() && *dur >= 0.0 { *dur } else { 0.0 }))
+            .map(|(id, dur)| format!("__setupVideoTexture({id}, {}, false);", if dur.is_finite() && *dur >= 0.0 { *dur } else { 0.0 }))
             .collect();
         let _ = self.ctx.with(|ctx| ctx.eval::<Value, _>(code).map(|_| ()));
     }
@@ -4775,13 +4815,15 @@ impl ScriptRuntime {
                             blend: num("blend"),
                             visible: None,
                             additive: None,
+                            playing: None,
+                            reset: false,
                         });
                     }
                 }
             }
             if let Ok(Some(json)) = ctx.eval::<Option<String>, _>("__animLayerDirty.size ? JSON.stringify((() => { const r = [...__animLayerDirty.values()]; __animLayerDirty.clear(); return r; })()) : null") {
-                for (obj_id, anim_idx, rate, blend, visible, additive) in
-                    serde_json::from_str::<Vec<(i64, usize, f64, f64, bool, bool)>>(&json).unwrap_or_default().into_iter().take(256)
+                for (obj_id, anim_idx, rate, blend, visible, additive, playing, reset) in
+                    serde_json::from_str::<Vec<(i64, usize, f64, f64, bool, bool, Option<bool>, bool)>>(&json).unwrap_or_default().into_iter().take(256)
                 {
                     out.anims.push(AnimPatch {
                         obj_id,
@@ -4790,6 +4832,8 @@ impl ScriptRuntime {
                         blend: blend.is_finite().then_some((blend as f32).clamp(0.0, 10.0)),
                         visible: Some(visible),
                         additive: Some(additive),
+                        playing,
+                        reset,
                     });
                 }
             }
@@ -7908,7 +7952,7 @@ export function cameraEvent(e, v) { (shared.log ??= []).push(e.type.replace('pat
         assert_eq!(js::<i32>(&rt, "shared.ended"), 1);
         assert!(js::<bool>(&rt, "!thisScene.getLayer('hero').getVideoTexture().isPlaying() && thisScene.getLayer('hero').getVideoTexture().getCurrentTime() === 2"));
 
-        // IAnimationLayer rate/blend/visible/additive/pause/play emit AnimPatch for the renderer.
+        // IAnimationLayer rate/blend/visible/additive/pause/play/stop emit AnimPatch cleanly without zeroing rate.
         assert!(js::<bool>(&rt, "(() => {
             const al = thisScene.getLayer('hero').getAnimationLayer(0);
             al.rate = 2.5; al.blend = 0.5; al.visible = false; al.additive = true; al.pause();
@@ -7916,9 +7960,29 @@ export function cameraEvent(e, v) { (shared.log ??= []).push(e.type.replace('pat
         })()"));
         let p_anim = rt.tick(0.7, 0.016);
         assert_eq!(p_anim.anims.len(), 1);
-        assert_eq!((p_anim.anims[0].obj_id, p_anim.anims[0].anim_idx, p_anim.anims[0].rate, p_anim.anims[0].blend, p_anim.anims[0].visible, p_anim.anims[0].additive), (90, 0, Some(0.0), Some(0.5), Some(false), Some(true)));
+        assert_eq!(
+            (p_anim.anims[0].obj_id, p_anim.anims[0].anim_idx, p_anim.anims[0].rate, p_anim.anims[0].blend, p_anim.anims[0].visible, p_anim.anims[0].additive, p_anim.anims[0].playing, p_anim.anims[0].reset),
+            (90, 0, Some(2.5), Some(0.5), Some(false), Some(true), Some(false), false)
+        );
         assert!(js::<bool>(&rt, "thisScene.getLayer('hero').getAnimationLayer(0).play(); true"));
         let p_play = rt.tick(0.8, 0.016);
-        assert_eq!(p_play.anims[0].rate, Some(2.5));
+        assert_eq!((p_play.anims[0].rate, p_play.anims[0].playing, p_play.anims[0].reset), (Some(2.5), Some(true), false));
+        assert!(js::<bool>(&rt, "thisScene.getLayer('hero').getAnimationLayer(0).stop(); true"));
+        let p_stop = rt.tick(0.9, 0.016);
+        assert_eq!((p_stop.anims[0].playing, p_stop.anims[0].reset), (Some(false), true));
+
+        // Renderer-managed video clock does not double-fire ended callbacks across tick() + sync_video_time().
+        rt.set_video_textures_managed(&[(90, 2.0)]);
+        assert!(js::<bool>(&rt, "(() => {
+            const vt = thisScene.getLayer('hero').getVideoTexture();
+            shared.managedEnded = 0;
+            vt.addEndedCallback(() => { shared.managedEnded += 1; });
+            vt.play();
+            return vt.isPlaying();
+        })()"));
+        let _ = rt.tick(3.0, 2.5);
+        assert_eq!(js::<i32>(&rt, "shared.managedEnded"), 0, "JS clock must not fire while renderer-managed");
+        rt.sync_video_time(90, 2.0, true);
+        assert_eq!(js::<i32>(&rt, "shared.managedEnded"), 1, "renderer sync fires ended callback exactly once");
     }
 }
