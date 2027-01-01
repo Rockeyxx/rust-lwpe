@@ -1,8 +1,8 @@
 # Wallpaper Engine features in rust-lwpe
 
-This list compares rust-lwpe with Wallpaper Engine 2.8.42 (its settings, its SceneScript API and the scenes in one Workshop library). It was last counted after v1.16.0.
+This list compares rust-lwpe with Wallpaper Engine 2.8.42 (its settings, its SceneScript API and the scenes in one Workshop library). It was last counted after v1.17.0.
 
-After v1.16.0 (unreleased Batch 17): 58 features, 48 done, 4 partly done and 6 missing, so 86% is done and 14% is still to do. Most of the remaining gaps are optional 3D rendering effects and desktop tray/hotkey extras.
+After v1.17.0: 58 features, 48 done, 4 partly done and 6 missing, so 86% is done and 14% is still to do. Most of the remaining gaps are optional 3D rendering effects and desktop tray/hotkey extras.
 
 Each feature counts as 1 when it is done, as 0.5 when only part of it is done, and as 0 when it is missing. Not counted: Windows-only settings, the editor, browsing the Workshop (Steam does that), application wallpapers, Take screenshot and the wallpaper and lock screen image.
 
@@ -23,7 +23,7 @@ Each feature counts as 1 when it is done, as 0.5 when only part of it is done, a
 | SceneScript | partly | 465 of the 626 API members exist (by name; includes `createModelData`, `applyData`, `replaceData`, `destroyModelData`, `registerAsset`, `createLayer` model layers, `destroyLayer`, `sortLayer`, `getEffectCount`/`getEffect(index)`, `IComponent.destroy`, `setParent`, `getMaterial`, `getMaterialCount`, `engine.animate`, `ICamera`/`ICameraPath`/`CameraEvent`/`cameraEvent`/`getActiveCamera`/`setActiveCamera`, layer lookup/transform/look-at helpers, `setMaterialProperty`, `resizeScreen` including 2D scenes, `mediaStatusChanged`, complete `MediaPropertiesEvent` `11/11` and `MediaThumbnailEvent` `6/6`, text layout such as `pointsize`, `anchor`, `maxwidth` and `backgroundcolor`, sound `playbackmode`/`mintime`/`maxtime`, image `alignment`, and mid-line `export`/`import`; some interfaces still lack runtime objects) |
 | Keyframe animation (timelines) | done | |
 | Bloom (standard, and HDR at Post-processing Ultra) | done | |
-| Camera shake and zoom | partly | custom 3D `scene.json` cameras (`eye`/`center`/`up`, `nearz`/`farz`) and WE 3D shake math (`0x140199580`) are built; synthetic 3D shake shifted geometry (not yet checked side-by-side in WE), and non-ortho scenes without a valid camera keep the pixel-distance fallback |
+| Camera shake and zoom | partly | custom 3D `scene.json` cameras (`eye`/`center`/`up`, `nearz`/`farz`) and WE 3D shake math (`0x140199580`) match WE 2.9.23 on textured 3D scenes; non-ortho scenes with `camera: null` still use the default straight-on view rather than WE's angled default camera |
 | Lights on image layers | done | |
 | PBR mask maps (metallic, roughness, reflection, emissive) | done | |
 | 3D models | done | static, animated (skinned), orthographic, and multi-mesh `.mdl` models (all 26 WE vertex attributes across `MDLV0004`–`MDLV0026`) with per-submesh materials and skinned 3D shadow casting; renders material slot 0 and runs material scripts on the primary material only |
