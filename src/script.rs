@@ -95,7 +95,7 @@ const MAX_TWEEN_LISTENERS: usize = 256;
 const MAX_SCRIPT_FX: usize = 4096;
 /// Maximum layers created via `thisScene.duplicateLayer` in one scene session.
 const MAX_DUPLICATED_LAYERS: usize = 256;
-/// Maximum particles emitted per `emitParticles(count)` call or accumulated per layer in one tick.
+/// Maximum particles emitted per emitter by `emitParticles(count)` in one tick (matching `lib.sceneScript.d.ts`).
 const MAX_PARTICLE_EMIT: u32 = 10_000;
 /// Maximum queued `IEffect.executeMaterialFunction` calls per tick.
 const MAX_MAT_FN_CALLS: usize = 64;
@@ -719,22 +719,24 @@ globalThis.thisScene = {
   },
   duplicateLayer(which) {
     if (globalThis.__globalScope) throw new Error('duplicateLayer cannot be called from global scope.');
+    if (globalThis.__dupCount >= globalThis.__limits.duplicates) return null;
     const root = globalThis.__findLayer(which);
     if (!root) return null;
-    // Collect root and live descendant subtree with cycle protection.
+    // Collect root and live descendant subtree with cycle protection and early cap exit.
     const nodes = [];
     const seen = new Set();
     const queue = [root];
+    const remaining = globalThis.__limits.duplicates - globalThis.__dupCount;
     while (queue.length > 0) {
       const cur = queue.shift();
       if (!cur || seen.has(cur) || !__alive(cur)) continue;
       seen.add(cur);
       nodes.push(cur);
+      if (nodes.length > remaining) return null;
       for (const child of globalThis.__order) {
         if (child.__parent === cur.id && __alive(child) && !seen.has(child)) queue.push(child);
       }
     }
-    if (globalThis.__dupCount + nodes.length > globalThis.__limits.duplicates) return null;
     const idMap = new Map();
     const created = [];
     for (const src of nodes) {
@@ -786,6 +788,7 @@ globalThis.thisScene = {
       }
       if (src.__vtState) globalThis.__setupVideoTexture(id, src.__vtState.duration);
       if (dup.__sortorder !== 0) __applySortOrder();
+      else globalThis.__orderDirty = true;
       globalThis.__watchId(id);
       globalThis.__dupCount += 1;
       globalThis.__dupLayers.push([src.id, id, newParent]);
@@ -1006,67 +1009,63 @@ globalThis.__takeModelLayers = function() {
   return out;
 };
 // Camera layers (ICamera / ICameraPath / CameraEvent / AnimationEvent) matching WE 2.9.23.
-// baseclasses.js of a Wallpaper Engine older than camera paths has no AnimationEvent
-if (typeof AnimationEvent === 'undefined') {
-  globalThis.AnimationEvent = Object.freeze(class AnimationEvent {
-    static LIFECYCLE_ENTER = 'enter';
-    static LIFECYCLE_EXIT = 'exit';
-  });
-}
-if (typeof globalThis.CameraEvent === 'undefined') {
-  class CameraEvent {
-    static TYPE_PATH_STARTED = 'pathstarted';
-    static TYPE_PATH_COMPLETED = 'pathcompleted';
-    static TYPE_ALL_PATHS_COMPLETED = 'allpathscompleted';
-    static TYPE_CAMERA_ACTIVATED = 'cameraactivated';
-    static TYPE_CAMERA_DEACTIVATED = 'cameradeactivated';
+// Attach any static constants missing from an older WE baseclasses.js without overwriting existing ones.
+function __ensureStatics(target, statics) {
+  if (!target || !Object.isExtensible(target)) return target;
+  for (const [k, v] of Object.entries(statics)) {
+    if (target[k] === undefined) target[k] = v;
   }
-  globalThis.CameraEvent = Object.freeze(CameraEvent);
+  return target;
 }
-if (typeof globalThis.ICamera === 'undefined') {
-  globalThis.ICamera = Object.freeze({ QUEUE_RANDOM: 'random', QUEUE_SEQUENTIAL: 'sequential' });
+if (typeof AnimationEvent === 'undefined') {
+  globalThis.AnimationEvent = class AnimationEvent {};
 }
-if (typeof IMaterial === 'undefined') {
-  globalThis.IMaterial = Object.freeze({
-    BLEND_NORMAL: 'normal', BLEND_TRANSLUCENT: 'translucent', BLEND_ADDITIVE: 'additive',
-    BLEND_ALPHA_TO_COVERAGE: 'alphatocoverage', BLEND_SCREEN: 'screen', BLEND_MULTIPLY: 'multiply',
-    BLEND_SUBTRACTIVE: 'subtractive', BLEND_EXCLUSION: 'exclusion', BLEND_LIGHTEN: 'lighten',
-    BLEND_DARKEN: 'darken', BLEND_MODULATE_2X: 'modulate2x', BLEND_NEGATIVE_TINT: 'negativetint',
-    BLEND_INVERSE_MULTIPLY: 'inversemultiply', BLEND_MODULATED_ADDITIVE: 'modulatedadditive',
-    COLOR_WRITE_DISABLED: 'disabled', COLOR_WRITE_ENABLED: 'enabled',
-    DEPTH_TEST_DISABLED: 'disabled', DEPTH_TEST_ENABLED: 'enabled',
-    DEPTH_WRITE_DISABLED: 'disabled', DEPTH_WRITE_ENABLED: 'enabled',
-    CULL_NORMAL: 'normal', CULL_NO_CULL: 'nocull'
-  });
+__ensureStatics(globalThis.AnimationEvent, { LIFECYCLE_ENTER: 'enter', LIFECYCLE_EXIT: 'exit' });
+if (typeof globalThis.CameraEvent === 'undefined') {
+  globalThis.CameraEvent = class CameraEvent {};
 }
-if (typeof IAnimationLayer === 'undefined') {
-  globalThis.IAnimationLayer = Object.freeze({ REQUEST_POLICY_QUEUE: 'queue', REQUEST_POLICY_FORCE: 'force' });
-}
-if (typeof ISoundLayer === 'undefined') {
-  globalThis.ISoundLayer = Object.freeze({ PLAYBACK_LOOP: 'loop', PLAYBACK_RANDOM: 'random', PLAYBACK_SINGLE: 'single' });
-}
-if (typeof ITextLayer === 'undefined') {
-  globalThis.ITextLayer = Object.freeze({
-    DEPTH_TEST_DISABLED: 'disabled', DEPTH_TEST_ENABLED: 'enabled',
-    HORIZONTAL_ALIGN_LEFT: 'left', HORIZONTAL_ALIGN_CENTER: 'center', HORIZONTAL_ALIGN_RIGHT: 'right',
-    VERTICAL_ALIGN_CENTER: 'center', VERTICAL_ALIGN_TOP: 'top', VERTICAL_ALIGN_BOTTOM: 'bottom',
-    ANCHOR_NONE: 'none', ANCHOR_CENTER: 'center', ANCHOR_TOP: 'top', ANCHOR_TOP_RIGHT: 'topright',
-    ANCHOR_RIGHT: 'right', ANCHOR_BOTTOM_RIGHT: 'bottomright', ANCHOR_BOTTOM: 'bottom',
-    ANCHOR_BOTTOM_LEFT: 'bottomleft', ANCHOR_LEFT: 'left', ANCHOR_TOP_LEFT: 'topleft'
-  });
-}
-if (typeof IImageLayer === 'undefined') {
-  globalThis.IImageLayer = Object.freeze({
-    ALIGN_CENTER: 'center', ALIGN_TOP: 'top', ALIGN_TOP_RIGHT: 'topright', ALIGN_RIGHT: 'right',
-    ALIGN_BOTTOM_RIGHT: 'bottomright', ALIGN_BOTTOM: 'bottom', ALIGN_BOTTOM_LEFT: 'bottomleft',
-    ALIGN_LEFT: 'left', ALIGN_TOP_LEFT: 'topleft'
-  });
-}
-if (typeof ILightLayer === 'undefined') {
-  globalThis.ILightLayer = Object.freeze({
-    TYPE_POINT: 'lpoint', TYPE_SPOT: 'lspot', TYPE_TUBE: 'ltube', TYPE_DIRECTIONAL: 'ldirectional'
-  });
-}
+__ensureStatics(globalThis.CameraEvent, {
+  TYPE_PATH_STARTED: 'pathstarted', TYPE_PATH_COMPLETED: 'pathcompleted',
+  TYPE_ALL_PATHS_COMPLETED: 'allpathscompleted',
+  TYPE_CAMERA_ACTIVATED: 'cameraactivated', TYPE_CAMERA_DEACTIVATED: 'cameradeactivated'
+});
+if (typeof globalThis.ICamera === 'undefined') globalThis.ICamera = {};
+__ensureStatics(globalThis.ICamera, { QUEUE_RANDOM: 'random', QUEUE_SEQUENTIAL: 'sequential' });
+if (typeof IMaterial === 'undefined') globalThis.IMaterial = {};
+__ensureStatics(globalThis.IMaterial, {
+  BLEND_NORMAL: 'normal', BLEND_TRANSLUCENT: 'translucent', BLEND_ADDITIVE: 'additive',
+  BLEND_ALPHA_TO_COVERAGE: 'alphatocoverage', BLEND_SCREEN: 'screen', BLEND_MULTIPLY: 'multiply',
+  BLEND_SUBTRACTIVE: 'subtractive', BLEND_EXCLUSION: 'exclusion', BLEND_LIGHTEN: 'lighten',
+  BLEND_DARKEN: 'darken', BLEND_MODULATE_2X: 'modulate2x', BLEND_NEGATIVE_TINT: 'negativetint',
+  BLEND_INVERSE_MULTIPLY: 'inversemultiply', BLEND_MODULATED_ADDITIVE: 'modulatedadditive',
+  COLOR_WRITE_DISABLED: 'disabled', COLOR_WRITE_ENABLED: 'enabled',
+  DEPTH_TEST_DISABLED: 'disabled', DEPTH_TEST_ENABLED: 'enabled',
+  DEPTH_WRITE_DISABLED: 'disabled', DEPTH_WRITE_ENABLED: 'enabled',
+  CULL_NORMAL: 'normal', CULL_NO_CULL: 'nocull'
+});
+if (typeof IAnimationLayer === 'undefined') globalThis.IAnimationLayer = {};
+__ensureStatics(globalThis.IAnimationLayer, { REQUEST_POLICY_QUEUE: 'queue', REQUEST_POLICY_FORCE: 'force' });
+if (typeof ISoundLayer === 'undefined') globalThis.ISoundLayer = {};
+__ensureStatics(globalThis.ISoundLayer, { PLAYBACK_LOOP: 'loop', PLAYBACK_RANDOM: 'random', PLAYBACK_SINGLE: 'single' });
+if (typeof ITextLayer === 'undefined') globalThis.ITextLayer = {};
+__ensureStatics(globalThis.ITextLayer, {
+  DEPTH_TEST_DISABLED: 'disabled', DEPTH_TEST_ENABLED: 'enabled',
+  HORIZONTAL_ALIGN_LEFT: 'left', HORIZONTAL_ALIGN_CENTER: 'center', HORIZONTAL_ALIGN_RIGHT: 'right',
+  VERTICAL_ALIGN_CENTER: 'center', VERTICAL_ALIGN_TOP: 'top', VERTICAL_ALIGN_BOTTOM: 'bottom',
+  ANCHOR_NONE: 'none', ANCHOR_CENTER: 'center', ANCHOR_TOP: 'top', ANCHOR_TOP_RIGHT: 'topright',
+  ANCHOR_RIGHT: 'right', ANCHOR_BOTTOM_RIGHT: 'bottomright', ANCHOR_BOTTOM: 'bottom',
+  ANCHOR_BOTTOM_LEFT: 'bottomleft', ANCHOR_LEFT: 'left', ANCHOR_TOP_LEFT: 'topleft'
+});
+if (typeof IImageLayer === 'undefined') globalThis.IImageLayer = {};
+__ensureStatics(globalThis.IImageLayer, {
+  ALIGN_CENTER: 'center', ALIGN_TOP: 'top', ALIGN_TOP_RIGHT: 'topright', ALIGN_RIGHT: 'right',
+  ALIGN_BOTTOM_RIGHT: 'bottomright', ALIGN_BOTTOM: 'bottom', ALIGN_BOTTOM_LEFT: 'bottomleft',
+  ALIGN_LEFT: 'left', ALIGN_TOP_LEFT: 'topleft'
+});
+if (typeof ILightLayer === 'undefined') globalThis.ILightLayer = {};
+__ensureStatics(globalThis.ILightLayer, {
+  TYPE_POINT: 'lpoint', TYPE_SPOT: 'lspot', TYPE_TUBE: 'ltube', TYPE_DIRECTIONAL: 'ldirectional'
+});
 globalThis.__camStates = new Map();
 globalThis.__camActive = null;
 globalThis.__camOverride = null;
@@ -1924,7 +1923,8 @@ globalThis.__setupVideoTexture = function(id, duration) {
     set rate(v) {
       const n = Number(v);
       if (!Number.isFinite(n) || n < 0) return;
-      if (n !== st.rate) { st.rate = n; __pushVideoCmd(id, 4, n); }
+      const clamped = Math.min(100, n);
+      if (clamped !== st.rate) { st.rate = clamped; __pushVideoCmd(id, 4, clamped); }
     },
     get loop() { return st.loop; },
     set loop(v) {
@@ -2029,6 +2029,7 @@ globalThis.__setupAnimLayers = function(id, rawLayers) {
       targets,
       state: typeof raw.state === 'string' ? raw.state : (targets[0] || ''),
       target: typeof raw.state === 'string' ? raw.state : (targets[0] || ''),
+      reqDepth: 0,
       endedCbs: []
     };
     const al = {
@@ -2085,15 +2086,20 @@ globalThis.__setupAnimLayers = function(id, rawLayers) {
             blend = Math.fround(options.blend);
           }
         }
-        if (globalThis.__animTargetReqs.length >= 64) return false;
+        if (globalThis.__animTargetReqs.length >= 64 || st.reqDepth >= 4) return false;
         const prev = st.state;
         st.target = target;
+        globalThis.__animTargetReqs.push([id, st.idx, target, policy, blend]);
         if (prev !== target) {
           st.state = target;
-          if (prev) globalThis.__fireStateLifecycle(l, st.statemachine, prev, AnimationEvent.LIFECYCLE_EXIT);
-          globalThis.__fireStateLifecycle(l, st.statemachine, target, AnimationEvent.LIFECYCLE_ENTER);
+          st.reqDepth += 1;
+          try {
+            if (prev) globalThis.__fireStateLifecycle(l, st.statemachine, prev, AnimationEvent.LIFECYCLE_EXIT);
+            globalThis.__fireStateLifecycle(l, st.statemachine, target, AnimationEvent.LIFECYCLE_ENTER);
+          } finally {
+            st.reqDepth -= 1;
+          }
         }
-        globalThis.__animTargetReqs.push([id, st.idx, target, policy, blend]);
         return true;
       },
       getTarget() { return st.statemachine ? st.target : ''; },
@@ -3745,7 +3751,14 @@ fn take_layer_props(json: &str, out: &mut ScriptPatch) {
                 rotation: num("rotation", -1e6, 1e6),
                 occlusiontestscale: num("occlusiontestscale", 0.0, 1e4),
             }),
-            _ => out.alignments.push((id, name("alignment", "center"))),
+            _ => {
+                let raw = name("alignment", "center");
+                let align = match raw.as_str() {
+                    "center" | "top" | "topright" | "right" | "bottomright" | "bottom" | "bottomleft" | "left" | "topleft" => raw,
+                    _ => "center".to_string(),
+                };
+                out.alignments.push((id, align));
+            }
         }
     }
 }
@@ -3820,7 +3833,7 @@ fn take_lights(json: &str, out: &mut ScriptPatch) {
             light,
             visible: v.get("visible").and_then(Value::as_bool).unwrap_or(true),
             color: v3("color", [1.0; 3]).map(|c| c.clamp(0.0, 1e4)),
-            origin: v3("origin", [0.0; 3]),
+            origin: v3("origin", [0.0; 3]).map(|c| c.clamp(-1e7, 1e7)),
             angles: v3("angles", [0.0; 3]).map(f32::to_radians),
             intensity: f1("intensity", 0.0, 1e6, 1.0),
             radius: f1("radius", 0.0, 1e7, 1.0),
@@ -3828,7 +3841,7 @@ fn take_lights(json: &str, out: &mut ScriptPatch) {
             innercone,
             outercone,
             lightsourcesize: f1("lightsourcesize", 0.0, 1e6, 0.0),
-            controlpoint: v3("controlpoint", [0.0; 3]),
+            controlpoint: v3("controlpoint", [0.0; 3]).map(|c| c.clamp(-1e7, 1e7)),
             cascades,
             density: f1("density", 0.0, 1e4, 1.0),
             volumetricsscattering: f1("volumetricsscattering", 0.0, 1e4, 0.5),
@@ -4530,7 +4543,9 @@ impl ScriptRuntime {
             }
             if let Ok(Some(json)) = ctx.eval::<Option<String>, _>("__fxFnCalls.length ? JSON.stringify(__fxFnCalls.splice(0)) : null") {
                 for (obj_id, fx_idx, function_name) in serde_json::from_str::<Vec<(i64, usize, String)>>(&json).unwrap_or_default().into_iter().take(MAX_MAT_FN_CALLS) {
-                    out.material_fn_calls.push(MaterialFnCall { obj_id, fx_idx, function_name });
+                    if !function_name.is_empty() && function_name.len() <= 128 && !function_name.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                        out.material_fn_calls.push(MaterialFnCall { obj_id, fx_idx, function_name });
+                    }
                 }
             }
             if let Ok(Some(json)) = ctx.eval::<Option<String>, _>("__dupLayers.length ? JSON.stringify(__dupLayers.splice(0)) : null") {
@@ -4561,7 +4576,7 @@ impl ScriptRuntime {
                         0 => VideoCmd::Play,
                         1 => VideoCmd::Pause,
                         2 => VideoCmd::Stop,
-                        3 => VideoCmd::Seek(if val.is_finite() { (val as f32).max(0.0) } else { 0.0 }),
+                        3 => VideoCmd::Seek(if val.is_finite() { val.clamp(0.0, 1e9) as f32 } else { 0.0 }),
                         4 => VideoCmd::Rate(if val.is_finite() { (val as f32).clamp(0.0, 100.0) } else { 1.0 }),
                         _ => VideoCmd::Loop(val != 0.0),
                     };
@@ -4569,7 +4584,11 @@ impl ScriptRuntime {
                 }
             }
             if let Ok(Some(json)) = ctx.eval::<Option<String>, _>("__animTargetReqs.length ? JSON.stringify(__animTargetReqs.splice(0)) : null") {
-                for (obj_id, anim_idx, target, policy, blend) in serde_json::from_str::<Vec<(i64, usize, String, String, Option<f32>)>>(&json).unwrap_or_default() {
+                for (obj_id, anim_idx, target, policy, blend) in serde_json::from_str::<Vec<(i64, usize, String, String, Option<f32>)>>(&json).unwrap_or_default().into_iter().take(64) {
+                    if target.is_empty() || target.len() > 128 || target.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                        continue;
+                    }
+                    let policy = if policy == "force" { "force" } else { "queue" }.to_string();
                     out.anim_target_requests.push(AnimTargetRequest {
                         obj_id,
                         anim_idx,
