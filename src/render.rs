@@ -2203,7 +2203,7 @@ impl Renderer {
             sampler: (t.flags & tex::FLAG_NO_INTERP != 0) as usize | ((t.flags & tex::FLAG_CLAMP != 0) as usize) << 1,
         };
         self.animated = true;
-        Ok((g, VideoTex { st, tex: 0, layer_ids: Vec::new(), source, cached: is_cached, ready: false, needs_frame: false, paused: false, looping: true, rate: 1.0, size, fps, duration, seek: 0.0, elapsed: 0.0, ended_fired: false, convert }))
+        Ok((g, VideoTex { st, tex: 0, layer_ids: Vec::new(), source, cached: is_cached, ready: false, needs_frame: true, paused: false, looping: true, rate: 1.0, size, fps, duration, seek: 0.0, elapsed: 0.0, ended_fired: false, convert }))
     }
 
     fn update_video_texs(&mut self, gpu: &Gpu, cb: vk::CommandBuffer, dt: f32) {
@@ -3658,7 +3658,7 @@ impl Renderer {
                             v.seek = pos;
                             v.elapsed = pos;
                             v.ended_fired = false;
-                            v.needs_frame = v.rate > 0.0;
+                            v.needs_frame |= v.rate > 0.0;
                             reopen.insert(vi, pos);
                         }
                         VideoCmd::Rate(r) => {
