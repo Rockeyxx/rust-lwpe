@@ -1017,6 +1017,13 @@ impl Engine {
         self.listener = listen.then(|| crate::sound::Listener::start_with(true, &self.application_rules));
     }
 
+    pub fn set_application_rules(&mut self, rules: Vec<ApplicationRule>) {
+        self.application_rules = rules;
+        if let Some(l) = &self.listener {
+            l.set_rules(&self.application_rules);
+        }
+    }
+
     pub fn physical_infos(&self) -> Vec<ScreenInfo> {
         if self.window_mode {
             return self
@@ -2623,7 +2630,6 @@ impl Engine {
             self.listener = Some(crate::sound::Listener::start_with(need_loud, &self.application_rules));
         }
         if let Some(l) = &self.listener {
-            l.set_rules(&self.application_rules);
             l.set_sample_loudness(need_loud);
         }
         let audio_apps = self.audio_apps();

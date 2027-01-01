@@ -1369,8 +1369,8 @@ pub fn daemon(output: Option<&str>, fps: f32, layer: LayerLevel, sound: &Setting
     let assets = assets();
     let mut eng = Engine::new(output, layer, &sound.displays, sound.playback_each)?;
     eng.set_fps(fps);
+    eng.set_application_rules(sound.application_rules.clone());
     eng.set_sound(sound.muted, sound.rules);
-    eng.application_rules = sound.application_rules.clone();
     eng.audio_output_device = sound.audio_output_device.clone();
     eng.post_processing = sound.post_processing;
     eng.texture_resolution = sound.resolution;

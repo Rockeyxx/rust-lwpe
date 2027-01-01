@@ -768,13 +768,15 @@ const MAX_SCENE_CAMERA_KEYFRAMES: usize = 65_536;
 struct CameraPathBudget {
     /// Parsed files, as one list may name a file many times.
     cache: HashMap<String, Vec<crate::camera_path::CameraPath>>,
+    /// Raw JSON for camera-layer `path` files (each layer still bakes its own default pose).
+    layer_json: HashMap<String, Option<Value>>,
     paths: usize,
     keyframes: usize,
 }
 
 impl CameraPathBudget {
     fn new() -> Self {
-        Self { cache: HashMap::new(), paths: 0, keyframes: 0 }
+        Self { cache: HashMap::new(), layer_json: HashMap::new(), paths: 0, keyframes: 0 }
     }
 
     fn take(&mut self, parsed: &[crate::camera_path::CameraPath], out: &mut Vec<crate::camera_path::CameraPath>) {
@@ -1590,8 +1592,14 @@ pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>, level: Po
                 };
                 let transform = Camera::of_layer(&world_xf);
                 let mut paths = vec![];
-                if let (Some(pose), Some(j)) = (&transform, o.get("path").and_then(Value::as_str).filter(|p| is_safe_asset_path(p)).and_then(|p| a.json(p))) {
-                    cam_budget.take(&crate::camera_path::parse_layer_path_file(&j, pose), &mut paths);
+                if let (Some(pose), Some(path)) = (&transform, o.get("path").and_then(Value::as_str).filter(|p| is_safe_asset_path(p))) {
+                    if !cam_budget.layer_json.contains_key(path) {
+                        cam_budget.layer_json.insert(path.to_string(), a.json(path));
+                    }
+                    if let Some(j) = cam_budget.layer_json[path].as_ref() {
+                        let parsed = crate::camera_path::parse_layer_path_file(j, pose);
+                        cam_budget.take(&parsed, &mut paths);
+                    }
                 }
                 cameras.push(CameraLayer { id, parent, visible: vis, fov: cam_fov, zoom: cam_zoom, config, paths, transform });
             }
@@ -2701,7 +2709,8 @@ mod tests {
             dir.join("scene.json"),
             json!({"general": {}, "objects": [
                 {"id": 1, "name": "Rig", "origin": "0 0 2"},
-                {"id": 2, "name": "Cam", "parent": 1, "camera": "", "path": "cameras/p.json", "origin": "1 2 3", "angles": format!("0 {} 0", std::f32::consts::FRAC_PI_2)}
+                {"id": 2, "name": "Cam", "parent": 1, "camera": "", "path": "cameras/p.json", "origin": "1 2 3", "angles": format!("0 {} 0", std::f32::consts::FRAC_PI_2)},
+                {"id": 3, "name": "Cam2", "camera": "", "path": "cameras/p.json", "origin": "9 10 11"}
             ]}).to_string(),
         ).unwrap();
         let sc = load(&Assets::open(&dir, None).unwrap()).unwrap();
@@ -2711,5 +2720,6 @@ mod tests {
         assert!((pose.center[0] + 4.0).abs() < 1e-4 && (pose.center[2] - 5.0).abs() < 1e-4, "turned left by 90 degrees: {:?}", pose.center);
         assert_eq!(sc.cameras[0].paths.len(), 1);
         assert_eq!(sc.cameras[0].paths[0].sample(0.5).eye, [40.0, 2.0, 5.0]);
+        assert_eq!(sc.cameras[1].paths[0].sample(0.5).eye, [40.0, 10.0, 11.0], "cached path JSON keeps each layer's own pose");
     }
 }

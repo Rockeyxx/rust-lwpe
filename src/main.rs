@@ -476,11 +476,11 @@ fn run(id: &str, output: Option<&str>, fps: f32, layer: wl::LayerLevel, sound: &
         (engine::Engine::new(output, layer, &sound.displays, sound.playback_each)?, sound.rules)
     };
     eng.set_fps(fps);
-    eng.set_sound(sound.muted, rules);
     if !opts.window {
-        eng.application_rules = sound.application_rules.clone();
+        eng.set_application_rules(sound.application_rules.clone());
         eng.pause_vram = sound.pause_vram;
     }
+    eng.set_sound(sound.muted, rules);
     eng.audio_output_device = sound.audio_output_device.clone();
     eng.post_processing = sound.post_processing;
     eng.texture_resolution = sound.resolution;
