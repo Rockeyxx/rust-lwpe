@@ -278,6 +278,20 @@ Single-mip textures, pixel-art textures, sprite sheets, LUTs, masks, morph maps,
 
 If your GPU does not support the requested sample count for both color and depth attachments, rust-lwpe clamps it down to the highest supported level. The multisampled scene color target is resolved back to 1x before framebuffer snapshots, bloom, HDR bloom, color grading/LUTs, and mirror/extend copies; offscreen effect passes, bloom targets, shadow maps, video wallpapers, and web wallpapers stay 1x. Higher sample counts multiply VRAM used by the full-size scene color target (and depth buffer in 3D/perspective scenes) and increase GPU load, especially in HDR scenes (`R16G16B16A16_SFLOAT`) and at **MSAA x8**.
 
+## Shadows
+
+**Settings > Shadows** (`shadows` in `settings.json`) and **Soft shadows (PCSS)** (`pcss` in `settings.json`, off by default) match Wallpaper Engine's shadow settings for lit 3D scene wallpapers:
+
+| Level | `settings.json` | Tile size | Notes |
+|---|---|---|---|
+| Disabled | `"disabled"` | none | turns shadow maps off with zero shadow atlas memory |
+| Low | `"low"` | 256 px | fixed shadow filter |
+| Medium (default) | `"medium"` | 256 px | fixed shadow filter |
+| High | `"high"` | 512 px | supports Soft shadows (PCSS) |
+| Ultra | `"ultra"` | 1024 px | supports Soft shadows (PCSS); larger GPU memory footprint when many shadowed lights are active |
+
+Soft shadows (`"pcss": true`) apply percentage-closer soft shadow filtering (distance-dependent penumbra blur driven by each light's `penumbra` value) only when **Shadows** is **High** or **Ultra**. At **Disabled**, **Low**, or **Medium**, PCSS stays inactive. If a custom Workshop shader uses all ten texture slots or a toon material uses a shading gradient, that material falls back to the fixed shadow filter. Changing either setting in the desktop app restarts a running daemon so scenes reload with the new shadow atlas and shaders.
+
 ## Process priority
 
 **Settings > Process priority** (`process_priority` in `settings.json`) matches Wallpaper Engine's setting of the same name:

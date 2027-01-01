@@ -6161,7 +6161,7 @@ fn shadow_views(lights: &[Light], proj: &[Mat4], maps: &ShadowMaps) -> Vec<Shado
     });
     let points = lights.iter().filter(|l| l.shadow && l.kind == LightKind::Point).enumerate().flat_map(|(k, l)| {
         let [x, y] = corner(first_point + k);
-        shader::point_shadow_matrices(l, maps).into_iter().enumerate().map(move |(face, m)| {
+        shader::point_shadow_matrices(l, maps, total).into_iter().enumerate().map(move |(face, m)| {
             let [fx, fy, w, h] = shader::point_shadow_face_rect(face).map(|v| v * side);
             ShadowView { vp: shadow_caster_vp(m, 0.001), rect: [x + fx, y + fy, w, h] }
         })
@@ -7168,7 +7168,7 @@ mod tests {
                 assert!(c[2] > r.z && c[2] - r.z < 6e-4, "{k}: {} {}", c[2], r.z);
             }
             // the point light sees `p` through its -z face, the last one
-            let (m, r, t) = (shader::point_shadow_matrices(&lights[2], &maps)[5], shader::point_shadow_face_rect(5), maps.tile(4, tiles));
+            let (m, r, t) = (shader::point_shadow_matrices(&lights[2], &maps, tiles)[5], shader::point_shadow_face_rect(5), maps.tile(4, tiles));
             let n = m.project_point3(p);
             let recv = [t[0] + (r[0] + (n.x * 0.5 + 0.5) * r[2]) * t[2], t[1] + (r[1] + (n.y * -0.5 + 0.5) * r[3]) * t[3]];
             let c = cast(&views[9]);

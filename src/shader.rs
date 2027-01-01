@@ -243,7 +243,7 @@ pub fn light_uniforms(lights: &[Light], maps: &ShadowMaps) -> Vec<(&'static str,
         }
     }
     for (k, l) in points.enumerate() {
-        let [x, y] = maps.point_scale(l);
+        let [x, y] = maps.point_scale(l, tiles);
         push("g_LFeature_ShadowPointProjection", point_shadow_projection(l));
         push("g_LFeature_ShadowPointProjectionTransform", maps.tile(flat + k, tiles));
         push("g_LFeature_ShadowPointParams", [x, y, penumbra(l), 0.0]);
@@ -352,7 +352,7 @@ impl ShadowMaps {
 
     /// `projectionScale` of CalculateProjectedCoordsPoint (wallpaper64.exe 2.9.74 0x14028e5a6). A face sees a little
     /// over 90 degrees, so its filter has texels past the face's edge; PCSS widens that by the radius it can search.
-    pub fn point_scale(&self, l: &Light) -> [f32; 2] {
+    pub fn point_scale(&self, l: &Light, tiles: usize) -> [f32; 2] {
         let (fov, radius) = match self.quality {
             ShadowQuality::High => (92f32, 12.0),
             ShadowQuality::Ultra => (91.2, 24.0),
@@ -363,9 +363,10 @@ impl ShadowMaps {
         if !self.soft() || reach <= 0.0 {
             return [scale; 2];
         }
-        // a face is half a tile wide and a third high
+        // a face is half a tile wide and a third high; use the actual clamped tile side
+        let side = self.tile_side(tiles.max(1));
         [2, 3].map(|n| {
-            let texels = (self.side() / n) as f32;
+            let texels = (side / n).max(4) as f32;
             scale.min(1.0 - 2.0 * (reach.min((texels - 2.0) * 0.25) + 1.0) / texels)
         })
     }
@@ -468,8 +469,8 @@ pub fn point_shadow_projection(l: &Light) -> [f32; 4] {
 
 /// A shadowed point light's world-to-shadow-clip matrices: +x, -x, +y, -y, +z, -z, each with the axes
 /// CalculateProjectedCoordsPoint reads that face with.
-pub fn point_shadow_matrices(l: &Light, maps: &ShadowMaps) -> [Mat4; 6] {
-    let proj = light_perspective(l, maps.point_scale(l));
+pub fn point_shadow_matrices(l: &Light, maps: &ShadowMaps, tiles: usize) -> [Mat4; 6] {
+    let proj = light_perspective(l, maps.point_scale(l, tiles));
     [
         [Vec3::Z, Vec3::Y, Vec3::X],
         [Vec3::NEG_Z, Vec3::Y, Vec3::NEG_X],
@@ -2302,7 +2303,7 @@ mod tests {
 
     /// CalculateProjectedCoordsPoint in common_pbr_2.h: the atlas uv, depth and face of a world position.
     fn point_lookup(l: &Light, maps: &ShadowMaps, t: [f32; 4], p: Vec3) -> ([f32; 3], usize) {
-        let (d, pi, s) = (p - Vec3::from(l.origin), point_shadow_projection(l), maps.point_scale(l));
+        let (d, pi, s) = (p - Vec3::from(l.origin), point_shadow_projection(l), maps.point_scale(l, 3));
         let a = d.abs();
         let (face, v) = if a.x >= a.y && a.x >= a.z {
             if d.x >= 0.0 { (0, [d.z, d.y, -d.x]) } else { (1, [-d.z, d.y, d.x]) }
@@ -2324,7 +2325,7 @@ mod tests {
         let l = light(LightKind::Point, true);
         for maps in [PLAIN, soft(ShadowQuality::High), soft(ShadowQuality::Ultra)] {
             let t = maps.tile(2, 3);
-            let faces = point_shadow_matrices(&l, &maps);
+            let faces = point_shadow_matrices(&l, &maps, 3);
             let mut seen = [false; 6];
             for dir in [[1.0, 0.3, -0.4], [-1.0, 0.5, 0.2], [0.2, 1.0, 0.6], [0.4, -1.0, 0.1], [-0.3, 0.7, 1.0], [0.9, -0.8, -1.0]] {
                 let p = Vec3::from(l.origin) + Vec3::from(dir) * 150.0;
@@ -2346,7 +2347,7 @@ mod tests {
     fn point_faces_overlap_by_what_their_filter_reads() {
         let l = light(LightKind::Point, true);
         let near = |maps: ShadowMaps, l: &Light, want: [f32; 2]| {
-            let got = maps.point_scale(l);
+            let got = maps.point_scale(l, 1);
             assert!(got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-6), "{maps:?}: {got:?} {want:?}");
         };
         let cot = |fov: f32| [1.0 / (fov * 0.5).to_radians().tan(); 2];
@@ -2408,7 +2409,7 @@ mod tests {
             get("g_LFeature_ShadowParams"),
             &[0.7, 0.0, r, r * 0.05, 0.7 / 3.0, 0.0, r, r * 0.05, 0.7, 40.0 / 3.0, 0.0, 0.0, 0.7, 4.0, 0.0, 0.0, 0.7, 1.5, 0.0, 0.0],
         );
-        let [x, y] = maps.point_scale(&lights[3]);
+        let [x, y] = maps.point_scale(&lights[3], shadow_tiles(&lights));
         near(get("g_LFeature_ShadowPointParams"), &[x, y, 0.7, 0.0]);
         for outer in [90.0, 170.0, f32::NAN] {
             assert!(penumbra(&spot(outer)).abs() < 1e-6, "{outer}");
@@ -2501,7 +2502,7 @@ mod tests {
             for near in [0.05, 1.0, 262_144.0, 1e6, f32::NAN] {
                 for axis in [[0.0; 3], [0.0, 1.0, 0.0], [f32::NAN; 3]] {
                     let l = |k| Light { radius: v, near, cones: [v, v], axis, up: [0.0, 1.0, 0.0], ..light(k, true) };
-                    let all = [vec![spot_shadow_matrix(&l(LightKind::Spot))], cascade_matrices(&l(LightKind::Directional), &CAM, 1024).to_vec(), point_shadow_matrices(&l(LightKind::Point), &soft(ShadowQuality::Ultra)).to_vec()].concat();
+                    let all = [vec![spot_shadow_matrix(&l(LightKind::Spot))], cascade_matrices(&l(LightKind::Directional), &CAM, 1024).to_vec(), point_shadow_matrices(&l(LightKind::Point), &soft(ShadowQuality::Ultra), 5).to_vec()].concat();
                     assert!(all.iter().all(|m| m.is_finite()), "{v} {near} {axis:?}: {all:?}");
                 }
             }

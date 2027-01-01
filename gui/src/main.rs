@@ -2099,6 +2099,27 @@ impl App {
                 info_tip(ui, "Smooths jagged edges on scene wallpapers using 2x, 4x, or 8x multisampling (clamped to what your GPU supports). Uses extra GPU memory when enabled; None uses zero extra memory.");
             });
             ui.horizontal(|ui| {
+                let l = ui.label("Shadows");
+                let cur = &mut self.settings.shadows;
+                egui::ComboBox::from_id_salt("shadows")
+                    .selected_text(model::SHADOW_QUALITY.iter().find(|s| s.0 == cur.as_str()).map_or("Medium", |s| s.1))
+                    .show_ui(ui, |ui| {
+                        for (v, n) in model::SHADOW_QUALITY {
+                            ui.selectable_value(cur, v.to_string(), n);
+                        }
+                    })
+                    .response
+                    .labelled_by(l.id);
+                info_tip(ui, "Shadow map detail for lit 3D scenes: Disabled turns shadows off with zero shadow-map memory; Low and Medium use 256 px tiles; High uses 512 px; Ultra uses 1024 px.");
+            });
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut self.settings.pcss, "Soft shadows (PCSS)");
+                if !matches!(self.settings.shadows.as_str(), "high" | "ultra") {
+                    ui.weak("(High or Ultra shadows only)");
+                }
+                info_tip(ui, "Percentage-closer soft shadows that blur shadow edges by distance from the caster. Active only when Shadows is set to High or Ultra.");
+            });
+            ui.horizontal(|ui| {
                 let l = ui.label("Process priority");
                 let cur = &mut self.settings.process_priority;
                 egui::ComboBox::from_id_salt("process_priority")

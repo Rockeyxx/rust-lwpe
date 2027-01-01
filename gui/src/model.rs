@@ -553,6 +553,8 @@ pub struct Settings {
     pub post_processing: String,
     pub resolution: String,
     pub msaa: String,
+    pub shadows: String,
+    pub pcss: bool,
     pub process_priority: String,
     pub media_blocklist: Vec<String>,
     pub audio_input_device: String,
@@ -608,6 +610,15 @@ pub const TEXTURE_RESOLUTION: [(&str, &str); 3] = [("full", "High Quality"), ("h
 
 /// Wallpaper Engine's Anti-aliasing levels (`msaa` in `config.json`): settings value and name.
 pub const MSAA: [(&str, &str); 4] = [("none", "None"), ("x2", "MSAA x2"), ("x4", "MSAA x4"), ("x8", "MSAA x8")];
+
+/// Wallpaper Engine's Shadows levels (`shadows` in `config.json`): settings value and name.
+pub const SHADOW_QUALITY: [(&str, &str); 5] = [
+    ("disabled", "Disabled"),
+    ("low", "Low"),
+    ("medium", "Medium"),
+    ("high", "High"),
+    ("ultra", "Ultra"),
+];
 
 /// Wallpaper Engine's Process priority levels (`processpriority` in `config.json`): settings value and name.
 pub const PROCESS_PRIORITY: [(&str, &str); 2] = [("normal", "Normal"), ("belownormal", "Below normal")];
@@ -694,7 +705,7 @@ pub fn parse_pactl_sources(output: &str) -> Vec<String> {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { fix_for_kde: false, override_wallpaper: true, fps: 30.0, output: String::new(), discrete_gpu: false, pause_vram: false, show_tray_icon: true, wallpaper_engine: String::new(), muted: true, audio_output_device: None, playback: ["play", "pause", "stop", "mute", "play", "stop"].map(String::from), playback_screens: "each".into(), application_rules: Vec::new(), post_processing: "enabled".into(), resolution: "full".into(), msaa: "none".into(), process_priority: "normal".into(), media_blocklist: Vec::new(), audio_input_device: AUDIO_INPUT_DEFAULT_DEVICE.into(), audio_input_volume: AUDIO_INPUT_DEFAULT_VOLUME, audio_input_threshold: AUDIO_INPUT_DEFAULT_THRESHOLD, displays: Value::Null, hotkeys: Vec::new(), keys: Default::default() }
+        Self { fix_for_kde: false, override_wallpaper: true, fps: 30.0, output: String::new(), discrete_gpu: false, pause_vram: false, show_tray_icon: true, wallpaper_engine: String::new(), muted: true, audio_output_device: None, playback: ["play", "pause", "stop", "mute", "play", "stop"].map(String::from), playback_screens: "each".into(), application_rules: Vec::new(), post_processing: "enabled".into(), resolution: "full".into(), msaa: "none".into(), shadows: "medium".into(), pcss: false, process_priority: "normal".into(), media_blocklist: Vec::new(), audio_input_device: AUDIO_INPUT_DEFAULT_DEVICE.into(), audio_input_volume: AUDIO_INPUT_DEFAULT_VOLUME, audio_input_threshold: AUDIO_INPUT_DEFAULT_THRESHOLD, displays: Value::Null, hotkeys: Vec::new(), keys: Default::default() }
     }
 }
 
@@ -717,6 +728,8 @@ impl Settings {
             post_processing: v.get("post_processing").and_then(Value::as_str).filter(|p| POST_PROCESSING.iter().any(|l| l.0 == *p)).unwrap_or(&d.post_processing).to_string(),
             resolution: v.get("resolution").and_then(Value::as_str).filter(|r| TEXTURE_RESOLUTION.iter().any(|l| l.0 == *r)).unwrap_or(&d.resolution).to_string(),
             msaa: v.get("msaa").and_then(Value::as_str).filter(|m| MSAA.iter().any(|l| l.0 == *m)).unwrap_or(&d.msaa).to_string(),
+            shadows: v.get("shadows").and_then(Value::as_str).filter(|s| SHADOW_QUALITY.iter().any(|l| l.0 == *s)).unwrap_or(&d.shadows).to_string(),
+            pcss: v.get("pcss").and_then(Value::as_bool).unwrap_or(d.pcss),
             process_priority: v.get("process_priority").and_then(Value::as_str).filter(|p| PROCESS_PRIORITY.iter().any(|l| l.0 == *p)).unwrap_or(&d.process_priority).to_string(),
             media_blocklist: parse_media_blocklist_json(v.get("media_blocklist")),
             audio_input_device: sanitize_audio_input_device(v.get("audioinputdevice").and_then(Value::as_str)),
@@ -774,6 +787,8 @@ impl Settings {
             "post_processing": self.post_processing,
             "resolution": self.resolution,
             "msaa": self.msaa,
+            "shadows": self.shadows,
+            "pcss": self.pcss,
             "process_priority": self.process_priority,
             "media_blocklist": normalize_media_blocklist(self.media_blocklist.iter().map(String::as_str)),
             "audioinputdevice": sanitize_audio_input_device(Some(&self.audio_input_device)),
@@ -1609,6 +1624,30 @@ malformed line without tabs
             assert_eq!(Settings::from_json(&json!({"msaa": bad})).msaa, "none", "{bad}");
         }
         assert!(!needs_restart(&d, &Settings::from_json(&json!({"msaa": "none"}))));
+    }
+
+    #[test]
+    fn shadows_and_pcss_round_trip_and_restart_the_daemon() {
+        let d = Settings::default();
+        assert_eq!(d.shadows, "medium");
+        assert!(!d.pcss);
+        assert_eq!(d.to_json()["shadows"], "medium");
+        assert_eq!(d.to_json()["pcss"], false);
+        for lvl in ["disabled", "low", "high", "ultra"] {
+            let s = Settings { shadows: lvl.into(), ..d.clone() };
+            assert_eq!(s.to_json()["shadows"], lvl);
+            assert_eq!(Settings::from_json(&s.to_json()), s);
+            assert!(needs_restart(&d, &s));
+        }
+        let s = Settings { shadows: "high".into(), pcss: true, ..d.clone() };
+        assert_eq!(s.to_json()["pcss"], true);
+        assert_eq!(Settings::from_json(&s.to_json()), s);
+        assert!(needs_restart(&d, &s));
+        for bad in [json!("off"), json!("HIGH"), json!(3)] {
+            assert_eq!(Settings::from_json(&json!({"shadows": bad})).shadows, "medium", "{bad}");
+        }
+        assert!(!Settings::from_json(&json!({"pcss": "yes"})).pcss);
+        assert!(!needs_restart(&d, &Settings::from_json(&json!({"shadows": "medium", "pcss": false}))));
     }
 
     #[test]
