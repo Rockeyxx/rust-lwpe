@@ -2,7 +2,7 @@
 
 This list compares rust-lwpe with Wallpaper Engine 2.8.42 (its settings, its SceneScript API and the scenes in one Workshop library). It was last counted after v1.17.0.
 
-On `main` after Batch 18: 58 features, 50 done, 3 partly done and 5 missing, so 89% is done and 11% is still to do. Most of the remaining gaps are optional 3D rendering effects.
+On `main` after Batch 19 (Soft shadows): 58 features, 51 done, 3 partly done and 4 missing, so 91% is done and 9% is still to do. Most of the remaining gaps are optional 3D rendering effects.
 
 Each feature counts as 1 when it is done, as 0.5 when only part of it is done, and as 0 when it is missing. Not counted: Windows-only settings, the editor, browsing the Workshop (Steam does that), application wallpapers, Take screenshot and the wallpaper and lock screen image.
 
@@ -33,7 +33,7 @@ Each feature counts as 1 when it is done, as 0.5 when only part of it is done, a
 | Perspective image layers | done | |
 | Light-shaft layers (`shape` layers) | done | |
 | Camera paths and camera fade | done | `camera.paths`, `general.camerafade`, camera layers with `path` files (`loop`, `mirror`, `single`, `timeofday`), `globalanimations` shared clocks, path `events` firing `animationEvent`, camera-layer animation by script or timeline, turning a 2D view, queue options, and the `ICamera`/`ICameraPath`/`cameraEvent` SceneScript API (`random` path start option is not built) |
-| Soft shadows (PCSS) | missing | |
+| Soft shadows (PCSS) | done | five shadow quality levels (`disabled`, `low`, `medium`, `high`, `ultra`) and optional `pcss` percentage-closer soft shadows at High and Ultra (Settings > Shadows and Soft shadows (PCSS)); falls back to the fixed shadow filter when a custom shader uses all ten texture slots or a toon shading gradient |
 | Ambient occlusion (SSAO) | missing | |
 | Volumetric lighting | missing | |
 | Reflections | missing | |

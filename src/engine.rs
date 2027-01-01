@@ -524,6 +524,8 @@ pub struct Engine {
     pub post_processing: scene::PostProcessing,
     pub texture_resolution: TextureResolution,
     pub msaa: Msaa,
+    pub shadow_quality: crate::scene::ShadowQuality,
+    pub shadow_pcss: bool,
     pub audio_output_device: Option<String>,
     pub audio_input: crate::audio::AudioInputSettings,
     recording_enabled: bool,
@@ -963,6 +965,8 @@ impl Engine {
             post_processing: Default::default(),
             texture_resolution: Default::default(),
             msaa: Default::default(),
+            shadow_quality: Default::default(),
+            shadow_pcss: false,
             audio_output_device: None,
             audio_input: Default::default(),
             recording_enabled: true,
@@ -1030,6 +1034,8 @@ impl Engine {
             post_processing: Default::default(),
             texture_resolution: Default::default(),
             msaa: Default::default(),
+            shadow_quality: Default::default(),
+            shadow_pcss: false,
             audio_output_device: None,
             audio_input: Default::default(),
             recording_enabled: true,
@@ -1506,7 +1512,7 @@ impl Engine {
         let t0 = Instant::now();
         let exhausted = self.is_vram_paused();
         let out = self.out_size(gi);
-        let (fps, post_processing, texture_resolution, msaa) = (self.fps, self.post_processing, self.texture_resolution, self.msaa);
+        let (fps, post_processing, texture_resolution, msaa, shadow_quality, shadow_pcss) = (self.fps, self.post_processing, self.texture_resolution, self.msaa, self.shadow_quality, self.shadow_pcss);
         let audio_input = self.audio_input.clone();
         let props = self.wallpaper_props(dir);
         let muted = self.group_muted(&self.groups[gi]);
@@ -1535,6 +1541,8 @@ impl Engine {
             (_, Some((assets, sc))) => {
                 w.renderer.texture_resolution = texture_resolution;
                 w.renderer.msaa = msaa;
+                w.renderer.shadow_quality = shadow_quality;
+                w.renderer.shadow_pcss = shadow_pcss;
                 w.renderer.audio_input = audio_input;
                 w.renderer.set_audio_recording(recording_enabled);
                 w.renderer.load(gpu, &sc, &assets, out, fps)?;

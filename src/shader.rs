@@ -1,7 +1,7 @@
 //! Translates Wallpaper Engine HLSL-flavored GLSL shaders to Vulkan `#version 450`
 //! and compiles them to disk-cached SPIR-V on demand via `glslc`.
 
-use crate::scene::{Assets, Light, LightKind};
+use crate::scene::{Assets, Light, LightKind, ShadowQuality};
 use glam::{Mat4, Vec3, Vec4};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -10,6 +10,13 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 const CACHE_VER: u32 = 5;
+
+/// Texture bindings a pass has: `g_Texture0` to `g_Texture9`.
+const TEXTURE_SLOTS: u32 = 10;
+
+/// PCSS's plain sampler of the shadow atlas in common_pbr_2.h, and the texture name `default_textures` gives it.
+const RAW_ATLAS_SAMPLER: &str = "g_TextureShadowAtlasRaw";
+pub const RAW_ATLAS: &str = "_rt_shadowAtlasRaw";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UniformTy {
@@ -212,7 +219,7 @@ impl CompiledShader {
 /// The light uniforms PerformLighting_V1 reads, packed as wallpaper64.exe packs them: color times intensity with
 /// radius in `.w`, then position and direction with exponent or cone cosines in `.w`. `g_LFeature_ShadowProjection`
 /// follows the camera, so `shadow_projections` makes it every frame.
-pub fn light_uniforms(lights: &[Light]) -> Vec<(&'static str, Vec<f32>)> {
+pub fn light_uniforms(lights: &[Light], maps: &ShadowMaps) -> Vec<(&'static str, Vec<f32>)> {
     let mut out: Vec<(&'static str, Vec<f32>)> = vec![];
     let mut push = |name, v: [f32; 4]| match out.iter_mut().find(|(n, _)| *n == name) {
         Some((_, vals)) => vals.extend(v),
@@ -223,11 +230,23 @@ pub fn light_uniforms(lights: &[Light]) -> Vec<(&'static str, Vec<f32>)> {
     let flat = tiles - points.clone().count();
     for tile in projection_tiles(lights) {
         // the shader reads no transform for a cookie without a shadow
-        push("g_LFeature_ShadowProjectionTransform", tile.map_or([0.0, 0.0, 1.0, 1.0], |k| shadow_tile(k, tiles as f32)));
+        push("g_LFeature_ShadowProjectionTransform", tile.map_or([0.0, 0.0, 1.0, 1.0], |k| maps.tile(k, tiles)));
+    }
+    for l in projected(lights, LightKind::Spot) {
+        // the perspective's z and w rows: w is always -z
+        let m = spot_perspective(l);
+        push("g_LFeature_ShadowParams", [penumbra(l), 0.0, m.z_axis.z, m.w_axis.z]);
+    }
+    for l in projected(lights, LightKind::Directional) {
+        for (size, depth) in cascade_sizes(l) {
+            push("g_LFeature_ShadowParams", [penumbra(l), depth / size, 0.0, 0.0]);
+        }
     }
     for (k, l) in points.enumerate() {
+        let [x, y] = maps.point_scale(l, tiles);
         push("g_LFeature_ShadowPointProjection", point_shadow_projection(l));
-        push("g_LFeature_ShadowPointProjectionTransform", shadow_tile(flat + k, tiles as f32));
+        push("g_LFeature_ShadowPointProjectionTransform", maps.tile(flat + k, tiles));
+        push("g_LFeature_ShadowPointParams", [x, y, penumbra(l), 0.0]);
     }
     for l in lights {
         let ([r, g, b], [x, y, z], [ax, ay, az], [ex, ey, ez]) = (l.color, l.origin, l.axis, l.end);
@@ -266,6 +285,108 @@ pub struct ShadowCam {
     pub ortho: bool,
 }
 
+/// How a loaded scene draws its shadow maps: WE's two shadow settings and the widest image the GPU allows.
+#[derive(Clone, Copy, Debug)]
+pub struct ShadowMaps {
+    pub quality: ShadowQuality,
+    /// WE's Soft shadows (PCSS) setting, which does nothing below High.
+    pub pcss: bool,
+    pub max_side: u32,
+}
+
+impl Default for ShadowMaps {
+    /// WE's default settings, on the smallest limit a Vulkan device may have.
+    fn default() -> Self {
+        Self { quality: ShadowQuality::default(), pcss: false, max_side: 4096 }
+    }
+}
+
+impl ShadowMaps {
+    /// Whether shaders filter with PCSS (wallpaper64.exe 2.9.74 0x1401c80d5: on, and quality 3 or more).
+    pub fn soft(&self) -> bool {
+        self.pcss && self.quality >= ShadowQuality::High
+    }
+
+    /// A shadow tile's side in `_rt_shadowAtlas` (wallpaper64.exe 2.9.74 0x14028dfd0).
+    pub fn side(&self) -> u32 {
+        match self.quality {
+            ShadowQuality::High => 512,
+            ShadowQuality::Ultra => 1024,
+            _ => 256,
+        }
+    }
+
+    /// Effective shadow tile side for `tiles` tiles so both atlas width and height fit within `max_side`.
+    pub fn tile_side(&self, tiles: usize) -> u32 {
+        let limit = self.max_side.max(1);
+        let mut s = self.side().min(limit).max(1);
+        let need = tiles.max(1);
+        while s > 1 {
+            let per_axis = (limit / s) as usize;
+            if per_axis.saturating_mul(per_axis) >= need {
+                break;
+            }
+            s /= 2;
+        }
+        s.max(1)
+    }
+
+    /// Columns and rows of an atlas with `tiles` tiles: one row, unless the GPU allows no image that wide.
+    fn grid(&self, tiles: usize) -> [usize; 2] {
+        let s = self.tile_side(tiles);
+        let max_cols = (self.max_side.max(1) / s).max(1) as usize;
+        let cols = tiles.clamp(1, max_cols);
+        [cols, tiles.div_ceil(cols).max(1)]
+    }
+
+    pub fn atlas_size(&self, tiles: usize) -> [u32; 2] {
+        let s = self.tile_side(tiles);
+        self.grid(tiles).map(|n| n as u32 * s)
+    }
+
+    /// Tile `k` of `tiles` in `_rt_shadowAtlas`, in atlas uv: offset in `.xy`, scale in `.zw`.
+    pub fn tile(&self, k: usize, tiles: usize) -> [f32; 4] {
+        let [cols, rows] = self.grid(tiles);
+        [(k % cols) as f32 / cols as f32, (k / cols) as f32 / rows as f32, 1.0 / cols as f32, 1.0 / rows as f32]
+    }
+
+    /// `projectionScale` of CalculateProjectedCoordsPoint (wallpaper64.exe 2.9.74 0x14028e5a6). A face sees a little
+    /// over 90 degrees, so its filter has texels past the face's edge; PCSS widens that by the radius it can search.
+    pub fn point_scale(&self, l: &Light, tiles: usize) -> [f32; 2] {
+        let (fov, radius) = match self.quality {
+            ShadowQuality::High => (92f32, 12.0),
+            ShadowQuality::Ultra => (91.2, 24.0),
+            _ => (94.0, 0.0),
+        };
+        let scale = 1.0 / (fov * 0.5).to_radians().tan();
+        let reach = penumbra(l) * radius;
+        if !self.soft() || reach <= 0.0 {
+            return [scale; 2];
+        }
+        // a face is half a tile wide and a third high; use the actual clamped tile side
+        let side = self.tile_side(tiles.max(1));
+        [2, 3].map(|n| {
+            let texels = (side / n).max(4) as f32;
+            scale.min(1.0 - 2.0 * (reach.min((texels - 2.0) * 0.25) + 1.0) / texels)
+        })
+    }
+}
+
+/// A light's `penumbra` as the shader reads it, a fraction of PCSS's largest radius (wallpaper64.exe 2.9.74
+/// 0x140178700). Spot cones wider than 30 degrees get less, as their shadow maps cover more (0x140186f08).
+fn penumbra(l: &Light) -> f32 {
+    let base = l.penumbra * 0.7;
+    match l.kind {
+        LightKind::Point => base * 0.5,
+        LightKind::Spot => {
+            let cos = l.cones[1].to_radians().cos();
+            let cot = cos / (1.0 - cos * cos).max(1e-6).sqrt();
+            base * (cot / 3f32.sqrt()).max(0.0).min(1.0)
+        }
+        _ => base,
+    }
+}
+
 /// The light's right, up and forward axes, orthonormal for any input.
 fn light_axes(l: &Light) -> [Vec3; 3] {
     let f = Vec3::from(l.axis).normalize_or(Vec3::NEG_Z);
@@ -278,35 +399,44 @@ fn light_view([r, u, f]: [Vec3; 3], eye: Vec3) -> Mat4 {
     Mat4::from_cols(Vec4::new(r.x, u.x, -f.x, 0.0), Vec4::new(r.y, u.y, -f.y, 0.0), Vec4::new(r.z, u.z, -f.z, 0.0), Vec4::new(-r.dot(eye), -u.dot(eye), f.dot(eye), 1.0))
 }
 
-/// A square perspective with depth 0..1, `h` being the cotangent of half its field of view. It ends at the light's radius.
-fn light_perspective(l: &Light, h: f32) -> Mat4 {
+/// A perspective with depth 0..1, `x` and `y` being the cotangents of half its fields of view. It ends at the light's radius.
+fn light_perspective(l: &Light, [x, y]: [f32; 2]) -> Mat4 {
     let near = if l.near.is_finite() { l.near.clamp(0.05, 1e6) } else { 0.05 };
     let far = l.radius.max(near + 0.01_f32.max(near * 1e-3)).min(1e7);
     let r = far / (near - far);
-    Mat4::from_cols(Vec4::new(h, 0.0, 0.0, 0.0), Vec4::new(0.0, h, 0.0, 0.0), Vec4::new(0.0, 0.0, r, -1.0), Vec4::new(0.0, 0.0, r * near, 0.0))
+    Mat4::from_cols(Vec4::new(x, 0.0, 0.0, 0.0), Vec4::new(0.0, y, 0.0, 0.0), Vec4::new(0.0, 0.0, r, -1.0), Vec4::new(0.0, 0.0, r * near, 0.0))
 }
 
 /// A shadowed or cookie spot light's world-to-clip matrix, as wallpaper64.exe 0x14025d420 builds it: a square
 /// perspective with fov twice the outer cone.
 pub fn spot_shadow_matrix(l: &Light) -> Mat4 {
+    spot_perspective(l) * light_view(light_axes(l), l.origin.into())
+}
+
+fn spot_perspective(l: &Light) -> Mat4 {
     // a cone of 90 degrees or more has no such perspective
     let half = l.cones[1].max(0.1).min(89.0);
-    light_perspective(l, 1.0 / half.to_radians().tan()) * light_view(light_axes(l), l.origin.into())
+    light_perspective(l, [1.0 / half.to_radians().tan(); 2])
+}
+
+/// The side of each cascade's square and its depth range (wallpaper64.exe 2.9.74 0x14028def0).
+fn cascade_sizes(l: &Light) -> [(f32, f32); 3] {
+    let [c0, c1, c2] = l.cascades;
+    [(c0, 4.0 * c1), (c1, 4.0 * c1), (c2, (1.5 * c2).max(4.0 * c1))]
 }
 
 /// A shadowed directional light's world-to-shadow-clip matrices, near to far, as wallpaper64.exe 2.9.23 builds them
 /// from 0x140187020 and 0x14028d540: squares that start at the camera, seen along the light.
-pub fn cascade_matrices(l: &Light, cam: &ShadowCam) -> [Mat4; 3] {
-    let [c0, c1, c2] = l.cascades;
+pub fn cascade_matrices(l: &Light, cam: &ShadowCam, tile_side: u32) -> [Mat4; 3] {
     let axes @ [r, u, f] = light_axes(l);
     let ahead = cam.forward - f * cam.forward.dot(f);
-    [(c0, 4.0 * c1), (c1, 4.0 * c1), (c2, (1.5 * c2).max(4.0 * c1))].map(|(size, depth)| {
+    cascade_sizes(l).map(|(size, depth)| {
         let mut center = cam.eye + ahead * (size * 0.5);
         if cam.ortho {
             center.z = 0.0;
         }
         // moving by whole texels keeps shadow edges from crawling with the camera
-        let texel = size / SHADOW_TILE as f32;
+        let texel = size / tile_side as f32;
         let center = center - u * u.dot(center).rem_euclid(texel) - r * r.dot(center).rem_euclid(texel);
         let ortho = Mat4::from_cols(Vec4::X * (2.0 / size), Vec4::Y * (2.0 / size), Vec4::Z * (-1.0 / depth), Vec4::new(0.0, 0.0, 0.5, 1.0));
         ortho * light_view(axes, center)
@@ -319,8 +449,9 @@ fn projected(lights: &[Light], kind: LightKind) -> impl Iterator<Item = &Light> 
 }
 
 /// The `g_LFeature_ShadowProjection` matrices: one per shadowed or cookie spot light, then three per directional light.
-pub fn shadow_projections(lights: &[Light], cam: &ShadowCam) -> Vec<Mat4> {
-    projected(lights, LightKind::Spot).map(spot_shadow_matrix).chain(projected(lights, LightKind::Directional).flat_map(|l| cascade_matrices(l, cam))).collect()
+pub fn shadow_projections(lights: &[Light], cam: &ShadowCam, maps: &ShadowMaps) -> Vec<Mat4> {
+    let side = maps.tile_side(shadow_tiles(lights));
+    projected(lights, LightKind::Spot).map(spot_shadow_matrix).chain(projected(lights, LightKind::Directional).flat_map(|l| cascade_matrices(l, cam, side))).collect()
 }
 
 /// The atlas tile of each `shadow_projections` matrix; a cookie without a shadow has none.
@@ -330,22 +461,16 @@ pub fn projection_tiles(lights: &[Light]) -> Vec<Option<usize>> {
     projected(lights, LightKind::Spot).map(|l| l.shadow).chain(cascades).map(|shadow| if shadow { next.next() } else { None }).collect()
 }
 
-/// `projectionScale` of CalculateProjectedCoordsPoint: each face sees 94 degrees at WE's Shadows setting Low or Medium
-/// (wallpaper64.exe 0x14028dbd7), so its filter has texels past the face's edge.
-pub fn point_shadow_scale() -> f32 {
-    1.0 / 47f32.to_radians().tan()
-}
-
 /// `g_LFeature_ShadowPointProjection`: the entries of a face's perspective that turn view z into depth.
 pub fn point_shadow_projection(l: &Light) -> [f32; 4] {
-    let m = light_perspective(l, point_shadow_scale());
+    let m = light_perspective(l, [1.0; 2]);
     [m.z_axis.z, m.w_axis.z, m.z_axis.w, m.w_axis.w]
 }
 
 /// A shadowed point light's world-to-shadow-clip matrices: +x, -x, +y, -y, +z, -z, each with the axes
 /// CalculateProjectedCoordsPoint reads that face with.
-pub fn point_shadow_matrices(l: &Light) -> [Mat4; 6] {
-    let proj = light_perspective(l, point_shadow_scale());
+pub fn point_shadow_matrices(l: &Light, maps: &ShadowMaps, tiles: usize) -> [Mat4; 6] {
+    let proj = light_perspective(l, maps.point_scale(l, tiles));
     [
         [Vec3::Z, Vec3::Y, Vec3::X],
         [Vec3::NEG_Z, Vec3::Y, Vec3::NEG_X],
@@ -365,15 +490,6 @@ pub fn point_shadow_face_rect(face: usize) -> [f32; 4] {
 /// How many tiles a scene's shadow atlas has: spot lights, three cascades per directional light, then point lights.
 pub fn shadow_tiles(lights: &[Light]) -> usize {
     lights.iter().filter(|l| l.shadow).map(|l| if l.kind == LightKind::Directional { 3 } else { 1 }).sum()
-}
-
-/// A shadow tile's side in `_rt_shadowAtlas` at WE's Shadows setting Low or Medium (wallpaper64.exe 0x14025d3e0).
-pub const SHADOW_TILE: u32 = 256;
-
-/// Shadow tile k of n in `_rt_shadowAtlas`: offset in `.xy`, scale in `.zw`.
-// shortcut: tiles sit in one row; WE packs rectangles, which only differs past a few lights
-pub fn shadow_tile(k: usize, n: f32) -> [f32; 4] {
-    [k as f32 / n, 0.0, 1.0 / n, 1.0]
 }
 
 /// The combos wallpaper64.exe sets to a scene's light counts: every light of a kind, then those with a shadow map or a
@@ -397,28 +513,18 @@ fn lighting_v1([np, ns, nt, nd, nss, nps, nds, nsc, nssc]: [usize; 9]) -> String
                 vec3 specularTint, vec3 baseReflectance, float roughness, float metallic) { return vec3(0.0); }\n"
             .into();
     }
-    let kinds: [(usize, &[&str], &str); 4] = [
-        (np, &["g_LPoint_Color", "g_LPoint_Origin"],
-            "vec3 lightDelta = g_LPoint_Origin[i].xyz - worldPos;\n\
-            light += ComputePBRLightShadow(normal, lightDelta, viewVector, color, g_LPoint_Color[i].rgb, g_LPoint_Color[i].w, g_LPoint_Origin[i].w, specularTint, ambient, roughness, metallic, 1.0);"),
-        (ns, &["g_LSpot_Color", "g_LSpot_Origin", "g_LSpot_Direction", "g_LSpot_Exponent"],
-            "vec3 lightDelta = g_LSpot_Origin[i].xyz - worldPos;\n\
-            float spotCookie = -dot(normalize(lightDelta), g_LSpot_Direction[i].xyz);\n\
-            spotCookie = smoothstep(g_LSpot_Direction[i].w, g_LSpot_Origin[i].w, spotCookie);\n\
-            light += ComputePBRLightShadow(normal, lightDelta, viewVector, color, g_LSpot_Color[i].rgb * spotCookie, g_LSpot_Color[i].w, g_LSpot_Exponent[i].x, specularTint, ambient, roughness, metallic, 1.0);"),
-        (nt, &["g_LTube_Color", "g_LTube_OriginA", "g_LTube_OriginB"],
-            "vec3 lightDelta = PointSegmentDelta(worldPos, g_LTube_OriginA[i].xyz, g_LTube_OriginB[i].xyz);\n\
-            light += ComputePBRLightShadow(normal, lightDelta, viewVector, color, g_LTube_Color[i].rgb, g_LTube_Color[i].w, g_LTube_OriginA[i].w, specularTint, ambient, roughness, metallic, 1.0);"),
-        (nd, &["g_LDirectional_Color", "g_LDirectional_Direction"],
-            "light += ComputePBRLightShadowInfinite(normal, g_LDirectional_Direction[i].xyz, viewVector, color, g_LDirectional_Color[i].rgb, specularTint, ambient, roughness, metallic, 1.0);"),
+    let kinds: [(usize, &[&str]); 4] = [
+        (np, &["g_LPoint_Color", "g_LPoint_Origin"]),
+        (ns, &["g_LSpot_Color", "g_LSpot_Origin", "g_LSpot_Direction", "g_LSpot_Exponent"]),
+        (nt, &["g_LTube_Color", "g_LTube_OriginA", "g_LTube_OriginB"]),
+        (nd, &["g_LDirectional_Color", "g_LDirectional_Direction"]),
     ];
     let mut s = String::new();
-    for (n, names, _) in kinds.iter().filter(|k| k.0 > 0) {
+    for (n, names) in kinds.iter().filter(|k| k.0 > 0) {
         for name in names.iter() {
             s += &format!("uniform vec4 {name}[{n}];\n");
         }
     }
-    s += "vec3 PerformLighting_V1(vec3 worldPos, vec3 color, vec3 normal, vec3 viewVector, vec3 specularTint, vec3 ambient, float roughness, float metallic)\n{\n\tvec3 light = CAST3(0.0);\n";
     // the spot lights run in this order, each loop going on from the last one's index
     let shadow_cookies = nssc.min(ns);
     let cookies = shadow_cookies + nsc.min(ns - shadow_cookies);
@@ -426,52 +532,134 @@ fn lighting_v1([np, ns, nt, nd, nss, nps, nds, nsc, nssc]: [usize; 9]) -> String
     let (nps, nds) = (nps.min(np), nds.min(nd));
     if spots + nds > 0 {
         let n = spots + 3 * nds;
-        s += &format!("uniform mat4 g_LFeature_ShadowProjection[{n}];\nuniform vec4 g_LFeature_ShadowProjectionTransform[{n}];\n");
+        s += &format!(
+            "uniform mat4 g_LFeature_ShadowProjection[{n}];\nuniform vec4 g_LFeature_ShadowProjectionTransform[{n}];\n\
+            #if SHADOW_PCSS_ACTIVE\nuniform vec4 g_LFeature_ShadowParams[{n}];\n#endif\n"
+        );
     }
     if nps > 0 {
-        s += &format!("uniform vec4 g_LFeature_ShadowPointProjection[{nps}];\nuniform vec4 g_LFeature_ShadowPointProjectionTransform[{nps}];\n");
+        s += &format!(
+            "uniform vec4 g_LFeature_ShadowPointProjection[{nps}];\nuniform vec4 g_LFeature_ShadowPointProjectionTransform[{nps}];\n\
+            uniform vec4 g_LFeature_ShadowPointParams[{nps}];\n"
+        );
     }
-    // WE's shadow templates; common_pbr_2.h takes PCSS inputs that only its PCSS path reads, zero here
-    let scale = point_shadow_scale();
-    let point = format!(
-        "vec4 projectedCoords = CalculateProjectedCoordsPoint(worldPos, g_LPoint_Origin[i].xyz, CAST2({scale:.7}), g_LFeature_ShadowPointProjection[i], g_LFeature_ShadowPointProjectionTransform[i]);\n\
-        float shadowFactor = PerformPointShadowMapping(projectedCoords, g_LFeature_ShadowPointProjectionTransform[i], g_LFeature_ShadowPointProjection[i], 0.0, CAST2(0.0), CAST3(0.0), CAST3(0.0));\n"
+    // common_pbr_2.h decides SHADOW_PCSS_ACTIVE, and ignores the PCSS inputs without it
+    s += "vec3 PerformLighting_V1(vec3 worldPos, vec3 color, vec3 normal, vec3 viewVector, vec3 specularTint, vec3 ambient, float roughness, float metallic)\n{\n\
+        vec3 light = CAST3(0.0);\n\
+        vec2 shadowNoisePosition = CAST2(0.0);\n\
+        #if SHADOW_PCSS_ACTIVE\n\
+        vec3 shadowWorldPosDx = ddx(worldPos);\n\
+        vec3 shadowWorldPosDy = ddy(worldPos);\n\
+        shadowNoisePosition = gl_FragCoord.xy;\n\
+        #endif\n";
+    // WE's 2.9.74 templates, with a uniform array per kind of light where it reads its light clusters
+    let facing = "#if SHADOW_PCSS_ACTIVE\n\
+        float distanceSquared = dot(lightDelta, lightDelta);\n\
+        float inverseLightDistance = inversesqrt(max(distanceSquared, 1.0e-20));\n\
+        float lightDistance = distanceSquared * inverseLightDistance;\n\
+        vec3 normalizedLightDelta = lightDelta * inverseLightDistance;\n\
+        float dNL = GetShadowLightNormalFactor(normal, normalizedLightDelta);\n\
+        if (dNL <= 0.0) continue;\n\
+        #endif\n";
+    let shade = |light: &str, factor: &str| {
+        format!(
+            "#if SHADOW_PCSS_ACTIVE\n\
+            light += ComputePBRLightShadow(normal, normalizedLightDelta, viewVector, color, {light}, specularTint, ambient, roughness, metallic, {factor}, lightDistance, dNL);\n\
+            #else\n\
+            light += ComputePBRLightShadow(normal, lightDelta, viewVector, color, {light}, specularTint, ambient, roughness, metallic, {factor});\n\
+            #endif"
+        )
+    };
+    let point = |shadow: &str, factor: &str| {
+        let light = shade("g_LPoint_Color[i].rgb, g_LPoint_Color[i].w, g_LPoint_Origin[i].w", factor);
+        format!("vec3 lightDelta = g_LPoint_Origin[i].xyz - worldPos;\n{facing}{shadow}{light}")
+    };
+    let point_coords = |pos: &str| {
+        format!("CalculateProjectedCoordsPoint({pos}, g_LPoint_Origin[i].xyz, g_LFeature_ShadowPointParams[i].xy, g_LFeature_ShadowPointProjection[i], g_LFeature_ShadowPointProjectionTransform[i])")
+    };
+    let point_shadow = format!(
+        "vec4 projectedCoords = {};\n\
+        vec3 projectedCoordsDx = CAST3(0.0);\n\
+        vec3 projectedCoordsDy = CAST3(0.0);\n\
+        #if SHADOW_PCSS_ACTIVE\n\
+        projectedCoordsDx = {}.xyz - projectedCoords.xyz;\n\
+        projectedCoordsDy = {}.xyz - projectedCoords.xyz;\n\
+        #endif\n\
+        float shadowFactor = PerformPointShadowMapping(projectedCoords, g_LFeature_ShadowPointProjectionTransform[i], g_LFeature_ShadowPointProjection[i], g_LFeature_ShadowPointParams[i].z, shadowNoisePosition, projectedCoordsDx, projectedCoordsDy);\n",
+        point_coords("worldPos"),
+        point_coords("worldPos + shadowWorldPosDx"),
+        point_coords("worldPos + shadowWorldPosDy"),
     );
+    let spot = |tint: &str, shadow: &str, factor: &str| {
+        let light = shade(&format!("g_LSpot_Color[i].rgb * {tint}, g_LSpot_Color[i].w, g_LSpot_Exponent[i].x"), factor);
+        format!(
+            "vec3 lightDelta = g_LSpot_Origin[i].xyz - worldPos;\n{facing}\
+            float spotCookie = -dot(normalize(lightDelta), g_LSpot_Direction[i].xyz);\n\
+            spotCookie = smoothstep(g_LSpot_Direction[i].w, g_LSpot_Origin[i].w, spotCookie);\n{shadow}{light}"
+        )
+    };
+    let unlit = "#if SHADOW_PCSS_ACTIVE\nif (spotCookie <= 0.0) continue;\n#endif\n";
     let project = "vec3 projectedCoords = CalculateProjectedCoords(worldPos, g_LFeature_ShadowProjection[i]);\n";
-    let spot = "float shadowFactor = PerformShadowMapping(projectedCoords, g_LFeature_ShadowProjectionTransform[i], CAST4(0.0), 0.0, CAST2(0.0), CAST3(0.0), CAST3(0.0));\n";
+    // a spot light's ShadowParams hold its penumbra and the z row of its perspective, whose w row is always -z
+    let spot_shadow = "vec4 projectionInfo = CAST4(0.0);\n\
+        float penumbra = 0.0;\n\
+        vec3 projectedCoordsDx = CAST3(0.0);\n\
+        vec3 projectedCoordsDy = CAST3(0.0);\n\
+        #if SHADOW_PCSS_ACTIVE\n\
+        projectionInfo = vec4(g_LFeature_ShadowParams[i].zw, -1.0, 0.0);\n\
+        penumbra = g_LFeature_ShadowParams[i].x;\n\
+        projectedCoordsDx = CalculateProjectedCoords(worldPos + shadowWorldPosDx, g_LFeature_ShadowProjection[i]) - projectedCoords;\n\
+        projectedCoordsDy = CalculateProjectedCoords(worldPos + shadowWorldPosDy, g_LFeature_ShadowProjection[i]) - projectedCoords;\n\
+        #endif\n\
+        float shadowFactor = PerformShadowMapping(projectedCoords, g_LFeature_ShadowProjectionTransform[i], projectionInfo, penumbra, shadowNoisePosition, projectedCoordsDx, projectedCoordsDy);\n";
+    // the cookie stands in for the cone, except in shaders that declare no sampler for it (fluidsimulation_combine)
+    let cookie = format!(
+        "{project}#ifdef COOKIE_SAMPLER\n\
+        vec3 colorCookie = texSample2D(COOKIE_SAMPLER, projectedCoords.xy).rgb;\n\
+        #else\nvec3 colorCookie = CAST3(spotCookie);\n#endif\n"
+    );
+    let tube = "vec3 lightDelta = PointSegmentDelta(worldPos, g_LTube_OriginA[i].xyz, g_LTube_OriginB[i].xyz);\n\
+        light += ComputePBRLightShadow(normal, lightDelta, viewVector, color, g_LTube_Color[i].rgb, g_LTube_Color[i].w, g_LTube_OriginA[i].w, specularTint, ambient, roughness, metallic, 1.0);";
+    let directional = |factor: &str| {
+        format!("light += ComputePBRLightShadowInfinite(normal, g_LDirectional_Direction[i].xyz, viewVector, color, g_LDirectional_Color[i].rgb, specularTint, ambient, roughness, metallic, {factor});")
+    };
     // `.w` is 1 outside a cascade: take the next one there, and fade to lit at the last one's edge
-    let directional = format!(
-        "int p1 = {spots} + i * 3;\n\
+    let directional_shadow = format!(
+        "#if SHADOW_PCSS_ACTIVE\n\
+        float dNL = GetShadowLightNormalFactor(normal, g_LDirectional_Direction[i].xyz);\n\
+        if (dNL <= 0.0) continue;\n\
+        #endif\n\
+        int p1 = {spots} + i * 3;\n\
         vec4 projectedCoords1 = CalculateProjectedCoordsCascades(worldPos, g_LFeature_ShadowProjection[p1]);\n\
         vec4 projectedCoords2 = CalculateProjectedCoordsCascades(worldPos, g_LFeature_ShadowProjection[p1 + 1]);\n\
         vec4 projectedCoords3 = CalculateProjectedCoordsCascades(worldPos, g_LFeature_ShadowProjection[p1 + 2]);\n\
         projectedCoords1.xyz = mix(projectedCoords1.xyz, projectedCoords2.xyz, projectedCoords1.w);\n\
         projectedCoords1.xyz = mix(projectedCoords1.xyz, projectedCoords3.xyz, projectedCoords2.w);\n\
         int projectionIndex = projectedCoords2.w >= 0.5 ? p1 + 2 : (projectedCoords1.w >= 0.5 ? p1 + 1 : p1);\n\
-        float shadowFactor = max(projectedCoords3.w, PerformDirectionalShadowMapping(projectedCoords1.xyz, g_LFeature_ShadowProjectionTransform[projectionIndex], CAST4(0.0), CAST2(0.0), CAST3(0.0), CAST3(0.0)));\n\
-        shadowFactor = mix(shadowFactor, 1.0, projectedCoords2.w * CalculateLastShadowCascadeFade(projectedCoords3.xy));\n"
-    );
-    let shadowed = |body: &str, factor: &str| body.replace("light += ", &format!("{factor}light += ")).replace("metallic, 1.0);", "metallic, shadowFactor);");
-    let [point_body, spot_body, tube_body, directional_body] = kinds.map(|k| k.2);
-    // the cookie stands in for the cone, except in shaders that declare no sampler for it (fluidsimulation_combine)
-    let cookie_body = spot_body.replace("rgb * spotCookie", "rgb * colorCookie").replace(
-        "light += ",
-        &format!(
-            "{project}#ifdef COOKIE_SAMPLER\n\
-            vec3 colorCookie = texSample2D(COOKIE_SAMPLER, projectedCoords.xy).rgb;\n\
-            #else\nvec3 colorCookie = CAST3(spotCookie);\n#endif\nlight += "
-        ),
+        vec4 shadowParams = CAST4(0.0);\n\
+        vec3 projectedCoordsDx = CAST3(0.0);\n\
+        vec3 projectedCoordsDy = CAST3(0.0);\n\
+        #if SHADOW_PCSS_ACTIVE\n\
+        shadowParams = g_LFeature_ShadowParams[projectionIndex];\n\
+        projectedCoordsDx = CalculateDirectionalShadowProjectedDelta(shadowWorldPosDx, g_LFeature_ShadowProjection[projectionIndex]);\n\
+        projectedCoordsDy = CalculateDirectionalShadowProjectedDelta(shadowWorldPosDy, g_LFeature_ShadowProjection[projectionIndex]);\n\
+        #endif\n\
+        float shadowFactor = max(projectedCoords3.w, PerformDirectionalShadowMapping(projectedCoords1.xyz, g_LFeature_ShadowProjectionTransform[projectionIndex], shadowParams, shadowNoisePosition, projectedCoordsDx, projectedCoordsDy));\n\
+        shadowFactor = mix(shadowFactor, 1.0, projectedCoords2.w * CalculateLastShadowCascadeFade(projectedCoords3.xy));\n\
+        #if SHADOW_PCSS_ACTIVE\n{}\n#else\n{}\n#endif",
+        directional("shadowFactor, dNL"),
+        directional("shadowFactor"),
     );
     let loops = [
-        (0, nps, shadowed(point_body, &point)),
-        (nps, np, point_body.into()),
-        (0, shadow_cookies, shadowed(&cookie_body, spot)),
-        (shadow_cookies, cookies, cookie_body),
-        (cookies, spots, shadowed(spot_body, &format!("{project}{spot}"))),
-        (spots, ns, spot_body.into()),
-        (0, nt, tube_body.into()),
-        (0, nds, shadowed(directional_body, &directional)),
-        (nds, nd, directional_body.into()),
+        (0, nps, point(&point_shadow, "shadowFactor")),
+        (nps, np, point("", "1.0")),
+        (0, shadow_cookies, spot("colorCookie", &format!("{cookie}{spot_shadow}"), "shadowFactor")),
+        (shadow_cookies, cookies, spot("colorCookie", &cookie, "1.0")),
+        (cookies, spots, spot("spotCookie", &format!("{unlit}{project}{spot_shadow}"), "shadowFactor")),
+        (spots, ns, spot("spotCookie", unlit, "1.0")),
+        (0, nt, tube.into()),
+        (0, nds, directional_shadow),
+        (nds, nd, directional("1.0")),
     ];
     for (from, to, body) in loops.iter().filter(|(from, to, _)| from < to) {
         s += &format!("\tfor (int i = {from}; i < {to}; ++i) {{\n{body}\n\t}}\n");
@@ -651,6 +839,12 @@ fn compile_shader_sources(
     active.entry("GLSL".into()).or_insert(1);
     active.insert("TEX0FORMAT".into(), tex0_fmt);
     active.insert("TEX1FORMAT".into(), tex1_fmt);
+    for slot in 2..TEXTURE_SLOTS {
+        let key = format!("TEX{slot}FORMAT");
+        if f_exp.contains(&key) || v_exp.contains(&key) {
+            active.entry(key).or_insert(0);
+        }
+    }
 
     let bound: BTreeMap<usize, u32> = bound_slots.iter().copied().collect();
     let v_meta = parse_unit_meta(&v_exp);
@@ -681,6 +875,18 @@ fn compile_shader_sources(
 
     let (ubo_fields, ubo_size) = build_ubo_layout(&v_decl.uniforms, &f_decl.uniforms);
     let samplers = collect_samplers(&v_decl.samplers, &f_decl.samplers);
+    let raw_atlas = samplers.iter().find(|s| s.2 == RAW_ATLAS_SAMPLER).map(|s| s.0);
+    if raw_atlas.is_some_and(|b| b >= TEXTURE_SLOTS) {
+        // a Workshop shader with every texture slot taken keeps the plain shadow filter
+        let pcss = ("SHADOW_PCSS_ENABLED".to_string(), 0);
+        if combos.contains(&pcss) {
+            return Err(format!("{shader_name}: no texture slot left for {RAW_ATLAS_SAMPLER}"));
+        }
+        eprintln!("rust-lwpe: {shader_name}: all {TEXTURE_SLOTS} texture slots used, falling back from PCSS to fixed shadow filter");
+        let mut plain: Vec<_> = combos.iter().filter(|(k, _)| !k.eq_ignore_ascii_case(&pcss.0)).cloned().collect();
+        plain.push(pcss);
+        return compile_shader_sources(assets, effect_dir, shader_name, v_raw, f_raw, &plain, bound_slots, tex0_fmt, tex1_fmt);
+    }
     let attrs = collect_attrs(&v_decl.attrs);
 
     let v_glsl = emit_stage(true, &v_pp, &attrs, &varyings, &promoted, &samplers, &ubo_fields);
@@ -695,7 +901,8 @@ fn compile_shader_sources(
         def_tex.insert(*i, n.clone());
     }
     // a default whose sampler the combos compiled out is never read: binding it would only allocate its target
-    let default_textures: Vec<(usize, String)> = def_tex.into_iter().filter(|(i, _)| samplers.iter().any(|s| s.2 == format!("g_Texture{i}"))).collect();
+    let mut default_textures: Vec<(usize, String)> = def_tex.into_iter().filter(|(i, _)| samplers.iter().any(|s| s.2 == format!("g_Texture{i}"))).collect();
+    default_textures.extend(raw_atlas.map(|b| (b as usize, RAW_ATLAS.to_string())));
 
     let compiled = CompiledShader { vert_spv, frag_spv, ubo_fields, ubo_size, params, default_textures, attrs };
     save_cache(&key, &compiled);
@@ -718,6 +925,18 @@ fn read_shader(a: &Assets, effect_dir: Option<&str>, name: &str, ext: &str) -> R
 }
 
 fn expand_includes(a: &Assets, effect_dir: Option<&str>, src: &str, depth: usize, lights: [usize; 9]) -> String {
+    let mut seen = std::collections::HashSet::new();
+    expand_includes_seen(a, effect_dir, src, depth, lights, &mut seen)
+}
+
+fn expand_includes_seen(
+    a: &Assets,
+    effect_dir: Option<&str>,
+    src: &str,
+    depth: usize,
+    lights: [usize; 9],
+    seen: &mut std::collections::HashSet<String>,
+) -> String {
     if depth >= 16 {
         return src.to_string();
     }
@@ -726,12 +945,16 @@ fn expand_includes(a: &Assets, effect_dir: Option<&str>, src: &str, depth: usize
         let t = line.trim_start();
         if let Some(rest) = t.strip_prefix("#include") {
             let inc = rest.trim().trim_matches(|c| c == '"' || c == '<' || c == '>');
+            let key = inc.to_ascii_lowercase();
+            if !seen.insert(key) {
+                continue;
+            }
             let body = a
                 .read_in(effect_dir, &format!("shaders/{inc}"))
                 .or_else(|| a.read_in(effect_dir, inc))
                 .map(|b| String::from_utf8_lossy(&b).trim_start_matches('\u{feff}').replace("\r\n", "\n"));
             if let Some(content) = body {
-                out.push_str(&expand_includes(a, effect_dir, &content, depth + 1, lights));
+                out.push_str(&expand_includes_seen(a, effect_dir, &content, depth + 1, lights, seen));
                 out.push('\n');
                 continue;
             }
@@ -1079,7 +1302,8 @@ fn collect_attrs(attrs: &[Decl]) -> Vec<(u32, String)> {
 
 fn collect_samplers(v: &[Decl], f: &[Decl]) -> Vec<(u32, String, String)> {
     let mut map: BTreeMap<String, (u32, String)> = BTreeMap::new();
-    let mut next_extra = 10u32;
+    let mut next_extra = TEXTURE_SLOTS;
+    let taken = |b: u32| v.iter().chain(f).any(|d| d.name == format!("g_Texture{b}"));
     for d in v.iter().chain(f.iter()) {
         if map.contains_key(&d.name) {
             continue;
@@ -1088,6 +1312,7 @@ fn collect_samplers(v: &[Decl], f: &[Decl]) -> Vec<(u32, String, String)> {
             .name
             .strip_prefix("g_Texture")
             .and_then(|s| s.parse::<u32>().ok())
+            .or_else(|| (0..TEXTURE_SLOTS).rev().find(|&b| d.name == RAW_ATLAS_SAMPLER && !taken(b)))
             .unwrap_or_else(|| {
                 let c = next_extra;
                 next_extra += 1;
@@ -1854,8 +2079,15 @@ mod tests {
             shadow,
             cookie: None,
             near: 0.05,
+            penumbra: 1.0,
             cascades: [3.0, 10.0, 100.0],
         }
+    }
+
+    const PLAIN: ShadowMaps = ShadowMaps { quality: ShadowQuality::Medium, pcss: false, max_side: 4096 };
+
+    fn soft(quality: ShadowQuality) -> ShadowMaps {
+        ShadowMaps { quality, pcss: true, max_side: 16384 }
     }
 
     fn cookie_light(shadow: bool) -> Light {
@@ -1993,12 +2225,12 @@ mod tests {
     fn cookie_projections_line_up_with_their_shadow_tiles() {
         let sun = || light(LightKind::Directional, true);
         let (spot, point) = (|s| light(LightKind::Spot, s), || light(LightKind::Point, true));
-        let transforms = |lights: &[Light], name: &str| light_uniforms(lights).into_iter().find(|(n, _)| *n == name).map(|(_, v)| v.chunks(4).map(|t| t[0]).collect::<Vec<_>>()).unwrap_or_default();
+        let transforms = |lights: &[Light], name: &str| light_uniforms(lights, &PLAIN).into_iter().find(|(n, _)| *n == name).map(|(_, v)| v.chunks(4).map(|t| t[0]).collect::<Vec<_>>()).unwrap_or_default();
         let near = |got: Vec<f32>, want: &[f32]| assert!(got.len() == want.len() && got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-6), "{got:?} != {want:?}");
 
         // a cookie without a shadow has a projection but no tile, so the lights after it keep the tiles they are drawn to
         let lights = [cookie_light(false), spot(true), spot(false), sun(), point()];
-        let proj = shadow_projections(&lights, &CAM);
+        let proj = shadow_projections(&lights, &CAM, &PLAIN);
         assert_eq!((proj.len(), proj[0], proj[1]), (5, spot_shadow_matrix(&lights[0]), spot_shadow_matrix(&lights[1])));
         assert_eq!(projection_tiles(&lights), [None, Some(0), Some(1), Some(2), Some(3)]);
         assert_eq!(shadow_tiles(&lights), 5);
@@ -2032,11 +2264,11 @@ mod tests {
     #[test]
     fn cascades_cover_their_distance_ahead_of_the_camera() {
         let l = Light { axis: [0.0, -1.0, 0.0], up: [1.0, 0.0, 0.0], ..light(LightKind::Directional, true) };
-        let ms = cascade_matrices(&l, &CAM);
+        let ms = cascade_matrices(&l, &CAM, PLAIN.side());
         for (m, size) in ms.iter().zip(l.cascades) {
             // the square starts at the eye and reaches `size` ahead of it, give or take the snap to one texel
             let ahead = |d: f32| uvz(*m, CAM.eye + CAM.forward * d);
-            let texel = 1.0 / SHADOW_TILE as f32;
+            let texel = 1.0 / PLAIN.side() as f32;
             let mid = ahead(size * 0.5);
             assert!(mid[..2].iter().all(|v| (v - 0.5).abs() <= texel * 1.01), "{size}: {mid:?}");
             for d in [0.0, size] {
@@ -2056,22 +2288,22 @@ mod tests {
         let l = Light { axis: [0.3, -0.8, -0.4], ..light(LightKind::Directional, true) };
         let p = Vec3::new(1.2, 2.1, 0.4);
         for (k, size) in l.cascades.into_iter().enumerate() {
-            let at = |dx: f32| uvz(cascade_matrices(&l, &ShadowCam { eye: CAM.eye + Vec3::new(dx, 0.0, 0.0), ..CAM })[k], p);
+            let at = |dx: f32| uvz(cascade_matrices(&l, &ShadowCam { eye: CAM.eye + Vec3::new(dx, 0.0, 0.0), ..CAM }, PLAIN.side())[k], p);
             for dx in [size * 0.001, size * 0.013, size * 0.2] {
                 let (a, b) = (at(0.0), at(dx));
                 for i in 0..2 {
-                    let texels = (b[i] - a[i]) * SHADOW_TILE as f32;
+                    let texels = (b[i] - a[i]) * PLAIN.side() as f32;
                     assert!((texels - texels.round()).abs() < 0.02, "cascade {k} moved {texels} texels");
                 }
             }
         }
-        let flat = |z: f32| cascade_matrices(&l, &ShadowCam { eye: Vec3::new(960.0, 540.0, z), forward: Vec3::NEG_Z, ortho: true });
+        let flat = |z: f32| cascade_matrices(&l, &ShadowCam { eye: Vec3::new(960.0, 540.0, z), forward: Vec3::NEG_Z, ortho: true }, PLAIN.side());
         assert_eq!(flat(100.0), flat(2000.0));
     }
 
     /// CalculateProjectedCoordsPoint in common_pbr_2.h: the atlas uv, depth and face of a world position.
-    fn point_lookup(l: &Light, t: [f32; 4], p: Vec3) -> ([f32; 3], usize) {
-        let (d, pi, s) = (p - Vec3::from(l.origin), point_shadow_projection(l), point_shadow_scale());
+    fn point_lookup(l: &Light, maps: &ShadowMaps, t: [f32; 4], p: Vec3) -> ([f32; 3], usize) {
+        let (d, pi, s) = (p - Vec3::from(l.origin), point_shadow_projection(l), maps.point_scale(l, 3));
         let a = d.abs();
         let (face, v) = if a.x >= a.y && a.x >= a.z {
             if d.x >= 0.0 { (0, [d.z, d.y, -d.x]) } else { (1, [-d.z, d.y, d.x]) }
@@ -2084,30 +2316,162 @@ mod tests {
         };
         let (z, w) = (v[2] * pi[0] + pi[1], v[2] * pi[2] + pi[3]);
         let step = [t[2] * 0.5, t[3] * 0.3333];
-        let uv = [v[0] / w * s * 0.5 + 0.5, v[1] / w * s * -0.5 + 0.5];
+        let uv = [v[0] / w * s[0] * 0.5 + 0.5, v[1] / w * s[1] * -0.5 + 0.5];
         ([uv[0] * step[0] + t[0] + (face % 2) as f32 * step[0], uv[1] * step[1] + t[1] + (face / 2) as f32 * step[1], z / w], face)
     }
 
     #[test]
     fn point_shadow_faces_match_the_receiver_lookup() {
         let l = light(LightKind::Point, true);
-        let t = shadow_tile(2, 3.0);
-        let faces = point_shadow_matrices(&l);
-        let mut seen = [false; 6];
-        for dir in [[1.0, 0.3, -0.4], [-1.0, 0.5, 0.2], [0.2, 1.0, 0.6], [0.4, -1.0, 0.1], [-0.3, 0.7, 1.0], [0.9, -0.8, -1.0]] {
-            let p = Vec3::from(l.origin) + Vec3::from(dir) * 150.0;
-            let (uv, face) = point_lookup(&l, t, p);
-            seen[face] = true;
-            assert!(uv.iter().all(|v| (0.0..=1.0).contains(v)) && uv[0] >= t[0], "{dir:?}: {uv:?}");
-            let r = point_shadow_face_rect(face);
-            let f = uvz(faces[face], p);
-            let got = [t[0] + (r[0] + f[0] * r[2]) * t[2], t[1] + (r[1] + f[1] * r[3]) * t[3], f[2]];
-            assert!(got.iter().zip(uv).all(|(a, b)| (a - b).abs() < 1e-5), "{dir:?}: {got:?} {uv:?}");
+        for maps in [PLAIN, soft(ShadowQuality::High), soft(ShadowQuality::Ultra)] {
+            let t = maps.tile(2, 3);
+            let faces = point_shadow_matrices(&l, &maps, 3);
+            let mut seen = [false; 6];
+            for dir in [[1.0, 0.3, -0.4], [-1.0, 0.5, 0.2], [0.2, 1.0, 0.6], [0.4, -1.0, 0.1], [-0.3, 0.7, 1.0], [0.9, -0.8, -1.0]] {
+                let p = Vec3::from(l.origin) + Vec3::from(dir) * 150.0;
+                let (uv, face) = point_lookup(&l, &maps, t, p);
+                seen[face] = true;
+                assert!(uv.iter().all(|v| (0.0..=1.0).contains(v)) && uv[0] >= t[0], "{dir:?}: {uv:?}");
+                let r = point_shadow_face_rect(face);
+                let f = uvz(faces[face], p);
+                let got = [t[0] + (r[0] + f[0] * r[2]) * t[2], t[1] + (r[1] + f[1] * r[3]) * t[3], f[2]];
+                assert!(got.iter().zip(uv).all(|(a, b)| (a - b).abs() < 1e-5), "{dir:?}: {got:?} {uv:?}");
+            }
+            assert_eq!(seen, [true; 6]);
+            // the light's reach is the far plane
+            assert!((point_lookup(&l, &maps, t, Vec3::from(l.origin) + Vec3::X * 600.0).0[2] - 1.0).abs() < 1e-5);
         }
-        assert_eq!(seen, [true; 6]);
-        // the light's reach is the far plane, and the faces overlap a little: 94 degrees each
-        assert!((point_lookup(&l, t, Vec3::from(l.origin) + Vec3::X * 600.0).0[2] - 1.0).abs() < 1e-5);
-        assert!((point_shadow_scale() - 1.0 / 47f32.to_radians().tan()).abs() < 1e-6);
+    }
+
+    #[test]
+    fn point_faces_overlap_by_what_their_filter_reads() {
+        let l = light(LightKind::Point, true);
+        let near = |maps: ShadowMaps, l: &Light, want: [f32; 2]| {
+            let got = maps.point_scale(l, 1);
+            assert!(got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-6), "{maps:?}: {got:?} {want:?}");
+        };
+        let cot = |fov: f32| [1.0 / (fov * 0.5).to_radians().tan(); 2];
+        near(PLAIN, &l, cot(94.0));
+        // the PCSS setting alone does nothing at Medium
+        near(soft(ShadowQuality::Medium), &l, cot(94.0));
+        near(ShadowMaps { pcss: false, ..soft(ShadowQuality::High) }, &l, cot(92.0));
+        near(ShadowMaps { pcss: false, ..soft(ShadowQuality::Ultra) }, &l, cot(91.2));
+        // faces of 256x170 and 512x341 texels; penumbra 1 reaches 0.35 of 12 and of 24 texels
+        near(soft(ShadowQuality::High), &l, [1.0 - 2.0 * 5.2 / 256.0, 1.0 - 2.0 * 5.2 / 170.0]);
+        near(soft(ShadowQuality::Ultra), &l, [1.0 - 2.0 * 9.4 / 512.0, 1.0 - 2.0 * 9.4 / 341.0]);
+        // the filter never reaches past a quarter of a face, and a hard light keeps the plain overlap
+        near(soft(ShadowQuality::High), &Light { penumbra: 1e6, ..l.clone() }, [1.0 - 2.0 * 64.5 / 256.0, 1.0 - 2.0 * 43.0 / 170.0]);
+        near(soft(ShadowQuality::High), &Light { penumbra: 0.0, ..l }, cot(92.0));
+    }
+
+    #[test]
+    fn shadow_tiles_follow_the_quality_and_fit_the_gpu() {
+        let maps = |quality, max_side| ShadowMaps { quality, pcss: false, max_side };
+        let qualities = [ShadowQuality::Low, ShadowQuality::Medium, ShadowQuality::High, ShadowQuality::Ultra];
+        assert_eq!(qualities.map(|q| maps(q, 16384).side()), [256, 256, 512, 1024]);
+        assert_eq!(qualities.map(|q| soft(q).soft()), [false, false, true, true]);
+        assert!(!ShadowMaps::default().soft() && ShadowMaps::default().quality == ShadowQuality::Medium);
+        assert_eq!(maps(ShadowQuality::Medium, 4096).atlas_size(5), [1280, 256]);
+        assert_eq!(maps(ShadowQuality::Ultra, 16384).atlas_size(15), [15360, 1024]);
+        assert_eq!(maps(ShadowQuality::Ultra, 4096).atlas_size(4), [4096, 1024]);
+        assert_eq!(maps(ShadowQuality::Ultra, 4096).atlas_size(5), [4096, 2048]);
+        for quality in qualities {
+            for max_side in [512, 2048, 4096, 8192, 16384] {
+                for n in 1..=15 {
+                    let m = maps(quality, max_side);
+                    let size = m.atlas_size(n);
+                    let tile_side = m.tile_side(n);
+                    assert!(size.iter().all(|&s| s <= max_side), "{m:?} {n}: {size:?}");
+                    let mut seen = BTreeSet::new();
+                    for k in 0..n {
+                        let [x, y, w, h] = m.tile(k, n);
+                        let px = [x * size[0] as f32, y * size[1] as f32, w * size[0] as f32, h * size[1] as f32].map(|v| v.round() as u32);
+                        assert_eq!([px[2], px[3]], [tile_side; 2], "{m:?} {n} {k}");
+                        assert!(px[0] + px[2] <= size[0] && px[1] + px[3] <= size[1] && seen.insert([px[0], px[1]]), "{m:?} {n} {k}: {px:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shadow_params_pack_like_wallpaper_engine() {
+        let spot = |outer: f32| Light { cones: [1.0, outer], ..light(LightKind::Spot, true) };
+        let lights = [cookie_light(false), spot(60.0), light(LightKind::Directional, true), Light { penumbra: 2.0, ..light(LightKind::Point, true) }];
+        let maps = soft(ShadowQuality::High);
+        let u = light_uniforms(&lights, &maps);
+        let get = |n: &str| u.iter().find(|(k, _)| *k == n).map(|(_, v)| v.clone()).unwrap_or_default();
+        let near = |a: Vec<f32>, b: &[f32]| assert!(a.len() == b.len() && a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-5), "{a:?} {b:?}");
+        // spot: penumbra x 0.7, less past 30 degrees by the cotangent, then the z row of the perspective
+        let r = 600.0 / (0.05 - 600.0);
+        // directional: the penumbra and depth range over size, as 40/3, 40/10 and 150/100
+        near(
+            get("g_LFeature_ShadowParams"),
+            &[0.7, 0.0, r, r * 0.05, 0.7 / 3.0, 0.0, r, r * 0.05, 0.7, 40.0 / 3.0, 0.0, 0.0, 0.7, 4.0, 0.0, 0.0, 0.7, 1.5, 0.0, 0.0],
+        );
+        let [x, y] = maps.point_scale(&lights[3], shadow_tiles(&lights));
+        near(get("g_LFeature_ShadowPointParams"), &[x, y, 0.7, 0.0]);
+        for outer in [90.0, 170.0, f32::NAN] {
+            assert!(penumbra(&spot(outer)).abs() < 1e-6, "{outer}");
+        }
+    }
+
+    #[test]
+    fn soft_shadow_shaders_compile_for_every_lit_shader() {
+        let Some(a) = we_assets() else { return };
+        let base = [
+            ("LIGHTING", 1),
+            ("LIGHTS_POINT", 2),
+            ("LIGHTS_POINT_SHADOW", 1),
+            ("LIGHTS_SPOT", 3),
+            ("LIGHTS_SPOT_SHADOW", 1),
+            ("LIGHTS_SPOT_SHADOW_COOKIE", 1),
+            ("LIGHTS_TUBE", 1),
+            ("LIGHTS_DIRECTIONAL", 2),
+            ("LIGHTS_DIRECTIONAL_SHADOW", 1),
+            ("LIGHTS_COOKIE", 1),
+            ("LIGHTS_SHADOW_MAPPING", 1),
+        ];
+        let shaders = ["generic4", "chroma4", "foliage4", "fur4", "billboard4", "genericimage4", "genericparticle", "genericropeparticle"];
+        std::thread::scope(|scope| {
+            for shader in shaders {
+                let (a, base) = (&a, &base);
+                scope.spawn(move || {
+                    for (quality, pcss) in [(3, 1), (4, 1), (4, 0)] {
+                        let mut combos: Vec<(String, i32)> = base.iter().map(|(k, v)| (k.to_string(), *v)).collect();
+                        combos.extend([("LIGHTS_SHADOW_MAPPING_QUALITY".into(), quality), ("SHADOW_PCSS_ENABLED".into(), pcss)]);
+                        let c = if shader.ends_with("particle") {
+                            compile_particle_shader(a, shader, &combos, &[(0, 0)], 0, 0)
+                        } else {
+                            compile_shader(a, None, shader, &combos, &[(0, 0)], 0, 0)
+                        }
+                        .unwrap_or_else(|e| panic!("{shader} {quality} {pcss}: {e}"));
+                        let ty = |n: &str| c.ubo_fields.iter().find(|f| f.name == n).map(|f| f.ty.clone());
+                        assert_eq!(ty("g_LFeature_ShadowParams"), (pcss == 1).then_some(UniformTy::Vec4Arr(5)), "{shader} {quality} {pcss}");
+                        assert_eq!(ty("g_LFeature_ShadowPointParams"), Some(UniformTy::Vec4Arr(1)), "{shader} {quality} {pcss}");
+                        assert_eq!(c.default_textures.contains(&(9, RAW_ATLAS.into())), pcss == 1, "{shader} {quality} {pcss}");
+                    }
+                });
+            }
+        });
+        // common_pbr_2.h keeps the plain filter for toon shading
+        let mut toon: Vec<(String, i32)> = base.iter().map(|(k, v)| (k.to_string(), *v)).collect();
+        toon.extend([("LIGHTS_SHADOW_MAPPING_QUALITY".into(), 3), ("SHADOW_PCSS_ENABLED".into(), 1), ("SHADINGGRADIENT".into(), 1)]);
+        let c = compile_shader(&a, None, "generic4", &toon, &[(0, 0)], 0, 0).expect("toon");
+        assert!(c.default_textures.iter().all(|(_, n)| n != RAW_ATLAS));
+    }
+
+    #[test]
+    fn the_raw_shadow_atlas_takes_a_free_texture_slot() {
+        let d = |n: &str| Decl { ty: "sampler2D".into(), name: n.into(), count: 0 };
+        let slot = |names: &[&str]| {
+            let f: Vec<Decl> = names.iter().map(|n| d(n)).chain([d(RAW_ATLAS_SAMPLER)]).collect();
+            collect_samplers(&[], &f).into_iter().find(|s| s.2 == RAW_ATLAS_SAMPLER).unwrap().0
+        };
+        assert_eq!(slot(&["g_Texture0", "g_Texture8"]), 9);
+        assert_eq!(slot(&["g_Texture9", "g_Texture8"]), 7);
+        let all: Vec<String> = (0..10).map(|i| format!("g_Texture{i}")).collect();
+        assert!(slot(&all.iter().map(String::as_str).collect::<Vec<_>>()) >= TEXTURE_SLOTS);
     }
 
     #[test]
@@ -2115,12 +2479,12 @@ mod tests {
         let lights = [LightKind::Spot, LightKind::Directional, LightKind::Point].map(|k| light(k, true));
         let lights = [&lights[..], &[light(LightKind::Spot, false), light(LightKind::Point, false)]].concat();
         // spot lights, then three cascades per directional light, then point lights
-        let proj = shadow_projections(&lights, &CAM);
+        let proj = shadow_projections(&lights, &CAM, &PLAIN);
         assert_eq!(proj.len(), 4);
         assert_eq!(proj[0], spot_shadow_matrix(&lights[0]));
-        assert_eq!(proj[1..], cascade_matrices(&lights[1], &CAM));
+        assert_eq!(proj[1..], cascade_matrices(&lights[1], &CAM, PLAIN.side()));
         assert_eq!(shadow_tiles(&lights), 5);
-        let u = light_uniforms(&lights);
+        let u = light_uniforms(&lights, &PLAIN);
         let get = |n: &str| u.iter().find(|(k, _)| *k == n).map(|(_, v)| v.clone()).unwrap_or_default();
         let near = |a: Vec<f32>, b: &[f32]| assert!(a.len() == b.len() && a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-6), "{a:?} {b:?}");
         near(get("g_LFeature_ShadowProjectionTransform"), &[0.0, 0.0, 0.2, 1.0, 0.2, 0.0, 0.2, 1.0, 0.4, 0.0, 0.2, 1.0, 0.6, 0.0, 0.2, 1.0]);
@@ -2128,7 +2492,7 @@ mod tests {
         // m22, m32, m23, m33 of a perspective matrix from 0.05 to the radius
         let r = 600.0 / (0.05 - 600.0);
         near(get("g_LFeature_ShadowPointProjection"), &[r, r * 0.05, -1.0, 0.0]);
-        assert!(light_uniforms(&[light(LightKind::Point, false)]).iter().all(|(k, _)| !k.starts_with("g_LFeature")));
+        assert!(light_uniforms(&[light(LightKind::Point, false)], &PLAIN).iter().all(|(k, _)| !k.starts_with("g_LFeature")));
         assert_eq!(shadow_tiles(&[light(LightKind::Point, false)]), 0);
     }
 
@@ -2138,7 +2502,7 @@ mod tests {
             for near in [0.05, 1.0, 262_144.0, 1e6, f32::NAN] {
                 for axis in [[0.0; 3], [0.0, 1.0, 0.0], [f32::NAN; 3]] {
                     let l = |k| Light { radius: v, near, cones: [v, v], axis, up: [0.0, 1.0, 0.0], ..light(k, true) };
-                    let all = [vec![spot_shadow_matrix(&l(LightKind::Spot))], cascade_matrices(&l(LightKind::Directional), &CAM).to_vec(), point_shadow_matrices(&l(LightKind::Point)).to_vec()].concat();
+                    let all = [vec![spot_shadow_matrix(&l(LightKind::Spot))], cascade_matrices(&l(LightKind::Directional), &CAM, 1024).to_vec(), point_shadow_matrices(&l(LightKind::Point), &soft(ShadowQuality::Ultra), 5).to_vec()].concat();
                     assert!(all.iter().all(|m| m.is_finite()), "{v} {near} {axis:?}: {all:?}");
                 }
             }
@@ -2164,7 +2528,7 @@ mod tests {
     #[test]
     fn light_uniforms_pack_like_wallpaper_engine() {
         let light = |kind| Light { color: [1.0, 0.5, 0.25], cones: [60.0, 90.0], origin: [1.0, 2.0, 3.0], end: [4.0, 5.0, 6.0], ..light(kind, false) };
-        let u = light_uniforms(&[light(LightKind::Spot), light(LightKind::Directional), light(LightKind::Point), light(LightKind::Tube)]);
+        let u = light_uniforms(&[light(LightKind::Spot), light(LightKind::Directional), light(LightKind::Point), light(LightKind::Tube)], &PLAIN);
         let get = |n: &str| u.iter().find(|(k, _)| *k == n).map(|(_, v)| v.clone()).unwrap_or_default();
         let near = |n: &str, b: [f32; 4]| {
             let a = get(n);

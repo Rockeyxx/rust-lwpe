@@ -484,6 +484,8 @@ pub struct Settings {
     pub post_processing: PostProcessing,
     pub resolution: TextureResolution,
     pub msaa: Msaa,
+    pub shadows: crate::scene::ShadowQuality,
+    pub pcss: bool,
     pub process_priority: ProcessPriority,
     pub media_blocklist: Vec<String>,
     pub audio_input: AudioInputSettings,
@@ -562,7 +564,7 @@ fn parse_action(v: Option<&Value>) -> Option<Action> {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { fix_for_kde: false, override_wallpaper: true, fps: 30.0, output: None, discrete_gpu: false, wallpaper_engine: None, muted: true, audio_output_device: None, rules: Rules::default(), application_rules: Vec::new(), displays: Value::Null, playback_each: true, post_processing: PostProcessing::default(), resolution: TextureResolution::default(), msaa: Msaa::default(), process_priority: ProcessPriority::default(), media_blocklist: Vec::new(), audio_input: AudioInputSettings::default(), pause_vram: false, show_tray_icon: true, hotkeys: Vec::new() }
+        Self { fix_for_kde: false, override_wallpaper: true, fps: 30.0, output: None, discrete_gpu: false, wallpaper_engine: None, muted: true, audio_output_device: None, rules: Rules::default(), application_rules: Vec::new(), displays: Value::Null, playback_each: true, post_processing: PostProcessing::default(), resolution: TextureResolution::default(), msaa: Msaa::default(), shadows: crate::scene::ShadowQuality::default(), pcss: false, process_priority: ProcessPriority::default(), media_blocklist: Vec::new(), audio_input: AudioInputSettings::default(), pause_vram: false, show_tray_icon: true, hotkeys: Vec::new() }
     }
 }
 
@@ -1051,6 +1053,8 @@ pub fn load_settings_from(path: &Path) -> Settings {
         post_processing: PostProcessing::parse(v.get("post_processing")),
         resolution: TextureResolution::parse(v.get("resolution")),
         msaa: Msaa::parse(v.get("msaa")),
+        shadows: crate::scene::ShadowQuality::parse(v.get("shadows")),
+        pcss: v.get("pcss").and_then(Value::as_bool).unwrap_or(false),
         process_priority: ProcessPriority::parse(v.get("process_priority")),
         media_blocklist: parse_media_blocklist(v.get("media_blocklist")),
         audio_input: AudioInputSettings::parse(v.get("audioinputdevice"), v.get("audioinputvolume"), v.get("audioinputthreshold")),
@@ -1520,6 +1524,8 @@ pub fn daemon(output: Option<&str>, fps: f32, layer: LayerLevel, sound: &Setting
     eng.post_processing = sound.post_processing;
     eng.texture_resolution = sound.resolution;
     eng.msaa = sound.msaa;
+    eng.shadow_quality = sound.shadows;
+    eng.shadow_pcss = sound.pcss;
     crate::media::set_blocklist(&sound.media_blocklist);
     eng.audio_input = sound.audio_input.clone();
     eng.pause_vram = sound.pause_vram;
@@ -1906,6 +1912,27 @@ mod tests {
         }
         assert_eq!(Msaa::parse(None), Msaa::None);
         assert_eq!(Settings::default().msaa, Msaa::None);
+    }
+
+    #[test]
+    fn shadows_and_pcss_read_we_levels_and_default_to_medium_plain() {
+        use crate::scene::ShadowQuality;
+        let dir = std::env::temp_dir().join(format!("rust_lwpe_ctl_shadows_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let p = dir.join("settings.json");
+        assert_eq!(Settings::default().shadows, ShadowQuality::Medium);
+        assert!(!Settings::default().pcss);
+        std::fs::write(&p, r#"{"shadows":"ultra","pcss":true}"#).unwrap();
+        let s = load_settings_from(&p);
+        assert_eq!(s.shadows, ShadowQuality::Ultra);
+        assert!(s.pcss);
+        std::fs::write(&p, r#"{"shadows":"disabled","pcss":"yes"}"#).unwrap();
+        let s = load_settings_from(&p);
+        assert_eq!(s.shadows, ShadowQuality::Off);
+        assert!(!s.pcss);
+        std::fs::write(&p, r#"{"shadows":"bogus"}"#).unwrap();
+        assert_eq!(load_settings_from(&p).shadows, ShadowQuality::Medium);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
