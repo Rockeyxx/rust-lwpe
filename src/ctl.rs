@@ -149,22 +149,70 @@ fn refresh_autostart(file: &Path, exe: &Path) {
     }
 }
 
+const APP_ENTRY_MARKER: &str = "X-Rust-Lwpe-Managed=true";
+
+fn app_entry(exe: &Path) -> String {
+    format!("{}{APP_ENTRY_MARKER}\n", autostart_entry(exe))
+}
+
+fn app_entry_path_from(xdg_data_home: Option<std::ffi::OsString>, home: &Path) -> PathBuf {
+    let data = xdg_data_home
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| home.join(".local/share"));
+    data.join("applications").join(format!("{}.desktop", crate::hotkeys::APP_ID))
+}
+
 /// Write the hidden desktop entry that names the daemon to the desktop portals, which refuse an app
-/// without one. Returns whether the file changed.
+/// without one. Returns whether the file changed. Refuses symlinks and preserves unmanaged entries.
 pub fn refresh_app_entry() -> std::io::Result<bool> {
-    let data = std::env::var_os("XDG_DATA_HOME").filter(|d| !d.is_empty()).map(PathBuf::from).unwrap_or_else(|| home().join(".local/share"));
-    write_app_entry(&data.join("applications").join(format!("{}.desktop", crate::hotkeys::APP_ID)), &launcher())
+    write_app_entry(&app_entry_path_from(std::env::var_os("XDG_DATA_HOME"), &home()), &launcher())
 }
 
 fn write_app_entry(file: &Path, exe: &Path) -> std::io::Result<bool> {
-    let entry = autostart_entry(exe);
-    if std::fs::read_to_string(file).is_ok_and(|cur| cur == entry) {
-        return Ok(false);
+    use std::io::{Error, ErrorKind, Read, Write};
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let entry = app_entry(exe);
+    let legacy = autostart_entry(exe);
+    let dir = file.parent().ok_or_else(|| Error::new(ErrorKind::InvalidInput, "desktop entry path has no parent"))?;
+    match std::fs::symlink_metadata(dir) {
+        Ok(m) if m.file_type().is_symlink() => return Err(Error::new(ErrorKind::PermissionDenied, "refusing symlinked applications directory")),
+        Ok(m) if !m.is_dir() => return Err(Error::new(ErrorKind::PermissionDenied, "applications path is not a directory")),
+        Ok(_) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => std::fs::create_dir_all(dir)?,
+        Err(e) => return Err(e),
     }
-    if let Some(dir) = file.parent() {
-        std::fs::create_dir_all(dir)?;
+    match std::fs::symlink_metadata(file) {
+        Ok(m) if m.file_type().is_symlink() => return Err(Error::new(ErrorKind::PermissionDenied, "refusing symlinked desktop entry")),
+        Ok(m) if !m.file_type().is_file() => return Err(Error::new(ErrorKind::PermissionDenied, "desktop entry path is not a regular file")),
+        Ok(_) => {
+            let f = std::fs::File::open(file)?;
+            let mut cur = String::new();
+            f.take(8193).read_to_string(&mut cur)?;
+            if cur == entry {
+                return Ok(false);
+            }
+            if !cur.lines().any(|l| l == APP_ENTRY_MARKER) && cur != legacy {
+                eprintln!("rust-lwpe: preserving user-managed {}", file.display());
+                return Ok(false);
+            }
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
     }
-    std::fs::write(file, entry)?;
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dir.join(format!(".rust-lwpe.desktop.{}.{seq}.tmp", std::process::id()));
+    let mut out = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    if let Err(e) = out.write_all(entry.as_bytes()).and_then(|()| out.sync_all()) {
+        drop(out);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    drop(out);
+    if let Err(e) = std::fs::rename(&tmp, file) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
     Ok(true)
 }
 
@@ -3135,5 +3183,48 @@ mod tests {
         assert!(tree.contains(&child_pid));
         assert!(found.iter().any(|p| p.matches(&unique)), "expected {unique} in {found:?}");
         assert!(excluded.is_empty(), "own child should be excluded, got {excluded:?}");
+    }
+
+    #[test]
+    fn write_app_entry_is_atomic_refuses_symlinks_and_preserves_unmanaged_files() {
+        let root = std::env::temp_dir().join(format!("rust_lwpe_app_entry_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let apps = root.join("applications");
+        let file = apps.join("rust-lwpe.desktop");
+        let exe = Path::new("/usr/bin/rust-lwpe");
+
+        // Relative XDG_DATA_HOME is ignored per XDG spec; absolute path is used.
+        assert_eq!(app_entry_path_from(Some("relative/share".into()), Path::new("/home/u")), PathBuf::from("/home/u/.local/share/applications/rust-lwpe.desktop"));
+        assert_eq!(app_entry_path_from(Some("/custom/share".into()), Path::new("/home/u")), PathBuf::from("/custom/share/applications/rust-lwpe.desktop"));
+
+        // First write creates managed entry; second write is a no-op.
+        assert!(write_app_entry(&file, exe).unwrap());
+        let written = std::fs::read_to_string(&file).unwrap();
+        assert!(written.contains(APP_ENTRY_MARKER));
+        assert!(!write_app_entry(&file, exe).unwrap());
+
+        // User-customized entry without marker is preserved untouched.
+        let custom = "[Desktop Entry]\nType=Application\nName=My Custom\nExec=/bin/true\n";
+        std::fs::write(&file, custom).unwrap();
+        assert!(!write_app_entry(&file, exe).unwrap());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), custom);
+
+        // Symlinked target file is refused.
+        let outside = root.join("outside.txt");
+        std::fs::write(&outside, "keep").unwrap();
+        std::fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink(&outside, &file).unwrap();
+        assert!(write_app_entry(&file, exe).is_err());
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep");
+
+        // Symlinked applications directory is refused.
+        let real_dir = root.join("real_apps");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        let sym_apps = root.join("sym_apps");
+        std::os::unix::fs::symlink(&real_dir, &sym_apps).unwrap();
+        assert!(write_app_entry(&sym_apps.join("rust-lwpe.desktop"), exe).is_err());
+        assert!(!real_dir.join("rust-lwpe.desktop").exists());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

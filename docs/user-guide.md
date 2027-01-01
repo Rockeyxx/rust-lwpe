@@ -102,8 +102,8 @@ The daemon asks your desktop for these keys through the XDG portal `org.freedesk
 
 - The desktop may show a dialog first, and it decides the final keys. Once it knows a hotkey, change the keys in the desktop's own shortcut settings if a change here has no effect.
 - Hyprland's portal ignores the keys set here. Save the hotkey with any keys, then bind its name in your Hyprland config, for example `bind = CTRL ALT, P, global, rust-lwpe:pause`. The name is `rust-lwpe:` and the hotkey's `id` from the table below; `hyprctl globalshortcuts` lists them.
-- Portals identify an app by its desktop entry, so the daemon writes a hidden one to `~/.local/share/applications/rust-lwpe.desktop`.
-- Without such a portal, the daemon writes one line to its log and runs on without hotkeys.
+- Portals identify an app by its desktop entry, so the daemon atomically writes a hidden managed entry to `$XDG_DATA_HOME/applications/rust-lwpe.desktop` (default `~/.local/share/applications/rust-lwpe.desktop`). Existing user-managed desktop entries are preserved untouched.
+- Without a session bus, global hotkeys stay off silently; if the bus has no `GlobalShortcuts` portal, the daemon writes one line to its log and runs on without hotkeys.
 
 Hotkeys are kept as `hotkeys` in `settings.json`, up to 64, and apply when the daemon starts; saving them in the app restarts it. Entries that are not valid are skipped.
 

@@ -3003,7 +3003,14 @@ impl eframe::App for App {
         }
         if let Some(i) = self.capturing_hotkey {
             let pressed = raw.events.iter().find_map(|e| match e {
-                egui::Event::Key { key, physical_key, pressed: true, modifiers, .. } => Some(Shortcut::new(keys::unshifted(*key, *physical_key, *modifiers), *modifiers)),
+                egui::Event::Key { key, physical_key, pressed: true, modifiers, .. } => {
+                    // Super/Command cannot be captured directly; never collapse Super+Shift+key into Shift+key.
+                    if modifiers.mac_cmd || (modifiers.command && !modifiers.ctrl) {
+                        None
+                    } else {
+                        Some(Shortcut::new(keys::unshifted(*key, *physical_key, *modifiers), *modifiers))
+                    }
+                }
                 _ => None,
             });
             raw.events.retain(|e| !matches!(e, egui::Event::Key { .. } | egui::Event::Text(_)));

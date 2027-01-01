@@ -123,7 +123,10 @@ fn description(id: &str, workshop: Option<&Path>) -> String {
                 let title: String = ctl::wallpaper_title(workshop, id).chars().filter(|c| !c.is_control()).take(MAX_TITLE_CHARS).collect();
                 format!("Choose wallpaper: {title}")
             }
-            Some((kind, name)) => format!("Choose {kind}: {name}"),
+            Some((kind, name)) => {
+                let clean: String = name.chars().filter(|c| !c.is_control()).take(MAX_TITLE_CHARS).collect();
+                format!("Choose {kind}: {clean}")
+            }
             None => id.into(),
         },
     }
@@ -168,7 +171,8 @@ pub struct HotkeyBinding {
     pub trigger: String,
 }
 
-/// `hotkeys` in settings.json. Entries without an action or keys are skipped, and so is an id's second entry.
+/// `hotkeys` in settings.json. Entries without an action or keys are skipped, as are duplicate ids
+/// or duplicate normalized triggers (for example `Ctrl+Alt+P` and `Alt+Ctrl+P`).
 pub fn parse(saved: Option<&Json>) -> Vec<HotkeyBinding> {
     let mut out: Vec<HotkeyBinding> = Vec::new();
     for entry in saved.and_then(Json::as_array).into_iter().flatten() {
@@ -177,9 +181,14 @@ pub fn parse(saved: Option<&Json>) -> Vec<HotkeyBinding> {
         }
         let text = |key: &str| entry.get(key).and_then(Json::as_str);
         let (Some(id), Some(trigger)) = (text("id"), text("trigger").and_then(xdg_trigger)) else { continue };
-        if action(id).is_some() && !out.iter().any(|b| b.id == id) {
-            out.push(HotkeyBinding { id: id.into(), trigger });
+        if action(id).is_none() || out.iter().any(|b| b.id == id) {
+            continue;
         }
+        if out.iter().any(|b| b.trigger == trigger) {
+            eprintln!("rust-lwpe: skipping duplicate global hotkey trigger {trigger} for {id}");
+            continue;
+        }
+        out.push(HotkeyBinding { id: id.into(), trigger });
     }
     out
 }
@@ -202,6 +211,8 @@ enum Event {
     Activated(String, String),
     /// The desktop ended this session.
     Closed(String),
+    /// The portal process disappeared from the bus.
+    PortalLost,
 }
 
 fn event(signal: &Message) -> Option<Event> {
@@ -313,14 +324,29 @@ impl Service {
         ] {
             self.conn.add_match(&rule)?;
         }
+        let mut wait_for_portal = false;
         while !flags.stopped() {
+            if wait_for_portal {
+                // The portal died; wait for a new portal owner to appear rather than spinning or failing.
+                if self.next(flags, None)?.is_some() {
+                    continue;
+                }
+                if flags.stopped() {
+                    break;
+                }
+            }
             let registered = self.register(flags);
             let named = Message::call(BUS, BUS_PATH, BUS, "GetNameOwner", vec![Value::Str(PORTAL.into())]);
             let owner = self.conn.call_while(&named, CALL_TIMEOUT, || !flags.stopped())?;
             self.owner = owner.first().and_then(Value::as_str).unwrap_or_default().into();
+            // Discard any NameOwnerChanged queued before GetNameOwner so service startup never double-registers.
+            self.conn.retain_pending(|m| new_owner(m).is_none());
             let session = match (self.create_session(flags), registered) {
                 (Ok(Some(session)), _) => session,
-                (Ok(None), _) => continue,
+                (Ok(None), _) => {
+                    wait_for_portal = self.owner.is_empty();
+                    continue;
+                }
                 (Err(e), Ok(())) => return Err(e),
                 // A portal without the registry is fine until it refuses an app without an id.
                 (Err(e), Err(why)) => return Err(format!("{e} ({why})").into()),
@@ -331,6 +357,7 @@ impl Service {
                 let _ = self.conn.send(&Message::call(PORTAL, &session, SESSION, "Close", vec![]).without_reply());
             }
             held?;
+            wait_for_portal = self.owner.is_empty();
         }
         Ok(())
     }
@@ -348,7 +375,7 @@ impl Service {
 
     /// The path of a new session, or None like [`Self::next`].
     fn create_session(&mut self, flags: &Flags) -> R<Option<String>> {
-        let Some(results) = self.request("CreateSession", vec![], vec![("session_handle_token", Value::Str(token()))], flags)? else { return Ok(None) };
+        let Some(results) = self.request("CreateSession", vec![], vec![("session_handle_token", Value::Str(token()))], flags, Some(CALL_TIMEOUT))? else { return Ok(None) };
         // The portal documents this one as a string by mistake; take a path as well.
         match results.get("session_handle") {
             Some(Value::Str(path) | Value::Path(path)) if Value::path(path).is_some() => Ok(Some(path.clone())),
@@ -359,16 +386,17 @@ impl Service {
     /// Bind the hotkeys and do what they say until the daemon stops or another portal process takes over.
     fn hold(&mut self, session: &str, flags: &Flags) -> R<()> {
         let args = vec![Value::Path(session.into()), shortcuts(&self.bindings, ctl::workshop().as_deref()), Value::Str(String::new())];
-        // The desktop may ask the user first, so this can take as long as they do.
-        let Some(results) = self.request("BindShortcuts", args, vec![], flags)? else { return Ok(()) };
+        // The desktop may ask the user first, so this can take as long as they do; still exits on portal loss or session close.
+        let Some(results) = self.request("BindShortcuts", args, vec![], flags, None)? else { return Ok(()) };
         let bound = results.get("shortcuts").map_or(0, |s| s.items().len());
         if bound < self.bindings.len() {
             eprintln!("rust-lwpe: the desktop bound {bound} of {} global hotkeys", self.bindings.len());
         }
-        while let Some(event) = self.next(flags)? {
+        while let Some(event) = self.next(flags, None)? {
             match event {
                 Event::Activated(from, id) if from == session && self.bindings.iter().any(|b| b.id == id) => self.act(&id),
                 Event::Closed(path) if path == session => return Err("the desktop ended the session".into()),
+                Event::PortalLost => return Ok(()),
                 _ => {}
             }
         }
@@ -377,17 +405,20 @@ impl Service {
 
     /// Call a portal method that answers later, through a request, and wait for that answer. None like
     /// [`Self::next`].
-    fn request(&mut self, member: &str, mut args: Vec<Value>, mut options: Vec<(&str, Value)>, flags: &Flags) -> R<Option<Value>> {
+    fn request(&mut self, member: &str, mut args: Vec<Value>, mut options: Vec<(&str, Value)>, flags: &Flags, timeout: Option<Duration>) -> R<Option<Value>> {
         options.push(("handle_token", Value::Str(token())));
         args.push(Value::dict(options));
         // The answer can come before the call returns; the connection keeps it for `next`.
         let reply = self.conn.call_while(&Message::call(PORTAL, PORTAL_PATH, SHORTCUTS, member, args), CALL_TIMEOUT, || !flags.stopped())?;
         let [Value::Path(handle)] = reply.as_slice() else { return Err(format!("{member} returned no request").into()) };
-        while let Some(event) = self.next(flags)? {
+        let deadline = timeout.map(|t| std::time::Instant::now() + t);
+        while let Some(event) = self.next(flags, deadline)? {
             match event {
                 Event::Response(path, 0, results) if path == *handle => return Ok(Some(results)),
                 Event::Response(path, 1, _) if path == *handle => return Err("they were not allowed".into()),
                 Event::Response(path, ..) if path == *handle => return Err(format!("{member} failed").into()),
+                Event::Closed(_) => return Err("the desktop ended the session".into()),
+                Event::PortalLost => return Ok(None),
                 _ => {}
             }
         }
@@ -396,14 +427,25 @@ impl Service {
 
     /// The portal's next event. None when the daemon stops, or when another portal process took over and
     /// everything starts again with it.
-    fn next(&mut self, flags: &Flags) -> R<Option<Event>> {
+    fn next(&mut self, flags: &Flags, deadline: Option<std::time::Instant>) -> R<Option<Event>> {
         while !flags.stopped() {
-            let Some(signal) = self.conn.recv(POLL)?.filter(|m| m.kind == Kind::Signal) else { continue };
+            let wait = match deadline {
+                Some(d) => match d.checked_duration_since(std::time::Instant::now()) {
+                    Some(rem) => POLL.min(rem),
+                    None => return Err("portal request timed out".into()),
+                },
+                None => POLL,
+            };
+            let Some(signal) = self.conn.recv(wait)?.filter(|m| m.kind == Kind::Signal) else { continue };
             if let Some(owner) = new_owner(&signal) {
+                let lost = owner.is_empty() && !self.owner.is_empty();
                 let took_over = !owner.is_empty() && owner != self.owner;
                 self.owner = owner.into();
                 if took_over {
                     return Ok(None);
+                }
+                if lost {
+                    return Ok(Some(Event::PortalLost));
                 }
             } else if !self.owner.is_empty()
                 && signal.sender.as_deref() == Some(self.owner.as_str())
@@ -523,10 +565,18 @@ mod tests {
         }
         assert!(parse(None).is_empty());
 
-        let saved = json!([{"id": "pause", "trigger": "Ctrl+Alt+P"}, {"id": "pause", "trigger": "Ctrl+Q"}, {"id": "profile:Work", "trigger": "Super+1", "extra": true}]);
+        let saved = json!([
+            {"id": "pause", "trigger": "Ctrl+Alt+P"},
+            {"id": "pause", "trigger": "Ctrl+Q"},
+            {"id": "mute", "trigger": "alt+ctrl+p"},
+            {"id": "profile:Work", "trigger": "Super+1", "extra": true}
+        ]);
         assert_eq!(parse(Some(&saved)), [binding("pause", "CTRL+ALT+p"), binding("profile:Work", "LOGO+1")]);
 
-        let many: Vec<Json> = (0..MAX_HOTKEYS + 9).map(|n| json!({"id": format!("wallpaper:{n}"), "trigger": "Ctrl+P"})).collect();
+        let mods = ["Ctrl", "Shift", "Alt"];
+        let many: Vec<Json> = (0..MAX_HOTKEYS + 9)
+            .map(|n| json!({"id": format!("wallpaper:{n}"), "trigger": format!("{}+F{}", mods[n / 35], (n % 35) + 1)}))
+            .collect();
         assert_eq!(parse(Some(&json!(many))).len(), MAX_HOTKEYS);
     }
 
@@ -536,6 +586,7 @@ mod tests {
         assert_eq!(description("browser", None), "Browse wallpapers");
         assert_eq!(description("playlist:Night mix", None), "Choose playlist: Night mix");
         assert_eq!(description("profile:Work", None), "Choose profile: Work");
+        assert_eq!(description(&format!("playlist:Bad\0\n{}", "a".repeat(200)), None).chars().count(), "Choose playlist: ".len() + MAX_TITLE_CHARS);
         assert_eq!(description("wallpaper:42", None), "Choose wallpaper: 42");
 
         let workshop = std::env::temp_dir().join(format!("rust_lwpe_hotkey_titles_{}", std::process::id()));

@@ -496,12 +496,15 @@ fn valid_hotkey_id(id: &str) -> bool {
     }
 }
 
-/// The hotkeys as they are saved: the ones the daemon would use, each id once.
+/// The hotkeys as they are saved: the ones the daemon would use, each id and normalized trigger once.
 pub fn normalize_hotkeys(hotkeys: &[Hotkey]) -> Vec<Hotkey> {
     let mut out: Vec<Hotkey> = Vec::new();
     for h in hotkeys {
         let Some(trigger) = crate::keys::global_trigger(&h.trigger) else { continue };
-        if out.len() < MAX_HOTKEYS && valid_hotkey_id(&h.id) && !out.iter().any(|o| o.id == h.id) {
+        if out.len() < MAX_HOTKEYS
+            && valid_hotkey_id(&h.id)
+            && !out.iter().any(|o| o.id == h.id || o.trigger == trigger)
+        {
             out.push(Hotkey { id: h.id.clone(), trigger });
         }
     }
@@ -1654,13 +1657,16 @@ malformed line without tabs
         // Rows that are not finished, or that repeat an id, are not saved and restart nothing.
         let mut edited = s.clone();
         edited.hotkeys[0].trigger = "alt+ctrl+p".into();
-        for (id, trigger) in [("mute", ""), ("next", "N"), ("wallpaper:", "Ctrl+1"), ("wallpaper:a b", "Ctrl+1"), ("playlist:a\nquit", "Ctrl+1"), ("profile: a", "Ctrl+1"), ("quit", "Ctrl+1"), ("pause", "Ctrl+2")] {
+        for (id, trigger) in [("mute", ""), ("next", "N"), ("wallpaper:", "Ctrl+1"), ("wallpaper:a b", "Ctrl+1"), ("playlist:a\nquit", "Ctrl+1"), ("profile: a", "Ctrl+1"), ("quit", "Ctrl+1"), ("pause", "Ctrl+2"), ("stop", "Ctrl+Alt+P")] {
             edited.hotkeys.push(hotkey(id, trigger));
         }
         assert_eq!(edited.to_json(), s.to_json());
         assert!(!needs_restart(&s, &edited));
 
-        let many: Vec<Hotkey> = (0..MAX_HOTKEYS + 9).map(|n| hotkey(&format!("wallpaper:{n}"), "Ctrl+P")).collect();
+        let mods = ["Ctrl", "Shift", "Alt"];
+        let many: Vec<Hotkey> = (0..MAX_HOTKEYS + 9)
+            .map(|n| hotkey(&format!("wallpaper:{n}"), &format!("{}+F{}", mods[n / 35], (n % 35) + 1)))
+            .collect();
         assert_eq!(normalize_hotkeys(&many).len(), MAX_HOTKEYS);
     }
 

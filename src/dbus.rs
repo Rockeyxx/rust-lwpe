@@ -713,6 +713,9 @@ impl Connection {
         let serial = self.send(msg)?;
         let deadline = Instant::now() + timeout;
         loop {
+            if !wanted() {
+                return Err("D-Bus call cancelled".into());
+            }
             let Some(m) = self.read_message(deadline.min(Instant::now() + GIVE_UP_POLL))? else {
                 if Instant::now() >= deadline || !wanted() {
                     return Err("D-Bus call timed out".into());
@@ -728,6 +731,11 @@ impl Connection {
                 _ => self.pending.push_back(m),
             }
         }
+    }
+
+    /// Keep only queued messages matching `keep`.
+    pub fn retain_pending(&mut self, mut keep: impl FnMut(&Message) -> bool) {
+        self.pending.retain(|m| keep(m));
     }
 
     /// The next message, or None when none came within `timeout`. After an error the connection is
@@ -1061,5 +1069,67 @@ mod tests {
         bus.write_all(&unknown).unwrap();
         bus.write_all(&bytes).unwrap();
         assert_eq!(client.recv(IO_TIMEOUT).unwrap().unwrap().body, signal.body);
+    }
+
+    #[test]
+    fn glib_golden_bytes_match_u64_and_array_of_struct_alignment() {
+        let encode_body = |vals: &[Value]| {
+            let mut out = Vec::new();
+            for v in vals {
+                encode(&mut out, v).unwrap();
+            }
+            out
+        };
+        // Verified against Gio.DBusMessage.to_blob() for GlobalShortcuts Activated (osta{sv})
+        // and BindShortcuts (oa(sa{sv})sa{sv}) with 0 (mod-0 and mod-4), 1, and 2 entries.
+        let cases: [(&str, Vec<Value>, &str); 5] = [
+            (
+                "osta{sv}",
+                vec![Value::Path("/s/1".into()), s("pause"), Value::U64(0x0102_0304_0506_0708), Value::dict([])],
+                "040000002f732f310000000005000000706175736500000008070605040302010000000000000000",
+            ),
+            (
+                "oa(sa{sv})sa{sv}",
+                vec![Value::Path("/s/1".into()), Value::Array("(sa{sv})".into(), vec![]), s(""), Value::dict([])],
+                "040000002f732f31000000000000000000000000000000000000000000000000",
+            ),
+            (
+                "oa(sa{sv})sa{sv}",
+                vec![Value::Path("/a".into()), Value::Array("(sa{sv})".into(), vec![]), s("x"), Value::dict([])],
+                "020000002f610000000000000000000001000000780000000000000000000000",
+            ),
+            (
+                "oa(sa{sv})sa{sv}",
+                vec![
+                    Value::Path("/s/1".into()),
+                    Value::Array("(sa{sv})".into(), vec![Value::Struct(vec![s("pause"), Value::dict([("description", s("Pause"))])])]),
+                    s(""),
+                    Value::dict([]),
+                ],
+                "040000002f732f31000000002e0000000500000070617573650000001e0000000b0000006465736372697074696f6e000173000005000000506175736500000000000000000000000000000000000000",
+            ),
+            (
+                "oa(sa{sv})sa{sv}",
+                vec![
+                    Value::Path("/s/1".into()),
+                    Value::Array(
+                        "(sa{sv})".into(),
+                        vec![
+                            Value::Struct(vec![s("p"), Value::dict([("d", s("A"))])]),
+                            Value::Struct(vec![s("m"), Value::dict([("d", s("B"))])]),
+                        ],
+                    ),
+                    s(""),
+                    Value::dict([]),
+                ],
+                "040000002f732f31000000004a00000001000000700000001200000000000000010000006400017300000000010000004100000000000000010000006d00000012000000000000000100000064000173000000000100000042000000000000000000000000000000",
+            ),
+        ];
+        for (sig, vals, hex) in cases {
+            let expected = unhex(hex);
+            let actual = encode_body(&vals);
+            assert_eq!(actual, expected, "encode mismatch for {sig}");
+            assert_eq!(decode_all(sig, &expected).unwrap(), vals, "decode mismatch for {sig}");
+        }
     }
 }
