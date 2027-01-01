@@ -459,6 +459,79 @@ pub fn parse_application_rules_json(v: Option<&Value>) -> Vec<ApplicationRule> {
     out
 }
 
+/// Wallpaper Engine's global hotkeys: settings value and its name for them.
+pub const HOTKEY_ACTIONS: [(&str, &str); 7] = [
+    ("pause", "Pause wallpapers"),
+    ("stop", "Stop wallpapers"),
+    ("mute", "Mute wallpapers"),
+    ("recording", "Toggle audio recording"),
+    ("next", "Next wallpaper"),
+    ("browser", "Browse wallpapers"),
+    ("settings", "Settings"),
+];
+
+/// Hotkeys that show one wallpaper, playlist or profile. Their id is `<value>:<target>`.
+pub const HOTKEY_TARGETS: [(&str, &str); 3] = [("wallpaper", "Choose wallpaper"), ("playlist", "Choose playlist"), ("profile", "Choose profile")];
+
+/// Most hotkeys the daemon uses.
+pub const MAX_HOTKEYS: usize = 64;
+pub const MAX_HOTKEY_TRIGGER_LEN: usize = 64;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Hotkey {
+    pub id: String,
+    /// Its keys, such as `Ctrl+Alt+P`; while it is edited, whatever was typed.
+    pub trigger: String,
+}
+
+/// The same check the daemon makes.
+fn valid_hotkey_id(id: &str) -> bool {
+    if HOTKEY_ACTIONS.iter().any(|a| a.0 == id) {
+        return true;
+    }
+    match id.split_once(':') {
+        Some(("wallpaper", id)) => !id.is_empty() && id.len() <= 20 && id.bytes().all(|b| b.is_ascii_digit()),
+        Some(("playlist" | "profile", name)) => crate::profiles::valid_profile_name(name),
+        _ => false,
+    }
+}
+
+/// The hotkeys as they are saved: the ones the daemon would use, each id once.
+pub fn normalize_hotkeys(hotkeys: &[Hotkey]) -> Vec<Hotkey> {
+    let mut out: Vec<Hotkey> = Vec::new();
+    for h in hotkeys {
+        let Some(trigger) = crate::keys::global_trigger(&h.trigger) else { continue };
+        if out.len() < MAX_HOTKEYS && valid_hotkey_id(&h.id) && !out.iter().any(|o| o.id == h.id) {
+            out.push(Hotkey { id: h.id.clone(), trigger });
+        }
+    }
+    out
+}
+
+pub fn parse_hotkeys_json(v: Option<&Value>) -> Vec<Hotkey> {
+    let text = |h: &Value, key: &str| h.get(key).and_then(Value::as_str).unwrap_or_default().to_string();
+    let saved: Vec<Hotkey> = v.and_then(Value::as_array).into_iter().flatten().map(|h| Hotkey { id: text(h, "id"), trigger: text(h, "trigger") }).collect();
+    normalize_hotkeys(&saved)
+}
+
+/// What keeps hotkey `i` from being saved or from working, or None.
+pub fn hotkey_problem(hotkeys: &[Hotkey], i: usize) -> Option<&'static str> {
+    let h = hotkeys.get(i)?;
+    let custom = h.id.contains(':');
+    if h.trigger.trim().is_empty() {
+        return custom.then_some("Set its keys");
+    }
+    let Some(trigger) = crate::keys::global_trigger(&h.trigger) else { return Some("Needs a modifier and a key") };
+    if !valid_hotkey_id(&h.id) {
+        return Some("Choose a target");
+    }
+    let others = || hotkeys.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, o)| o);
+    if others().any(|o| o.id == h.id) {
+        return Some("Same target twice");
+    }
+    others().any(|o| crate::keys::global_trigger(&o.trigger).as_deref() == Some(trigger.as_str())).then_some("Same keys twice")
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     pub fix_for_kde: bool,
@@ -483,6 +556,7 @@ pub struct Settings {
     pub audio_input_volume: f32,
     pub audio_input_threshold: f32,
     pub displays: Value,
+    pub hotkeys: Vec<Hotkey>,
     /// The app's own keys; the daemon ignores them.
     pub keys: crate::keys::Keymap,
 }
@@ -617,7 +691,7 @@ pub fn parse_pactl_sources(output: &str) -> Vec<String> {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { fix_for_kde: false, override_wallpaper: true, fps: 30.0, output: String::new(), discrete_gpu: false, pause_vram: false, show_tray_icon: true, wallpaper_engine: String::new(), muted: true, audio_output_device: None, playback: ["play", "pause", "stop", "mute", "play", "stop"].map(String::from), playback_screens: "each".into(), application_rules: Vec::new(), post_processing: "enabled".into(), resolution: "full".into(), msaa: "none".into(), process_priority: "normal".into(), media_blocklist: Vec::new(), audio_input_device: AUDIO_INPUT_DEFAULT_DEVICE.into(), audio_input_volume: AUDIO_INPUT_DEFAULT_VOLUME, audio_input_threshold: AUDIO_INPUT_DEFAULT_THRESHOLD, displays: Value::Null, keys: Default::default() }
+        Self { fix_for_kde: false, override_wallpaper: true, fps: 30.0, output: String::new(), discrete_gpu: false, pause_vram: false, show_tray_icon: true, wallpaper_engine: String::new(), muted: true, audio_output_device: None, playback: ["play", "pause", "stop", "mute", "play", "stop"].map(String::from), playback_screens: "each".into(), application_rules: Vec::new(), post_processing: "enabled".into(), resolution: "full".into(), msaa: "none".into(), process_priority: "normal".into(), media_blocklist: Vec::new(), audio_input_device: AUDIO_INPUT_DEFAULT_DEVICE.into(), audio_input_volume: AUDIO_INPUT_DEFAULT_VOLUME, audio_input_threshold: AUDIO_INPUT_DEFAULT_THRESHOLD, displays: Value::Null, hotkeys: Vec::new(), keys: Default::default() }
     }
 }
 
@@ -646,6 +720,7 @@ impl Settings {
             audio_input_volume: clamp_audio_param(v.get("audioinputvolume"), AUDIO_INPUT_MAX_VOLUME, d.audio_input_volume),
             audio_input_threshold: clamp_audio_param(v.get("audioinputthreshold"), AUDIO_INPUT_MAX_THRESHOLD, d.audio_input_threshold),
             displays: v.get("displays").filter(|d| d.is_object()).cloned().unwrap_or(Value::Null),
+            hotkeys: parse_hotkeys_json(v.get("hotkeys")),
             keys: crate::keys::Keymap::from_json(v.get("keys")),
             playback: {
                 let flag = |k: &str| v.get(k).and_then(Value::as_bool).unwrap_or(true);
@@ -702,6 +777,7 @@ impl Settings {
             "audioinputvolume": clamp_audio_param(Some(&json!(self.audio_input_volume)), AUDIO_INPUT_MAX_VOLUME, AUDIO_INPUT_DEFAULT_VOLUME),
             "audioinputthreshold": (f64::from(clamp_audio_param(Some(&json!(self.audio_input_threshold)), AUDIO_INPUT_MAX_THRESHOLD, AUDIO_INPUT_DEFAULT_THRESHOLD)) * 100.0).round() / 100.0,
             "displays": self.displays,
+            "hotkeys": normalize_hotkeys(&self.hotkeys).iter().map(|h| json!({ "id": h.id, "trigger": h.trigger })).collect::<Vec<_>>(),
             "keys": self.keys.to_json(),
         })
     }
@@ -709,8 +785,8 @@ impl Settings {
 
 /// Whether saving `new` over `saved` changes anything the daemon reads; the app's keys are not.
 pub fn needs_restart(saved: &Settings, new: &Settings) -> bool {
-    let left = Settings { keys: new.keys.clone(), application_rules: normalize_application_rules(&saved.application_rules), ..saved.clone() };
-    let right = Settings { application_rules: normalize_application_rules(&new.application_rules), ..new.clone() };
+    let left = Settings { keys: new.keys.clone(), application_rules: normalize_application_rules(&saved.application_rules), hotkeys: normalize_hotkeys(&saved.hotkeys), ..saved.clone() };
+    let right = Settings { application_rules: normalize_application_rules(&new.application_rules), hotkeys: normalize_hotkeys(&new.hotkeys), ..new.clone() };
     left != right
 }
 
@@ -1558,6 +1634,56 @@ malformed line without tabs
         assert!(Settings::from_json(&json!({"show_tray_icon": "no"})).show_tray_icon);
         assert!(needs_restart(&d, &s));
         assert!(needs_restart(&s, &d));
+    }
+
+    #[test]
+    fn hotkeys_round_trip_and_restart_the_daemon() {
+        let hotkey = |id: &str, trigger: &str| Hotkey { id: id.into(), trigger: trigger.into() };
+        let d = Settings::default();
+        assert!(d.hotkeys.is_empty());
+        assert_eq!(d.to_json()["hotkeys"], json!([]));
+        // Settings saved before hotkeys existed.
+        assert_eq!(Settings::from_json(&json!({"fps": 30.0})), d);
+        assert!(Settings::from_json(&json!({"hotkeys": {"pause": "Ctrl+P"}})).hotkeys.is_empty());
+
+        let s = Settings { hotkeys: vec![hotkey("pause", "Ctrl+Alt+P"), hotkey("wallpaper:42", "Super+1"), hotkey("playlist:Night mix", "Shift+F1"), hotkey("profile:Work", "Alt+Enter")], ..d.clone() };
+        assert_eq!(s.to_json()["hotkeys"][2], json!({"id": "playlist:Night mix", "trigger": "Shift+F1"}));
+        assert_eq!(Settings::from_json(&s.to_json()), s);
+        assert!(needs_restart(&d, &s) && needs_restart(&s, &d));
+
+        // Rows that are not finished, or that repeat an id, are not saved and restart nothing.
+        let mut edited = s.clone();
+        edited.hotkeys[0].trigger = "alt+ctrl+p".into();
+        for (id, trigger) in [("mute", ""), ("next", "N"), ("wallpaper:", "Ctrl+1"), ("wallpaper:a b", "Ctrl+1"), ("playlist:a\nquit", "Ctrl+1"), ("profile: a", "Ctrl+1"), ("quit", "Ctrl+1"), ("pause", "Ctrl+2")] {
+            edited.hotkeys.push(hotkey(id, trigger));
+        }
+        assert_eq!(edited.to_json(), s.to_json());
+        assert!(!needs_restart(&s, &edited));
+
+        let many: Vec<Hotkey> = (0..MAX_HOTKEYS + 9).map(|n| hotkey(&format!("wallpaper:{n}"), "Ctrl+P")).collect();
+        assert_eq!(normalize_hotkeys(&many).len(), MAX_HOTKEYS);
+    }
+
+    #[test]
+    fn hotkey_problems_name_what_is_missing_or_repeated() {
+        let list = [("pause", ""), ("mute", "M"), ("next", "Ctrl+N"), ("stop", "ctrl+n"), ("wallpaper:", "Ctrl+1"), ("profile:Work", ""), ("playlist:A", "Ctrl+2"), ("playlist:A", "Ctrl+3"), ("browser", "Ctrl+B")];
+        let list: Vec<Hotkey> = list.iter().map(|(id, trigger)| Hotkey { id: id.to_string(), trigger: trigger.to_string() }).collect();
+        let problems: Vec<Option<&str>> = (0..list.len() + 1).map(|i| hotkey_problem(&list, i)).collect();
+        assert_eq!(
+            problems,
+            [
+                None,
+                Some("Needs a modifier and a key"),
+                Some("Same keys twice"),
+                Some("Same keys twice"),
+                Some("Choose a target"),
+                Some("Set its keys"),
+                Some("Same target twice"),
+                Some("Same target twice"),
+                None,
+                None
+            ]
+        );
     }
 
     #[test]

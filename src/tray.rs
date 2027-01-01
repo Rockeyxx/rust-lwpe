@@ -32,7 +32,7 @@ const POLL: Duration = Duration::from_millis(250);
 const BUS_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long the daemon may take to answer. Its loop sleeps up to 250 ms, and loading a wallpaper
 /// takes longer than is worth waiting for.
-const DAEMON_TIMEOUT: Duration = Duration::from_secs(1);
+pub const DAEMON_TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_REPLY_BYTES: u64 = 256 * 1024;
 const STACK_BYTES: usize = 512 * 1024;
 /// `systemd-run` that ends with an error this soon never started the app.
@@ -121,8 +121,7 @@ impl State {
             if let Some((_, known)) = old.recent.iter().find(|r| r.0 == id) {
                 return known.clone();
             }
-            let dir = workshop.as_ref().filter(|_| crate::profile::valid_wallpaper_id(id)).map(|w| w.join(id));
-            dir.map(|d| ctl::project_meta(&d).2).filter(|t| !t.trim().is_empty()).unwrap_or_else(|| id.to_string())
+            ctl::wallpaper_title(workshop.as_deref(), id)
         };
         let (paused, muted, playing) = match ask(socket, "status", DAEMON_TIMEOUT) {
             Ok(s) => (s["paused"] == true, s["muted"] == true, s["playing"].as_str().map(title)),
@@ -156,7 +155,7 @@ fn saved_names(dir: &Path, valid: fn(&str) -> bool) -> Vec<String> {
 }
 
 /// Send one line to the daemon and read its answer.
-fn ask(socket: &Path, line: &str, timeout: Duration) -> R<Json> {
+pub fn ask(socket: &Path, line: &str, timeout: Duration) -> R<Json> {
     if line.contains(['\n', '\r']) {
         return Err(format!("{line:?} is not one line").into());
     }
@@ -474,9 +473,9 @@ fn run_gui(argv: &[OsString]) -> std::io::Result<ExitStatus> {
 }
 
 /// Start the desktop app on a thread that waits for it to end.
-fn launch_gui(settings: bool) {
+pub fn launch_gui(settings: bool) {
     let argv = gui_argv(settings, std::env::var_os("APPIMAGE").filter(|a| !a.is_empty()), std::env::current_exe().ok().as_deref());
-    let spawned = std::thread::Builder::new().name("tray-gui".into()).stack_size(STACK_BYTES).spawn(move || {
+    let spawned = std::thread::Builder::new().name("gui".into()).stack_size(STACK_BYTES).spawn(move || {
         if in_service(&std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default()) {
             let mut scoped: Vec<OsString> = ["systemd-run", "--user", "--scope", "--quiet", "--collect", "--"].map(OsString::from).into();
             scoped.extend_from_slice(&argv);
@@ -486,11 +485,11 @@ fn launch_gui(settings: bool) {
             }
         }
         if let Err(e) = run_gui(&argv) {
-            eprintln!("rust-lwpe: tray: cannot start {}: {e}", OsStr::display(&argv[0]));
+            eprintln!("rust-lwpe: cannot start {}: {e}", OsStr::display(&argv[0]));
         }
     });
     if let Err(e) = spawned {
-        eprintln!("rust-lwpe: tray: cannot start the desktop app: {e}");
+        eprintln!("rust-lwpe: cannot start the desktop app: {e}");
     }
 }
 
@@ -526,7 +525,7 @@ impl Drop for Tray {
 /// Start the tray thread, which waits for the first [`Tray::changed`] before it does anything.
 /// Without a session bus there is no tray, and that is not an error.
 pub fn start(enabled: bool, socket: PathBuf) -> Tray {
-    if !enabled || std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none_or(|a| a.is_empty()) {
+    if !enabled || !crate::dbus::has_session_bus() {
         return Tray(None);
     }
     let flags = Arc::new(Flags::default());
@@ -560,7 +559,7 @@ impl Service {
         const DO_NOT_QUEUE: u32 = 4;
         // Watch before registering, so a watcher that starts in between is not missed.
         let rule = format!("type='signal',sender='{BUS}',path='{BUS_PATH}',interface='{BUS}',member='NameOwnerChanged',arg0='{WATCHER}'");
-        self.conn.call(&Message::call(BUS, BUS_PATH, BUS, "AddMatch", vec![Value::Str(rule)]), BUS_TIMEOUT)?;
+        self.conn.add_match(&rule)?;
         let name = format!("{ITEM}-{}-1", std::process::id());
         self.conn.call(&Message::call(BUS, BUS_PATH, BUS, "RequestName", vec![Value::Str(name.clone()), Value::U32(DO_NOT_QUEUE)]), BUS_TIMEOUT)?;
         self.register(&name)?;

@@ -16,6 +16,8 @@ const MAX_MESSAGE: usize = 1 << 20;
 const MAX_DEPTH: usize = 16;
 /// How long the bus may take to accept a write or to answer the login.
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
+/// How often a call that may be given up asks whether it should be.
+const GIVE_UP_POLL: Duration = Duration::from_millis(250);
 /// Receive buffer kept between messages.
 const RX_KEEP: usize = 4096;
 const HEADER_LEN: usize = 16;
@@ -80,6 +82,22 @@ impl Value {
             Self::I32(n) => Some(*n),
             _ => None,
         }
+    }
+
+    /// An object path, or None when `text` is not one.
+    pub fn path(text: &str) -> Option<Self> {
+        valid_path(text).then(|| Self::Path(text.into()))
+    }
+
+    /// What an `a{sv}` holds for `key`, out of its variant.
+    pub fn get(&self, key: &str) -> Option<&Value> {
+        self.items().iter().find_map(|entry| match entry {
+            Self::Entry(k, v) if k.as_str() == Some(key) => match &**v {
+                Self::Variant(inner) => Some(&**inner),
+                _ => None,
+            },
+            _ => None,
+        })
     }
 
     /// The elements of an array or struct; empty for anything else.
@@ -251,6 +269,11 @@ fn type_len(sig: &[u8], depth: usize) -> R<usize> {
 
 fn valid_path(path: &str) -> bool {
     path == "/" || path.strip_prefix('/').is_some_and(|rest| rest.split('/').all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')))
+}
+
+/// A bus name such as `:1.23` as the portals write it in object paths: `1_23`.
+pub fn path_element(name: &str) -> String {
+    name.strip_prefix(':').unwrap_or(name).replace('.', "_")
 }
 
 /// Reads values from `buf`, whose start must be 8-byte aligned within the message.
@@ -425,6 +448,12 @@ impl Message {
             member: Some(member.into()),
             ..Self::new(Kind::Call, body)
         }
+    }
+
+    /// Let the bus start the service this call is for when it does not run yet.
+    pub fn starting_service(mut self) -> Self {
+        self.flags &= !NO_AUTO_START;
+        self
     }
 
     /// Ask for no reply, not even an error.
@@ -623,8 +652,15 @@ fn login(stream: &mut UnixStream) -> R<()> {
     Ok(())
 }
 
+/// Whether this process was told where the session bus is.
+pub fn has_session_bus() -> bool {
+    std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some_and(|a| !a.is_empty())
+}
+
 pub struct Connection {
     stream: UnixStream,
+    /// The unique name the bus gave this connection, such as `:1.23`.
+    name: String,
     rx: Vec<u8>,
     /// Messages that came in while a call waited for its reply.
     pending: VecDeque<Message>,
@@ -638,13 +674,24 @@ impl Connection {
         let mut stream = parse_addresses(&list).iter().find_map(|a| a.connect().ok()).ok_or("no session bus")?;
         login(&mut stream)?;
         let mut conn = Self::over(stream);
-        conn.call(&Message::call(BUS, BUS_PATH, BUS, "Hello", vec![]), IO_TIMEOUT)?;
+        let hello = conn.call(&Message::call(BUS, BUS_PATH, BUS, "Hello", vec![]), IO_TIMEOUT)?;
+        conn.name = hello.first().and_then(Value::as_str).unwrap_or_default().to_string();
         Ok(conn)
     }
 
     /// Speak messages over a stream that is already logged in.
     pub(crate) fn over(stream: UnixStream) -> Self {
-        Self { stream, rx: Vec::new(), pending: VecDeque::new(), serial: 0 }
+        Self { stream, name: String::new(), rx: Vec::new(), pending: VecDeque::new(), serial: 0 }
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Ask the bus for the signals that `rule` matches.
+    pub fn add_match(&mut self, rule: &str) -> R<()> {
+        self.call(&Message::call(BUS, BUS_PATH, BUS, "AddMatch", vec![Value::Str(rule.into())]), IO_TIMEOUT)?;
+        Ok(())
     }
 
     /// Send `msg` and return its serial.
@@ -658,9 +705,20 @@ impl Connection {
 
     /// Send a method call and wait for the body of its return. Other messages are kept for `recv`.
     pub fn call(&mut self, msg: &Message, timeout: Duration) -> R<Vec<Value>> {
+        self.call_while(msg, timeout, || true)
+    }
+
+    /// [`Self::call`] that also gives up soon after `wanted` turns false.
+    pub fn call_while(&mut self, msg: &Message, timeout: Duration, wanted: impl Fn() -> bool) -> R<Vec<Value>> {
         let serial = self.send(msg)?;
         let deadline = Instant::now() + timeout;
-        while let Some(m) = self.read_message(deadline)? {
+        loop {
+            let Some(m) = self.read_message(deadline.min(Instant::now() + GIVE_UP_POLL))? else {
+                if Instant::now() >= deadline || !wanted() {
+                    return Err("D-Bus call timed out".into());
+                }
+                continue;
+            };
             match m.kind {
                 Kind::Return if m.reply_serial == serial => return Ok(m.body),
                 Kind::Error if m.reply_serial == serial => {
@@ -670,7 +728,6 @@ impl Connection {
                 _ => self.pending.push_back(m),
             }
         }
-        Err("D-Bus call timed out".into())
     }
 
     /// The next message, or None when none came within `timeout`. After an error the connection is
@@ -796,6 +853,55 @@ mod tests {
         // The array's length leaves out the padding in front of its first element.
         let one = bytes_of(&Value::Array("(y)".into(), vec![Value::Struct(vec![Value::Byte(9)])]));
         assert_eq!(one, [1, 0, 0, 0, 0, 0, 0, 0, 9]);
+    }
+
+    #[test]
+    fn a_u64_aligns_to_eight_as_in_an_activated_signal() {
+        let time = 0x0102_0304_0506_0708;
+        let bytes = bytes_of(&Value::Struct(vec![s("ab"), Value::U64(time)]));
+        // Length, "ab" and its terminator are 7 bytes; one byte of padding follows.
+        assert_eq!(bytes[..8], [2, 0, 0, 0, b'a', b'b', 0, 0]);
+        assert_eq!(bytes[8..], time.to_le_bytes());
+
+        let session = Value::path("/org/freedesktop/portal/desktop/session/1_23/t").unwrap();
+        let activated = Message::signal("/x", "a.B", "Activated", vec![session, s("pause"), Value::U64(u64::MAX), Value::dict([])]);
+        assert_eq!(Message::decode(&activated.encode(5).unwrap()).unwrap().body, activated.body);
+        assert!(decode_all("yt", &[1, 0, 0, 0, 9, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]).is_err(), "padding is not zero");
+    }
+
+    #[test]
+    fn named_dictionaries_round_trip_and_are_looked_up() {
+        let entry = |id: &str, trigger: &str| Value::Struct(vec![s(id), Value::dict([("description", s("D")), ("preferred_trigger", s(trigger))])]);
+        let list = Value::Array("(sa{sv})".into(), vec![entry("pause", "CTRL+ALT+p"), entry("playlist:Night mix", "")]);
+        assert_eq!(list.signature(), "a(sa{sv})");
+        round_trip(list.clone());
+        round_trip(Value::Array("(sa{sv})".into(), vec![]));
+
+        let options = &list.items()[0].items()[1];
+        assert_eq!(options.get("preferred_trigger"), Some(&s("CTRL+ALT+p")));
+        assert_eq!(options.get("nope"), None);
+        assert_eq!(s("x").get("x"), None);
+    }
+
+    #[test]
+    fn sender_names_become_path_elements() {
+        assert_eq!(path_element(":1.23"), "1_23");
+        assert_eq!(path_element("org.a.B"), "org_a_B");
+        assert!(Value::path(&format!("/session/{}/t", path_element(":1.23"))).is_some());
+        for bad in ["", "x", "/a/", "/session/:1.23/t"] {
+            assert_eq!(Value::path(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_call_no_longer_wanted_ends_before_its_timeout() {
+        let (client, _bus) = UnixStream::pair().unwrap();
+        let started = Instant::now();
+        let call = Message::call("a.B", "/x", "a.B", "Do", vec![]);
+        assert_eq!(call.flags & NO_AUTO_START, NO_AUTO_START);
+        assert_eq!(call.clone().starting_service().flags & NO_AUTO_START, 0);
+        assert!(Connection::over(client).call_while(&call, Duration::from_secs(60), || false).is_err());
+        assert!(started.elapsed() < Duration::from_secs(10));
     }
 
     #[test]

@@ -149,6 +149,25 @@ fn refresh_autostart(file: &Path, exe: &Path) {
     }
 }
 
+/// Write the hidden desktop entry that names the daemon to the desktop portals, which refuse an app
+/// without one. Returns whether the file changed.
+pub fn refresh_app_entry() -> std::io::Result<bool> {
+    let data = std::env::var_os("XDG_DATA_HOME").filter(|d| !d.is_empty()).map(PathBuf::from).unwrap_or_else(|| home().join(".local/share"));
+    write_app_entry(&data.join("applications").join(format!("{}.desktop", crate::hotkeys::APP_ID)), &launcher())
+}
+
+fn write_app_entry(file: &Path, exe: &Path) -> std::io::Result<bool> {
+    let entry = autostart_entry(exe);
+    if std::fs::read_to_string(file).is_ok_and(|cur| cur == entry) {
+        return Ok(false);
+    }
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(file, entry)?;
+    Ok(true)
+}
+
 pub fn autostart(arg: Option<&str>) -> R<()> {
     let file = autostart_file();
     match arg {
@@ -208,7 +227,7 @@ fn recent_file() -> PathBuf {
 
 /// Whether `play <id>` can bring the wallpaper back: [`resolve`] takes Workshop ids by number only,
 /// and a wallpaper played from another folder is saved under its folder name.
-fn valid_recent_id(id: &str) -> bool {
+pub fn valid_workshop_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 20 && id.bytes().all(|b| b.is_ascii_digit())
 }
 
@@ -219,7 +238,7 @@ fn recent_list<'a>(ids: impl IntoIterator<Item = &'a str>) -> Vec<String> {
         if out.len() == MAX_RECENT {
             break;
         }
-        if valid_recent_id(id) && !out.iter().any(|o| o == id) {
+        if valid_workshop_id(id) && !out.iter().any(|o| o == id) {
             out.push(id.to_string());
         }
     }
@@ -422,6 +441,7 @@ pub struct Settings {
     pub audio_input: AudioInputSettings,
     pub pause_vram: bool,
     pub show_tray_icon: bool,
+    pub hotkeys: Vec<crate::hotkeys::HotkeyBinding>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -494,7 +514,7 @@ fn parse_action(v: Option<&Value>) -> Option<Action> {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { fix_for_kde: false, override_wallpaper: true, fps: 30.0, output: None, discrete_gpu: false, wallpaper_engine: None, muted: true, audio_output_device: None, rules: Rules::default(), application_rules: Vec::new(), displays: Value::Null, playback_each: true, post_processing: PostProcessing::default(), resolution: TextureResolution::default(), msaa: Msaa::default(), process_priority: ProcessPriority::default(), media_blocklist: Vec::new(), audio_input: AudioInputSettings::default(), pause_vram: false, show_tray_icon: true }
+        Self { fix_for_kde: false, override_wallpaper: true, fps: 30.0, output: None, discrete_gpu: false, wallpaper_engine: None, muted: true, audio_output_device: None, rules: Rules::default(), application_rules: Vec::new(), displays: Value::Null, playback_each: true, post_processing: PostProcessing::default(), resolution: TextureResolution::default(), msaa: Msaa::default(), process_priority: ProcessPriority::default(), media_blocklist: Vec::new(), audio_input: AudioInputSettings::default(), pause_vram: false, show_tray_icon: true, hotkeys: Vec::new() }
     }
 }
 
@@ -988,6 +1008,7 @@ pub fn load_settings_from(path: &Path) -> Settings {
         audio_input: AudioInputSettings::parse(v.get("audioinputdevice"), v.get("audioinputvolume"), v.get("audioinputthreshold")),
         pause_vram: v.get("pause_vram").and_then(Value::as_bool).unwrap_or(false),
         show_tray_icon: v.get("show_tray_icon").and_then(Value::as_bool).unwrap_or(true),
+        hotkeys: crate::hotkeys::parse(v.get("hotkeys")),
         application_rules: parse_application_rules(v.get("application_rules")),
         rules: {
             let flag = |k: &str| v.get(k).and_then(Value::as_bool).unwrap_or(true);
@@ -1129,6 +1150,12 @@ pub fn project_meta(dir: &Path) -> (String, String, String) {
     let s = |p: &Value, k: &str| p.get(k).and_then(Value::as_str).unwrap_or("").to_string();
     let content = preset(dir).map_or_else(|| proj.clone(), |p| read_project(&p.0));
     (s(&content, "type").to_lowercase(), s(&content, "file"), s(&proj, "title"))
+}
+
+/// Title of a Workshop wallpaper, or its id when there is none.
+pub fn wallpaper_title(workshop: Option<&Path>, id: &str) -> String {
+    let dir = workshop.filter(|_| crate::profile::valid_wallpaper_id(id)).map(|w| w.join(id));
+    dir.map(|d| project_meta(&d).2).filter(|t| !t.trim().is_empty()).unwrap_or_else(|| id.to_string())
 }
 
 impl Item {
@@ -1431,9 +1458,10 @@ pub fn daemon(output: Option<&str>, fps: f32, layer: LayerLevel, sound: &Setting
     let listener = UnixListener::bind(&path)?;
     refresh_autostart(&autostart_file(), &launcher());
     listener.set_nonblocking(true)?;
-    // Started before the priority drops: the desktop app opened from the tray must not inherit it.
-    // The thread sleeps until `changed`, so it does not run while the engine sets the environment.
+    // Started before the priority drops: the desktop app opened from the tray or by a hotkey must not
+    // inherit it. Both threads sleep until told, so they do not run while the engine sets the environment.
     let tray = crate::tray::start(sound.show_tray_icon, path.clone());
+    let hotkeys = crate::hotkeys::start(&sound.hotkeys, path.clone());
     sound.process_priority.apply();
     let assets = assets();
     let mut eng = Engine::new(output, layer, &sound.displays, sound.playback_each)?;
@@ -1456,6 +1484,7 @@ pub fn daemon(output: Option<&str>, fps: f32, layer: LayerLevel, sound: &Setting
     let tray_state = |eng: &Engine| (eng.all_paused(), eng.is_muted(), eng.first().0, eng.saved.clone());
     let mut in_tray = tray_state(&eng);
     tray.changed();
+    hotkeys.ready();
     let mut quit = false;
     while !quit && !TERM.load(Ordering::Relaxed) {
         let sleep = eng.tick(fps)?;
@@ -1481,6 +1510,7 @@ pub fn daemon(output: Option<&str>, fps: f32, layer: LayerLevel, sound: &Setting
     }
     // Before the socket goes: once it is gone, a new daemon may start and needs this one's lock.
     drop(tray);
+    drop(hotkeys);
     let _ = std::fs::remove_file(&path);
     Ok(())
 }
@@ -2768,6 +2798,35 @@ mod tests {
             assert_eq!(load_settings_from(&p).show_tray_icon, want, "{raw}");
         }
         let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn hotkeys_are_none_unless_saved_and_load_from_settings() {
+        assert!(Settings::default().hotkeys.is_empty());
+        let p = std::env::temp_dir().join(format!("rust_lwpe_settings_hotkeys_{}.json", std::process::id()));
+        for raw in [r#"{}"#, r#"{"fps":60}"#, r#"{"hotkeys":null}"#, r#"{"hotkeys":{"pause":"Ctrl+P"}}"#, r#"{"hotkeys":[{"id":"pause","trigger":""}]}"#] {
+            std::fs::write(&p, raw).unwrap();
+            assert!(load_settings_from(&p).hotkeys.is_empty(), "{raw}");
+        }
+        std::fs::write(&p, r#"{"fps":60,"hotkeys":[{"id":"pause","trigger":"Ctrl+Alt+P"},{"id":"playlist:Night mix","trigger":"Super+F5"}]}"#).unwrap();
+        let loaded = load_settings_from(&p);
+        let binding = |id: &str, trigger: &str| crate::hotkeys::HotkeyBinding { id: id.into(), trigger: trigger.into() };
+        assert_eq!(loaded.hotkeys, [binding("pause", "CTRL+ALT+p"), binding("playlist:Night mix", "LOGO+F5")]);
+        assert_eq!(loaded.fps, 60.0);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn the_app_entry_is_written_once_per_launcher() {
+        let dir = std::env::temp_dir().join(format!("rust_lwpe_app_entry_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("applications/rust-lwpe.desktop");
+        assert!(write_app_entry(&file, Path::new("/old/rust-lwpe")).unwrap());
+        assert!(!write_app_entry(&file, Path::new("/old/rust-lwpe")).unwrap());
+        assert!(write_app_entry(&file, Path::new("/new/rust-lwpe")).unwrap());
+        let entry = std::fs::read_to_string(&file).unwrap();
+        assert!(entry.contains("Exec=\"/new/rust-lwpe\" daemon\n") && entry.contains("NoDisplay=true\n"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
