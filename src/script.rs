@@ -816,7 +816,7 @@ function __makeCamPath(st, raw, idx) {
     play() {
       st.finished = false;
       p.playing = true;
-      if (p.duration > 0 && p.time >= p.duration) p.time = 0;
+      if (p.playback === 'once' && p.duration > 0 && p.time >= p.duration) p.time = 0;
       st.pendingPlay = p;
     },
     pause() { p.playing = false; },
@@ -911,7 +911,7 @@ globalThis.__setupCamera = function(id, cfg) {
     if (!p || !p.visible) return false;
     st.finished = false;
     st.pendingAllDone = false;
-    if (p.clockSource === 'local' && p.duration > 0 && p.time >= p.duration) p.time = 0;
+    if (p.clockSource === 'local' && p.playback === 'once' && p.duration > 0 && p.time >= p.duration) p.time = 0;
     p.playing = true;
     st.pendingPlay = p;
     return true;
@@ -5543,6 +5543,51 @@ export function cameraEvent(ev, v) {
         let stopped = rt.tick(0.2, 0.1).camera_layer.unwrap();
         assert!(js::<bool>(&rt, "!thisScene.getLayer('Cam').getCurrentPath().isPlaying()"));
         assert_eq!(stopped, p0, "stopped: back on frame 0, same view, no fade");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mirror_camera_path_resumes_in_reverse_half_after_pause_and_play() {
+        let dir = std::env::temp_dir().join(format!("rust_lwpe_icamera_mirror_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("cameras")).unwrap();
+        std::fs::write(dir.join("project.json"), r#"{"type": "scene", "file": "scene.json"}"#).unwrap();
+        std::fs::write(
+            dir.join("cameras/m.json"),
+            serde_json::json!({"paths": [{
+                "id": "m0", "name": "M",
+                "options": {"fps": 10, "length": 20, "mode": "mirror"},
+                "eye": {"c0": [{"frame": 0, "value": 0}, {"frame": 20, "value": 10}]}
+            }]})
+            .to_string(),
+        )
+        .unwrap();
+        let doc = serde_json::json!({
+            "general": {},
+            "objects": [
+                {"id": 1, "name": "Host", "visible": {"value": true, "script": "export function update(v) { return v; }"}},
+                {"id": 2, "name": "Cam", "camera": "", "path": "cameras/m.json", "visible": true}
+            ]
+        });
+        std::fs::write(dir.join("scene.json"), doc.to_string()).unwrap();
+        let a = Assets::open(&dir, None).unwrap();
+        let sc = scene::load(&a).unwrap();
+        let mut rt = ScriptRuntime::new(&sc, &a).unwrap();
+
+        // Advance into the reverse half: t = 2.5 s of a 2.0 s mirror path -> mirrored t = 1.5 s (frame 15, eye.x = 7.5)
+        rt.tick(0.0, 0.0);
+        let rev = rt.tick(2.5, 2.5).camera_layer.unwrap();
+        assert!((rev.camera.unwrap().eye[0] - 7.5).abs() < 1e-3, "reverse half eye.x = {:?}", rev.camera);
+
+        // Pause then play() must keep going backwards from frame 15 -> 13 (eye.x = 6.5), not jump to 0
+        assert!(js::<bool>(&rt, "(() => { const p = thisScene.getLayer('Cam').getCurrentPath(); p.pause(); p.play(); return p.isPlaying(); })()"));
+        let after_play = rt.tick(2.7, 0.2).camera_layer.unwrap();
+        assert!((after_play.camera.unwrap().eye[0] - 6.5).abs() < 1e-3, "play() reset mirror path: {:?}", after_play.camera);
+
+        // playPath() on the same mirror path must also keep its reverse position (frame 13 -> 11, eye.x = 5.5)
+        assert!(js::<bool>(&rt, "thisScene.getLayer('Cam').playPath('M')"));
+        let after_play_path = rt.tick(2.9, 0.2).camera_layer.unwrap();
+        assert!((after_play_path.camera.unwrap().eye[0] - 5.5).abs() < 1e-3, "playPath() reset mirror path: {:?}", after_play_path.camera);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
