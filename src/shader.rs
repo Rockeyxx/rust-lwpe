@@ -316,14 +316,32 @@ impl ShadowMaps {
         }
     }
 
+    /// Effective shadow tile side for `tiles` tiles so both atlas width and height fit within `max_side`.
+    pub fn tile_side(&self, tiles: usize) -> u32 {
+        let limit = self.max_side.max(1);
+        let mut s = self.side().min(limit).max(1);
+        let need = tiles.max(1);
+        while s > 1 {
+            let per_axis = (limit / s) as usize;
+            if per_axis.saturating_mul(per_axis) >= need {
+                break;
+            }
+            s /= 2;
+        }
+        s.max(1)
+    }
+
     /// Columns and rows of an atlas with `tiles` tiles: one row, unless the GPU allows no image that wide.
     fn grid(&self, tiles: usize) -> [usize; 2] {
-        let cols = tiles.clamp(1, (self.max_side / self.side()).max(1) as usize);
+        let s = self.tile_side(tiles);
+        let max_cols = (self.max_side.max(1) / s).max(1) as usize;
+        let cols = tiles.clamp(1, max_cols);
         [cols, tiles.div_ceil(cols).max(1)]
     }
 
     pub fn atlas_size(&self, tiles: usize) -> [u32; 2] {
-        self.grid(tiles).map(|n| n as u32 * self.side())
+        let s = self.tile_side(tiles);
+        self.grid(tiles).map(|n| n as u32 * s)
     }
 
     /// Tile `k` of `tiles` in `_rt_shadowAtlas`, in atlas uv: offset in `.xy`, scale in `.zw`.
@@ -431,7 +449,8 @@ fn projected(lights: &[Light], kind: LightKind) -> impl Iterator<Item = &Light> 
 
 /// The `g_LFeature_ShadowProjection` matrices: one per shadowed or cookie spot light, then three per directional light.
 pub fn shadow_projections(lights: &[Light], cam: &ShadowCam, maps: &ShadowMaps) -> Vec<Mat4> {
-    projected(lights, LightKind::Spot).map(spot_shadow_matrix).chain(projected(lights, LightKind::Directional).flat_map(|l| cascade_matrices(l, cam, maps.side()))).collect()
+    let side = maps.tile_side(shadow_tiles(lights));
+    projected(lights, LightKind::Spot).map(spot_shadow_matrix).chain(projected(lights, LightKind::Directional).flat_map(|l| cascade_matrices(l, cam, side))).collect()
 }
 
 /// The atlas tile of each `shadow_projections` matrix; a cookie without a shadow has none.
@@ -856,6 +875,7 @@ fn compile_shader_sources(
         if combos.contains(&pcss) {
             return Err(format!("{shader_name}: no texture slot left for {RAW_ATLAS_SAMPLER}"));
         }
+        eprintln!("rust-lwpe: {shader_name}: all {TEXTURE_SLOTS} texture slots used, falling back from PCSS to fixed shadow filter");
         let mut plain: Vec<_> = combos.iter().filter(|(k, _)| !k.eq_ignore_ascii_case(&pcss.0)).cloned().collect();
         plain.push(pcss);
         return compile_shader_sources(assets, effect_dir, shader_name, v_raw, f_raw, &plain, bound_slots, tex0_fmt, tex1_fmt);
@@ -2330,17 +2350,20 @@ mod tests {
         assert!(!ShadowMaps::default().soft() && ShadowMaps::default().quality == ShadowQuality::Medium);
         assert_eq!(maps(ShadowQuality::Medium, 4096).atlas_size(5), [1280, 256]);
         assert_eq!(maps(ShadowQuality::Ultra, 16384).atlas_size(15), [15360, 1024]);
+        assert_eq!(maps(ShadowQuality::Ultra, 4096).atlas_size(4), [4096, 1024]);
+        assert_eq!(maps(ShadowQuality::Ultra, 4096).atlas_size(5), [4096, 2048]);
         for quality in qualities {
-            for max_side in [4096, 8192, 16384] {
+            for max_side in [512, 2048, 4096, 8192, 16384] {
                 for n in 1..=15 {
                     let m = maps(quality, max_side);
                     let size = m.atlas_size(n);
+                    let tile_side = m.tile_side(n);
                     assert!(size.iter().all(|&s| s <= max_side), "{m:?} {n}: {size:?}");
                     let mut seen = BTreeSet::new();
                     for k in 0..n {
                         let [x, y, w, h] = m.tile(k, n);
                         let px = [x * size[0] as f32, y * size[1] as f32, w * size[0] as f32, h * size[1] as f32].map(|v| v.round() as u32);
-                        assert_eq!([px[2], px[3]], [m.side(); 2], "{m:?} {n} {k}");
+                        assert_eq!([px[2], px[3]], [tile_side; 2], "{m:?} {n} {k}");
                         assert!(px[0] + px[2] <= size[0] && px[1] + px[3] <= size[1] && seen.insert([px[0], px[1]]), "{m:?} {n} {k}: {px:?}");
                     }
                 }

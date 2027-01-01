@@ -5321,7 +5321,9 @@ fn write_static_uniforms(
     let tiles = shader::shadow_tiles(lights);
     if tiles > 0 {
         let [w, h] = maps.atlas_size(tiles).map(|v| v as f32);
-        sh.write_f32(buf, "g_Texture6Texel", &[1.0 / w, 1.0 / h, w, h]);
+        let texel = [1.0 / w, 1.0 / h, w, h];
+        sh.write_f32(buf, "g_Texture6Texel", &texel);
+        sh.write_f32(buf, "g_TextureShadowAtlasTexel", &texel);
     }
     sh.write_f32(buf, "g_EyePosition", &[0.0, 0.0, 1000.0]);
     sh.write_f32(buf, "g_TextureReductionScale", &[1.0]);
@@ -5381,6 +5383,7 @@ fn write_particle_static_uniforms(
                 sh.write_f32(buf, &format!("g_Texture{si}Texel"), &texel);
             }
         }
+        sh.write_f32(buf, "g_TextureShadowAtlasTexel", &texel);
     }
     let ident3 = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
     let ident4 = Mat4::IDENTITY.to_cols_array();
@@ -6145,7 +6148,7 @@ fn tex_frame(frames: &[([f32; 4], f32, u32)], manual: Option<usize>, time: f32) 
 fn shadow_views(lights: &[Light], proj: &[Mat4], maps: &ShadowMaps) -> Vec<ShadowView> {
     let total = shader::shadow_tiles(lights);
     let [aw, ah] = maps.atlas_size(total).map(|v| v as f32);
-    let side = maps.side() as f32;
+    let side = maps.tile_side(total) as f32;
     let corner = |k| {
         let [x, y, ..] = maps.tile(k, total);
         [(x * aw).round(), (y * ah).round()]
