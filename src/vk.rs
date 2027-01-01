@@ -280,6 +280,10 @@ impl Gpu {
         unsafe { self._instance.get_physical_device_properties(self.pdev).limits.max_uniform_buffer_range as u64 }
     }
 
+    pub fn max_image_side(&self) -> u32 {
+        unsafe { self._instance.get_physical_device_properties(self.pdev).limits.max_image_dimension2_d }
+    }
+
     pub fn surface(&self, display: *mut std::ffi::c_void, wl_surface: *mut std::ffi::c_void) -> R<vk::SurfaceKHR> {
         Ok(unsafe { self.wl_fn.create_wayland_surface(&vk::WaylandSurfaceCreateInfoKHR::default().display(display as _).surface(wl_surface as _), None)? })
     }

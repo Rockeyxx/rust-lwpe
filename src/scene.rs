@@ -448,6 +448,31 @@ pub enum LightKind {
     Directional,
 }
 
+/// Wallpaper Engine's Shadows setting (`shadows` in `config.json`), numbered as wallpaper64.exe 2.9.74 reads it at
+/// 0x14012a530: shaders get the number as `LIGHTS_SHADOW_MAPPING_QUALITY`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ShadowQuality {
+    Off = 0,
+    Low = 1,
+    #[default]
+    Medium = 2,
+    High = 3,
+    Ultra = 4,
+}
+
+impl ShadowQuality {
+    /// WE's own names; anything else is its default.
+    pub fn parse(v: Option<&Value>) -> Self {
+        match v.and_then(Value::as_str) {
+            Some("disabled") => Self::Off,
+            Some("low") => Self::Low,
+            Some("high") => Self::High,
+            Some("ultra") => Self::Ultra,
+            _ => Self::Medium,
+        }
+    }
+}
+
 /// A scene light with the values wallpaper64.exe hands to the lighting shader.
 #[derive(Clone, Debug)]
 pub struct Light {
@@ -471,8 +496,10 @@ pub struct Light {
     pub shadow: bool,
     /// The texture a spot light with `usecookie` projects instead of its cone, a name for `tex_path`.
     pub cookie: Option<String>,
-    /// The near plane of a point or spot light's shadow map.
+    /// The near plane of a point or spot light's shadow map: a point light's `lightsourcesize`.
     pub near: f32,
+    /// How far soft shadows (PCSS) blur, 0 for hard edges.
+    pub penumbra: f32,
     /// `cascadedistance0..2`: how far ahead of the camera each of a directional light's shadow maps reaches.
     pub cascades: [f32; 3],
 }
@@ -946,6 +973,8 @@ fn parse_light(o: &Value, world: &Xform, id: i64) -> Option<Light> {
         cookie: (kind == LightKind::Spot && b(o.get("usecookie"), false))
             .then(|| o.get("cookie").map(val).and_then(Value::as_str).filter(|c| !c.is_empty()).unwrap_or(DEFAULT_COOKIE).to_string()),
         near: if kind == LightKind::Point { f(o.get("lightsourcesize"), 0.0).max(0.05).min(1e6) } else { 0.05 },
+        // past a few dozen the shader's own radius limits apply, so the cap only keeps the math finite
+        penumbra: f(o.get("penumbra"), 1.0).max(0.0).min(1e6),
         cascades: {
             let mut c = [("cascadedistance0", 3.0), ("cascadedistance1", 10.0), ("cascadedistance2", 100.0)].map(|(k, d)| f(o.get(k), d).max(1e-3).min(1e7));
             c[1] = c[1].max(c[0]);
@@ -1858,6 +1887,16 @@ mod tests {
         assert_eq!(light(json!({"light": "lpoint"})).near, 0.05);
         assert_eq!(light(json!({"light": "lpoint", "lightsourcesize": 2.5})).near, 2.5);
         assert_eq!(light(json!({"light": "lspot", "lightsourcesize": 2.5})).near, 0.05);
+        for (v, want) in [(json!(-3), 0.05), (json!("nan"), 0.05), (json!(1e300), 1e6)] {
+            assert_eq!(light(json!({"light": "lpoint", "lightsourcesize": v})).near, want);
+        }
+        // every kind has a penumbra, 1 when the scene leaves it out (wallpaper64.exe 2.9.74 0x14028da54)
+        for kind in ["lpoint", "lspot", "ldirectional"] {
+            assert_eq!(light(json!({"light": kind})).penumbra, 1.0);
+            for (v, want) in [(json!(0), 0.0), (json!("2.5"), 2.5), (json!(-3), 0.0), (json!("nan"), 0.0), (json!("inf"), 1e6), (json!(1e300), 1e6)] {
+                assert_eq!(light(json!({"light": kind, "penumbra": v})).penumbra, want);
+            }
+        }
         assert!(light(json!({"light": "lpoint", "castshadow": true})).shadow);
         assert!(!light(json!({"light": "ltube", "castshadow": true})).shadow);
     }
@@ -1966,6 +2005,13 @@ mod tests {
         assert_eq!(cam(json!({"center": "0 0 -1", "eye": "0 0 0", "up": "0 0 -2"})), None, "up against the view");
         assert_eq!(Camera::new([0.0; 3], [3e38, 0.0, 0.0], [0.0, 1.0, 0.0]), None, "length overflows f32");
         assert!(Camera::new([0.0; 3], [0.0, 0.0, -1.0], [0.3, 1.0, 0.2]).is_some(), "a tilted up is fine");
+    }
+
+    #[test]
+    fn shadow_quality_reads_wallpaper_engines_names() {
+        let q = |v: Value| ShadowQuality::parse(Some(&v));
+        assert_eq!(["disabled", "low", "medium", "high", "ultra"].map(|n| q(json!(n)) as i32), [0, 1, 2, 3, 4]);
+        assert_eq!([q(json!("off")), q(json!(4)), ShadowQuality::parse(None)], [ShadowQuality::Medium; 3]);
     }
 
     #[test]
