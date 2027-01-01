@@ -225,6 +225,15 @@ pub enum VideoCmd {
     Loop(bool),
 }
 
+/// Path-follow settings on an `ILayerBase` after a script mutated `pathfollow`, `pathprogress`, or `pathalign`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PathFollowPatch {
+    pub id: i64,
+    pub follow: bool,
+    pub progress: f32,
+    pub align: bool,
+}
+
 /// State-machine target request sent via `IAnimationLayer.requestTarget(target, options)`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AnimTargetRequest {
@@ -316,6 +325,8 @@ pub struct ScriptPatch {
     pub sprites: Vec<SpritePatch>,
     /// Layers whose `disablepropagation` changed.
     pub disable_propagation: Vec<(i64, bool)>,
+    /// Layers whose `pathfollow`, `pathprogress`, or `pathalign` changed.
+    pub path_follows: Vec<PathFollowPatch>,
     /// Video texture commands `(layer_id, cmd)` from `IVideoTexture`.
     pub video_cmds: Vec<(i64, VideoCmd)>,
     /// State-machine animation target requests from `IAnimationLayer.requestTarget`.
@@ -773,6 +784,8 @@ globalThis.thisScene = {
         }
         globalThis.__setupParticle(id, pvals);
       }
+      if (src.__vtState) globalThis.__setupVideoTexture(id, src.__vtState.duration);
+      if (dup.__sortorder !== 0) __applySortOrder();
       globalThis.__watchId(id);
       globalThis.__dupCount += 1;
       globalThis.__dupLayers.push([src.id, id, newParent]);
@@ -1764,7 +1777,7 @@ globalThis.__layerProps = {
   },
   image: { alignment: __nameProp('center', 'top', 'topright', 'right', 'bottomright', 'bottom', 'bottomleft', 'left', 'topleft') },
   light: {
-    light: __nameProp('lpoint', 'point', 'lspot', 'ltube', 'ldirectional'),
+    light: __nameProp('lpoint', 'lspot', 'ltube', 'ldirectional'),
     intensity: __numProp, radius: __numProp, exponent: __numProp, innercone: __numProp, outercone: __numProp,
     density: __numProp, volumetricsscattering: __numProp, volumetricsexponent: __numProp, distance: __numProp,
     cascadedistance0: __numProp, cascadedistance1: __numProp, cascadedistance2: __numProp,
@@ -1873,7 +1886,7 @@ globalThis.__takeProps = function() {
   globalThis.__changedProps.clear();
   return JSON.stringify(out);
 };
-globalThis.__particleEmits = [];
+globalThis.__particleEmits = new Map();
 globalThis.__setupParticle = function(id, vals) {
   const l = globalThis.__layers[id];
   if (!l) return;
@@ -1885,11 +1898,17 @@ globalThis.__setupParticle = function(id, vals) {
     const raw = count === undefined ? 1 : Number(count);
     if (!Number.isFinite(raw) || raw <= 0) return;
     const n = Math.min(globalThis.__limits.particleEmit, Math.trunc(raw));
-    if (n > 0) globalThis.__particleEmits.push([l.id, n]);
+    if (n <= 0) return;
+    const prev = globalThis.__particleEmits.get(l.id) || 0;
+    if (prev === 0 && globalThis.__particleEmits.size >= 256) return;
+    globalThis.__particleEmits.set(l.id, Math.min(globalThis.__limits.particleEmit, prev + n));
   };
 };
 globalThis.__videos = [];
 globalThis.__videoCmds = [];
+function __pushVideoCmd(id, op, val) {
+  if (globalThis.__videoCmds.length < 64) globalThis.__videoCmds.push([id, op, val]);
+}
 globalThis.__setupVideoTexture = function(id, duration) {
   const l = globalThis.__layers[id];
   if (!l) return;
@@ -1905,27 +1924,27 @@ globalThis.__setupVideoTexture = function(id, duration) {
     set rate(v) {
       const n = Number(v);
       if (!Number.isFinite(n) || n < 0) return;
-      if (n !== st.rate) { st.rate = n; globalThis.__videoCmds.push([id, 4, n]); }
+      if (n !== st.rate) { st.rate = n; __pushVideoCmd(id, 4, n); }
     },
     get loop() { return st.loop; },
     set loop(v) {
       const b = !!v;
-      if (b !== st.loop) { st.loop = b; globalThis.__videoCmds.push([id, 5, b ? 1 : 0]); }
+      if (b !== st.loop) { st.loop = b; __pushVideoCmd(id, 5, b ? 1 : 0); }
     },
     play() {
       if (!st.playing && st.duration > 0 && st.time >= st.duration) st.time = 0;
       st.playing = true;
-      globalThis.__videoCmds.push([id, 0, 0]);
+      __pushVideoCmd(id, 0, 0);
     },
-    pause() { st.playing = false; globalThis.__videoCmds.push([id, 1, 0]); },
-    stop() { st.playing = false; st.time = 0; globalThis.__videoCmds.push([id, 2, 0]); },
+    pause() { st.playing = false; __pushVideoCmd(id, 1, 0); },
+    stop() { st.playing = false; st.time = 0; __pushVideoCmd(id, 2, 0); },
     isPlaying() { return st.playing; },
     getCurrentTime() { return st.time; },
     setCurrentTime(t) {
       const n = Number(t);
       if (!Number.isFinite(n)) return;
       st.time = st.duration > 0 ? Math.max(0, Math.min(st.duration, n)) : Math.max(0, n);
-      globalThis.__videoCmds.push([id, 3, st.time]);
+      __pushVideoCmd(id, 3, st.time);
     },
     addEndedCallback(cb) {
       if (typeof cb === 'function' && st.endedCbs.length < 64) st.endedCbs.push(cb);
@@ -1939,6 +1958,8 @@ globalThis.__setupVideoTexture = function(id, duration) {
 globalThis.__stepVideos = function(dt) {
   if (!(dt > 0)) return;
   for (const st of globalThis.__videos) {
+    const l = globalThis.__layers[st.id];
+    if (!l || !__alive(l)) continue;
     if (!st.playing || !(st.duration > 0) || !(st.rate > 0)) continue;
     st.time += dt * st.rate;
     if (st.time >= st.duration) {
@@ -2064,6 +2085,7 @@ globalThis.__setupAnimLayers = function(id, rawLayers) {
             blend = Math.fround(options.blend);
           }
         }
+        if (globalThis.__animTargetReqs.length >= 64) return false;
         const prev = st.state;
         st.target = target;
         if (prev !== target) {
@@ -2071,7 +2093,7 @@ globalThis.__setupAnimLayers = function(id, rawLayers) {
           if (prev) globalThis.__fireStateLifecycle(l, st.statemachine, prev, AnimationEvent.LIFECYCLE_EXIT);
           globalThis.__fireStateLifecycle(l, st.statemachine, target, AnimationEvent.LIFECYCLE_ENTER);
         }
-        if (globalThis.__animTargetReqs.length < 64) globalThis.__animTargetReqs.push([id, st.idx, target, policy, blend]);
+        globalThis.__animTargetReqs.push([id, st.idx, target, policy, blend]);
         return true;
       },
       getTarget() { return st.statemachine ? st.target : ''; },
@@ -2087,13 +2109,27 @@ globalThis.__setupAnimLayers = function(id, rawLayers) {
   });
 };
 globalThis.__propDisableDirty = new Map();
+globalThis.__pathFollowDirty = new Set();
+globalThis.__takePathFollow = function() {
+  if (!globalThis.__pathFollowDirty.size) return null;
+  const out = [];
+  for (const id of globalThis.__pathFollowDirty) {
+    const l = globalThis.__layers[id];
+    if (l) out.push([id, !!l.__pathfollow, l.__pathprogress, !!l.__pathalign]);
+  }
+  globalThis.__pathFollowDirty.clear();
+  return out.length ? JSON.stringify(out) : null;
+};
 globalThis.__setupLayerExtras = function(id, cfg) {
   const l = globalThis.__layers[id];
   if (!l || !cfg) return;
   if (cfg.pathfollow !== undefined) l.__pathfollow = !!cfg.pathfollow;
   if (typeof cfg.pathprogress === 'number' && Number.isFinite(cfg.pathprogress)) l.__pathprogress = Math.fround(cfg.pathprogress);
   if (cfg.pathalign !== undefined) l.__pathalign = !!cfg.pathalign;
-  if (typeof cfg.sortorder === 'number' && Number.isFinite(cfg.sortorder)) l.__sortorder = Math.fround(cfg.sortorder);
+  if (typeof cfg.sortorder === 'number' && Number.isFinite(cfg.sortorder)) {
+    l.__sortorder = Math.fround(cfg.sortorder);
+    if (l.__sortorder !== 0) __applySortOrder();
+  }
   if (cfg.disablepropagation !== undefined) l.__disablepropagation = !!cfg.disablepropagation;
   if (Array.isArray(cfg.attachments)) l.__attachments = cfg.attachments;
 };
@@ -2151,11 +2187,20 @@ globalThis.__makeLayer = function(id, name, visible, alpha, c, o, s, a, sz, text
     __attachments: [],
     __animLayers: [],
     get pathfollow() { return l.__pathfollow; },
-    set pathfollow(v) { l.__pathfollow = __toBool(v); },
+    set pathfollow(v) {
+      const b = __toBool(v);
+      if (b !== l.__pathfollow) { l.__pathfollow = b; globalThis.__pathFollowDirty.add(l.id); }
+    },
     get pathprogress() { return l.__pathprogress; },
-    set pathprogress(v) { l.__pathprogress = __numProp(v, l.__pathprogress); },
+    set pathprogress(v) {
+      const next = __numProp(v, l.__pathprogress);
+      if (next !== l.__pathprogress) { l.__pathprogress = next; globalThis.__pathFollowDirty.add(l.id); }
+    },
     get pathalign() { return l.__pathalign; },
-    set pathalign(v) { l.__pathalign = __toBool(v); },
+    set pathalign(v) {
+      const b = __toBool(v);
+      if (b !== l.__pathalign) { l.__pathalign = b; globalThis.__pathFollowDirty.add(l.id); }
+    },
     get sortorder() { return l.__sortorder; },
     set sortorder(v) {
       const next = __numProp(v, l.__sortorder);
@@ -3336,6 +3381,26 @@ fn is_material_path(p: &str) -> bool {
         && !p.bytes().any(|b| b < 0x20 || b == 0x7f)
 }
 
+/// Scripts may only name a system font alias (`systemfont_*`) or a safe asset font path.
+fn is_font_path(p: &str) -> bool {
+    if p.is_empty() {
+        return true;
+    }
+    if p.len() > 260
+        || p.starts_with('/')
+        || p.contains("..")
+        || p.contains(['\\', '\0'])
+        || p.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return false;
+    }
+    if let Some(rest) = p.strip_prefix("systemfont_") {
+        return !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    }
+    let low = p.to_ascii_lowercase();
+    [".ttf", ".otf", ".ttc", ".woff", ".woff2", ".fon", ".fnt"].iter().any(|ext| low.ends_with(ext))
+}
+
 /// Extended `ISceneProperties` initialized from `scene.json`'s `general` object with WE defaults.
 fn extended_scene_properties(scene_doc: &serde_json::Value) -> serde_json::Value {
     let g = scene_doc.get("general").unwrap_or(&serde_json::Value::Null);
@@ -3389,28 +3454,30 @@ fn material_state_json(mat: &scene::Material, assets: Option<&Assets>, subdir: O
     })
 }
 
-/// Look up the `scene::Material` for a script bound to `ScriptTarget::FxConst`.
-fn material_for_fx<'a>(sc: &'a Scene, obj_id: i64, fx_idx: usize, pass_idx: usize) -> Option<&'a scene::Material> {
+/// Look up the `scene::Material` and optional raw `(effect_dir, material_path)` for a script bound to `ScriptTarget::FxConst`.
+fn material_for_fx<'a>(sc: &'a Scene, assets: &Assets, obj_id: i64, fx_idx: usize, pass_idx: usize) -> Option<(&'a scene::Material, Option<&'a str>, Option<String>)> {
+    let find_in = |mat: &'a scene::Material, effects: &'a [scene::EffectSpec]| -> Option<(&'a scene::Material, Option<&'a str>, Option<String>)> {
+        if fx_idx == scene::MATERIAL_PASS {
+            return Some((mat, None, None));
+        }
+        let fx = effects.get(fx_idx)?;
+        let pass = fx.passes.get(pass_idx)?;
+        let subdir = (!fx.effect_dir.is_empty()).then_some(fx.effect_dir.as_str());
+        let path = material_paths(assets, fx).into_iter().nth(pass_idx).flatten();
+        Some((&pass.material, subdir, path))
+    };
     for l in &sc.layers {
         match l {
-            Layer::Image(img) if img.id == obj_id => {
-                return if fx_idx == scene::MATERIAL_PASS {
-                    Some(&img.material)
-                } else {
-                    img.effects.get(fx_idx).and_then(|e| e.passes.get(pass_idx)).map(|p| &p.material)
-                };
-            }
-            Layer::Text(t) if t.id == obj_id => {
-                return if fx_idx == scene::MATERIAL_PASS {
-                    Some(&t.material)
-                } else {
-                    t.effects.get(fx_idx).and_then(|e| e.passes.get(pass_idx)).map(|p| &p.material)
-                };
-            }
+            Layer::Image(img) if img.id == obj_id => return find_in(&img.material, &img.effects),
+            Layer::Text(t) if t.id == obj_id => return find_in(&t.material, &t.effects),
             _ => {}
         }
     }
     None
+}
+
+fn give_props(out: &mut String, id: i64, kind: &str, vals: serde_json::Value) {
+    let _ = write!(out, "__giveProps({id}, '{kind}', {vals});");
 }
 
 /// Gives the layers the properties of their kind (`__layerProps`), extras (`ILayerBase`), and animation layers,
@@ -3428,7 +3495,6 @@ fn layer_props(sc: &Scene, scene_doc: &serde_json::Value) -> String {
         }
     }
     let mut out = String::new();
-    let mut give = |id: i64, kind: &str, vals: serde_json::Value| _ = write!(out, "__giveProps({id}, '{kind}', {vals});");
     for l in &sc.layers {
         match l {
             Layer::Text(t) => {
@@ -3440,7 +3506,7 @@ fn layer_props(sc: &Scene, scene_doc: &serde_json::Value) -> String {
                 let ov3 = |k: &str, d: [f32; 3]| scene::vec(o.and_then(|v| v.get(k)), d).map(num);
                 let depthtest = o.and_then(|v| v.get("depthtest")).map(scene::val).and_then(serde_json::Value::as_str).unwrap_or("disabled");
                 let raw_max_rows = of("maxrows", 1.0).trunc();
-                give(t.id, "text", json!({
+                give_props(&mut out, t.id, "text", json!({
                     "pointsize": num(s.point_size), "padding": s.padding.map(num),
                     "horizontalalign": match s.halign { HAlign::Left => "left", HAlign::Center => "center", HAlign::Right => "right" },
                     "verticalalign": match s.valign { VAlign::Top => "top", VAlign::Center => "center", VAlign::Bottom => "bottom" },
@@ -3456,13 +3522,13 @@ fn layer_props(sc: &Scene, scene_doc: &serde_json::Value) -> String {
                     "dropshadowoffset": ov2("dropshadowoffset", [0.0; 2]),
                 }));
             }
-            Layer::Image(i) if aligns && i.model.is_none() => give(i.id, "image", json!({ "alignment": i.alignment })),
+            Layer::Image(i) if aligns && i.model.is_none() => give_props(&mut out, i.id, "image", json!({ "alignment": i.alignment })),
             _ => {}
         }
     }
     for s in &sc.sounds {
         let o = obj_by_id.get(&s.id).copied();
-        give(s.id, "sound", json!({
+        give_props(&mut out, s.id, "sound", json!({
             "playbackmode": s.mode,
             "mintime": num(s.mintime),
             "maxtime": num(s.maxtime),
@@ -3479,7 +3545,7 @@ fn layer_props(sc: &Scene, scene_doc: &serde_json::Value) -> String {
         }
         if let Some(ltype) = o.get("light").map(scene::val).and_then(serde_json::Value::as_str) {
             let lf = |k: &str, d: f32| num(scene::f(o.get(k), d));
-            give(id, "light", json!({
+            give_props(&mut out, id, "light", json!({
                 "light": ltype,
                 "intensity": lf("intensity", 1.0),
                 "radius": lf("radius", 1.0),
@@ -3499,7 +3565,7 @@ fn layer_props(sc: &Scene, scene_doc: &serde_json::Value) -> String {
             }));
         } else if o.get("sprite").is_some() {
             let sf = |k: &str, d: f32| num(scene::f(o.get(k), d));
-            give(id, "sprite", json!({
+            give_props(&mut out, id, "sprite", json!({
                 "size": sf("size", 100.0),
                 "pivot": scene::vec(o.get("pivot"), [0.5, 0.5]).map(num),
                 "brightness": sf("brightness", 1.0),
@@ -3634,10 +3700,12 @@ fn take_layer_props(json: &str, out: &mut ScriptPatch) {
                     });
                 }
                 if any_dirty(TEXT_STYLE_KEYS) {
+                    let raw_font = name("font", "");
+                    let font = if is_font_path(&raw_font) { raw_font } else { String::new() };
                     out.text_styles.push(TextStylePatch {
                         id,
                         depthtest: name("depthtest", "disabled") == "enabled",
-                        font: name("font", ""),
+                        font,
                         backgroundbrightness: num("backgroundbrightness", 0.0, 100.0),
                         spacing: [0, 1].map(|i| part("spacing", i, -4096.0, 4096.0)),
                         msdf: on("msdf"),
@@ -3701,7 +3769,7 @@ fn take_scene_props(json: &str, out: &mut ScriptPatch) {
         out.scene_wind = Some((enabled, dir, strength));
     }
     if let Some(arr) = v.get("gravity").and_then(Value::as_array) {
-        let dir = v3(arr.get(0), [0.0, -1.0, 0.0]);
+        let dir = v3(arr.first(), [0.0, -1.0, 0.0]);
         let strength = f1(arr.get(1), 1.0).clamp(0.0, 1e6);
         out.scene_gravity = Some((dir, strength));
     }
@@ -3739,10 +3807,17 @@ fn take_lights(json: &str, out: &mut ScriptPatch) {
         cascades[1] = cascades[1].max(cascades[0]);
         cascades[2] = cascades[2].max(cascades[1]);
         let innercone = f1("innercone", 0.0, 180.0, 20.0);
-        let outercone = f1("outercone", 0.0, 180.0, 30.0);
+        let outercone = f1("outercone", 0.0, 180.0, 30.0).max(innercone);
+        let light = match v.get("light").and_then(Value::as_str).unwrap_or("lpoint") {
+            "lspot" => "lspot",
+            "ltube" => "ltube",
+            "ldirectional" => "ldirectional",
+            _ => "lpoint",
+        }
+        .to_string();
         out.lights.push(LightPatch {
             id,
-            light: v.get("light").and_then(Value::as_str).unwrap_or("lpoint").to_string(),
+            light,
             visible: v.get("visible").and_then(Value::as_bool).unwrap_or(true),
             color: v3("color", [1.0; 3]).map(|c| c.clamp(0.0, 1e4)),
             origin: v3("origin", [0.0; 3]),
@@ -3766,9 +3841,16 @@ fn take_lights(json: &str, out: &mut ScriptPatch) {
 
 /// Moves mutated `IMaterial` render states (`__takeMatStates`) into `out`.
 fn take_mat_states(json: &str, out: &mut ScriptPatch) {
+    const BLENDS: &[&str] = &[
+        "normal", "translucent", "additive", "alphatocoverage", "screen", "multiply",
+        "subtractive", "exclusion", "lighten", "darken", "modulate2x", "negativetint",
+        "inversemultiply", "modulatedadditive",
+    ];
     for (obj_id, fx_idx, pass_idx, blending, colorwrite, depthtest, depthwrite, cullmode) in
         serde_json::from_str::<Vec<(i64, i64, usize, String, String, String, String, String)>>(json).unwrap_or_default()
     {
+        let blending = if BLENDS.contains(&blending.as_str()) { blending } else { "normal".to_string() };
+        let cullmode = if cullmode == "nocull" { "nocull" } else { "normal" }.to_string();
         out.material_states.push(MaterialStatePatch {
             obj_id,
             fx_idx: fx_idx as usize,
@@ -4166,8 +4248,8 @@ impl ScriptRuntime {
                         let st = if *fx_idx == scene::INSTANCE_PASS {
                             "null".to_string()
                         } else {
-                            material_for_fx(sc, *obj_id, *fx_idx, *pass_idx)
-                                .map(|m| material_state_json(m, None, None, None).to_string())
+                            material_for_fx(sc, assets, *obj_id, *fx_idx, *pass_idx)
+                                .map(|(m, subdir, path)| material_state_json(m, Some(assets), subdir, path.as_deref()).to_string())
                                 .unwrap_or_else(|| "null".to_string())
                         };
                         format!("__fxObject({obj_id}, {}, {pass_idx}, {vals}, {}, {st})", *fx_idx as i64, serde_json::Value::from(name.as_str()))
@@ -4456,21 +4538,10 @@ impl ScriptRuntime {
                     out.duplicated_layers.push(DuplicatedLayer { source_id, id, parent });
                 }
             }
-            if let Ok(Some(json)) = ctx.eval::<Option<String>, _>("__particleEmits.length ? JSON.stringify(__particleEmits.splice(0)) : null") {
-                let mut per_layer: HashMap<i64, u32> = HashMap::new();
-                let mut order: Vec<i64> = Vec::new();
-                for (id, count) in serde_json::from_str::<Vec<(i64, u32)>>(&json).unwrap_or_default() {
-                    if count == 0 {
-                        continue;
-                    }
-                    let entry = per_layer.entry(id).or_insert_with(|| {
-                        order.push(id);
-                        0
-                    });
-                    *entry = entry.saturating_add(count).min(MAX_PARTICLE_EMIT);
-                }
-                for id in order {
-                    if let Some(&count) = per_layer.get(&id) && count > 0 {
+            if let Ok(Some(json)) = ctx.eval::<Option<String>, _>("__particleEmits.size ? JSON.stringify((() => { const r = [...__particleEmits.entries()]; __particleEmits.clear(); return r; })()) : null") {
+                for (id, count) in serde_json::from_str::<Vec<(i64, u32)>>(&json).unwrap_or_default().into_iter().take(256) {
+                    let count = count.min(MAX_PARTICLE_EMIT);
+                    if count > 0 {
                         out.particle_emits.push((id, count));
                     }
                 }
@@ -4478,8 +4549,14 @@ impl ScriptRuntime {
             if let Ok(Some(json)) = ctx.eval::<Option<String>, _>("__propDisableDirty.size ? JSON.stringify((() => { const r = [...__propDisableDirty.entries()]; __propDisableDirty.clear(); return r; })()) : null") {
                 out.disable_propagation = serde_json::from_str::<Vec<(i64, bool)>>(&json).unwrap_or_default();
             }
+            if let Ok(Some(json)) = ctx.eval::<Option<String>, _>("__takePathFollow()") {
+                for (id, follow, progress, align) in serde_json::from_str::<Vec<(i64, bool, f64, bool)>>(&json).unwrap_or_default() {
+                    let progress = if progress.is_finite() { (progress as f32).clamp(-1e6, 1e6) } else { 0.0 };
+                    out.path_follows.push(PathFollowPatch { id, follow, progress, align });
+                }
+            }
             if let Ok(Some(json)) = ctx.eval::<Option<String>, _>("__videoCmds.length ? JSON.stringify(__videoCmds.splice(0)) : null") {
-                for (id, op, val) in serde_json::from_str::<Vec<(i64, u8, f64)>>(&json).unwrap_or_default() {
+                for (id, op, val) in serde_json::from_str::<Vec<(i64, u8, f64)>>(&json).unwrap_or_default().into_iter().take(64) {
                     let cmd = match op {
                         0 => VideoCmd::Play,
                         1 => VideoCmd::Pause,
@@ -7631,7 +7708,7 @@ export function cameraEvent(e, v) { (shared.log ??= []).push(e.type.replace('pat
         let mut rt = ScriptRuntime::new(&sc, &a).unwrap();
         let _ = std::fs::remove_dir_all(&a.dir);
         assert!(js::<bool>(&rt, "ISoundLayer.PLAYBACK_LOOP === 'loop' && ISoundLayer.PLAYBACK_RANDOM === 'random' && ISoundLayer.PLAYBACK_SINGLE === 'single'"));
-        assert!(js::<bool>(&rt, "const s = thisScene.getLayer('sfx'); s.attenuation === 0.25 && s.mindistance === 150"));
+        assert!(js::<bool>(&rt, "(() => { const s = thisScene.getLayer('sfx'); return s.attenuation === 0.25 && s.mindistance === 150; })()"));
         js::<bool>(&rt, "const s = thisScene.getLayer('sfx'); s.attenuation = 0.75; s.mindistance = 300; s.attenuation = NaN; true");
         let p = rt.tick(0.1, 0.016);
         assert!(p.sound_props.is_empty(), "spatial changes do not emit core SoundPatch");
@@ -7700,7 +7777,11 @@ export function cameraEvent(e, v) { (shared.log ??= []).push(e.type.replace('pat
         let p = rt.tick(0.1, 0.016);
         assert_eq!(p.order, Some(vec![71, 72, 70]), "sortorder syncs layer draw order");
         assert_eq!(p.disable_propagation, vec![(70, true)]);
+        assert_eq!(p.path_follows, vec![PathFollowPatch { id: 70, follow: false, progress: 0.75, align: true }]);
         assert_eq!(js::<i32>(&rt, "thisScene.getLayerIndex('a')"), 2);
+        // Reject untrusted font paths in Rust TextStylePatch parsing.
+        assert!(is_font_path("fonts/new.ttf") && is_font_path("systemfont_arial") && is_font_path(""));
+        assert!(!is_font_path("../etc/passwd") && !is_font_path("/etc/passwd") && !is_font_path("fonts/bad.sh") && !is_font_path("fonts/a\0.ttf"));
     }
 
     #[test]
