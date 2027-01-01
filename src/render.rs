@@ -408,6 +408,8 @@ struct ShaderPass {
     fx_id: Option<(usize, usize)>,
     fx_fields: Vec<(String, UboField)>,
     light_fields: [Option<UboField>; 4],
+    /// True for submesh 0, submeshes sharing submesh 0's material, and script models so `MATERIAL_PASS` patches target only them.
+    primary_material: bool,
     model: Mat4,
     size: [f32; 2],
     fullscreen_passthrough: bool,
@@ -485,6 +487,10 @@ struct LitParticlePass {
     f_view_up: Option<UboField>,
     f_color_scale: Option<UboField>,
     f_shadow_proj: Option<UboField>,
+    f_time: Option<UboField>,
+    f_screen: Option<UboField>,
+    light_fields: [Option<UboField>; 4],
+    is_sprite: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -492,6 +498,7 @@ struct ParticleView {
     mvp: Mat4,
     model: Mat4,
     face_vp: Mat4,
+    face_model: Mat4,
     eye: Vec3,
     orient_right: Vec3,
     orient_up: Vec3,
@@ -1107,15 +1114,18 @@ pub struct Renderer {
     ortho: bool,
     shake: Option<[f32; 3]>,
     zoom: f32,
+    scene_zoom: f32,
     /// A 3D scene's camera, as scene.json sets it and scripts move it; None in a 2D scene.
     camera: Option<scene::Camera>,
+    scene_camera: Option<scene::Camera>,
     /// The 3D camera's vertical fov (`thisScene.fov`) and its near and far planes.
     cam_fov: f32,
+    scene_fov: f32,
     clip: [f32; 2],
     camera_rig: Option<crate::camera_path::CameraRig>,
     fade_color: [f32; 3],
     fade_alpha: f32,
-    camera_layer_active: bool,
+    camera_layer_frame: Option<crate::camera_path::CameraFrame>,
     parallax_cam: [f32; 2],
     depth: HashMap<i64, [f32; 2]>,
     draw_root: Vec<i64>,
@@ -1356,13 +1366,16 @@ impl Renderer {
                 ortho: true,
                 shake: None,
                 zoom: 1.0,
+                scene_zoom: 1.0,
                 camera: None,
+                scene_camera: None,
                 cam_fov: 50.0,
+                scene_fov: 50.0,
                 clip: [0.01, 10000.0],
                 camera_rig: None,
                 fade_color: crate::camera_path::fade_color(crate::camera_path::DEFAULT_FADE_TINT),
                 fade_alpha: 0.0,
-                camera_layer_active: false,
+                camera_layer_frame: None,
                 parallax_cam: [960.0, 540.0],
                 depth: HashMap::new(),
                 draw_root: vec![],
@@ -1656,15 +1669,16 @@ impl Renderer {
         self.scene_size = [sc.width, sc.height];
         self.fov = sc.fov;
         self.ortho = sc.ortho;
-        (self.shake, self.zoom) = (sc.camera_shake, sc.zoom);
+        (self.shake, self.zoom, self.scene_zoom) = (sc.camera_shake, sc.zoom, sc.zoom);
         self.persp_fov = sc.persp_fov;
         // a 2D scene keeps drawing through its 2D camera, even when scene.json also saves a `camera`
         self.camera = if sc.ortho { None } else { sc.camera };
-        (self.cam_fov, self.clip) = (sc.fov, [sc.nearz, sc.farz]);
+        self.scene_camera = self.camera;
+        (self.cam_fov, self.scene_fov, self.clip) = (sc.fov, sc.fov, [sc.nearz, sc.farz]);
         self.camera_rig = crate::camera_path::CameraRig::new(sc);
         self.fade_color = crate::camera_path::fade_color(sc.scheme_color);
         self.fade_alpha = 0.0;
-        self.camera_layer_active = false;
+        self.camera_layer_frame = None;
         if sc.camera_fade && self.camera_rig.is_some() {
             let set = unsafe { d.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(self.pool).set_layouts(&[self.fx_set_layout]))?[0] };
             for b in 0..3 {
@@ -1825,15 +1839,7 @@ impl Renderer {
         if let Some(ref p) = init_patch {
             self.apply_patch(gpu, p);
         }
-        if self.scripts.is_none() {
-            if let Some(frame) = self.camera_rig.as_ref().map(|r| r.sample_current()) {
-                self.apply_camera_frame(frame);
-            }
-        } else if !self.camera_layer_active
-            && let Some(frame) = self.camera_rig.as_ref().and_then(|r| r.sample_legacy())
-        {
-            self.apply_camera_frame(frame);
-        }
+        self.update_effective_camera(0.0, false);
         self.rebuild_draw_roots();
         if self.scripts.is_some() {
             let frames: Vec<(i64, Vec<f32>)> = self
@@ -2153,7 +2159,7 @@ impl Renderer {
         if let Some(m @ scene::Model { mesh: ModelMesh::File(path), .. }) = &img.model {
             return self.build_model_layer(gpu, sc, assets, cache, ubo_bytes, img, m, path);
         }
-        self.build_layer_draw(gpu, sc, assets, cache, ubo_bytes, img, text_state, None)
+        self.build_layer_draw(gpu, sc, assets, cache, ubo_bytes, img, text_state, None, true)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2179,18 +2185,25 @@ impl Renderer {
         fn mat_of(m: &mdl::Mesh) -> &str {
             m.materials.first().map(String::as_str).unwrap_or(m.material.as_str())
         }
-        let first_mat = mat_of(&submeshes[0]).to_string();
+        let first_mat = submeshes
+            .iter()
+            .find_map(|m| {
+                let mp = mat_of(m);
+                scene::material(assets, mp, &sc.user_props).map(|_| mp.to_string())
+            })
+            .unwrap_or_else(|| mat_of(&submeshes[0]).to_string());
         let mut built = 0usize;
         let mut first_err: Option<Box<dyn std::error::Error>> = None;
         for (mi, mesh) in submeshes.into_iter().enumerate() {
             let mat_path = mat_of(&mesh);
-            let (mat, depth_test, depth_write, cull) = if mi == 0 || (!first_mat.is_empty() && mat_path == first_mat) {
+            let is_primary = !first_mat.is_empty() && mat_path == first_mat;
+            let (mat, depth_test, depth_write, cull) = if is_primary {
                 (img.material.clone(), model.depth_test, model.depth_write, model.cull)
             } else {
                 match submesh_material(assets, mat_path, &sc.user_props) {
                     Some(resolved) => resolved,
                     None => {
-                        self.notes.push(format!("model '{}' submesh {mi}: material '{mat_path}' missing", img.name));
+                        self.notes.push(format!("model '{}' submesh {mi}: material '{mat_path}' missing or unreadable", img.name));
                         continue;
                     }
                 }
@@ -2212,7 +2225,7 @@ impl Renderer {
                 PreloadedMesh::Static(mesh)
             };
             let before = ubo_bytes.len();
-            match self.build_layer_draw(gpu, sc, assets, cache, ubo_bytes, &sub_img, None, Some(preloaded)) {
+            match self.build_layer_draw(gpu, sc, assets, cache, ubo_bytes, &sub_img, None, Some(preloaded), is_primary) {
                 Ok(()) => built += 1,
                 Err(e) => {
                     ubo_bytes.truncate(before);
@@ -2243,6 +2256,7 @@ impl Renderer {
         img: &scene::Image,
         text_state: Option<TextRender>,
         preloaded: Option<PreloadedMesh>,
+        primary_material: bool,
     ) -> R<()> {
         if img.passthrough && img.effects.is_empty() {
             return Ok(());
@@ -2476,10 +2490,16 @@ impl Renderer {
 
             let mut combos: BTreeMap<String, i32> = BTreeMap::new();
             for (ck, cv) in &sp.mat.combos {
-                combos.insert(ck.to_ascii_uppercase(), *cv);
+                let key = ck.to_ascii_uppercase();
+                if !key.starts_with("LIGHTS_") {
+                    combos.insert(key, *cv);
+                }
             }
             for (ck, cv) in &sp.combos {
-                combos.insert(ck.to_ascii_uppercase(), *cv);
+                let key = ck.to_ascii_uppercase();
+                if !key.starts_with("LIGHTS_") {
+                    combos.insert(key, *cv);
+                }
             }
             if k == 0 && tex0.is_some_and(|i| self.texs[i].frames.len() > 1) {
                 combos.insert("SPRITESHEET".into(), 1);
@@ -2791,6 +2811,7 @@ impl Renderer {
                 fx_id: sp.fx_id,
                 fx_fields,
                 light_fields,
+                primary_material,
                 size: pass_size,
                 fullscreen_passthrough: img.fullscreen && img.passthrough,
                 slots,
@@ -3154,7 +3175,7 @@ impl Renderer {
         self.camera_rig = None;
         self.fade_set = vk::DescriptorSet::null();
         self.fade_alpha = 0.0;
-        self.camera_layer_active = false;
+        self.camera_layer_frame = None;
         self.sound_cmds.clear();
         self.sound_props.clear();
         self.media = None;
@@ -3261,17 +3282,33 @@ impl Renderer {
     }
 
     fn apply_camera_frame(&mut self, frame: crate::camera_path::CameraFrame) {
-        if self.camera.is_some() {
-            if let Some(c) = frame.camera {
-                self.camera = Some(c);
-            }
-            if let Some(f) = frame.fov {
-                self.cam_fov = f;
-            }
-        } else if let Some(z) = frame.zoom {
-            self.zoom = z;
+        if self.scene_camera.is_some() {
+            self.camera = frame.camera.or(self.scene_camera);
+            self.cam_fov = frame.fov.unwrap_or(self.scene_fov);
+        } else {
+            self.zoom = frame.zoom.unwrap_or(self.scene_zoom);
         }
         self.fade_alpha = frame.fade_alpha;
+    }
+
+    fn update_effective_camera(&mut self, dt: f32, advance: bool) {
+        let tod = Some(crate::playlist::today() as f32);
+        if self.scripts.is_none() {
+            if let Some(rig) = self.camera_rig.as_mut() {
+                rig.sync_visibility(&self.meta_state);
+                let frame = if advance { rig.step_with_tod(dt, tod) } else { rig.sample_current() };
+                self.apply_camera_frame(frame);
+            }
+        } else if let Some(frame) = self.camera_layer_frame {
+            self.apply_camera_frame(frame);
+        } else if let Some(frame) = self.camera_rig.as_mut().and_then(|r| if advance { r.step_legacy_with_tod(dt, tod) } else { r.sample_legacy() }) {
+            self.apply_camera_frame(frame);
+        } else {
+            self.camera = self.scene_camera;
+            self.cam_fov = self.scene_fov;
+            self.zoom = self.scene_zoom;
+            self.fade_alpha = 0.0;
+        }
     }
 
     unsafe fn draw_fade(&self, d: &ash::Device, cb: vk::CommandBuffer, rect: vk::Rect2D) {
@@ -3311,21 +3348,16 @@ impl Renderer {
                 m.destroy(&gpu.device);
             }
         }
-        self.camera_layer_active = patch.camera_layer_active;
-        // only a scene drawn in 3D has a camera for scripts to move; a 2D scene keeps its 2D camera
-        if self.camera.is_some() {
+        // Always update base scene camera/fov even while a camera layer is active so deactivating restores them.
+        if self.scene_camera.is_some() {
             if let Some(c) = patch.camera {
-                self.camera = Some(c);
+                self.scene_camera = Some(c);
             }
             if let Some(f) = patch.fov {
-                self.cam_fov = f;
+                self.scene_fov = f;
             }
-        } else if let Some(z) = patch.zoom {
-            self.zoom = z;
         }
-        if patch.camera_layer_active {
-            self.fade_alpha = patch.fade_alpha.unwrap_or(0.0);
-        }
+        self.camera_layer_frame = patch.camera_layer;
         let mut dirty_ids: Vec<i64> = Vec::with_capacity(patch.layers.len() + patch.parents.len());
         let mut lights_dirty = false;
         if let Some(order) = &patch.order {
@@ -3472,17 +3504,32 @@ impl Renderer {
         if lights_dirty && !self.ubo_ptr.is_null() {
             let u = shader::light_uniforms(&self.lights);
             for dr in &self.draws {
-                let Draw::ImageLayer { passes, .. } = dr else { continue };
-                for p in passes {
-                    if p.light_fields.iter().all(Option::is_none) {
-                        continue;
-                    }
-                    let dst_slice = unsafe { std::slice::from_raw_parts_mut(self.ubo_ptr.add(p.ubo_off), p.ubo_init.len()) };
-                    for (name, vals) in &u {
-                        if let Some(fld) = LIGHT_COLOR_UNIFORMS.iter().position(|n| n == name).and_then(|i| p.light_fields[i].as_ref()) {
-                            write_field_slice(dst_slice, fld, vals);
+                match dr {
+                    Draw::ImageLayer { passes, .. } => {
+                        for p in passes {
+                            if p.light_fields.iter().all(Option::is_none) {
+                                continue;
+                            }
+                            let dst_slice = unsafe { std::slice::from_raw_parts_mut(self.ubo_ptr.add(p.ubo_off), p.ubo_init.len()) };
+                            for (name, vals) in &u {
+                                if let Some(fld) = LIGHT_COLOR_UNIFORMS.iter().position(|n| n == name).and_then(|i| p.light_fields[i].as_ref()) {
+                                    write_field_slice(dst_slice, fld, vals);
+                                }
+                            }
                         }
                     }
+                    Draw::Particles { lit: Some(lp), .. } => {
+                        if lp.light_fields.iter().all(Option::is_none) {
+                            continue;
+                        }
+                        let dst_slice = unsafe { std::slice::from_raw_parts_mut(self.ubo_ptr.add(lp.ubo_off), lp.ubo_size) };
+                        for (name, vals) in &u {
+                            if let Some(fld) = LIGHT_COLOR_UNIFORMS.iter().position(|n| n == name).and_then(|i| lp.light_fields[i].as_ref()) {
+                                write_field_slice(dst_slice, fld, vals);
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -3531,7 +3578,7 @@ impl Renderer {
                         if let Draw::ImageLayer { passes, .. } = &self.draws[di] {
                             for p in passes {
                                 // a model's own material constants come as MATERIAL_PASS
-                                if p.fx_id == Some((fp.fx_idx, fp.pass_idx)) || (p.mesh.is_some() && fp.fx_idx == scene::MATERIAL_PASS) {
+                                if p.fx_id == Some((fp.fx_idx, fp.pass_idx)) || (p.mesh.is_some() && p.primary_material && fp.fx_idx == scene::MATERIAL_PASS) {
                                     if let Some((_, fld)) = p.fx_fields.iter().find(|(k, _)| k.eq_ignore_ascii_case(&fp.name)) {
                                         unsafe {
                                             let dst_slice = std::slice::from_raw_parts_mut(self.ubo_ptr.add(p.ubo_off), p.ubo_init.len());
@@ -3781,6 +3828,13 @@ impl Renderer {
             let shader_name = particle_shader_name(&mat.shader, template.renderer);
             let combos = particle_lit_combos(mat, &sc.lights, self.hdr.is_some());
             match shader::compile_particle_shader(assets, shader_name, &combos, &bound_slots, fmt0, fmt1) {
+                Ok(sh) if sh.ubo_size as u64 > gpu.max_ubo_range() => {
+                    self.notes.push(format!(
+                        "particles '{}': lit shader '{}' needs {} bytes of uniforms (limit {}); drawing unlit",
+                        p.name, shader_name, sh.ubo_size, gpu.max_ubo_range()
+                    ));
+                    None
+                }
                 Ok(sh) => {
                     let mut needs_full_fb = false;
                     for (di, dn) in &sh.default_textures {
@@ -3789,7 +3843,6 @@ impl Renderer {
                         }
                         if dn == "_rt_FullFrameBuffer" || dn == "_rt_MipMappedFrameBuffer" {
                             slots[*di] = Some(TexRef::FullFb);
-                            self.needs_full_fb = true;
                             needs_full_fb = true;
                         } else if dn == "_rt_shadowAtlas" {
                             slots[*di] = Some(TexRef::ShadowAtlas);
@@ -3804,46 +3857,60 @@ impl Renderer {
                             slots[*di] = self.texture(gpu, assets, cache, dn).map(TexRef::Asset);
                         }
                     }
-                    let depth_cull = if mat.depth_test || mat.depth_write || mat.cull {
-                        self.needs_depth |= mat.depth_test || mat.depth_write;
-                        Some((mat.depth_test, mat.depth_write, mat.cull))
-                    } else {
-                        None
-                    };
-                    let pipeline = self.fx_pipeline(gpu, self.scene_format, &sh.vert_spv, &sh.frag_spv, mat.blend, false, VertexLayout::ParticleInst, depth_cull, self.msaa_samples)?;
-                    let desc_set = unsafe { d.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(self.pool).set_layouts(&[self.fx_set_layout]))?[0] };
-                    let align = gpu.ubo_align as usize;
-                    let aligned = sh.ubo_size.next_multiple_of(align);
-                    let ubo_off = ubo_bytes.len();
-                    ubo_bytes.resize(ubo_off + aligned, 0);
-                    let mut ubo_init = vec![0u8; sh.ubo_size];
-                    write_particle_static_uniforms(&sh, &mut ubo_init, sc.ambient, sc.skylight, &sc.lights, &mat.constants, self.texs[tex].uv, &slots);
-                    for (si, tr) in slots.iter().enumerate() {
-                        if let Some(TexRef::Asset(ti)) = tr {
-                            sh.write_f32(&mut ubo_init, &format!("g_Texture{si}Resolution"), &self.texs[*ti].res);
+                    let depth_cull = (mat.depth_test || mat.depth_write || mat.cull).then_some((mat.depth_test, mat.depth_write, mat.cull));
+                    match self.fx_pipeline(gpu, self.scene_format, &sh.vert_spv, &sh.frag_spv, mat.blend, false, VertexLayout::ParticleInst, depth_cull, self.msaa_samples) {
+                        Ok(pipeline) => match unsafe { d.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(self.pool).set_layouts(&[self.fx_set_layout])) } {
+                            Ok(sets) => {
+                                let desc_set = sets[0];
+                                self.needs_full_fb |= needs_full_fb;
+                                self.needs_depth |= mat.depth_test || mat.depth_write;
+                                let align = gpu.ubo_align as usize;
+                                let aligned = sh.ubo_size.next_multiple_of(align);
+                                let ubo_off = ubo_bytes.len();
+                                ubo_bytes.resize(ubo_off + aligned, 0);
+                                let mut ubo_init = vec![0u8; sh.ubo_size];
+                                write_particle_static_uniforms(&sh, &mut ubo_init, sc.ambient, sc.skylight, &sc.lights, &mat.constants, self.texs[tex].uv, &slots);
+                                for (si, tr) in slots.iter().enumerate() {
+                                    if let Some(TexRef::Asset(ti)) = tr {
+                                        sh.write_f32(&mut ubo_init, &format!("g_Texture{si}Resolution"), &self.texs[*ti].res);
+                                    }
+                                }
+                                ubo_bytes[ubo_off..ubo_off + sh.ubo_size].copy_from_slice(&ubo_init);
+                                let find_f = |n: &str| sh.ubo_fields.iter().find(|f| f.name == n).cloned();
+                                Some(Box::new(LitParticlePass {
+                                    pipeline,
+                                    desc_set,
+                                    desc_gen: u64::MAX,
+                                    slots,
+                                    ubo_off,
+                                    ubo_size: sh.ubo_size,
+                                    needs_full_fb,
+                                    depth_cull,
+                                    f_mvp: find_f("g_ModelViewProjectionMatrix"),
+                                    f_model: find_f("g_ModelMatrix"),
+                                    f_eye: find_f("g_EyePosition"),
+                                    f_orient_right: find_f("g_OrientationRight"),
+                                    f_orient_up: find_f("g_OrientationUp"),
+                                    f_view_right: find_f("g_ViewRight"),
+                                    f_view_up: find_f("g_ViewUp"),
+                                    f_color_scale: find_f("g_ParticleColorScale"),
+                                    f_shadow_proj: find_f("g_LFeature_ShadowProjection"),
+                                    f_time: find_f("g_Time"),
+                                    f_screen: find_f("g_Screen"),
+                                    light_fields: LIGHT_COLOR_UNIFORMS.map(find_f),
+                                    is_sprite: matches!(template.renderer, particles::Renderer::Sprite),
+                                }))
+                            }
+                            Err(e) => {
+                                self.notes.push(format!("particles '{}': lit descriptor set failed ({e}); drawing unlit", p.name));
+                                None
+                            }
+                        },
+                        Err(e) => {
+                            self.notes.push(format!("particles '{}': lit pipeline failed ({e}); drawing unlit", p.name));
+                            None
                         }
                     }
-                    ubo_bytes[ubo_off..ubo_off + sh.ubo_size].copy_from_slice(&ubo_init);
-                    let find_f = |n: &str| sh.ubo_fields.iter().find(|f| f.name == n).cloned();
-                    Some(Box::new(LitParticlePass {
-                        pipeline,
-                        desc_set,
-                        desc_gen: u64::MAX,
-                        slots,
-                        ubo_off,
-                        ubo_size: sh.ubo_size,
-                        needs_full_fb,
-                        depth_cull,
-                        f_mvp: find_f("g_ModelViewProjectionMatrix"),
-                        f_model: find_f("g_ModelMatrix"),
-                        f_eye: find_f("g_EyePosition"),
-                        f_orient_right: find_f("g_OrientationRight"),
-                        f_orient_up: find_f("g_OrientationUp"),
-                        f_view_right: find_f("g_ViewRight"),
-                        f_view_up: find_f("g_ViewUp"),
-                        f_color_scale: find_f("g_ParticleColorScale"),
-                        f_shadow_proj: find_f("g_LFeature_ShadowProjection"),
-                    }))
                 }
                 Err(e) => {
                     self.notes.push(format!(
@@ -4377,8 +4444,7 @@ impl Renderer {
             tl_patch.alignments = patch.alignments;
             tl_patch.parents = patch.parents;
             tl_patch.fx_vis = patch.fx_vis;
-            (tl_patch.camera, tl_patch.fov, tl_patch.zoom, tl_patch.fade_alpha, tl_patch.camera_layer_active) =
-                (patch.camera, patch.fov, patch.zoom, patch.fade_alpha, patch.camera_layer_active);
+            (tl_patch.camera, tl_patch.fov, tl_patch.camera_layer) = (patch.camera, patch.fov, patch.camera_layer);
             tl_patch.model_verts = patch.model_verts;
             tl_patch.order = patch.order;
             tl_patch.freed_models = patch.freed_models;
@@ -4387,17 +4453,7 @@ impl Renderer {
         if self.scripts.is_some() || self.timelines.is_some() {
             self.apply_patch(gpu, &tl_patch);
         }
-        if self.scripts.is_none() {
-            if let Some(frame) = self.camera_rig.as_mut().map(|r| r.step(dt)) {
-                self.apply_camera_frame(frame);
-            }
-        } else if !self.camera_layer_active {
-            if let Some(frame) = self.camera_rig.as_mut().and_then(|r| r.step_legacy(dt)) {
-                self.apply_camera_frame(frame);
-            } else {
-                self.fade_alpha = 0.0;
-            }
-        }
+        self.update_effective_camera(dt, true);
         let persp = self.persp_view(out_sz, place_n, flip, px, shake);
         let _ = self.ensure_targets(gpu, full, extent);
         let msaa_active = self.msaa_samples != vk::SampleCountFlags::TYPE_1;
@@ -4784,7 +4840,7 @@ impl Renderer {
                             }
                             let par = pars.get(di).copied().unwrap_or(Mat4::IDENTITY);
                             let use_depth = lp.depth_cull.is_some_and(|(dt, dw, _)| dt || dw);
-                            let pv = particle_lighting_view(self.ortho, self.scene_size, out_sz, place_n, vp, par, &persp, ortho_eye, self.fov, persp_shake, *flags, *xform, use_depth);
+                            let pv = particle_lighting_view(self.ortho, self.scene_size, out_sz, place_n, vp, par, &persp, ortho_eye, self.fov, persp_shake, *flags, *xform, use_depth, lp.is_sprite);
                             let hdr_bright = layer_brightness(*brightness, self.hdr.is_some());
                             let hdr_bright = if hdr_bright.is_finite() { hdr_bright } else { 1.0 };
                             if !self.ubo_ptr.is_null() {
@@ -4803,6 +4859,8 @@ impl Renderer {
                                 wr(dst_slice, &lp.f_view_up, &pv.view_up.to_array());
                                 wr(dst_slice, &lp.f_color_scale, &[hdr_bright, hdr_bright, hdr_bright, 1.0]);
                                 wr(dst_slice, &lp.f_shadow_proj, &shadow_proj);
+                                wr(dst_slice, &lp.f_time, &[time]);
+                                wr(dst_slice, &lp.f_screen, &[px[0], px[1], px[0] / px[1].max(1.0)]);
                             }
                             let depth_fb = use_depth.then_some(self.depth_fb.as_ref());
                             if lp.depth_cull.is_some() {
@@ -4835,7 +4893,8 @@ impl Renderer {
                                 d.cmd_begin_rendering(cb, &if depth_fb.is_some() { info.depth_attachment(&datt) } else { info });
                                 d.cmd_set_viewport(cb, 0, &[viewport(rect)]);
                                 d.cmd_set_scissor(cb, 0, &[rect]);
-                                d.cmd_set_front_face(cb, persp_front_face(pv.face_vp, pv.model, false));
+                                // lwpe_corners is counter-clockwise (like 3D meshes); face_model is IDENTITY for 3D & flags&4
+                                d.cmd_set_front_face(cb, persp_front_face(pv.face_vp, pv.face_model, true));
                                 if msaa_active {
                                     msaa_dirty = true;
                                 }
@@ -5203,7 +5262,16 @@ fn write_particle_static_uniforms(
             }
         }
     }
+    let ident3 = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
     let ident4 = Mat4::IDENTITY.to_cols_array();
+    sh.write_f32(buf, "g_Brightness", &[1.0]);
+    sh.write_f32(buf, "g_UserAlpha", &[1.0]);
+    sh.write_f32(buf, "g_Alpha", &[1.0]);
+    sh.write_f32(buf, "g_Color", &[1.0, 1.0, 1.0]);
+    sh.write_f32(buf, "g_Color4", &[1.0, 1.0, 1.0, 1.0]);
+    sh.write_f32(buf, "g_CompositeColor", &[1.0, 1.0, 1.0]);
+    sh.write_f32(buf, "g_TextureReductionScale", &[1.0]);
+    sh.write_f32(buf, "g_NormalModelMatrix", &ident3);
     sh.write_f32(buf, "g_ModelMatrix", &ident4);
     sh.write_f32(buf, "g_ModelViewProjectionMatrix", &ident4);
     sh.write_f32(buf, "g_EyePosition", &[0.0, 0.0, 1000.0]);
@@ -5284,13 +5352,12 @@ fn particle_lit_combos(mat: &Material, lights: &[Light], hdr: bool) -> Vec<(Stri
     let mut combos: BTreeMap<String, i32> = BTreeMap::new();
     for (ck, cv) in &mat.combos {
         let key = ck.to_ascii_uppercase();
-        if matches!(
-            key.as_str(),
-            "GS_ENABLED" | "SPRITESHEET" | "SPRITESHEETBLEND" | "SOFTBLENDING" | "DEPTHOFFSET" | "HDR" | "SCENE_ORTHO"
-        ) {
-            continue;
-        }
-        if key == "NORMALMAP" && *cv == 0 {
+        if key.starts_with("LIGHTS_")
+            || matches!(
+                key.as_str(),
+                "GS_ENABLED" | "SPRITESHEET" | "SPRITESHEETBLEND" | "SOFTBLENDING" | "DEPTHOFFSET" | "HDR" | "SCENE_ORTHO"
+            )
+        {
             continue;
         }
         combos.insert(key, *cv);
@@ -5318,18 +5385,25 @@ fn particle_lighting_view(
     flags: u32,
     x: Xform,
     use_depth: bool,
+    is_sprite: bool,
 ) -> ParticleView {
     let model = x.matrix();
     if !ortho {
-        let m3 = glam::Mat3::from_mat4(model);
-        let inv = if m3.determinant().abs() > 1e-8 { m3.inverse() } else { glam::Mat3::IDENTITY };
+        let (orient_right, orient_up, face_model) = if is_sprite {
+            let m3 = glam::Mat3::from_mat4(model);
+            let inv = if m3.determinant().abs() > 1e-8 { m3.inverse() } else { glam::Mat3::IDENTITY };
+            ((inv * persp.right).normalize_or(Vec3::X), (inv * persp.up).normalize_or(Vec3::Y), Mat4::IDENTITY)
+        } else {
+            (Vec3::X, Vec3::Y, model)
+        };
         ParticleView {
             mvp: persp.vp * par * model,
             model,
             face_vp: persp.face,
+            face_model,
             eye: persp.eye,
-            orient_right: (inv * persp.right).normalize_or(Vec3::X),
-            orient_up: (inv * persp.up).normalize_or(Vec3::Y),
+            orient_right,
+            orient_up,
             view_right: persp.right,
             view_up: persp.up,
         }
@@ -5339,6 +5413,7 @@ fn particle_lighting_view(
             mvp,
             model,
             face_vp: mvp,
+            face_model: Mat4::IDENTITY,
             eye: Vec3::new(scene[0] * 0.5 + persp_shake[0], scene[1] * 0.5 + persp_shake[1], 1000.0 + persp_shake[2]),
             orient_right: Vec3::X,
             orient_up: Vec3::Y,
@@ -5346,16 +5421,17 @@ fn particle_lighting_view(
             view_up: Vec3::Y,
         }
     } else {
-        let mvp = if use_depth {
-            ortho_depth() * vp * model
+        let (mvp, lit_model) = if use_depth {
+            (ortho_depth() * vp * model, model)
         } else {
             let flat_model = Mat4::from_translation(Vec3::from(x.origin)) * Mat4::from_rotation_z(x.angle) * Mat4::from_scale(Vec3::from(x.scale));
-            vp * Mat4::from_scale(Vec3::new(1.0, 1.0, 0.0)) * flat_model
+            (vp * Mat4::from_scale(Vec3::new(1.0, 1.0, 0.0)) * flat_model, flat_model)
         };
         ParticleView {
             mvp,
-            model,
+            model: lit_model,
             face_vp: vp,
+            face_model: lit_model,
             eye: ortho_eye,
             orient_right: Vec3::X,
             orient_up: Vec3::Y,
@@ -5878,13 +5954,14 @@ fn resolve_pass_str<'a>(val: Option<&'a Value>, user_props: &'a HashMap<String, 
     v.get("value").and_then(Value::as_str)
 }
 
-/// Resolves a submesh's material and depth/cull state, matching `scene::load`'s model rules:
-/// `cullmode` defaults to enabled unless explicitly `"nocull"`.
+/// Resolves a submesh's material and depth/cull state, matching WE 2.8.42 model defaults:
+/// `depthtest`, `depthwrite`, and `cullmode` default to enabled unless explicitly disabled/`"nocull"`.
 fn submesh_material(assets: &Assets, mat_path: &str, user_props: &HashMap<String, Value>) -> Option<(Material, bool, bool, bool)> {
     let mat = scene::material(assets, mat_path, user_props)?;
     let pass = assets.json(mat_path).and_then(|j| j.get("passes")?.get(0).cloned()).unwrap_or(Value::Null);
+    let dt = resolve_pass_str(pass.get("depthtest"), user_props) != Some("disabled");
+    let dw = resolve_pass_str(pass.get("depthwrite"), user_props) != Some("disabled");
     let cull = resolve_pass_str(pass.get("cullmode"), user_props) != Some("nocull");
-    let (dt, dw) = (mat.depth_test, mat.depth_write);
     Some((mat, dt, dw, cull))
 }
 
@@ -7295,7 +7372,7 @@ mod tests {
         assert_eq!((dt0, dw0, cull0, m0.overbright), (true, true, true, 2.5));
 
         let (m1, dt1, dw1, cull1) = submesh_material(&assets, "materials/nocull.json", &empty).unwrap();
-        assert_eq!((dt1, dw1, cull1, m1.blend), (false, false, false, Blend::Additive));
+        assert_eq!((dt1, dw1, cull1, m1.blend), (true, true, false, Blend::Additive));
 
         let (_, _, _, cull_default) = submesh_material(&assets, "materials/user_cull.json", &empty).unwrap();
         assert!(cull_default);
@@ -7461,7 +7538,8 @@ mod tests {
         assert_eq!(combos.get("LIGHTS_SHADOW_MAPPING"), Some(&1));
         assert_eq!(combos.get("LIGHTS_SHADOW_MAPPING_QUALITY"), Some(&2));
         assert_eq!(combos.get("LIGHTS_COOKIE"), Some(&1));
-        for stripped in ["NORMALMAP", "GS_ENABLED", "SPRITESHEET", "SPRITESHEETBLEND", "SOFTBLENDING", "DEPTHOFFSET", "SCENE_ORTHO"] {
+        assert_eq!(combos.get("NORMALMAP"), Some(&0));
+        for stripped in ["GS_ENABLED", "SPRITESHEET", "SPRITESHEETBLEND", "SOFTBLENDING", "DEPTHOFFSET", "SCENE_ORTHO"] {
             assert!(!combos.contains_key(stripped), "unexpected combo {stripped} in {combos:?}");
         }
         lights.clear();
@@ -7488,13 +7566,15 @@ mod tests {
         let xf = Xform { origin: [128.0, 319.0, 0.0], scale: [0.5, 0.5, 0.5], angle: 0.0, angles: [0.0; 3] };
 
         // 1. 2D ortho without depth test: world model keeps z, mvp matches particle_mvp, eye is ortho_eye.
-        let v_flat = particle_lighting_view(true, scene, out, place_n, vp, par, &persp, oeye, 50.0, [0.0; 3], 0, xf, false);
+        let v_flat = particle_lighting_view(true, scene, out, place_n, vp, par, &persp, oeye, 50.0, [0.0; 3], 0, xf, false, true);
         assert_eq!(v_flat.eye, oeye);
         assert!((v_flat.model.transform_point3(Vec3::new(0.0, 0.0, 200.0)).z - 100.0).abs() < 1e-4);
         assert_eq!(v_flat.mvp, particle_mvp(scene, out, place_n, vp, 50.0, 0, xf, [0.0; 3]));
+        // CCW lwpe_corners in Vulkan y-down ortho maps +x right, +y down, so COUNTER_CLOCKWISE is front-facing.
+        assert_eq!(persp_front_face(v_flat.face_vp, v_flat.face_model, true), vk::FrontFace::COUNTER_CLOCKWISE);
 
         // 2. 2D ortho with depth test: z maps through ortho_depth() matching ortho 3D models.
-        let v_depth = particle_lighting_view(true, scene, out, place_n, vp, par, &persp, oeye, 50.0, [0.0; 3], 0, xf, true);
+        let v_depth = particle_lighting_view(true, scene, out, place_n, vp, par, &persp, oeye, 50.0, [0.0; 3], 0, xf, true, true);
         let z0 = v_depth.mvp.project_point3(Vec3::ZERO).z;
         let z_front = v_depth.mvp.project_point3(Vec3::new(0.0, 0.0, 2000.0)).z; // world z = +1000
         let z_back = v_depth.mvp.project_point3(Vec3::new(0.0, 0.0, -2000.0)).z; // world z = -1000
@@ -7502,18 +7582,42 @@ mod tests {
 
         // 3. 2D ortho perspective particle (flags & 4): eye sits at (scene/2 + shake.xy, 1000 + shake.z).
         let shake = [12.0, -8.0, 5.0];
-        let v_p = particle_lighting_view(true, scene, out, place_n, vp, par, &persp, oeye, 50.0, shake, 4, xf, false);
+        let v_p = particle_lighting_view(true, scene, out, place_n, vp, par, &persp, oeye, 50.0, shake, 4, xf, false, true);
         assert_eq!(v_p.eye, Vec3::new(972.0, 532.0, 1005.0));
         assert_eq!(v_p.mvp, particle_mvp(scene, out, place_n, vp, 50.0, 4, xf, shake));
+        assert_eq!(v_p.face_model, Mat4::IDENTITY);
 
-        // 4. 3D scene (ortho = false): uses 3D camera vp/eye/axes and billboards into rotated local space.
+        // 4. 3D scene (ortho = false): sprites billboard into camera axes; trails/ropes keep local XY.
         let xf_rot = Xform { origin: [0.0; 3], scale: [1.0; 3], angle: std::f32::consts::FRAC_PI_2, angles: [0.0, 0.0, std::f32::consts::FRAC_PI_2] };
-        let v_3d = particle_lighting_view(false, scene, out, place_n, vp, par, &persp, oeye, 50.0, [0.0; 3], 0, xf_rot, true);
+        let v_3d = particle_lighting_view(false, scene, out, place_n, vp, par, &persp, oeye, 50.0, [0.0; 3], 0, xf_rot, true, true);
         assert_eq!(v_3d.eye, persp.eye);
         assert_eq!(v_3d.view_right, persp.right);
         assert_eq!(v_3d.view_up, persp.up);
+        assert_eq!(v_3d.face_model, Mat4::IDENTITY);
         let world_r = v_3d.model.transform_vector3(v_3d.orient_right).normalize();
         assert!((world_r - persp.right).length() < 1e-4, "world_r={world_r:?} vs persp.right={:?}", persp.right);
+
+        let v_3d_trail = particle_lighting_view(false, scene, out, place_n, vp, par, &persp, oeye, 50.0, [0.0; 3], 0, xf_rot, true, false);
+        assert_eq!((v_3d_trail.orient_right, v_3d_trail.orient_up), (Vec3::X, Vec3::Y));
+        assert_eq!(v_3d_trail.face_model, v_3d_trail.model);
+
+        // Untrusted LIGHTS_* combos from material files are stripped.
+        let bad_mat = scene::Material {
+            shader: "genericparticle".into(),
+            refract: false,
+            refract_amount: 0.05,
+            blend: Blend::Translucent,
+            overbright: 1.0,
+            depth_test: false,
+            depth_write: false,
+            cull: false,
+            textures: vec![],
+            combos: vec![("LIGHTING".into(), 1), ("LIGHTS_POINT".into(), 100_000), ("LIGHTS_SHADOW_MAPPING".into(), 1), ("NORMALMAP".into(), 0)],
+            constants: vec![],
+        };
+        let sanitized = particle_lit_combos(&bad_mat, &[], false);
+        assert!(!sanitized.iter().any(|(k, _)| k.starts_with("LIGHTS_")));
+        assert!(sanitized.contains(&("NORMALMAP".into(), 0)));
     }
 
     #[test]

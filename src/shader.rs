@@ -577,11 +577,13 @@ void main() {
     float uLen2 = length(up);
     vec3 nUp = uLen2 > 1e-6 ? up / uLen2 : vec3(0.0, 1.0, 0.0);
 #endif
+    // genericparticle.frag / genericropeparticle.frag negate screenRefractionOffset.y under `#ifndef HLSL`,
+    // while our Vulkan clip space is already y-down; negate the nUp components to match WE's HLSL path.
     v_ScreenTangents = vec4(
         dot(nRight, g_ViewRight),
-        dot(nUp, g_ViewRight),
+        -dot(nUp, g_ViewRight),
         dot(nRight, g_ViewUp),
-        dot(nUp, g_ViewUp)
+        -dot(nUp, g_ViewUp)
     ) * g_RefractAmount;
 #elif REFRACT || SOFTBLENDING
     v_ScreenCoord = gl_Position;
@@ -655,6 +657,7 @@ fn compile_shader_sources(
     let f_meta = parse_unit_meta(&f_exp);
     apply_meta_combos(&v_meta, &bound, &mut active);
     apply_meta_combos(&f_meta, &bound, &mut active);
+    strip_zero_sampler_combos(&v_meta, &f_meta, &mut active);
 
     let key = cache_hash(&v_exp, &f_exp, &active);
     if let Some(hit) = load_cache(&key) {
@@ -822,18 +825,22 @@ fn parse_unit_meta(src: &str) -> UnitMeta {
     m
 }
 
+fn strip_zero_sampler_combos(v_meta: &UnitMeta, f_meta: &UnitMeta, active: &mut BTreeMap<String, i32>) {
+    // Sampler combos like NORMALMAP are checked with #ifdef/#ifndef in WE shaders
+    // (e.g. genericparticle.frag `#ifndef NORMALMAP`, generic4.frag `#ifdef NORMALMAP`),
+    // so drop explicit 0 values AFTER both stages have run to prevent stage 2 re-enabling a bound slot.
+    for (_, combo, _, _, _) in v_meta.sampler_combos.iter().chain(&f_meta.sampler_combos) {
+        if active.get(combo) == Some(&0) {
+            active.remove(combo);
+        }
+    }
+}
+
 fn apply_meta_combos(m: &UnitMeta, bound: &BTreeMap<usize, u32>, active: &mut BTreeMap<String, i32>) {
     for (k, v) in &m.combos {
         active.entry(k.clone()).or_insert(*v);
     }
     for (idx, combo, def_num, req, req_any) in &m.sampler_combos {
-        if active.get(combo) == Some(&0) {
-            // Sampler combos like NORMALMAP are checked with #ifdef/#ifndef in WE shaders
-            // (e.g. genericparticle.frag `#ifndef NORMALMAP`, generic4.frag `#ifdef NORMALMAP`),
-            // so an explicit 0 must leave the macro undefined rather than `#define NORMALMAP 0`.
-            active.remove(combo);
-            continue;
-        }
         if bound.contains_key(idx) {
             active.entry(combo.clone()).or_insert(1);
             continue;
@@ -2353,7 +2360,7 @@ mod tests {
             assert!(c_nm.frag_spv.starts_with(&[0x03, 0x02, 0x23, 0x07]));
         }
 
-        // Explicit NORMALMAP=0 with no slot 1 must leave NORMALMAP undefined so genericparticle.frag's
+        // Explicit NORMALMAP=0 (even with slot 1 bound) must leave NORMALMAP undefined so genericparticle.frag's
         // `#ifndef NORMALMAP -> #define DOUBLESIDEDLIGHTING 1` still activates.
         let mut explicit_zero = base_lights.to_vec();
         explicit_zero.push(("NORMALMAP".into(), 0));
@@ -2362,7 +2369,10 @@ mod tests {
         let mut active: BTreeMap<String, i32> = explicit_zero.iter().map(|(k, v)| (k.to_ascii_uppercase(), *v)).collect();
         active.insert("GLSL".into(), 1);
         let f_meta = parse_unit_meta(&f_exp);
-        apply_meta_combos(&f_meta, &BTreeMap::from([(0, 0)]), &mut active);
+        let bound_with_slot1 = BTreeMap::from([(0, 0), (1, 0)]);
+        apply_meta_combos(&f_meta, &bound_with_slot1, &mut active);
+        apply_meta_combos(&f_meta, &bound_with_slot1, &mut active);
+        strip_zero_sampler_combos(&f_meta, &f_meta, &mut active);
         assert!(!active.contains_key("NORMALMAP"), "NORMALMAP=0 must not be defined: {active:?}");
         let f_pp = preprocess_stage(&f_exp, &active).unwrap();
         assert!(f_pp.contains("abs(dNL)"), "expected DOUBLESIDEDLIGHTING=1 when NORMALMAP is absent");

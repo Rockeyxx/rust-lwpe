@@ -250,7 +250,7 @@ fn parse_paths_inner(json: &Value, keep_hidden: bool) -> Vec<CameraPath> {
                 None => length.map_or(0.0, |l| l / fps),
             };
             let rate_raw = f(opts.and_then(|o| o.get("rate")).or_else(|| p.get("rate")), 1.0);
-            let rate = if rate_raw.is_finite() { rate_raw } else { 1.0 };
+            let rate = if rate_raw.is_finite() { rate_raw.max(0.0) } else { 1.0 };
             let clock_source = ClockSource::parse(
                 opts.and_then(|o| o.get("mode"))
                     .or_else(|| p.get("clockSource"))
@@ -322,7 +322,13 @@ impl CameraPlayer {
     }
 
     /// Moves playback on by `dt` seconds. `selected` says whether the scene is drawn through this camera.
+    #[cfg(test)]
     pub fn advance(&mut self, dt: f32, selected: bool) {
+        self.advance_with_tod(dt, selected, None);
+    }
+
+    /// Moves playback on by `dt` seconds, honoring each path's `rate` and `clock_source` (including `timeofday`).
+    pub fn advance_with_tod(&mut self, dt: f32, selected: bool, time_of_day: Option<f32>) {
         let paused = !selected && !self.config.background_play;
         if self.finished || paused || !dt.is_finite() || dt <= 0.0 {
             return;
@@ -331,7 +337,17 @@ impl CameraPlayer {
         if self.config.repeat_sequence && self.paths.iter().all(|p| p.duration == 0.0) {
             return;
         }
-        self.time += dt as f64;
+        if self.paths[self.current].clock_source == ClockSource::TimeOfDay {
+            if let Some(tod) = time_of_day.filter(|v| v.is_finite()) {
+                self.time = (tod.clamp(0.0, 1.0) as f64) * self.duration();
+            }
+            return;
+        }
+        let rate = self.paths[self.current].rate.max(0.0);
+        if !rate.is_finite() || rate == 0.0 {
+            return;
+        }
+        self.time += (dt * rate) as f64;
         // one pass at most, so a long pause does not replay hours of short paths
         for _ in 0..self.paths.len() {
             let left = self.time - self.duration();
@@ -436,7 +452,11 @@ pub struct CameraFrame {
 
 #[derive(Clone, Debug)]
 struct RigCamera {
+    id: i64,
+    parent: Option<i64>,
     visible: bool,
+    disabled_by_completion: bool,
+    has_vis_track: bool,
     fov: f32,
     zoom: f32,
     transform: Option<Camera>,
@@ -475,7 +495,30 @@ impl CameraRig {
             v
         };
         let resolved: Vec<CameraLayer> = sc.cameras.iter().cloned().map(|mut c| { c.visible = world_vis(&c); c }).collect();
-        Self::from_parts(sc.ortho, sc.camera, sc.fov, sc.zoom, sc.camera_fade, sc.camera_paths.clone(), &resolved)
+        let vis_tracks: std::collections::HashSet<i64> = sc
+            .timelines
+            .iter()
+            .filter_map(|t| match t.target {
+                crate::scene::ScriptTarget::Visible(id) => Some(id),
+                _ => None,
+            })
+            .collect();
+        let has_vis_track = |cam: &CameraLayer| {
+            let mut cur = Some(cam.id);
+            for _ in 0..32 {
+                let Some(id) = cur else { break };
+                if vis_tracks.contains(&id) {
+                    return true;
+                }
+                cur = vis_by_id.get(&id).and_then(|&(p, _)| p);
+            }
+            false
+        };
+        let mut rig = Self::from_parts(sc.ortho, sc.camera, sc.fov, sc.zoom, sc.camera_fade, sc.camera_paths.clone(), &resolved)?;
+        for (rc, c) in rig.cameras.iter_mut().zip(&sc.cameras) {
+            rc.has_vis_track = has_vis_track(c);
+        }
+        Some(rig)
     }
 
     pub fn from_parts(
@@ -495,7 +538,11 @@ impl CameraRig {
                 let visible_paths: Vec<CameraPath> = c.paths.iter().filter(|p| p.visible()).cloned().collect();
                 let seed = (c.id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(i as u64);
                 RigCamera {
+                    id: c.id,
+                    parent: c.parent,
                     visible: c.visible,
+                    disabled_by_completion: false,
+                    has_vis_track: false,
                     fov: c.fov,
                     zoom: c.zoom,
                     transform: c.transform,
@@ -510,7 +557,27 @@ impl CameraRig {
     }
 
     pub fn has_animated_paths(&self) -> bool {
-        self.legacy.is_some() || self.cameras.iter().any(|c| c.player.is_some())
+        self.legacy.is_some() || self.cameras.iter().any(|c| c.player.is_some() && (c.visible || c.has_vis_track))
+    }
+
+    /// Syncs scriptless camera-layer world visibility from the renderer's `meta_state` (for keyframed `visible` tracks).
+    pub fn sync_visibility(&mut self, meta_state: &std::collections::HashMap<i64, (Option<i64>, bool, crate::scene::Xform)>) {
+        for cam in &mut self.cameras {
+            if cam.disabled_by_completion {
+                cam.visible = false;
+                continue;
+            }
+            let Some(&(_, local_v, _)) = meta_state.get(&cam.id) else { continue };
+            let mut v = local_v;
+            let mut cur = cam.parent;
+            for _ in 0..32 {
+                let Some(pid) = cur else { break };
+                let Some(&(next, pv, _)) = meta_state.get(&pid) else { break };
+                v &= pv;
+                cur = next;
+            }
+            cam.visible = v;
+        }
     }
 
     fn active_index(&self) -> Option<usize> {
@@ -549,19 +616,30 @@ impl CameraRig {
         let s = p.sample(self.camera_fade);
         Some(CameraFrame {
             camera: if self.ortho { None } else { Camera::new(s.eye, s.center, s.up).or(self.static_camera) },
-            fov: (!self.ortho).then_some(s.fov.unwrap_or(self.scene_fov)),
+            // Leave fov as None when the path does not override it so the renderer keeps live `thisScene.fov`.
+            fov: if self.ortho { None } else { s.fov },
             zoom: self.ortho.then_some(self.scene_zoom * s.zoom),
             fade_alpha: s.fade_alpha,
         })
     }
 
+    #[cfg(test)]
     pub fn step_legacy(&mut self, dt: f32) -> Option<CameraFrame> {
+        self.step_legacy_with_tod(dt, None)
+    }
+
+    pub fn step_legacy_with_tod(&mut self, dt: f32, time_of_day: Option<f32>) -> Option<CameraFrame> {
         let p = self.legacy.as_mut()?;
-        p.advance(dt, true);
+        p.advance_with_tod(dt, true, time_of_day);
         self.sample_legacy()
     }
 
+    #[cfg(test)]
     pub fn step(&mut self, dt: f32) -> CameraFrame {
+        self.step_with_tod(dt, None)
+    }
+
+    pub fn step_with_tod(&mut self, dt: f32, time_of_day: Option<f32>) -> CameraFrame {
         let pre_active = self.active_index();
         if pre_active.is_some() {
             for (i, cam) in self.cameras.iter_mut().enumerate() {
@@ -569,15 +647,16 @@ impl CameraRig {
                     continue;
                 }
                 if let Some(ref mut p) = cam.player {
-                    p.advance(dt, pre_active == Some(i));
+                    p.advance_with_tod(dt, pre_active == Some(i), time_of_day);
                     if !p.active() {
                         cam.visible = false;
+                        cam.disabled_by_completion = true;
                     }
                 }
             }
             return self.sample_current();
         }
-        if let Some(frame) = self.step_legacy(dt) {
+        if let Some(frame) = self.step_legacy_with_tod(dt, time_of_day) {
             return frame;
         }
         self.sample_current()

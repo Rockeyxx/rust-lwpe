@@ -2898,20 +2898,29 @@ mod tests {
 
     #[test]
     fn poll_running_processes_sees_external_process_and_excludes_own_children() {
-        let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let unique = format!("lwpe_t_{}", std::process::id());
+        let link = std::env::temp_dir().join(&unique);
+        let _ = std::fs::remove_file(&link);
+        let sleep_bin = Path::new("/bin/sleep").exists().then_some("/bin/sleep").unwrap_or("/usr/bin/sleep");
+        std::os::unix::fs::symlink(sleep_bin, &link).unwrap();
+        let mut child = std::process::Command::new(&link).arg("30").spawn().unwrap();
         let child_pid = child.id();
         let tree = own_process_tree(std::process::id());
         let rules = [ApplicationRule {
-            app: "sleep".into(),
+            app: unique.clone(),
             condition: AppCondition::Running,
             action: RuleAction::Playback(Action::Pause),
         }];
-        // Excluding only self (treating the spawned sleep as an external process) finds it in /proc.
+        // Excluding only self (treating the spawned child as an external process) finds it in /proc.
         let found = scan_running_processes_in(Path::new("/proc"), &HashSet::from([std::process::id()]), None, &rules);
+        // Excluding our own process tree skips our child helper.
+        let excluded = scan_running_processes_in(Path::new("/proc"), &tree, None, &rules);
         let _ = child.kill();
         let _ = child.wait();
+        let _ = std::fs::remove_file(&link);
         assert!(tree.contains(&std::process::id()));
         assert!(tree.contains(&child_pid));
-        assert!(found.iter().any(|p| p.matches("sleep")), "expected sleep in {found:?}");
+        assert!(found.iter().any(|p| p.matches(&unique)), "expected {unique} in {found:?}");
+        assert!(excluded.is_empty(), "own child should be excluded, got {excluded:?}");
     }
 }

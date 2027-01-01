@@ -226,7 +226,7 @@ fn vertex_layout(vflags: u32) -> Result<VLayout, String> {
     }
     Ok(VLayout {
         stride: off,
-        skinned: (vflags & (VF_BLEND_INDICES | VF_BLEND_WEIGHTS)) != 0,
+        skinned: (vflags & (VF_BLEND_INDICES | VF_BLEND_WEIGHTS)) == (VF_BLEND_INDICES | VF_BLEND_WEIGHTS),
         pos: pos.unwrap(),
         norm,
         tan,
@@ -324,14 +324,29 @@ fn unpack_skinned(vraw: &[u8], lay: &VLayout) -> Result<Vec<Vertex>, String> {
             Some(o) => read_f32x4(src, o)?,
             None => [0.0; 4],
         };
-        let indices = match lay.blend_indices {
+        let mut indices = match lay.blend_indices {
             Some(o) => read_u32x4(src, o),
             None => [0; 4],
         };
-        let weights = match lay.blend_weights {
+        let mut weights = match lay.blend_weights {
             Some(o) => read_f32x4(src, o)?,
             None => [0.0; 4],
         };
+        let mut sum = 0.0f32;
+        for w in &mut weights {
+            if !w.is_finite() || *w < 0.0 {
+                *w = 0.0;
+            }
+            sum += *w;
+        }
+        if sum.is_finite() && sum > 1e-6 {
+            for w in &mut weights {
+                *w /= sum;
+            }
+        } else {
+            indices = [0; 4];
+            weights = [1.0, 0.0, 0.0, 0.0];
+        }
         let uv = match lay.uv {
             Some(o) => read_f32x2(src, o)?,
             None => [0.0; 2],
@@ -559,12 +574,14 @@ pub fn parse(data: &[u8]) -> Result<Mdl, String> {
                 } else {
                     local_bind
                 };
-                let inv_bind = if world_bind.determinant().abs() > 1e-8 {
+                let wdet = world_bind.determinant();
+                let inv_bind = if wdet.is_finite() && wdet != 0.0 {
                     world_bind.inverse()
                 } else {
                     Mat4::IDENTITY
                 };
-                let (bind_scale, bind_rot, bind_pos) = if local_bind.determinant().abs() > 1e-8 {
+                let ldet = local_bind.determinant();
+                let (bind_scale, bind_rot, bind_pos) = if ldet.is_finite() && ldet != 0.0 {
                     local_bind.to_scale_rotation_translation()
                 } else {
                     (Vec3::ONE, Quat::IDENTITY, local_bind.w_axis.truncate())

@@ -320,9 +320,8 @@ impl Wallpaper {
 
     fn reap_web(&mut self) -> bool {
         let exited = reap_web_helpers(&mut self.web, &mut self.frozen);
-        if exited && let Some(t) = self.paused_at.take() {
-            self.start += t.elapsed();
-            self.last = Instant::now();
+        if exited {
+            self.drop_sound();
         }
         exited
     }
@@ -2994,8 +2993,7 @@ fn reap_exited_helpers(helpers: &mut Vec<Child>) -> bool {
         }
         Err(e) => {
             eprintln!("rust-lwpe: web helper status check failed ({e})");
-            exited = true;
-            false
+            true
         }
         Ok(None) => true,
     });
