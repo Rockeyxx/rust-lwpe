@@ -838,6 +838,12 @@ fn compile_shader_sources(
     active.entry("GLSL".into()).or_insert(1);
     active.insert("TEX0FORMAT".into(), tex0_fmt);
     active.insert("TEX1FORMAT".into(), tex1_fmt);
+    for slot in 2..TEXTURE_SLOTS {
+        let key = format!("TEX{slot}FORMAT");
+        if f_exp.contains(&key) || v_exp.contains(&key) {
+            active.entry(key).or_insert(0);
+        }
+    }
 
     let bound: BTreeMap<usize, u32> = bound_slots.iter().copied().collect();
     let v_meta = parse_unit_meta(&v_exp);
@@ -918,6 +924,18 @@ fn read_shader(a: &Assets, effect_dir: Option<&str>, name: &str, ext: &str) -> R
 }
 
 fn expand_includes(a: &Assets, effect_dir: Option<&str>, src: &str, depth: usize, lights: [usize; 9]) -> String {
+    let mut seen = std::collections::HashSet::new();
+    expand_includes_seen(a, effect_dir, src, depth, lights, &mut seen)
+}
+
+fn expand_includes_seen(
+    a: &Assets,
+    effect_dir: Option<&str>,
+    src: &str,
+    depth: usize,
+    lights: [usize; 9],
+    seen: &mut std::collections::HashSet<String>,
+) -> String {
     if depth >= 16 {
         return src.to_string();
     }
@@ -926,12 +944,16 @@ fn expand_includes(a: &Assets, effect_dir: Option<&str>, src: &str, depth: usize
         let t = line.trim_start();
         if let Some(rest) = t.strip_prefix("#include") {
             let inc = rest.trim().trim_matches(|c| c == '"' || c == '<' || c == '>');
+            let key = inc.to_ascii_lowercase();
+            if !seen.insert(key) {
+                continue;
+            }
             let body = a
                 .read_in(effect_dir, &format!("shaders/{inc}"))
                 .or_else(|| a.read_in(effect_dir, inc))
                 .map(|b| String::from_utf8_lossy(&b).trim_start_matches('\u{feff}').replace("\r\n", "\n"));
             if let Some(content) = body {
-                out.push_str(&expand_includes(a, effect_dir, &content, depth + 1, lights));
+                out.push_str(&expand_includes_seen(a, effect_dir, &content, depth + 1, lights, seen));
                 out.push('\n');
                 continue;
             }

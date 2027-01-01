@@ -957,6 +957,7 @@ fn parse_light(o: &Value, world: &Xform, id: i64) -> Option<Light> {
     };
     let m = world.matrix();
     let intensity = f(o.get("intensity"), 1.0);
+    let clamp_nan = |x: f32, lo: f32, hi: f32| if x.is_nan() { lo } else { x.clamp(lo, hi) };
     Some(Light {
         id,
         kind,
@@ -972,11 +973,11 @@ fn parse_light(o: &Value, world: &Xform, id: i64) -> Option<Light> {
         shadow: kind != LightKind::Tube && b(o.get("castshadow"), false),
         cookie: (kind == LightKind::Spot && b(o.get("usecookie"), false))
             .then(|| o.get("cookie").map(val).and_then(Value::as_str).filter(|c| !c.is_empty()).unwrap_or(DEFAULT_COOKIE).to_string()),
-        near: if kind == LightKind::Point { f(o.get("lightsourcesize"), 0.0).max(0.05).min(1e6) } else { 0.05 },
+        near: if kind == LightKind::Point { clamp_nan(f(o.get("lightsourcesize"), 0.0), 0.05, 1e6) } else { 0.05 },
         // past a few dozen the shader's own radius limits apply, so the cap only keeps the math finite
-        penumbra: f(o.get("penumbra"), 1.0).max(0.0).min(1e6),
+        penumbra: clamp_nan(f(o.get("penumbra"), 1.0), 0.0, 1e6),
         cascades: {
-            let mut c = [("cascadedistance0", 3.0), ("cascadedistance1", 10.0), ("cascadedistance2", 100.0)].map(|(k, d)| f(o.get(k), d).max(1e-3).min(1e7));
+            let mut c = [("cascadedistance0", 3.0), ("cascadedistance1", 10.0), ("cascadedistance2", 100.0)].map(|(k, d)| clamp_nan(f(o.get(k), d), 1e-3, 1e7));
             c[1] = c[1].max(c[0]);
             c[2] = c[2].max(c[1]);
             c
