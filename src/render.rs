@@ -31,6 +31,7 @@ const VIDEO_VERT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/video.vert.s
 const BLOOM_FRAG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/bloom.frag.spv"));
 const VIDEO_FRAG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/video.frag.spv"));
 const SHADOW_VERT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shadow.vert.spv"));
+const SHADOW_SKINNED_VERT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shadow_skinned.vert.spv"));
 const SHADOW_IMAGE_VERT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shadow_image.vert.spv"));
 const SHADOW_IMAGE_FRAG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shadow_image.frag.spv"));
 const TRANSITION_FRAG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/transition.frag.spv"));
@@ -318,8 +319,8 @@ struct StaticMesh {
 /// The geometry a model pass draws.
 enum PassMesh {
     Static(StaticMesh),
-    /// The pass's `rig`.
-    Skinned,
+    /// The pass's `rig`; `cast_shadow` is set when the model casts shadows.
+    Skinned { cast_shadow: bool },
     /// The `ScriptModel` with this id; layers can share one.
     Script(i64),
 }
@@ -368,12 +369,13 @@ impl ScriptModel {
 }
 
 /// Shadow maps: `_rt_shadowAtlas` with the tiles `shader::shadow_tiles` counts, its comparison sampler, the depth-only
-/// pipeline for models and, only in scenes with a casting puppet, the alpha-tested one.
+/// pipeline for static models, and optional pipelines for casting skinned models and puppet image layers.
 struct Shadows {
     atlas: Texture,
     sampler: vk::Sampler,
     layout: vk::PipelineLayout,
     pipe: vk::Pipeline,
+    skinned: Option<(vk::PipelineLayout, vk::Pipeline)>,
     image: Option<(vk::PipelineLayout, vk::Pipeline)>,
 }
 
@@ -1533,12 +1535,13 @@ impl Renderer {
         let init_patch = scripts.as_mut().map(|rt| rt.tick(0.0, 0.0));
         let script_layers = init_patch.as_ref().map_or(0, |p| p.model_layers.len());
         let d = &gpu.device;
+        let model_budget = scene_model_budget(&sc.layers, assets);
         let pass_est: usize = sc.layers.iter().map(|l| match l {
             Layer::Image(im) => 2 + im.effects.iter().map(|e| e.passes.len()).sum::<usize>(),
             Layer::Text(tx) => 2 + tx.effects.iter().map(|e| e.passes.len()).sum::<usize>(),
             Layer::Particles(p) => 2 + p.children.len(),
-        }).sum::<usize>() + 2 * script_layers + 16 + if sc.bloom.is_some() { HDR_LEVELS as usize + 1 } else { 0 };
-        let tex_est = (sc.layers.len() + script_layers) * 4 + 32;
+        }).sum::<usize>() + model_budget.extra_submeshes + 2 * script_layers + 16 + if sc.bloom.is_some() { HDR_LEVELS as usize + 1 } else { 0 };
+        let tex_est = (sc.layers.len() + model_budget.extra_submeshes + script_layers) * 4 + 32;
         unsafe {
             let sizes = [
                 vk::DescriptorPoolSize { ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER, descriptor_count: (pass_est * FX_SLOTS + tex_est * 4) as u32 },
@@ -1582,9 +1585,16 @@ impl Renderer {
                 }
             }
         }
-        let image_casters = gpu.max_ubo_range() >= CASTER_BLOCK_BYTES as u64
+        let can_read_ubo = gpu.max_ubo_range() >= CASTER_BLOCK_BYTES as u64;
+        let skinned_casters = can_read_ubo && model_budget.skinned_caster;
+        let image_casters = can_read_ubo
             && sc.layers.iter().any(|l| matches!(l, Layer::Image(i) if i.cast_shadow));
-        self.shadow = build_shadows(gpu, &sc.lights, image_casters.then_some([self.set_layout, self.fx_ubo_layout]))?;
+        self.shadow = build_shadows(
+            gpu,
+            &sc.lights,
+            skinned_casters.then_some(self.fx_ubo_layout),
+            image_casters.then_some([self.set_layout, self.fx_ubo_layout]),
+        )?;
         self.lights = sc.lights.clone();
         self.clear = sc.clear;
         self.scene_size = [sc.width, sc.height];
@@ -1726,7 +1736,7 @@ impl Renderer {
             .map(|p| p.ubo_init.len())
             .max()
             .unwrap_or(0);
-        let caster_block = if self.shadow.as_ref().is_some_and(|s| s.image.is_some()) { CASTER_BLOCK_BYTES } else { 0 };
+        let caster_block = if self.shadow.as_ref().is_some_and(|s| s.image.is_some() || s.skinned.is_some()) { CASTER_BLOCK_BYTES } else { 0 };
         let tail = caster_block.max(max_pass_ubo);
         let ubo_total = (ubo_bytes.len() + tail).max(256);
         if ubo_bytes.len() < ubo_total {
@@ -2062,15 +2072,109 @@ impl Renderer {
         img: &scene::Image,
         text_state: Option<TextRender>,
     ) -> R<()> {
+        if let Some(m @ scene::Model { mesh: ModelMesh::File(path), .. }) = &img.model {
+            return self.build_model_layer(gpu, sc, assets, cache, ubo_bytes, img, m, path);
+        }
+        self.build_layer_draw(gpu, sc, assets, cache, ubo_bytes, img, text_state, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_model_layer(
+        &mut self,
+        gpu: &Gpu,
+        sc: &Scene,
+        assets: &Assets,
+        cache: &mut HashMap<String, usize>,
+        ubo_bytes: &mut Vec<u8>,
+        img: &scene::Image,
+        model: &scene::Model,
+        path: &str,
+    ) -> R<()> {
+        let bytes = assets.read(path).ok_or_else(|| format!("model {path} missing"))?;
+        let mut parsed = mdl::parse(&bytes).map_err(|e| format!("model {path}: {e}"))?;
+        let submeshes = mdl::usable_meshes(&mut parsed);
+        if submeshes.is_empty() {
+            return Err(format!("model {path} has no usable mesh").into());
+        }
+        let skeleton = parsed;
+        let total = submeshes.len();
+        fn mat_of(m: &mdl::Mesh) -> &str {
+            m.materials.first().map(String::as_str).unwrap_or(m.material.as_str())
+        }
+        let first_mat = mat_of(&submeshes[0]).to_string();
+        let mut built = 0usize;
+        let mut first_err: Option<Box<dyn std::error::Error>> = None;
+        for (mi, mesh) in submeshes.into_iter().enumerate() {
+            let mat_path = mat_of(&mesh);
+            let (mat, depth_test, depth_write, cull) = if mi == 0 || (!first_mat.is_empty() && mat_path == first_mat) {
+                (img.material.clone(), model.depth_test, model.depth_write, model.cull)
+            } else {
+                match submesh_material(assets, mat_path, &sc.user_props) {
+                    Some(resolved) => resolved,
+                    None => {
+                        self.notes.push(format!("model '{}' submesh {mi}: material '{mat_path}' missing", img.name));
+                        continue;
+                    }
+                }
+            };
+            let sub_img = scene::Image {
+                material: mat,
+                model: Some(scene::Model {
+                    mesh: model.mesh.clone(),
+                    depth_test,
+                    depth_write,
+                    cull,
+                    cast_shadow: model.cast_shadow,
+                }),
+                ..img.clone()
+            };
+            let preloaded = if mesh.static_verts.is_empty() {
+                PreloadedMesh::Skinned(skeleton.clone(), mesh.verts, mesh.indices)
+            } else {
+                PreloadedMesh::Static(mesh)
+            };
+            let before = ubo_bytes.len();
+            match self.build_layer_draw(gpu, sc, assets, cache, ubo_bytes, &sub_img, None, Some(preloaded)) {
+                Ok(()) => built += 1,
+                Err(e) => {
+                    ubo_bytes.truncate(before);
+                    if total == 1 {
+                        return Err(e);
+                    }
+                    self.notes.push(format!("model '{}' submesh {mi}: {e}", img.name));
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+        }
+        if built == 0 {
+            return Err(first_err.unwrap_or_else(|| format!("model {path} has no usable mesh").into()));
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_layer_draw(
+        &mut self,
+        gpu: &Gpu,
+        sc: &Scene,
+        assets: &Assets,
+        cache: &mut HashMap<String, usize>,
+        ubo_bytes: &mut Vec<u8>,
+        img: &scene::Image,
+        text_state: Option<TextRender>,
+        preloaded: Option<PreloadedMesh>,
+    ) -> R<()> {
         if img.passthrough && img.effects.is_empty() {
             return Ok(());
         }
         let mut puppet_data = img.puppet.as_deref().and_then(|mp| {
             let bytes = assets.read(mp)?;
-            let parsed = mdl::parse(&bytes).ok()?;
+            let mut parsed = mdl::parse(&bytes).ok()?;
             let mut verts = Vec::new();
             let mut indices = Vec::new();
-            for m in &parsed.meshes {
+            for m in std::mem::take(&mut parsed.meshes) {
                 let Ok(base) = u16::try_from(verts.len()) else { break };
                 verts.extend_from_slice(&m.verts);
                 indices.extend(m.indices.iter().filter_map(|&i| base.checked_add(i)));
@@ -2079,18 +2183,13 @@ impl Renderer {
         });
         let mesh_data = match &img.model {
             Some(m) => {
-                let mesh = match &m.mesh {
-                    ModelMesh::File(path) => {
-                        let mut parsed = assets.read(path).and_then(|b| mdl::parse(&b).ok());
-                        let mesh = parsed.as_mut().and_then(scene::take_model_mesh).ok_or_else(|| format!("model {path} has no usable mesh"))?;
-                        if mesh.static_verts.is_empty() {
-                            puppet_data = parsed.map(|p| (p, mesh.verts, mesh.indices));
-                            None
-                        } else {
-                            Some(mesh)
-                        }
+                let mesh = match preloaded {
+                    Some(PreloadedMesh::Static(mesh)) => Some(mesh),
+                    Some(PreloadedMesh::Skinned(skel, verts, indices)) => {
+                        puppet_data = Some((skel, verts, indices));
+                        None
                     }
-                    ModelMesh::Script(_) => None,
+                    None => None,
                 };
                 Some((m, mesh))
             }
@@ -2494,7 +2593,21 @@ impl Renderer {
                     let ib = gpu.buffer(bytes(&indices), vk::BufferUsageFlags::INDEX_BUFFER)?;
                     let f_bones = sh.ubo_fields.iter().find(|f| f.name == "g_Bones").cloned();
                     let f_bones_alpha = sh.ubo_fields.iter().find(|f| f.name == "g_BonesAlpha").cloned();
-                    let caster = if img.cast_shadow { bone_slots(f_bones.as_ref(), f_bones_alpha.as_ref()) } else { None };
+                    let caster = if is_mesh {
+                        if mesh_data.as_ref().is_some_and(|(m, _)| m.cast_shadow) {
+                            if nb > 0 {
+                                bone_slots(f_bones.as_ref(), None)
+                            } else {
+                                Some(BoneSlots { bones: 0, alphas: u32::MAX, count: 0 })
+                            }
+                        } else {
+                            None
+                        }
+                    } else if img.cast_shadow {
+                        bone_slots(f_bones.as_ref(), f_bones_alpha.as_ref())
+                    } else {
+                        None
+                    };
                     Some(PuppetRig {
                         caster,
                         mdl: m_mdl,
@@ -2537,7 +2650,7 @@ impl Renderer {
                     let ib = gpu.buffer(bytes(&mesh.indices), vk::BufferUsageFlags::INDEX_BUFFER)?;
                     Some(PassMesh::Static(StaticMesh { vb, ib, index_count: mesh.indices.len() as u32, cast_shadow: m.cast_shadow }))
                 }
-                Some((_, None)) => Some(PassMesh::Skinned),
+                Some((m, None)) => Some(PassMesh::Skinned { cast_shadow: m.cast_shadow }),
                 None => None,
             };
             ubo_bytes[ubo_off..ubo_off + sh.ubo_size].copy_from_slice(&ubo_init);
@@ -2706,11 +2819,31 @@ impl Renderer {
                         d.cmd_draw_indexed(cb, m.index_count, 1, 0, 0, 0);
                     }
                 }
+                if let Some((layout, pipe)) = sh.skinned {
+                    d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, pipe);
+                    for (di, dr) in self.draws.iter().enumerate() {
+                        let Draw::ImageLayer { world_visible: true, passes, .. } = dr else { continue };
+                        for p in passes {
+                            let (Some(PassMesh::Skinned { cast_shadow: true }), Some(rig)) = (&p.mesh, &p.rig) else { continue };
+                            let Some(bones) = rig.caster else { continue };
+                            let world = p.model * anchors[di] * Mat4::from_scale(Vec3::new(p.size[0], p.size[1], 1.0));
+                            let push = skinned_caster_push(v.vp * world, bones);
+                            d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::GRAPHICS, layout, 0, &[self.ubo_set], &[p.ubo_off as u32]);
+                            d.cmd_push_constants(cb, layout, vk::ShaderStageFlags::VERTEX, 0, bytes(std::slice::from_ref(&push)));
+                            d.cmd_bind_vertex_buffers(cb, 0, &[rig.vb.0], &[0]);
+                            d.cmd_bind_index_buffer(cb, rig.ib.0, 0, vk::IndexType::UINT16);
+                            d.cmd_draw_indexed(cb, rig.index_count, 1, 0, 0, 0);
+                        }
+                    }
+                }
                 let Some((layout, pipe)) = sh.image else { continue };
                 d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, pipe);
                 for (di, dr) in self.draws.iter().enumerate() {
                     let Draw::ImageLayer { world_visible: true, alpha, manual_tex_frame, passes, .. } = dr else { continue };
                     for p in passes {
+                        if p.mesh.is_some() {
+                            continue;
+                        }
                         let (Some(rig), Some(TexRef::Asset(ti))) = (&p.rig, &p.slots[0]) else { continue };
                         let Some(bones) = rig.caster else { continue };
                         let t = &self.texs[*ti];
@@ -2937,7 +3070,7 @@ impl Renderer {
             self.scene_format = self.format;
             self.halve_textures = false;
             if let Some(s) = self.shadow.take() {
-                for (layout, pipe) in s.image.into_iter().chain([(s.layout, s.pipe)]) {
+                for (layout, pipe) in s.image.into_iter().chain(s.skinned).chain([(s.layout, s.pipe)]) {
                     d.destroy_pipeline(pipe, None);
                     d.destroy_pipeline_layout(layout, None);
                 }
@@ -4385,7 +4518,7 @@ impl Renderer {
                                         }
                                     }
                                     // a skinned model has a rig, drawn above
-                                    Some(PassMesh::Skinned) => {}
+                                    Some(PassMesh::Skinned { .. }) => {}
                                     None => {
                                         d.cmd_bind_vertex_buffers(cb, 0, &[vb], &[0]);
                                         d.cmd_draw(cb, 6, 1, 0, 0);
@@ -5184,6 +5317,73 @@ fn bone_slots(bones: Option<&UboField>, alphas: Option<&UboField>) -> Option<Bon
     })
 }
 
+/// Pre-parsed submesh passed from `build_model_layer` into `build_layer_draw`.
+enum PreloadedMesh {
+    Static(mdl::Mesh),
+    Skinned(mdl::Mdl, Vec<mdl::Vertex>, Vec<u16>),
+}
+
+/// Descriptor-pool and shadow-pipeline budget computed from a scene's `.mdl` model layers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ModelBudget {
+    /// Additional submeshes beyond the first per model layer.
+    extra_submeshes: usize,
+    /// True if any casting model layer has at least one skinned submesh.
+    skinned_caster: bool,
+}
+
+fn scene_model_budget(layers: &[Layer], assets: &Assets) -> ModelBudget {
+    let mut extra_submeshes = 0usize;
+    let mut skinned_caster = false;
+    for l in layers {
+        let Layer::Image(im) = l else { continue };
+        let Some(scene::Model { mesh: ModelMesh::File(path), cast_shadow, .. }) = &im.model else { continue };
+        let Some(bytes) = assets.read(path) else { continue };
+        let Ok(info) = mdl::inspect(&bytes) else { continue };
+        extra_submeshes = extra_submeshes.saturating_add(info.mesh_count.saturating_sub(1));
+        if *cast_shadow && info.has_skinned {
+            skinned_caster = true;
+        }
+    }
+    ModelBudget { extra_submeshes, skinned_caster }
+}
+
+fn resolve_pass_str<'a>(val: Option<&'a Value>, user_props: &'a HashMap<String, Value>) -> Option<&'a str> {
+    let v = val?;
+    if let Some(s) = v.as_str() {
+        return Some(s);
+    }
+    if let Some(u) = v.get("user").and_then(Value::as_str).and_then(|k| user_props.get(k))
+        && let Some(s) = u.as_str()
+    {
+        return Some(s);
+    }
+    v.get("value").and_then(Value::as_str)
+}
+
+/// Resolves a submesh's material and depth/cull state, matching `scene::load`'s model rules:
+/// `cullmode` defaults to enabled unless explicitly `"nocull"`.
+fn submesh_material(assets: &Assets, mat_path: &str, user_props: &HashMap<String, Value>) -> Option<(Material, bool, bool, bool)> {
+    let mat = scene::material(assets, mat_path, user_props)?;
+    let pass = assets.json(mat_path).and_then(|j| j.get("passes")?.get(0).cloned()).unwrap_or(Value::Null);
+    let cull = resolve_pass_str(pass.get("cullmode"), user_props) != Some("nocull");
+    let (dt, dw) = (mat.depth_test, mat.depth_write);
+    Some((mat, dt, dw, cull))
+}
+
+/// shadow_skinned.vert's push constants for depth-only skinned 3D model shadows.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SkinnedCasterPush {
+    mvp: [f32; 16],
+    bones: u32,
+    bone_count: u32,
+}
+
+fn skinned_caster_push(mvp: Mat4, bones: BoneSlots) -> SkinnedCasterPush {
+    SkinnedCasterPush { mvp: mvp.to_cols_array(), bones: bones.bones, bone_count: bones.count }
+}
+
 /// shadow_image.vert's push constants; the fragment shader reads `opaque`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -5239,9 +5439,14 @@ fn shadow_atlas_size(tiles: usize) -> [u32; 2] {
     [shader::SHADOW_TILE * tiles as u32, shader::SHADOW_TILE]
 }
 
-/// The shadow atlas and caster pipelines, only for scenes with a shadowed light (which implies a caster). `image_sets` are
-/// the set layouts of the puppets' pipeline: their texture and their lit pass's uniforms.
-fn build_shadows(gpu: &Gpu, lights: &[Light], image_sets: Option<[vk::DescriptorSetLayout; 2]>) -> R<Option<Shadows>> {
+/// The shadow atlas and caster pipelines, only for scenes with a shadowed light (which implies a caster). `skinned_set`
+/// is the lit pass's uniform set layout for skinned 3D models; `image_sets` are the texture and uniform set layouts for puppets.
+fn build_shadows(
+    gpu: &Gpu,
+    lights: &[Light],
+    skinned_set: Option<vk::DescriptorSetLayout>,
+    image_sets: Option<[vk::DescriptorSetLayout; 2]>,
+) -> R<Option<Shadows>> {
     let tiles = shader::shadow_tiles(lights);
     if tiles == 0 {
         return Ok(None);
@@ -5270,27 +5475,46 @@ fn build_shadows(gpu: &Gpu, lights: &[Light], image_sets: Option<[vk::Descriptor
         };
         let mut layout = vk::PipelineLayout::null();
         let mut pipe = vk::Pipeline::null();
+        let mut skin_layout = vk::PipelineLayout::null();
+        let mut skin_pipe = vk::Pipeline::null();
         let mut img_layout = vk::PipelineLayout::null();
-        let res = (|| -> R<Option<(vk::PipelineLayout, vk::Pipeline)>> {
+        let res = (|| -> R<(Option<(vk::PipelineLayout, vk::Pipeline)>, Option<(vk::PipelineLayout, vk::Pipeline)>)> {
             let range = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::VERTEX).size(64)];
             layout = d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&range), None)?;
             let va = [vk::VertexInputAttributeDescription::default().location(0).format(vk::Format::R32G32B32_SFLOAT).offset(0)];
             pipe = caster_pipeline(d, layout, SHADOW_VERT, None, 48, &va)?;
-            match image_sets {
+            let skinned = match skinned_set {
+                Some(ubo) => {
+                    let sets = [ubo];
+                    let range = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::VERTEX).size(size_of::<SkinnedCasterPush>() as u32)];
+                    skin_layout = d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&sets).push_constant_ranges(&range), None)?;
+                    skin_pipe = caster_pipeline(d, skin_layout, SHADOW_SKINNED_VERT, None, size_of::<mdl::Vertex>() as u32, &SKINNED_ATTRIBUTES)?;
+                    Some((skin_layout, skin_pipe))
+                }
+                None => None,
+            };
+            let image = match image_sets {
                 Some(sets) => {
                     let range = [vk::PushConstantRange::default().stage_flags(CASTER_STAGES).size(size_of::<CasterPush>() as u32)];
                     img_layout = d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&sets).push_constant_ranges(&range), None)?;
                     let img_pipe = caster_pipeline(d, img_layout, SHADOW_IMAGE_VERT, Some(SHADOW_IMAGE_FRAG), size_of::<mdl::Vertex>() as u32, &SKINNED_ATTRIBUTES)?;
-                    Ok(Some((img_layout, img_pipe)))
+                    Some((img_layout, img_pipe))
                 }
-                None => Ok(None),
-            }
+                None => None,
+            };
+            Ok((skinned, image))
         })();
         match res {
-            Ok(image) => Ok(Some(Shadows { atlas, sampler, layout, pipe, image })),
+            Ok((skinned, image)) => Ok(Some(Shadows { atlas, sampler, layout, pipe, skinned, image })),
             Err(e) => {
                 if img_layout != vk::PipelineLayout::null() {
                     d.destroy_pipeline_layout(img_layout, None);
+                }
+                if skin_pipe != vk::Pipeline::null() {
+                    d.destroy_pipeline(skin_pipe, None);
+                }
+                if skin_layout != vk::PipelineLayout::null() {
+                    d.destroy_pipeline_layout(skin_layout, None);
                 }
                 if pipe != vk::Pipeline::null() {
                     d.destroy_pipeline(pipe, None);
@@ -5419,7 +5643,7 @@ fn check_mip_sizes(fmt: vk::Format, mips: &[tex::Mip]) -> R<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{light_cookie, bone_slots, clear_stray_bones, ortho_depth, ortho_eye, layer_view, pass_transform, PerspView, caster_push, tex_frame, BoneSlots, CasterPush, SHADOW_IMAGE_FRAG, SHADOW_IMAGE_VERT, SKINNED_ATTRIBUTES, custom_view_proj_3d, proj_3d, event_to_parent, image_model, is_morph_slot, keep_full_texture_path, layer_brightness, layer_color, layer_local_persp, layer_writes, normal_matrix, particle_cursor_local, particle_mvp, pass0_blend, passthrough_blend, persp_front_face, persp_mvp_shaken, resolve_shape_quad_points, scene_auto_projection, shadow_atlas_size, shadow_scissor, shadow_views, ShadowView, shape_quad_verts, texture_uv_and_res, Align, bloom_sizes, hdr_bloom_sizes, hdr_passes, hdr_threshold, front_face, model_view_proj, model_view_proj_3d, scene_camera, shake_offset, shake_offset_3d, anchor_offset, scene_insets, EffectFailed, PosTex, Scaling, image_rect, cover, edge_blits, strip_layout, frame_uv, is_render_target, mip_count, scene_scratch, PassDst, TexRef, rgba_mips, screen_footprint, Cursor, cursor_events, cursor_world, layer_local, parallax_offset, parallax_step, persp_mvp, place, pointer_uv, refit, retry_without_failing_effects, write_field_slice};
+    use super::{light_cookie, bone_slots, clear_stray_bones, ortho_depth, ortho_eye, layer_view, pass_transform, PerspView, caster_push, skinned_caster_push, submesh_material, scene_model_budget, ModelBudget, tex_frame, BoneSlots, CasterPush, SkinnedCasterPush, SHADOW_IMAGE_FRAG, SHADOW_IMAGE_VERT, SHADOW_SKINNED_VERT, SKINNED_ATTRIBUTES, custom_view_proj_3d, proj_3d, event_to_parent, image_model, is_morph_slot, keep_full_texture_path, layer_brightness, layer_color, layer_local_persp, layer_writes, normal_matrix, particle_cursor_local, particle_mvp, pass0_blend, passthrough_blend, persp_front_face, persp_mvp_shaken, resolve_shape_quad_points, scene_auto_projection, shadow_atlas_size, shadow_scissor, shadow_views, ShadowView, shape_quad_verts, texture_uv_and_res, Align, bloom_sizes, hdr_bloom_sizes, hdr_passes, hdr_threshold, front_face, model_view_proj, model_view_proj_3d, scene_camera, shake_offset, shake_offset_3d, anchor_offset, scene_insets, EffectFailed, PosTex, Scaling, image_rect, cover, edge_blits, strip_layout, frame_uv, is_render_target, mip_count, scene_scratch, PassDst, TexRef, rgba_mips, screen_footprint, Cursor, cursor_events, cursor_world, layer_local, parallax_offset, parallax_step, persp_mvp, place, pointer_uv, refit, retry_without_failing_effects, write_field_slice};
     use crate::scene::{self, Blend, HdrBloom, Light, LightKind};
     use crate::tex::TextureResolution;
     use ash::vk;
@@ -6466,5 +6690,185 @@ mod tests {
         let tt = (non_uniform * Vec4::new(-1.0, 1.0, 0.0, 0.0)).truncate();
         assert!(nt.dot(tt).abs() < 1e-4, "normal {nt:?} not perpendicular to tangent {tt:?}");
         assert!((nt.x.abs() - 0.5).abs() < 1e-4 || (nt.y.abs() - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn skinned_model_caster_shader_matches_its_push_constants_and_vertex_layout() {
+        let decorations = |spv: &[u8], kind: u32| {
+            let words: Vec<u32> = spv.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect();
+            assert_eq!(words[0], 0x0723_0203);
+            let (mut i, mut out) = (5, vec![]);
+            while i < words.len() {
+                let (len, op) = ((words[i] >> 16) as usize, words[i] & 0xffff);
+                let at = match op { 71 => 2, 72 => 3, _ => 0 };
+                if at > 0 && words[i + at] == kind && len > at + 1 {
+                    out.push(words[i + at + 1]);
+                }
+                i += len;
+            }
+            out.sort_unstable();
+            out
+        };
+        const LOCATION: u32 = 30;
+        const OFFSET: u32 = 35;
+        let want_offsets = [
+            0u32,
+            0,
+            std::mem::offset_of!(SkinnedCasterPush, bones) as u32,
+            std::mem::offset_of!(SkinnedCasterPush, bone_count) as u32,
+        ];
+        assert_eq!(decorations(SHADOW_SKINNED_VERT, OFFSET), want_offsets);
+        assert!(size_of::<SkinnedCasterPush>() <= 128);
+        assert_eq!(decorations(SHADOW_SKINNED_VERT, LOCATION), [0, 4, 5]);
+        assert!(SKINNED_ATTRIBUTES.iter().any(|a| a.location == 0 && a.offset == 0));
+        assert!(SKINNED_ATTRIBUTES.iter().any(|a| a.location == 4 && a.offset == 40));
+        assert!(SKINNED_ATTRIBUTES.iter().any(|a| a.location == 5 && a.offset == 56));
+    }
+
+    #[test]
+    fn skinned_model_caster_reads_generic4_bones_without_alpha_slots() {
+        let slots = BoneSlots { bones: 12, alphas: u32::MAX, count: 19 };
+        let world = Mat4::from_translation(Vec3::new(10.0, 20.0, -5.0));
+        let p = skinned_caster_push(world, slots);
+        assert_eq!((p.bones, p.bone_count), (12, 19));
+        assert_eq!(p.mvp, world.to_cols_array());
+        // Boneless 80-byte fallback (bone_count == 0) packs cleanly without panic.
+        let p0 = skinned_caster_push(world, BoneSlots { bones: 0, alphas: u32::MAX, count: 0 });
+        assert_eq!((p0.bones, p0.bone_count), (0, 0));
+
+        let Some(g) = crate::ctl::assets().filter(|p| p.join("shaders/common.h").exists()) else { return };
+        let a = scene::Assets::open(&std::env::temp_dir(), Some(g)).unwrap();
+        let combos = [("SKINNING", 1), ("BONECOUNT", 25), ("LIGHTING", 1), ("LIGHTS_SPOT", 1)].map(|(k, v)| (k.to_string(), v));
+        let c = shader::compile_shader(&a, None, "generic4", &combos, &[(0, 0)], 0, 0).expect("skinned generic4");
+        let f_bones = c.ubo_fields.iter().find(|f| f.name == "g_Bones");
+        let s = bone_slots(f_bones, None).expect("g_Bones in generic4 uniform block");
+        assert_eq!((s.count, s.alphas), (25, u32::MAX));
+        let mut buf = vec![0u8; c.ubo_size];
+        let bones: Vec<f32> = (0..25 * 12).map(|v| v as f32).collect();
+        write_field_slice(&mut buf, f_bones.unwrap(), &bones);
+        let vec3 = |i: usize| [0, 1, 2].map(|k| f32::from_ne_bytes(buf[i * 16 + k * 4..][..4].try_into().unwrap()));
+        for (bone, col) in [(0, 0), (5, 3), (24, 2)] {
+            let v = (bone * 12 + col * 3) as f32;
+            assert_eq!(vec3(s.bones as usize + bone * 4 + col), [v, v + 1.0, v + 2.0]);
+        }
+    }
+
+    #[test]
+    fn submesh_material_resolves_per_mesh_material_and_default_cull() {
+        let dir = std::env::temp_dir().join(format!("rust_lwpe_submesh_mat_{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("materials")).unwrap();
+        std::fs::write(
+            dir.join("materials/default_cull.json"),
+            br#"{"passes":[{"shader":"generic4","depthtest":"enabled","depthwrite":"enabled","constantshadervalues":{"ui_editor_properties_overbright":2.5}}]}"#,
+        ).unwrap();
+        std::fs::write(
+            dir.join("materials/nocull.json"),
+            br#"{"passes":[{"shader":"generic4","cullmode":"nocull","blending":"additive"}]}"#,
+        ).unwrap();
+        std::fs::write(
+            dir.join("materials/user_cull.json"),
+            br#"{"passes":[{"shader":"generic4","cullmode":{"user":"cull_opt","value":"normal"}}]}"#,
+        ).unwrap();
+        let assets = scene::Assets::open(&dir, None).unwrap();
+        let empty = std::collections::HashMap::new();
+
+        let (m0, dt0, dw0, cull0) = submesh_material(&assets, "materials/default_cull.json", &empty).unwrap();
+        assert_eq!((dt0, dw0, cull0, m0.overbright), (true, true, true, 2.5));
+
+        let (m1, dt1, dw1, cull1) = submesh_material(&assets, "materials/nocull.json", &empty).unwrap();
+        assert_eq!((dt1, dw1, cull1, m1.blend), (false, false, false, Blend::Additive));
+
+        let (_, _, _, cull_default) = submesh_material(&assets, "materials/user_cull.json", &empty).unwrap();
+        assert!(cull_default);
+        let mut props = std::collections::HashMap::new();
+        props.insert("cull_opt".into(), serde_json::Value::String("nocull".into()));
+        let (_, _, _, cull_over) = submesh_material(&assets, "materials/user_cull.json", &props).unwrap();
+        assert!(!cull_over);
+
+        assert!(submesh_material(&assets, "materials/missing.json", &empty).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scene_model_budget_counts_submeshes_and_detects_skinned_casters() {
+        let dir = std::env::temp_dir().join(format!("rust_lwpe_model_budget_{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("models")).unwrap();
+        // Build a 2-mesh MDLV0023 (static + skinned)
+        let mut raw = b"MDLV0023\0".to_vec();
+        for v in [0xfu32, 1, 2] {
+            raw.extend(v.to_le_bytes());
+        }
+        for (mat, vflags, stride) in [("a.json", 0xfu32, 48usize), ("b.json", 0x180_000f, 80)] {
+            raw.extend(mat.as_bytes());
+            raw.push(0);
+            raw.extend(0u32.to_le_bytes());
+            raw.extend([0u8; 24]);
+            raw.extend(vflags.to_le_bytes());
+            raw.extend((stride as u32 * 3).to_le_bytes());
+            raw.extend(vec![0u8; stride * 3]);
+            raw.extend(6u32.to_le_bytes());
+            for i in [0u16, 1, 2] {
+                raw.extend(i.to_le_bytes());
+            }
+            raw.extend([0u8; 6]);
+        }
+        raw.push(0);
+        std::fs::write(dir.join("models/multi.mdl"), &raw).unwrap();
+        // Static-only 1-mesh model
+        std::fs::write(dir.join("models/static.mdl"), crate::mdl::static_mdl_bytes("a.json")).unwrap();
+        let assets = scene::Assets::open(&dir, None).unwrap();
+
+        let make_layer = |path: &str, cast_shadow: bool| scene::Layer::Image(scene::Image {
+            id: 1,
+            parent: None,
+            name: "m".into(),
+            visible: true,
+            xform: Xform { origin: [0.0; 3], scale: [1.0; 3], angle: 0.0, angles: [0.0; 3] },
+            local_xform: Xform { origin: [0.0; 3], scale: [1.0; 3], angle: 0.0, angles: [0.0; 3] },
+            size: [0.0; 2],
+            fullscreen: false,
+            passthrough: false,
+            solidlayer: false,
+            copy_background: false,
+            alignment: "center".into(),
+            alpha: 1.0,
+            brightness: 1.0,
+            color: [1.0; 3],
+            color_blend: 0,
+            material: scene::Material {
+                shader: "generic4".into(),
+                refract: false,
+                refract_amount: 0.0,
+                blend: Blend::Opaque,
+                overbright: 1.0,
+                depth_test: true,
+                depth_write: true,
+                cull: true,
+                textures: vec![],
+                combos: vec![],
+                constants: vec![],
+            },
+            effects: vec![],
+            puppet: None,
+            anim_layers: vec![],
+            model: Some(scene::Model { mesh: scene::ModelMesh::File(path.into()), depth_test: true, depth_write: true, cull: true, cast_shadow }),
+            shape_quad: false,
+            perspective: true,
+            cast_shadow: false,
+        });
+
+        assert_eq!(
+            scene_model_budget(&[make_layer("models/multi.mdl", false)], &assets),
+            ModelBudget { extra_submeshes: 1, skinned_caster: false }
+        );
+        assert_eq!(
+            scene_model_budget(&[make_layer("models/multi.mdl", true)], &assets),
+            ModelBudget { extra_submeshes: 1, skinned_caster: true }
+        );
+        assert_eq!(
+            scene_model_budget(&[make_layer("models/static.mdl", true)], &assets),
+            ModelBudget { extra_submeshes: 0, skinned_caster: false }
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
