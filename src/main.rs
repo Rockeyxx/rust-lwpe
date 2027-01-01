@@ -3,6 +3,7 @@ mod camera_path;
 mod ctl;
 mod dbus;
 mod engine;
+mod hotkeys;
 mod mdl;
 mod media;
 mod particles;

@@ -316,6 +316,28 @@ fn rule_targets(rule: &model::ApplicationRule, items: &[Item], playlists: &[Stri
     out
 }
 
+/// The keys of one global hotkey: a field to type them in, a button that waits for them, and Clear.
+/// Returns whether the button was pressed.
+fn hotkey_keys(ui: &mut egui::Ui, salt: &str, label: egui::Id, trigger: &mut String, waiting: bool, problem: Option<&str>) -> bool {
+    ui.horizontal(|ui| {
+        // A grid cell offers a text field only the 40 px it starts with, whatever its desired width.
+        ui.add_sized(
+            [140.0, ui.spacing().interact_size.y],
+            egui::TextEdit::singleline(trigger).id_salt(("hotkey_keys", salt)).hint_text("no keys").char_limit(model::MAX_HOTKEY_TRIGGER_LEN),
+        )
+        .labelled_by(label);
+        let pressed = ui.selectable_label(waiting, if waiting { "Press keys…" } else { "Set" }).clicked();
+        if ui.add_enabled(!trigger.is_empty(), egui::Button::new("Clear").small()).clicked() {
+            trigger.clear();
+        }
+        if let Some(problem) = problem {
+            ui.label(egui::RichText::new(problem).small().color(ui.visuals().warn_fg_color));
+        }
+        pressed
+    })
+    .inner
+}
+
 /// Adds a system font for the chars in `text` that egui's bundled fonts cannot draw, so they don't show as boxes.
 fn load_fallback_fonts(ctx: &egui::Context, text: &str, checked: &mut HashSet<char>, files: &mut Vec<(String, u32)>) {
     for chars in model::font_groups(&undrawable(text, checked)) {
@@ -810,6 +832,8 @@ struct App {
     windows: Vec<(usize, egui::LayerId)>,
     /// The action waiting for a key press in Settings > Controls.
     capturing: Option<Action>,
+    /// The entry of `settings.hotkeys` waiting for its keys in Settings > Global hotkeys.
+    capturing_hotkey: Option<usize>,
     /// The last input was a key, so the focused widget gets a ring; a click hides it.
     by_keys: bool,
 }
@@ -875,6 +899,7 @@ impl App {
             filter_extra_rect: None,
             windows: Vec::new(),
             capturing: None,
+            capturing_hotkey: None,
             by_keys: false,
         }
     }
@@ -2189,6 +2214,7 @@ impl App {
             });
             let we = if self.settings.wallpaper_engine.is_empty() { "Found automatically" } else { self.settings.wallpaper_engine.as_str() };
             ui.label(egui::RichText::new(we).small().weak());
+            self.hotkeys_ui(ui);
             self.controls_ui(ui);
             ui.horizontal(|ui| {
                 save = ui.button("Save").clicked();
@@ -2207,6 +2233,7 @@ impl App {
             self.report(r);
         }
         if save {
+            self.capturing_hotkey = None;
             self.audio_sources_rx = None;
             match self.save_settings() {
                 Ok(()) => self.reload(ctx),
@@ -2223,6 +2250,7 @@ impl App {
     fn toggle_settings(&mut self, ctx: &egui::Context, show: bool) {
         self.show_settings = show;
         self.capturing = None;
+        self.capturing_hotkey = None;
         self.settings = Settings::from_json(&model::read_json(&model::config_dir().join("settings.json")));
         self.media_blocklist_text = self.settings.media_blocklist.join(", ");
         if show {
@@ -2376,6 +2404,90 @@ impl App {
         });
     }
 
+    /// Settings > Global hotkeys: keys that work in any app, for Wallpaper Engine's actions and for
+    /// wallpapers, playlists and profiles of the user's choice.
+    fn hotkeys_ui(&mut self, ui: &mut egui::Ui) {
+        let count = model::normalize_hotkeys(&self.settings.hotkeys).len();
+        let header = if count == 0 { "Global hotkeys".to_string() } else { format!("Global hotkeys ({count})") };
+        egui::CollapsingHeader::new(header).id_salt("global_hotkeys").show(ui, |ui| {
+            let problems: Vec<Option<&str>> = (0..self.settings.hotkeys.len()).map(|i| model::hotkey_problem(&self.settings.hotkeys, i)).collect();
+            let (mut asked, mut remove) = (None, None);
+            egui::ScrollArea::vertical().id_salt("global_hotkeys_scroll").max_height(260.0).show(ui, |ui| {
+                egui::Grid::new("global_hotkeys_grid").num_columns(2).show(ui, |ui| {
+                    for (id, name) in model::HOTKEY_ACTIONS {
+                        let label = ui.label(name).id;
+                        // An action gets an entry once it has keys or waits for them.
+                        let at = self.settings.hotkeys.iter().position(|h| h.id == id);
+                        let i = at.unwrap_or(self.settings.hotkeys.len());
+                        let mut hotkey = at.map_or_else(|| model::Hotkey { id: id.into(), ..Default::default() }, |i| self.settings.hotkeys[i].clone());
+                        let waiting = self.capturing_hotkey == Some(i);
+                        let pressed = hotkey_keys(ui, id, label, &mut hotkey.trigger, waiting, problems.get(i).copied().flatten());
+                        if pressed {
+                            asked = Some(i);
+                        }
+                        if at.is_some() {
+                            self.settings.hotkeys[i] = hotkey;
+                        } else if pressed || !hotkey.trigger.is_empty() {
+                            self.settings.hotkeys.push(hotkey);
+                        }
+                        ui.end_row();
+                    }
+                    for (i, hotkey) in self.settings.hotkeys.iter_mut().enumerate() {
+                        let Some((kind, target)) = hotkey.id.split_once(':').map(|(k, t)| (k.to_string(), t.to_string())) else { continue };
+                        // The same lists that a load rule chooses from.
+                        let rule = |kind: &str, file: &str| model::ApplicationRule { action: format!("load{kind}"), file: file.into(), ..Default::default() };
+                        let label = ui
+                            .horizontal(|ui| {
+                                let name = model::HOTKEY_TARGETS.iter().find(|t| t.0 == kind).map_or("", |t| t.1);
+                                let list = egui::ComboBox::from_id_salt(("hotkey_kind", i)).selected_text(name).width(130.0).show_ui(ui, |ui| {
+                                    for (v, n) in model::HOTKEY_TARGETS {
+                                        if ui.selectable_label(kind == v, n).clicked() && kind != v {
+                                            hotkey.id = format!("{v}:");
+                                        }
+                                    }
+                                });
+                                let current = rule(&kind, &target);
+                                egui::ComboBox::from_id_salt(("hotkey_target", i)).selected_text(rule_target_label(&current, &self.items)).width(150.0).truncate().show_ui(ui, |ui| {
+                                    for (file, name) in rule_targets(&current, &self.items, &self.playlist_names, &self.profile_entries) {
+                                        if ui.selectable_label(file == target, name).clicked() {
+                                            hotkey.id = format!("{kind}:{file}");
+                                        }
+                                    }
+                                });
+                                list.response.id
+                            })
+                            .inner;
+                        ui.horizontal(|ui| {
+                            let waiting = self.capturing_hotkey == Some(i);
+                            if hotkey_keys(ui, &format!("custom {i}"), label, &mut hotkey.trigger, waiting, problems.get(i).copied().flatten()) {
+                                asked = Some(i);
+                            }
+                            if ui.small_button("Remove").clicked() {
+                                remove = Some(i);
+                            }
+                        });
+                        ui.end_row();
+                    }
+                });
+            });
+            if let Some(i) = asked {
+                self.capturing_hotkey = if self.capturing_hotkey == Some(i) { None } else { Some(i) };
+                self.capturing = None;
+            }
+            if let Some(i) = remove {
+                self.settings.hotkeys.remove(i);
+                self.capturing_hotkey = None;
+            }
+            ui.horizontal(|ui| {
+                let custom = self.settings.hotkeys.iter().filter(|h| h.id.contains(':')).count();
+                if ui.add_enabled(custom + model::HOTKEY_ACTIONS.len() < model::MAX_HOTKEYS, egui::Button::new("Add hotkey")).clicked() {
+                    self.settings.hotkeys.push(model::Hotkey { id: format!("{}:", model::HOTKEY_TARGETS[0].0), ..Default::default() });
+                }
+                info_tip(ui, "Keys that work while any app is focused, through the desktop's GlobalShortcuts portal (XDG). Use Ctrl, Shift, Alt or Super with a key; type combinations with Super, which this window cannot see pressed. Your desktop may ask before it allows them, and decides the final keys: change them later in its own shortcut settings. Hyprland ignores the keys set here: bind each hotkey there, for example to the global shortcut rust-lwpe:pause. Saving a change restarts the wallpaper if it is running. Rows without keys or a target are not saved.");
+            });
+        });
+    }
+
     /// Settings > Controls: each action's keys, a button to add one, and a reset.
     fn controls_ui(&mut self, ui: &mut egui::Ui) {
         egui::CollapsingHeader::new("Controls").show(ui, |ui| {
@@ -2392,6 +2504,7 @@ impl App {
                             let waiting = self.capturing == Some(a);
                             if ui.selectable_label(waiting, if waiting { "Press a key…" } else { "Add key" }).clicked() {
                                 self.capturing = if waiting { None } else { Some(a) };
+                                self.capturing_hotkey = None;
                             }
                         });
                         ui.end_row();
@@ -2885,6 +2998,32 @@ impl eframe::App for App {
             if let Some(s) = key {
                 self.settings.keys.bind(a, s);
                 self.capturing = None;
+            }
+            return;
+        }
+        if let Some(i) = self.capturing_hotkey {
+            let pressed = raw.events.iter().find_map(|e| match e {
+                egui::Event::Key { key, physical_key, pressed: true, modifiers, .. } => {
+                    // Super/Command cannot be captured directly; never collapse Super+Shift+key into Shift+key.
+                    if modifiers.mac_cmd || (modifiers.command && !modifiers.ctrl) {
+                        None
+                    } else {
+                        Some(Shortcut::new(keys::unshifted(*key, *physical_key, *modifiers), *modifiers))
+                    }
+                }
+                _ => None,
+            });
+            raw.events.retain(|e| !matches!(e, egui::Event::Key { .. } | egui::Event::Text(_)));
+            // Esc alone gives up; any other key without a modifier cannot be a hotkey, so it is waited out.
+            match pressed.map(|s| (s.key, keys::global_trigger(&s.text()))) {
+                Some((_, Some(trigger))) => {
+                    if let Some(h) = self.settings.hotkeys.get_mut(i) {
+                        h.trigger = trigger;
+                    }
+                    self.capturing_hotkey = None;
+                }
+                Some((egui::Key::Escape, None)) => self.capturing_hotkey = None,
+                _ => {}
             }
             return;
         }
@@ -3418,6 +3557,55 @@ esac
             let visible = clip.intersect(screen).x_range();
             assert!(visible.contains(rect.left()) && visible.contains(rect.right()), "{text} spans {:?} but only {visible:?} shows", rect.x_range());
         }
+    }
+
+    #[test]
+    fn a_waiting_hotkey_takes_the_next_combination_and_esc_gives_up() {
+        let mut app = App::with_cli(PathBuf::from("/nonexistent/rust-lwpe"));
+        app.settings = Settings { hotkeys: vec![model::Hotkey { id: "pause".into(), ..Default::default() }], ..Default::default() };
+        let ctx = egui::Context::default();
+        let press = |app: &mut App, key, physical_key, modifiers| {
+            let mut raw = egui::RawInput { events: vec![egui::Event::Key { key, physical_key, pressed: true, repeat: false, modifiers }, egui::Event::Text("x".into())], ..Default::default() };
+            eframe::App::raw_input_hook(app, &ctx, &mut raw);
+            assert!(raw.events.is_empty(), "nothing else sees the keys");
+        };
+        app.capturing_hotkey = Some(0);
+        press(&mut app, egui::Key::P, None, egui::Modifiers::NONE);
+        assert_eq!((app.capturing_hotkey, app.settings.hotkeys[0].trigger.as_str()), (Some(0), ""));
+        press(&mut app, egui::Key::Exclamationmark, Some(egui::Key::Num1), egui::Modifiers::CTRL | egui::Modifiers::SHIFT);
+        assert_eq!((app.capturing_hotkey, app.settings.hotkeys[0].trigger.as_str()), (None, "Ctrl+Shift+1"));
+        app.capturing_hotkey = Some(0);
+        press(&mut app, egui::Key::Escape, None, egui::Modifiers::NONE);
+        assert_eq!((app.capturing_hotkey, app.settings.hotkeys[0].trigger.as_str()), (None, "Ctrl+Shift+1"));
+    }
+
+    #[test]
+    fn showing_global_hotkeys_lists_every_action_and_changes_nothing() {
+        let mut app = App::with_cli(PathBuf::from("/nonexistent/rust-lwpe"));
+        app.settings = Settings {
+            hotkeys: [("mute", "Ctrl+M"), ("playlist:Night mix", "Super+N"), ("wallpaper:", "")].map(|(id, trigger)| model::Hotkey { id: id.into(), trigger: trigger.into() }).into(),
+            ..Default::default()
+        };
+        let before = app.settings.clone();
+        let ctx = egui::Context::default();
+        ctx.memory_mut(|m| m.set_everything_is_visible(true));
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, 2000.0));
+        let mut texts = vec![];
+        for _ in 0..5 {
+            let out = ctx.run(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| app.hotkeys_ui(ui));
+            });
+            texts = painted_texts(&out.shapes);
+        }
+        assert_eq!(app.settings, before);
+        let shown = |text: &str| texts.iter().filter(|t| t.0 == text).count();
+        for (_, name) in model::HOTKEY_ACTIONS {
+            assert_eq!(shown(name), 1, "{name}");
+        }
+        for text in ["Global hotkeys (2)", "Ctrl+M", "Choose playlist", "Night mix", "Super+N", "Choose wallpaper", "Set its keys"] {
+            assert!(shown(text) > 0, "{text}");
+        }
+        assert_eq!(shown("Remove"), 2);
     }
 
     #[test]

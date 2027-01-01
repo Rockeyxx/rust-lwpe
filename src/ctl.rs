@@ -149,6 +149,73 @@ fn refresh_autostart(file: &Path, exe: &Path) {
     }
 }
 
+const APP_ENTRY_MARKER: &str = "X-Rust-Lwpe-Managed=true";
+
+fn app_entry(exe: &Path) -> String {
+    format!("{}{APP_ENTRY_MARKER}\n", autostart_entry(exe))
+}
+
+fn app_entry_path_from(xdg_data_home: Option<std::ffi::OsString>, home: &Path) -> PathBuf {
+    let data = xdg_data_home
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| home.join(".local/share"));
+    data.join("applications").join(format!("{}.desktop", crate::hotkeys::APP_ID))
+}
+
+/// Write the hidden desktop entry that names the daemon to the desktop portals, which refuse an app
+/// without one. Returns whether the file changed. Refuses symlinks and preserves unmanaged entries.
+pub fn refresh_app_entry() -> std::io::Result<bool> {
+    write_app_entry(&app_entry_path_from(std::env::var_os("XDG_DATA_HOME"), &home()), &launcher())
+}
+
+fn write_app_entry(file: &Path, exe: &Path) -> std::io::Result<bool> {
+    use std::io::{Error, ErrorKind, Read, Write};
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let entry = app_entry(exe);
+    let legacy = autostart_entry(exe);
+    let dir = file.parent().ok_or_else(|| Error::new(ErrorKind::InvalidInput, "desktop entry path has no parent"))?;
+    match std::fs::symlink_metadata(dir) {
+        Ok(m) if m.file_type().is_symlink() => return Err(Error::new(ErrorKind::PermissionDenied, "refusing symlinked applications directory")),
+        Ok(m) if !m.is_dir() => return Err(Error::new(ErrorKind::PermissionDenied, "applications path is not a directory")),
+        Ok(_) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => std::fs::create_dir_all(dir)?,
+        Err(e) => return Err(e),
+    }
+    match std::fs::symlink_metadata(file) {
+        Ok(m) if m.file_type().is_symlink() => return Err(Error::new(ErrorKind::PermissionDenied, "refusing symlinked desktop entry")),
+        Ok(m) if !m.file_type().is_file() => return Err(Error::new(ErrorKind::PermissionDenied, "desktop entry path is not a regular file")),
+        Ok(_) => {
+            let f = std::fs::File::open(file)?;
+            let mut cur = String::new();
+            f.take(8193).read_to_string(&mut cur)?;
+            if cur == entry {
+                return Ok(false);
+            }
+            if !cur.lines().any(|l| l == APP_ENTRY_MARKER) && cur != legacy {
+                eprintln!("rust-lwpe: preserving user-managed {}", file.display());
+                return Ok(false);
+            }
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dir.join(format!(".rust-lwpe.desktop.{}.{seq}.tmp", std::process::id()));
+    let mut out = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    if let Err(e) = out.write_all(entry.as_bytes()).and_then(|()| out.sync_all()) {
+        drop(out);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    drop(out);
+    if let Err(e) = std::fs::rename(&tmp, file) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(true)
+}
+
 pub fn autostart(arg: Option<&str>) -> R<()> {
     let file = autostart_file();
     match arg {
@@ -208,7 +275,7 @@ fn recent_file() -> PathBuf {
 
 /// Whether `play <id>` can bring the wallpaper back: [`resolve`] takes Workshop ids by number only,
 /// and a wallpaper played from another folder is saved under its folder name.
-fn valid_recent_id(id: &str) -> bool {
+pub fn valid_workshop_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 20 && id.bytes().all(|b| b.is_ascii_digit())
 }
 
@@ -219,7 +286,7 @@ fn recent_list<'a>(ids: impl IntoIterator<Item = &'a str>) -> Vec<String> {
         if out.len() == MAX_RECENT {
             break;
         }
-        if valid_recent_id(id) && !out.iter().any(|o| o == id) {
+        if valid_workshop_id(id) && !out.iter().any(|o| o == id) {
             out.push(id.to_string());
         }
     }
@@ -422,6 +489,7 @@ pub struct Settings {
     pub audio_input: AudioInputSettings,
     pub pause_vram: bool,
     pub show_tray_icon: bool,
+    pub hotkeys: Vec<crate::hotkeys::HotkeyBinding>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -494,7 +562,7 @@ fn parse_action(v: Option<&Value>) -> Option<Action> {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { fix_for_kde: false, override_wallpaper: true, fps: 30.0, output: None, discrete_gpu: false, wallpaper_engine: None, muted: true, audio_output_device: None, rules: Rules::default(), application_rules: Vec::new(), displays: Value::Null, playback_each: true, post_processing: PostProcessing::default(), resolution: TextureResolution::default(), msaa: Msaa::default(), process_priority: ProcessPriority::default(), media_blocklist: Vec::new(), audio_input: AudioInputSettings::default(), pause_vram: false, show_tray_icon: true }
+        Self { fix_for_kde: false, override_wallpaper: true, fps: 30.0, output: None, discrete_gpu: false, wallpaper_engine: None, muted: true, audio_output_device: None, rules: Rules::default(), application_rules: Vec::new(), displays: Value::Null, playback_each: true, post_processing: PostProcessing::default(), resolution: TextureResolution::default(), msaa: Msaa::default(), process_priority: ProcessPriority::default(), media_blocklist: Vec::new(), audio_input: AudioInputSettings::default(), pause_vram: false, show_tray_icon: true, hotkeys: Vec::new() }
     }
 }
 
@@ -988,6 +1056,7 @@ pub fn load_settings_from(path: &Path) -> Settings {
         audio_input: AudioInputSettings::parse(v.get("audioinputdevice"), v.get("audioinputvolume"), v.get("audioinputthreshold")),
         pause_vram: v.get("pause_vram").and_then(Value::as_bool).unwrap_or(false),
         show_tray_icon: v.get("show_tray_icon").and_then(Value::as_bool).unwrap_or(true),
+        hotkeys: crate::hotkeys::parse(v.get("hotkeys")),
         application_rules: parse_application_rules(v.get("application_rules")),
         rules: {
             let flag = |k: &str| v.get(k).and_then(Value::as_bool).unwrap_or(true);
@@ -1129,6 +1198,12 @@ pub fn project_meta(dir: &Path) -> (String, String, String) {
     let s = |p: &Value, k: &str| p.get(k).and_then(Value::as_str).unwrap_or("").to_string();
     let content = preset(dir).map_or_else(|| proj.clone(), |p| read_project(&p.0));
     (s(&content, "type").to_lowercase(), s(&content, "file"), s(&proj, "title"))
+}
+
+/// Title of a Workshop wallpaper, or its id when there is none.
+pub fn wallpaper_title(workshop: Option<&Path>, id: &str) -> String {
+    let dir = workshop.filter(|_| crate::profile::valid_wallpaper_id(id)).map(|w| w.join(id));
+    dir.map(|d| project_meta(&d).2).filter(|t| !t.trim().is_empty()).unwrap_or_else(|| id.to_string())
 }
 
 impl Item {
@@ -1431,9 +1506,10 @@ pub fn daemon(output: Option<&str>, fps: f32, layer: LayerLevel, sound: &Setting
     let listener = UnixListener::bind(&path)?;
     refresh_autostart(&autostart_file(), &launcher());
     listener.set_nonblocking(true)?;
-    // Started before the priority drops: the desktop app opened from the tray must not inherit it.
-    // The thread sleeps until `changed`, so it does not run while the engine sets the environment.
+    // Started before the priority drops: the desktop app opened from the tray or by a hotkey must not
+    // inherit it. Both threads sleep until told, so they do not run while the engine sets the environment.
     let tray = crate::tray::start(sound.show_tray_icon, path.clone());
+    let hotkeys = crate::hotkeys::start(&sound.hotkeys, path.clone());
     sound.process_priority.apply();
     let assets = assets();
     let mut eng = Engine::new(output, layer, &sound.displays, sound.playback_each)?;
@@ -1456,6 +1532,7 @@ pub fn daemon(output: Option<&str>, fps: f32, layer: LayerLevel, sound: &Setting
     let tray_state = |eng: &Engine| (eng.all_paused(), eng.is_muted(), eng.first().0, eng.saved.clone());
     let mut in_tray = tray_state(&eng);
     tray.changed();
+    hotkeys.ready();
     let mut quit = false;
     while !quit && !TERM.load(Ordering::Relaxed) {
         let sleep = eng.tick(fps)?;
@@ -1481,6 +1558,7 @@ pub fn daemon(output: Option<&str>, fps: f32, layer: LayerLevel, sound: &Setting
     }
     // Before the socket goes: once it is gone, a new daemon may start and needs this one's lock.
     drop(tray);
+    drop(hotkeys);
     let _ = std::fs::remove_file(&path);
     Ok(())
 }
@@ -2771,6 +2849,35 @@ mod tests {
     }
 
     #[test]
+    fn hotkeys_are_none_unless_saved_and_load_from_settings() {
+        assert!(Settings::default().hotkeys.is_empty());
+        let p = std::env::temp_dir().join(format!("rust_lwpe_settings_hotkeys_{}.json", std::process::id()));
+        for raw in [r#"{}"#, r#"{"fps":60}"#, r#"{"hotkeys":null}"#, r#"{"hotkeys":{"pause":"Ctrl+P"}}"#, r#"{"hotkeys":[{"id":"pause","trigger":""}]}"#] {
+            std::fs::write(&p, raw).unwrap();
+            assert!(load_settings_from(&p).hotkeys.is_empty(), "{raw}");
+        }
+        std::fs::write(&p, r#"{"fps":60,"hotkeys":[{"id":"pause","trigger":"Ctrl+Alt+P"},{"id":"playlist:Night mix","trigger":"Super+F5"}]}"#).unwrap();
+        let loaded = load_settings_from(&p);
+        let binding = |id: &str, trigger: &str| crate::hotkeys::HotkeyBinding { id: id.into(), trigger: trigger.into() };
+        assert_eq!(loaded.hotkeys, [binding("pause", "CTRL+ALT+p"), binding("playlist:Night mix", "LOGO+F5")]);
+        assert_eq!(loaded.fps, 60.0);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn the_app_entry_is_written_once_per_launcher() {
+        let dir = std::env::temp_dir().join(format!("rust_lwpe_app_entry_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("applications/rust-lwpe.desktop");
+        assert!(write_app_entry(&file, Path::new("/old/rust-lwpe")).unwrap());
+        assert!(!write_app_entry(&file, Path::new("/old/rust-lwpe")).unwrap());
+        assert!(write_app_entry(&file, Path::new("/new/rust-lwpe")).unwrap());
+        let entry = std::fs::read_to_string(&file).unwrap();
+        assert!(entry.contains("Exec=\"/new/rust-lwpe\" daemon\n") && entry.contains("NoDisplay=true\n"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn recent_wallpapers_are_the_changed_ones_newest_first() {
         let d = std::env::temp_dir().join(format!("rust_lwpe_recent_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
@@ -3076,5 +3183,48 @@ mod tests {
         assert!(tree.contains(&child_pid));
         assert!(found.iter().any(|p| p.matches(&unique)), "expected {unique} in {found:?}");
         assert!(excluded.is_empty(), "own child should be excluded, got {excluded:?}");
+    }
+
+    #[test]
+    fn write_app_entry_is_atomic_refuses_symlinks_and_preserves_unmanaged_files() {
+        let root = std::env::temp_dir().join(format!("rust_lwpe_app_entry_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let apps = root.join("applications");
+        let file = apps.join("rust-lwpe.desktop");
+        let exe = Path::new("/usr/bin/rust-lwpe");
+
+        // Relative XDG_DATA_HOME is ignored per XDG spec; absolute path is used.
+        assert_eq!(app_entry_path_from(Some("relative/share".into()), Path::new("/home/u")), PathBuf::from("/home/u/.local/share/applications/rust-lwpe.desktop"));
+        assert_eq!(app_entry_path_from(Some("/custom/share".into()), Path::new("/home/u")), PathBuf::from("/custom/share/applications/rust-lwpe.desktop"));
+
+        // First write creates managed entry; second write is a no-op.
+        assert!(write_app_entry(&file, exe).unwrap());
+        let written = std::fs::read_to_string(&file).unwrap();
+        assert!(written.contains(APP_ENTRY_MARKER));
+        assert!(!write_app_entry(&file, exe).unwrap());
+
+        // User-customized entry without marker is preserved untouched.
+        let custom = "[Desktop Entry]\nType=Application\nName=My Custom\nExec=/bin/true\n";
+        std::fs::write(&file, custom).unwrap();
+        assert!(!write_app_entry(&file, exe).unwrap());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), custom);
+
+        // Symlinked target file is refused.
+        let outside = root.join("outside.txt");
+        std::fs::write(&outside, "keep").unwrap();
+        std::fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink(&outside, &file).unwrap();
+        assert!(write_app_entry(&file, exe).is_err());
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep");
+
+        // Symlinked applications directory is refused.
+        let real_dir = root.join("real_apps");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        let sym_apps = root.join("sym_apps");
+        std::os::unix::fs::symlink(&real_dir, &sym_apps).unwrap();
+        assert!(write_app_entry(&sym_apps.join("rust-lwpe.desktop"), exe).is_err());
+        assert!(!real_dir.join("rust-lwpe.desktop").exists());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -123,6 +123,33 @@ impl Shortcut {
     }
 }
 
+/// Modifier names a global hotkey can use, by the one settings.json keeps.
+const GLOBAL_MODIFIERS: [(&str, &[&str]); 4] = [("Ctrl", &["ctrl", "control"]), ("Shift", &["shift"]), ("Alt", &["alt"]), ("Super", &["super", "logo", "meta", "win"])];
+
+/// A global hotkey's keys as settings.json keeps them, such as `Ctrl+Super+P`. None without a key or
+/// without a modifier, which Wallpaper Engine asks for too. The daemon makes the same check.
+pub fn global_trigger(text: &str) -> Option<String> {
+    let (modifiers, key) = text.rsplit_once('+')?;
+    let name = key.trim_matches(' ');
+    let key = Key::ALL.iter().copied().find(|k| k.name().eq_ignore_ascii_case(name)).or_else(|| Key::from_name(name))?;
+    if matches!(key, Key::Copy | Key::Cut | Key::Paste) {
+        return None;
+    }
+    let mut held = [false; GLOBAL_MODIFIERS.len()];
+    for name in modifiers.split('+') {
+        let name = name.trim_matches(' ');
+        held[GLOBAL_MODIFIERS.iter().position(|(_, names)| names.iter().any(|n| n.eq_ignore_ascii_case(name)))?] = true;
+    }
+    let held = GLOBAL_MODIFIERS.iter().zip(held).filter(|m| m.1).map(|((name, _), _)| *name);
+    Some(held.chain([key.name()]).collect::<Vec<_>>().join("+"))
+}
+
+/// The key as global hotkeys name it, without what Shift makes of it: Shift+1 is `1`, not `!`.
+pub fn unshifted(key: Key, physical: Option<Key>, m: Modifiers) -> Key {
+    let letter = matches!(key.name().as_bytes(), [c] if c.is_ascii_alphabetic());
+    if m.shift && !letter { physical.unwrap_or(key) } else { key }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Keymap(Vec<(Action, Vec<Shortcut>)>);
 
@@ -277,6 +304,30 @@ mod tests {
         assert_eq!(Shortcut::parse("Alt+Up").unwrap().text(), "Alt+Up");
         assert_eq!(Shortcut::parse("Hyper+X"), None);
         assert_eq!(Shortcut::parse("Ctrl+"), None);
+    }
+
+    #[test]
+    fn global_hotkeys_need_a_modifier_and_are_written_one_way() {
+        for (text, want) in [("Ctrl+Alt+P", "Ctrl+Alt+P"), ("alt + ctrl + p", "Ctrl+Alt+P"), ("LOGO+enter", "Super+Enter"), ("win+shift+f5", "Shift+Super+F5"), ("Ctrl+-", "Ctrl+Minus"), ("Ctrl+pageup", "Ctrl+PageUp")] {
+            assert_eq!(global_trigger(text).as_deref(), Some(want), "{text}");
+            assert_eq!(global_trigger(want).as_deref(), Some(want));
+        }
+        for bad in ["", "P", "F1", "Ctrl", "Ctrl+", "Ctrl++", "+P", "Ctrl++P", "Hyper+P", "Ctrl+Copy", "Ctrl+P\n", "Ctrl+PP"] {
+            assert_eq!(global_trigger(bad), None, "{bad:?}");
+        }
+        for key in Key::ALL.iter().filter(|k| !matches!(k, Key::Copy | Key::Cut | Key::Paste)) {
+            let text = Shortcut::new(*key, Modifiers::CTRL).text();
+            assert_eq!(global_trigger(&text), Some(text));
+        }
+    }
+
+    #[test]
+    fn shift_does_not_rename_a_hotkeys_key() {
+        assert_eq!(unshifted(Key::Exclamationmark, Some(Key::Num1), Modifiers::SHIFT), Key::Num1);
+        assert_eq!(unshifted(Key::Exclamationmark, None, Modifiers::SHIFT), Key::Exclamationmark);
+        // On an AZERTY keyboard the key that types A is where Q is.
+        assert_eq!(unshifted(Key::A, Some(Key::Q), Modifiers::SHIFT), Key::A);
+        assert_eq!(unshifted(Key::Minus, Some(Key::Slash), Modifiers::CTRL), Key::Minus);
     }
 
     #[test]
