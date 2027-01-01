@@ -69,6 +69,8 @@ struct P {
 struct ControlPoint {
     flags: u32,
     pos: [f32; 3],
+    angle: [f32; 3],
+    script_override: bool,
 }
 
 struct Emitter {
@@ -190,7 +192,26 @@ impl Sim {
             if (0..8).contains(&id) {
                 let off = vec(c.get("offset"), [0.0; 3]);
                 let cflags = f(c.get("flags"), 0.0) as u32;
-                cps[id as usize] = ControlPoint { flags: cflags, pos: if cflags & 1 != 0 { [0.0; 3] } else { off } };
+                cps[id as usize] = ControlPoint {
+                    flags: cflags,
+                    pos: if cflags & 1 != 0 { [0.0; 3] } else { off },
+                    angle: [0.0; 3],
+                    script_override: false,
+                };
+            }
+        }
+        for i in 0..8 {
+            if let Some(v) = over.get(&format!("controlpoint{i}")) {
+                let p = vec(Some(v), cps[i].pos);
+                if p.iter().all(|c| c.is_finite()) {
+                    cps[i].pos = p;
+                }
+            }
+            if let Some(v) = over.get(&format!("controlpointangle{i}")) {
+                let a = vec(Some(v), [0.0; 3]);
+                if a.iter().all(|c| c.is_finite()) {
+                    cps[i].angle = a;
+                }
             }
         }
 
@@ -332,7 +353,12 @@ impl Sim {
         let em = &self.emitters[e];
         let (kind, origin, dmin, dmax, dirs, sign, smin, smax, cp) =
             (em.kind.clone(), em.origin, em.dmin, em.dmax, em.dirs, em.sign, em.speed_min, em.speed_max, em.cp);
-        let cp_off = if (0..self.cps.len() as i32).contains(&cp) { self.cps[cp as usize].pos } else { [0.0; 3] };
+        let (cp_off, cp_angle) = if (0..self.cps.len() as i32).contains(&cp) {
+            let c = self.cps[cp as usize];
+            (c.pos, c.angle)
+        } else {
+            ([0.0; 3], [0.0; 3])
+        };
 
         let mut offset = if kind == "sphererandom" {
             if self.flags & 4 != 0 {
@@ -368,6 +394,9 @@ impl Sim {
             } else if sign[i] < -0.5 {
                 offset[i] = -offset[i].abs();
             }
+        }
+        if cp_angle != [0.0; 3] {
+            offset = rot_euler3(offset, cp_angle);
         }
 
         let local_id = self.next_id;
@@ -539,8 +568,45 @@ impl Sim {
         self.cursor_active = pos.is_some();
         let target = pos.unwrap_or([0.0; 3]);
         for cp in &mut self.cps {
-            if cp.flags & 1 != 0 {
+            if cp.flags & 1 != 0 && !cp.script_override {
                 cp.pos = target;
+            }
+        }
+    }
+
+    /// Update a control point (`0..8`) position and/or Euler orientation (radians) from SceneScript
+    /// (`IParticleSystemInstance.controlpoint0..7` / `controlpointangle0..7`).
+    pub fn set_script_control_point(&mut self, index: usize, pos: Option<[f32; 3]>, angle: Option<[f32; 3]>) {
+        let Some(cp) = self.cps.get_mut(index) else { return };
+        if let Some(p) = pos && p.iter().all(|v| v.is_finite()) {
+            cp.pos = p;
+            cp.script_override = true;
+        }
+        if let Some(a) = angle && a.iter().all(|v| v.is_finite()) {
+            cp.angle = a;
+        }
+    }
+
+    /// Read a control point's current `(position, angle_radians)` by index (`0..8`).
+    #[cfg(test)]
+    pub fn control_point(&self, index: usize) -> Option<([f32; 3], [f32; 3])> {
+        self.cps.get(index).map(|cp| (cp.pos, cp.angle))
+    }
+
+    /// Emit `count` particles per emitter immediately, even when stopped or paused (matching
+    /// `IParticleSystem.emitParticles(count)`). Clamped to `10_000` per emitter and `maxcount`.
+    pub fn emit_burst(&mut self, count: u32) {
+        const MAX_BURST_PER_EMITTER: u32 = 10_000;
+        let n = count.min(MAX_BURST_PER_EMITTER) as usize;
+        if n == 0 || self.emitters.is_empty() {
+            return;
+        }
+        for e in 0..self.emitters.len() {
+            for _ in 0..n {
+                if self.ps.len() >= self.max {
+                    return;
+                }
+                self.spawn(e);
             }
         }
     }
@@ -591,6 +657,8 @@ impl Sim {
         self.emitters_stopped = false;
         self.cursor_active = false;
         for cp in &mut self.cps {
+            cp.angle = [0.0; 3];
+            cp.script_override = false;
             if cp.flags & 1 != 0 {
                 cp.pos = [0.0; 3];
             }
@@ -796,7 +864,7 @@ impl Sim {
                     "controlpointattract" => {
                         let cp_i = f(o.get("controlpoint"), 0.0) as usize;
                         if let Some(cp) = self.cps.get(cp_i) {
-                            if cp.flags & 1 != 0 && !self.cursor_active {
+                            if cp.flags & 1 != 0 && !self.cursor_active && !cp.script_override {
                                 // `flags & 1` marks a mouse-linked control point in WE; without a live cursor
                                 // position here, treating it as [0,0,0] traps local-space trails on the emitter.
                                 continue;
@@ -823,7 +891,7 @@ impl Sim {
                         let axis = norm3(vec(o.get("axis"), [0.0, 0.0, 1.0]), [0.0, 0.0, 1.0]);
                         let off = vec(o.get("offset"), [0.0; 3]);
                         let cp_p = match self.cps.get(cp_i) {
-                            Some(c) if c.flags & 1 != 0 && !self.cursor_active => continue,
+                            Some(c) if c.flags & 1 != 0 && !self.cursor_active && !c.script_override => continue,
                             Some(c) => c.pos,
                             None => [0.0; 3],
                         };
@@ -1204,6 +1272,18 @@ fn rot_axis3(v: [f32; 3], axis: [f32; 3], angle: f32) -> [f32; 3] {
     let cr = cross3(axis, v);
     let dt = dot3(axis, v);
     [v[0] * c + cr[0] * s + axis[0] * dt * (1.0 - c), v[1] * c + cr[1] * s + axis[1] * dt * (1.0 - c), v[2] * c + cr[2] * s + axis[2] * dt * (1.0 - c)]
+}
+
+fn rot_euler3(v: [f32; 3], angles: [f32; 3]) -> [f32; 3] {
+    let (sx, cx) = angles[0].sin_cos();
+    let (sy, cy) = angles[1].sin_cos();
+    let (sz, cz) = angles[2].sin_cos();
+    // Rz * Ry * Rx matching scene::Xform::rotation
+    let y1 = v[1] * cx - v[2] * sx;
+    let z1 = v[1] * sx + v[2] * cx;
+    let x2 = v[0] * cy + z1 * sy;
+    let z2 = -v[0] * sy + z1 * cy;
+    [x2 * cz - y1 * sz, x2 * sz + y1 * cz, z2]
 }
 
 fn catmull_rom(p0: [f32; 3], p1: [f32; 3], p2: [f32; 3], p3: [f32; 3], t: f32) -> [f32; 3] {
@@ -1695,5 +1775,71 @@ mod tests {
         s.step(0.1);
         s.step(0.1);
         assert!(s.positions()[0][0].abs() < 1e-3, "reset_for_reuse must clear stale cursor: {:?}", s.positions()[0]);
+    }
+
+    #[test]
+    fn script_control_point_updates_pos_angle_and_drives_simulation() {
+        let sys = json!({
+            "maxcount": 8,
+            "controlpoint": [{"id": 0, "flags": 0, "offset": "1 2 3"}, {"id": 1, "flags": 1, "offset": "0 0 0"}],
+            "emitter": [{"name": "boxrandom", "controlpoint": 0, "rate": 0, "distancemin": "10 0 0", "distancemax": "10 0 0", "sign": "1 0 0"}],
+            "initializer": [
+                {"name": "lifetimerandom", "min": 5.0, "max": 5.0},
+                {"name": "velocityrandom", "min": "0 0 0", "max": "0 0 0"}
+            ],
+            "operator": [
+                {"name": "movement"},
+                {"name": "controlpointattract", "controlpoint": 1, "origin": "0 0 0", "scale": 500, "threshold": 200}
+            ]
+        });
+        let mut s = Sim::new(&sys, &json!({"controlpoint2": "7 8 9", "controlpointangle2": "0.1 0.2 0.3"}), 5);
+        assert_eq!(s.control_point(0), Some(([1.0, 2.0, 3.0], [0.0; 3])));
+        assert_eq!(s.control_point(2), Some(([7.0, 8.0, 9.0], [0.1, 0.2, 0.3])));
+        assert_eq!(s.control_point(8), None);
+
+        // Rotate cp0 by +90 deg around Z and move it to (100, 50, 0): offset (10, 0, 0) rotates to (0, 10, 0) -> (100, 60, 0)
+        s.set_script_control_point(0, Some([100.0, 50.0, 0.0]), Some([0.0, 0.0, std::f32::consts::FRAC_PI_2]));
+        assert_eq!(s.control_point(0), Some(([100.0, 50.0, 0.0], [0.0, 0.0, std::f32::consts::FRAC_PI_2])));
+
+        // Non-finite inputs and out-of-range indices are ignored
+        s.set_script_control_point(0, Some([f32::NAN, 0.0, 0.0]), Some([f32::INFINITY, 0.0, 0.0]));
+        s.set_script_control_point(99, Some([1.0, 1.0, 1.0]), None);
+        assert_eq!(s.control_point(0), Some(([100.0, 50.0, 0.0], [0.0, 0.0, std::f32::consts::FRAC_PI_2])));
+
+        s.emit_burst(1);
+        let p0 = s.positions()[0];
+        assert!((p0[0] - 100.0).abs() < 1e-2 && (p0[1] - 60.0).abs() < 1e-2, "rotated spawn pos: {p0:?}");
+
+        // Script-overridden cp1 attracts even without an active cursor
+        s.set_script_control_point(1, Some([150.0, 60.0, 0.0]), None);
+        s.step(0.1);
+        s.step(0.1);
+        assert!(s.positions()[0][0] > 102.0, "script cp1 should attract toward +x: {:?}", s.positions()[0]);
+    }
+
+    #[test]
+    fn emit_burst_spawns_while_stopped_and_respects_caps() {
+        let sys = json!({
+            "maxcount": 6,
+            "emitter": [
+                {"name": "boxrandom", "rate": 0, "delay": 10.0, "distancemax": "0 0 0"},
+                {"name": "boxrandom", "rate": 0, "distancemax": "0 0 0"}
+            ],
+            "initializer": [{"name": "lifetimerandom", "min": 5.0, "max": 5.0}]
+        });
+        let mut s = Sim::new(&sys, &Value::Null, 3);
+        s.stop_emitting();
+        s.set_override("rate", [0.0; 4]);
+        s.emit_burst(0);
+        assert_eq!(s.positions().len(), 0);
+
+        // 2 emitters * 2 particles = 4 particles even when stopped and rate=0
+        s.emit_burst(2);
+        assert_eq!(s.positions().len(), 4);
+        assert_eq!(s.spawned_events().len(), 4);
+
+        // Huge burst is clamped to maxcount (6) safely
+        s.emit_burst(u32::MAX);
+        assert_eq!(s.positions().len(), 6);
     }
 }

@@ -74,6 +74,10 @@ pub struct AnimLayer {
     pub rate: f32,
     pub additive: bool,
     pub visible: bool,
+    /// Script-driven play/pause/stop clock; when `clock_active` is false, `evaluate` uses scene `time * rate`.
+    pub paused: bool,
+    pub elapsed: f32,
+    pub clock_active: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -784,7 +788,8 @@ impl Mdl {
                 let Some(anim) = self.anims.iter().find(|a| a.id == layer.anim_id) else {
                     continue;
                 };
-                if let Some(kf) = sample_bone(anim, bi, time, layer.rate) {
+                let (t, r) = if layer.clock_active { (layer.elapsed, 1.0) } else { (time, layer.rate) };
+                if let Some(kf) = sample_bone(anim, bi, t, r) {
                     let w = layer.blend;
                     if let Some(cur) = acc_rot {
                         let q = if cur.dot(kf.rot) < 0.0 { -kf.rot } else { kf.rot };
@@ -797,7 +802,7 @@ impl Mdl {
                     acc_scale += kf.scale * w;
                     base_w += w;
                 }
-                if let Some(a) = sample_alpha(anim, bi, time, layer.rate) {
+                if let Some(a) = sample_alpha(anim, bi, t, r) {
                     acc_alpha += a * layer.blend;
                     alpha_w += layer.blend;
                 }
@@ -828,7 +833,8 @@ impl Mdl {
                 let Some(anim) = self.anims.iter().find(|a| a.id == layer.anim_id) else {
                     continue;
                 };
-                if let Some(kf) = sample_bone(anim, bi, time, layer.rate) {
+                let (t, r) = if layer.clock_active { (layer.elapsed, 1.0) } else { (time, layer.rate) };
+                if let Some(kf) = sample_bone(anim, bi, t, r) {
                     let w = layer.blend;
                     pos += (kf.pos - bone.bind_pos) * w;
                     let mut dq = (kf.rot * bone.bind_rot.inverse()).normalize();
@@ -843,7 +849,7 @@ impl Mdl {
                     );
                     scale *= Vec3::ONE + (rel - Vec3::ONE) * w;
                 }
-                if let Some(a) = sample_alpha(anim, bi, time, layer.rate) {
+                if let Some(a) = sample_alpha(anim, bi, t, r) {
                     let w = layer.blend.clamp(0.0, 1.0);
                     alpha = (alpha * (1.0 - w) + a * w).clamp(0.0, 1.0);
                 }
@@ -1074,9 +1080,9 @@ mod tests {
             anims: vec![anim, anim_add],
             has_alpha_tracks: true,
         };
-        let layers = vec![
-            AnimLayer { anim_id: 1, blend: 1.0, rate: 1.0, additive: false, visible: true },
-            AnimLayer { anim_id: 2, blend: 1.0, rate: 1.0, additive: true, visible: true },
+        let mut layers = vec![
+            AnimLayer { anim_id: 1, blend: 1.0, rate: 1.0, additive: false, visible: true, paused: false, elapsed: 0.0, clock_active: false },
+            AnimLayer { anim_id: 2, blend: 1.0, rate: 1.0, additive: true, visible: true, paused: false, elapsed: 0.0, clock_active: false },
         ];
         let mut bones = vec![0.0f32; 12];
         let mut alphas = vec![0.0f32; 1];
@@ -1087,6 +1093,17 @@ mod tests {
         mdl.evaluate(&layers, 0.2, &mut bones, &mut alphas);
         assert!((bones[9] - 5.0).abs() < 1e-4, "got tx={}", bones[9]);
         assert!((alphas[0] - 1.0).abs() < 1e-4, "got alpha={}", alphas[0]);
+
+        // Scripted pause holds the exact elapsed frame regardless of scene time; stop resets to frame 0.
+        layers[0].clock_active = true;
+        layers[0].elapsed = 0.1;
+        layers[0].paused = true;
+        layers[1].visible = false;
+        mdl.evaluate(&layers, 99.0, &mut bones, &mut alphas);
+        assert!((bones[9] - 10.0).abs() < 1e-4, "paused holds frame at elapsed=0.1, got tx={}", bones[9]);
+        layers[0].elapsed = 0.0;
+        mdl.evaluate(&layers, 99.0, &mut bones, &mut alphas);
+        assert!(bones[9].abs() < 1e-4, "stop resets to frame 0, got tx={}", bones[9]);
     }
 
     /// Builds a synthetic `MDLV0023` file with multiple submeshes (each with its own `vflags`, vertices,

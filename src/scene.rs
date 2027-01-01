@@ -306,6 +306,9 @@ fn parse_anim_layers(obj: &Value, obj_id: i64, scripts: &mut Vec<ScriptBinding>)
                 rate,
                 additive: b(al.get("additive"), false),
                 visible: b(al.get("visible"), true),
+                paused: false,
+                elapsed: 0.0,
+                clock_active: false,
             })
         })
         .collect()
@@ -871,6 +874,7 @@ pub struct Scene {
     /// True when `general.orthogonalprojection` is present as an object (2D orthographic scene).
     pub ortho: bool,
     pub clear: [f32; 3],
+    pub clear_enabled: bool,
     pub layers: Vec<Layer>,
     pub all_layers: Vec<LayerMeta>,
     pub scripts: Vec<ScriptBinding>,
@@ -1299,7 +1303,8 @@ pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>, level: Po
     let height = f(ortho.and_then(|o| o.get("height")), 1080.0);
     let fov = f(g.get("fov"), 50.0);
     let persp_fov = f(g.get("perspectiveoverridefov"), if is_ortho { 95.0 } else { fov });
-    let clear = if b(g.get("clearenabled"), true) { vec(g.get("clearcolor"), [0.0; 3]) } else { [0.0; 3] };
+    let clear_enabled = b(g.get("clearenabled"), true);
+    let clear = vec(g.get("clearcolor"), [0.0; 3]);
     // a scene without `orthogonalprojection` is always 3D
     let camera = if is_ortho { j.get("camera").filter(|c| c.is_object()).and_then(|c| Camera::parse(Some(c))) } else { Camera::parse(j.get("camera")).or(Some(Camera::DEFAULT_3D)) };
     let global_animations = crate::camera_path::parse_global_animations(j.get("globalanimations"));
@@ -1673,7 +1678,7 @@ pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>, level: Po
     limit_shadows(&mut lights, casters);
     let (ambient, skylight) = (vec(g.get("ambientcolor"), [0.3; 3]), vec(g.get("skylightcolor"), [0.3; 3]));
     let (nearz, farz) = clip_planes(&g);
-    Ok(Scene { width, height, fov, persp_fov, ortho: is_ortho, clear, layers, all_layers, scripts, timelines, user_props, skipped, sounds, parallax: parallax(&g), lights, ambient, skylight, bloom: bloom(&g, level), camera_shake: camera_shake(&g), zoom: ortho_zoom(&g), camera, camera_paths, camera_fade, scheme_color, cameras, global_animations, nearz, farz })
+    Ok(Scene { width, height, fov, persp_fov, ortho: is_ortho, clear, clear_enabled, layers, all_layers, scripts, timelines, user_props, skipped, sounds, parallax: parallax(&g), lights, ambient, skylight, bloom: bloom(&g, level), camera_shake: camera_shake(&g), zoom: ortho_zoom(&g), camera, camera_paths, camera_fade, scheme_color, cameras, global_animations, nearz, farz })
 }
 
 #[cfg(test)]
