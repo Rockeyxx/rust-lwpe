@@ -31,6 +31,7 @@ const VIDEO_VERT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/video.vert.s
 const BLOOM_FRAG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/bloom.frag.spv"));
 const VIDEO_FRAG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/video.frag.spv"));
 const SHADOW_VERT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shadow.vert.spv"));
+const SHADOW_SKINNED_VERT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shadow_skinned.vert.spv"));
 const SHADOW_IMAGE_VERT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shadow_image.vert.spv"));
 const SHADOW_IMAGE_FRAG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shadow_image.frag.spv"));
 const TRANSITION_FRAG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/transition.frag.spv"));
@@ -318,8 +319,8 @@ struct StaticMesh {
 /// The geometry a model pass draws.
 enum PassMesh {
     Static(StaticMesh),
-    /// The pass's `rig`.
-    Skinned,
+    /// The pass's `rig`; `cast_shadow` is set when the model casts shadows.
+    Skinned { cast_shadow: bool },
     /// The `ScriptModel` with this id; layers can share one.
     Script(i64),
 }
@@ -368,12 +369,13 @@ impl ScriptModel {
 }
 
 /// Shadow maps: `_rt_shadowAtlas` with the tiles `shader::shadow_tiles` counts, its comparison sampler, the depth-only
-/// pipeline for models and, only in scenes with a casting puppet, the alpha-tested one.
+/// pipeline for static models, and optional pipelines for casting skinned models and puppet image layers.
 struct Shadows {
     atlas: Texture,
     sampler: vk::Sampler,
     layout: vk::PipelineLayout,
     pipe: vk::Pipeline,
+    skinned: Option<(vk::PipelineLayout, vk::Pipeline)>,
     image: Option<(vk::PipelineLayout, vk::Pipeline)>,
 }
 
@@ -406,6 +408,8 @@ struct ShaderPass {
     fx_id: Option<(usize, usize)>,
     fx_fields: Vec<(String, UboField)>,
     light_fields: [Option<UboField>; 4],
+    /// True for submesh 0, submeshes sharing submesh 0's material, and script models so `MATERIAL_PASS` patches target only them.
+    primary_material: bool,
     model: Mat4,
     size: [f32; 2],
     fullscreen_passthrough: bool,
@@ -461,16 +465,56 @@ enum Draw {
         count: u32,
         spawned: Vec<ParticleEvent>,
         dead: Vec<ParticleEvent>,
+        lit: Option<Box<LitParticlePass>>,
     },
 }
 
-/// The vertices a pass reads: a layer's quad, a puppet, a .mdl model, or script geometry (`MODEL_VERTEX_FLOATS`).
+struct LitParticlePass {
+    pipeline: vk::Pipeline,
+    desc_set: vk::DescriptorSet,
+    desc_gen: u64,
+    slots: [Option<TexRef>; FX_SLOTS],
+    ubo_off: usize,
+    ubo_size: usize,
+    needs_full_fb: bool,
+    depth_cull: Option<(bool, bool, bool)>,
+    f_mvp: Option<UboField>,
+    f_model: Option<UboField>,
+    f_eye: Option<UboField>,
+    f_orient_right: Option<UboField>,
+    f_orient_up: Option<UboField>,
+    f_view_right: Option<UboField>,
+    f_view_up: Option<UboField>,
+    f_color_scale: Option<UboField>,
+    f_shadow_proj: Option<UboField>,
+    f_time: Option<UboField>,
+    f_screen: Option<UboField>,
+    light_fields: [Option<UboField>; 4],
+    is_sprite: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ParticleView {
+    mvp: Mat4,
+    model: Mat4,
+    face_vp: Mat4,
+    face_model: Mat4,
+    eye: Vec3,
+    orient_right: Vec3,
+    orient_up: Vec3,
+    view_right: Vec3,
+    view_up: Vec3,
+}
+
+/// The vertices a pass reads: a layer's quad, a puppet, a .mdl model, script geometry (`MODEL_VERTEX_FLOATS`),
+/// or instanced particle quads (`INST_BYTES`).
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum VertexLayout {
     Quad,
     Skinned,
     Mesh,
     Script,
+    ParticleInst,
 }
 
 /// `mdl::Vertex` as shaders take it.
@@ -1000,6 +1044,8 @@ pub struct Renderer {
     refract_layout: vk::PipelineLayout,
     refract_pipe: vk::Pipeline,
     video_pipe: vk::Pipeline,
+    fade_pipe: vk::Pipeline,
+    fade_set: vk::DescriptorSet,
     fx_set_layout: vk::DescriptorSetLayout,
     fx_ubo_layout: vk::DescriptorSetLayout,
     fx_layout: vk::PipelineLayout,
@@ -1068,11 +1114,18 @@ pub struct Renderer {
     ortho: bool,
     shake: Option<[f32; 3]>,
     zoom: f32,
+    scene_zoom: f32,
     /// A 3D scene's camera, as scene.json sets it and scripts move it; None in a 2D scene.
     camera: Option<scene::Camera>,
+    scene_camera: Option<scene::Camera>,
     /// The 3D camera's vertical fov (`thisScene.fov`) and its near and far planes.
     cam_fov: f32,
+    scene_fov: f32,
     clip: [f32; 2],
+    camera_rig: Option<crate::camera_path::CameraRig>,
+    fade_color: [f32; 3],
+    fade_alpha: f32,
+    camera_layer_frame: Option<crate::camera_path::CameraFrame>,
     parallax_cam: [f32; 2],
     depth: HashMap<i64, [f32; 2]>,
     draw_root: Vec<i64>,
@@ -1211,6 +1264,7 @@ impl Renderer {
             let pipelines = Self::build_quad_pipelines(d, format, layout, VERT, FRAG, false, vk::SampleCountFlags::TYPE_1)?;
             let refract_pipe = Self::build_quad_pipelines(d, format, refract_layout, REFRACT_VERT, REFRACT_FRAG, true, vk::SampleCountFlags::TYPE_1)?[1];
             let video_pipe = Self::build_video_pipeline(d, format, refract_layout, VIDEO_FRAG, Blend::Opaque)?;
+            let fade_pipe = Self::build_video_pipeline(d, format, refract_layout, VIDEO_FRAG, Blend::Translucent)?;
 
             let mut samplers = [vk::Sampler::null(); 4];
             for (i, s) in samplers.iter_mut().enumerate() {
@@ -1243,6 +1297,8 @@ impl Renderer {
                 refract_layout,
                 refract_pipe,
                 video_pipe,
+                fade_pipe,
+                fade_set: vk::DescriptorSet::null(),
                 fx_set_layout,
                 fx_ubo_layout,
                 fx_layout,
@@ -1310,9 +1366,16 @@ impl Renderer {
                 ortho: true,
                 shake: None,
                 zoom: 1.0,
+                scene_zoom: 1.0,
                 camera: None,
+                scene_camera: None,
                 cam_fov: 50.0,
+                scene_fov: 50.0,
                 clip: [0.01, 10000.0],
+                camera_rig: None,
+                fade_color: crate::camera_path::fade_color(crate::camera_path::DEFAULT_FADE_TINT),
+                fade_alpha: 0.0,
+                camera_layer_frame: None,
                 parallax_cam: [960.0, 540.0],
                 depth: HashMap::new(),
                 draw_root: vec![],
@@ -1472,11 +1535,19 @@ impl Renderer {
                 vk::VertexInputAttributeDescription::default().location(0).format(vk::Format::R32G32B32_SFLOAT).offset(0),
                 vk::VertexInputAttributeDescription::default().location(1).format(vk::Format::R32G32B32A32_SFLOAT).offset(12),
             ];
+            let vb_pinst = [vk::VertexInputBindingDescription::default().stride(INST_BYTES as u32).input_rate(vk::VertexInputRate::INSTANCE)];
+            let va_pinst = [
+                vk::VertexInputAttributeDescription::default().location(0).format(vk::Format::R32G32B32A32_SFLOAT).offset(0),
+                vk::VertexInputAttributeDescription::default().location(1).format(vk::Format::R32G32B32A32_SFLOAT).offset(16),
+                vk::VertexInputAttributeDescription::default().location(2).format(vk::Format::R32G32B32A32_SFLOAT).offset(32),
+                vk::VertexInputAttributeDescription::default().location(3).format(vk::Format::R32G32B32A32_SFLOAT).offset(48),
+            ];
             let (vb, va) = match verts {
                 VertexLayout::Quad => (&vb_quad, &va_quad[..]),
                 VertexLayout::Skinned => (&vb_skin, &SKINNED_ATTRIBUTES[..]),
                 VertexLayout::Mesh => (&vb_mesh, &va_mesh[..]),
                 VertexLayout::Script => (&vb_script, &va_script[..]),
+                VertexLayout::ParticleInst => (&vb_pinst, &va_pinst[..]),
             };
             let vi = vk::PipelineVertexInputStateCreateInfo::default().vertex_binding_descriptions(vb).vertex_attribute_descriptions(va);
             let ia = vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::TRIANGLE_LIST);
@@ -1533,18 +1604,19 @@ impl Renderer {
         let init_patch = scripts.as_mut().map(|rt| rt.tick(0.0, 0.0));
         let script_layers = init_patch.as_ref().map_or(0, |p| p.model_layers.len());
         let d = &gpu.device;
+        let model_budget = scene_model_budget(&sc.layers, assets);
         let pass_est: usize = sc.layers.iter().map(|l| match l {
             Layer::Image(im) => 2 + im.effects.iter().map(|e| e.passes.len()).sum::<usize>(),
             Layer::Text(tx) => 2 + tx.effects.iter().map(|e| e.passes.len()).sum::<usize>(),
-            Layer::Particles(p) => 2 + p.children.len(),
-        }).sum::<usize>() + 2 * script_layers + 16 + if sc.bloom.is_some() { HDR_LEVELS as usize + 1 } else { 0 };
-        let tex_est = (sc.layers.len() + script_layers) * 4 + 32;
+            Layer::Particles(p) => 2 + count_particle_nodes(&p.children),
+        }).sum::<usize>() + model_budget.extra_submeshes + 2 * script_layers + 16 + if sc.bloom.is_some() { HDR_LEVELS as usize + 1 } else { 0 };
+        let tex_est = (sc.layers.len() + model_budget.extra_submeshes + script_layers) * 4 + 32;
         unsafe {
             let sizes = [
-                vk::DescriptorPoolSize { ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER, descriptor_count: (pass_est * FX_SLOTS + tex_est * 4) as u32 },
+                vk::DescriptorPoolSize { ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER, descriptor_count: ((pass_est + 1) * FX_SLOTS + tex_est * 4) as u32 },
                 vk::DescriptorPoolSize { ty: vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC, descriptor_count: 4 },
             ];
-            self.pool = d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets((pass_est + tex_est * 2 + 8) as u32).pool_sizes(&sizes), None)?;
+            self.pool = d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets((pass_est + tex_est * 2 + 10) as u32).pool_sizes(&sizes), None)?;
         }
         self.bloom = sc.bloom;
         self.msaa_samples = gpu.msaa_samples(self.msaa);
@@ -1582,20 +1654,39 @@ impl Renderer {
                 }
             }
         }
-        let image_casters = gpu.max_ubo_range() >= CASTER_BLOCK_BYTES as u64
+        let can_read_ubo = gpu.max_ubo_range() >= CASTER_BLOCK_BYTES as u64;
+        let skinned_casters = can_read_ubo && model_budget.skinned_caster;
+        let image_casters = can_read_ubo
             && sc.layers.iter().any(|l| matches!(l, Layer::Image(i) if i.cast_shadow));
-        self.shadow = build_shadows(gpu, &sc.lights, image_casters.then_some([self.set_layout, self.fx_ubo_layout]))?;
+        self.shadow = build_shadows(
+            gpu,
+            &sc.lights,
+            skinned_casters.then_some(self.fx_ubo_layout),
+            image_casters.then_some([self.set_layout, self.fx_ubo_layout]),
+        )?;
         self.lights = sc.lights.clone();
         self.clear = sc.clear;
         self.scene_size = [sc.width, sc.height];
         self.fov = sc.fov;
         self.ortho = sc.ortho;
-        (self.shake, self.zoom) = (sc.camera_shake, sc.zoom);
+        (self.shake, self.zoom, self.scene_zoom) = (sc.camera_shake, sc.zoom, sc.zoom);
         self.persp_fov = sc.persp_fov;
         // a 2D scene keeps drawing through its 2D camera, even when scene.json also saves a `camera`
         self.camera = if sc.ortho { None } else { sc.camera };
-        (self.cam_fov, self.clip) = (sc.fov, [sc.nearz, sc.farz]);
-        self.animated = self.shake.is_some();
+        self.scene_camera = self.camera;
+        (self.cam_fov, self.scene_fov, self.clip) = (sc.fov, sc.fov, [sc.nearz, sc.farz]);
+        self.camera_rig = crate::camera_path::CameraRig::new(sc);
+        self.fade_color = crate::camera_path::fade_color(sc.scheme_color);
+        self.fade_alpha = 0.0;
+        self.camera_layer_frame = None;
+        if sc.camera_fade && self.camera_rig.is_some() {
+            let set = unsafe { d.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(self.pool).set_layouts(&[self.fx_set_layout]))?[0] };
+            for b in 0..3 {
+                self.write_set(gpu, set, b, self.dummy.view);
+            }
+            self.fade_set = set;
+        }
+        self.animated = self.shake.is_some() || self.camera_rig.as_ref().is_some_and(|r| r.has_animated_paths());
         self.uses_pointer = false;
         self.last_view = None;
         self.needs_full_fb = false;
@@ -1710,7 +1801,7 @@ impl Renderer {
                 }
                 Layer::Particles(p) => {
                     let mut seq = 0u64;
-                    self.build_particle_node(gpu, assets, &mut cache, p, &p.system, &p.material, p.xform, Xform { origin: [0.0; 3], scale: [1.0; 3], angle: 0.0, angles: [0.0; 3] }, None, None, &p.children, &mut seq)?;
+                    self.build_particle_node(gpu, sc, assets, &mut cache, &mut ubo_bytes, p, &p.system, &p.material, p.xform, Xform { origin: [0.0; 3], scale: [1.0; 3], angle: 0.0, angles: [0.0; 3] }, None, None, &p.children, &mut seq)?;
                 }
             }
         }
@@ -1721,12 +1812,14 @@ impl Renderer {
 
         // Dynamic UBO offsets require a finite range within the buffer and device limit; puppet casters also read 64 KB.
         let max_pass_ubo = self.draws.iter()
-            .filter_map(|d| match d { Draw::ImageLayer { passes, .. } => Some(passes), _ => None })
-            .flatten()
-            .map(|p| p.ubo_init.len())
+            .filter_map(|d| match d {
+                Draw::ImageLayer { passes, .. } => passes.iter().map(|p| p.ubo_init.len()).max(),
+                Draw::Particles { lit: Some(lp), .. } => Some(lp.ubo_size),
+                _ => None,
+            })
             .max()
             .unwrap_or(0);
-        let caster_block = if self.shadow.as_ref().is_some_and(|s| s.image.is_some()) { CASTER_BLOCK_BYTES } else { 0 };
+        let caster_block = if self.shadow.as_ref().is_some_and(|s| s.image.is_some() || s.skinned.is_some()) { CASTER_BLOCK_BYTES } else { 0 };
         let tail = caster_block.max(max_pass_ubo);
         let ubo_total = (ubo_bytes.len() + tail).max(256);
         if ubo_bytes.len() < ubo_total {
@@ -1746,6 +1839,7 @@ impl Renderer {
         if let Some(ref p) = init_patch {
             self.apply_patch(gpu, p);
         }
+        self.update_effective_camera(0.0, false);
         self.rebuild_draw_roots();
         if self.scripts.is_some() {
             let frames: Vec<(i64, Vec<f32>)> = self
@@ -2062,15 +2156,117 @@ impl Renderer {
         img: &scene::Image,
         text_state: Option<TextRender>,
     ) -> R<()> {
+        if let Some(m @ scene::Model { mesh: ModelMesh::File(path), .. }) = &img.model {
+            return self.build_model_layer(gpu, sc, assets, cache, ubo_bytes, img, m, path);
+        }
+        self.build_layer_draw(gpu, sc, assets, cache, ubo_bytes, img, text_state, None, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_model_layer(
+        &mut self,
+        gpu: &Gpu,
+        sc: &Scene,
+        assets: &Assets,
+        cache: &mut HashMap<String, usize>,
+        ubo_bytes: &mut Vec<u8>,
+        img: &scene::Image,
+        model: &scene::Model,
+        path: &str,
+    ) -> R<()> {
+        let bytes = assets.read(path).ok_or_else(|| format!("model {path} missing"))?;
+        let mut parsed = mdl::parse(&bytes).map_err(|e| format!("model {path}: {e}"))?;
+        let submeshes = mdl::usable_meshes(&mut parsed);
+        if submeshes.is_empty() {
+            return Err(format!("model {path} has no usable mesh").into());
+        }
+        let skeleton = parsed;
+        let total = submeshes.len();
+        fn mat_of(m: &mdl::Mesh) -> &str {
+            m.materials.first().map(String::as_str).unwrap_or(m.material.as_str())
+        }
+        let first_mat = submeshes
+            .iter()
+            .find_map(|m| {
+                let mp = mat_of(m);
+                scene::material(assets, mp, &sc.user_props).map(|_| mp.to_string())
+            })
+            .unwrap_or_else(|| mat_of(&submeshes[0]).to_string());
+        let mut built = 0usize;
+        let mut first_err: Option<Box<dyn std::error::Error>> = None;
+        for (mi, mesh) in submeshes.into_iter().enumerate() {
+            let mat_path = mat_of(&mesh);
+            let is_primary = !first_mat.is_empty() && mat_path == first_mat;
+            let (mat, depth_test, depth_write, cull) = if is_primary {
+                (img.material.clone(), model.depth_test, model.depth_write, model.cull)
+            } else {
+                match submesh_material(assets, mat_path, &sc.user_props) {
+                    Some(resolved) => resolved,
+                    None => {
+                        self.notes.push(format!("model '{}' submesh {mi}: material '{mat_path}' missing or unreadable", img.name));
+                        continue;
+                    }
+                }
+            };
+            let sub_img = scene::Image {
+                material: mat,
+                model: Some(scene::Model {
+                    mesh: model.mesh.clone(),
+                    depth_test,
+                    depth_write,
+                    cull,
+                    cast_shadow: model.cast_shadow,
+                }),
+                ..img.clone()
+            };
+            let preloaded = if mesh.static_verts.is_empty() {
+                PreloadedMesh::Skinned(skeleton.clone(), mesh.verts, mesh.indices)
+            } else {
+                PreloadedMesh::Static(mesh)
+            };
+            let before = ubo_bytes.len();
+            match self.build_layer_draw(gpu, sc, assets, cache, ubo_bytes, &sub_img, None, Some(preloaded), is_primary) {
+                Ok(()) => built += 1,
+                Err(e) => {
+                    ubo_bytes.truncate(before);
+                    if total == 1 {
+                        return Err(e);
+                    }
+                    self.notes.push(format!("model '{}' submesh {mi}: {e}", img.name));
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+        }
+        if built == 0 {
+            return Err(first_err.unwrap_or_else(|| format!("model {path} has no usable mesh").into()));
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_layer_draw(
+        &mut self,
+        gpu: &Gpu,
+        sc: &Scene,
+        assets: &Assets,
+        cache: &mut HashMap<String, usize>,
+        ubo_bytes: &mut Vec<u8>,
+        img: &scene::Image,
+        text_state: Option<TextRender>,
+        preloaded: Option<PreloadedMesh>,
+        primary_material: bool,
+    ) -> R<()> {
         if img.passthrough && img.effects.is_empty() {
             return Ok(());
         }
         let mut puppet_data = img.puppet.as_deref().and_then(|mp| {
             let bytes = assets.read(mp)?;
-            let parsed = mdl::parse(&bytes).ok()?;
+            let mut parsed = mdl::parse(&bytes).ok()?;
             let mut verts = Vec::new();
             let mut indices = Vec::new();
-            for m in &parsed.meshes {
+            for m in std::mem::take(&mut parsed.meshes) {
                 let Ok(base) = u16::try_from(verts.len()) else { break };
                 verts.extend_from_slice(&m.verts);
                 indices.extend(m.indices.iter().filter_map(|&i| base.checked_add(i)));
@@ -2079,18 +2275,13 @@ impl Renderer {
         });
         let mesh_data = match &img.model {
             Some(m) => {
-                let mesh = match &m.mesh {
-                    ModelMesh::File(path) => {
-                        let mut parsed = assets.read(path).and_then(|b| mdl::parse(&b).ok());
-                        let mesh = parsed.as_mut().and_then(scene::take_model_mesh).ok_or_else(|| format!("model {path} has no usable mesh"))?;
-                        if mesh.static_verts.is_empty() {
-                            puppet_data = parsed.map(|p| (p, mesh.verts, mesh.indices));
-                            None
-                        } else {
-                            Some(mesh)
-                        }
+                let mesh = match preloaded {
+                    Some(PreloadedMesh::Static(mesh)) => Some(mesh),
+                    Some(PreloadedMesh::Skinned(skel, verts, indices)) => {
+                        puppet_data = Some((skel, verts, indices));
+                        None
                     }
-                    ModelMesh::Script(_) => None,
+                    None => None,
                 };
                 Some((m, mesh))
             }
@@ -2299,10 +2490,16 @@ impl Renderer {
 
             let mut combos: BTreeMap<String, i32> = BTreeMap::new();
             for (ck, cv) in &sp.mat.combos {
-                combos.insert(ck.to_ascii_uppercase(), *cv);
+                let key = ck.to_ascii_uppercase();
+                if !key.starts_with("LIGHTS_") {
+                    combos.insert(key, *cv);
+                }
             }
             for (ck, cv) in &sp.combos {
-                combos.insert(ck.to_ascii_uppercase(), *cv);
+                let key = ck.to_ascii_uppercase();
+                if !key.starts_with("LIGHTS_") {
+                    combos.insert(key, *cv);
+                }
             }
             if k == 0 && tex0.is_some_and(|i| self.texs[i].frames.len() > 1) {
                 combos.insert("SPRITESHEET".into(), 1);
@@ -2318,32 +2515,7 @@ impl Renderer {
                 if !is_mesh {
                     combos.insert("SCENE_ORTHO".into(), 1);
                 }
-                for (kind, key) in [(LightKind::Point, "LIGHTS_POINT"), (LightKind::Spot, "LIGHTS_SPOT"), (LightKind::Tube, "LIGHTS_TUBE"), (LightKind::Directional, "LIGHTS_DIRECTIONAL")] {
-                    let n = sc.lights.iter().filter(|l| l.kind == kind).count();
-                    if n > 0 {
-                        combos.insert(key.into(), n as i32);
-                    }
-                }
-                let lights = |kind, shadow, cookie| sc.lights.iter().filter(|l| l.kind == kind && l.shadow == shadow && l.cookie.is_some() == cookie).count();
-                for (kind, cookie, key) in [
-                    (LightKind::Point, false, "LIGHTS_POINT_SHADOW"),
-                    (LightKind::Spot, false, "LIGHTS_SPOT_SHADOW"),
-                    (LightKind::Directional, false, "LIGHTS_DIRECTIONAL_SHADOW"),
-                    (LightKind::Spot, true, "LIGHTS_SPOT_SHADOW_COOKIE"),
-                ] {
-                    let n = lights(kind, true, cookie);
-                    if n > 0 {
-                        // every lit material receives, as in WE; quality 2 is its Shadows setting Medium (9-tap PCF)
-                        combos.extend([(key.into(), n as i32), ("LIGHTS_SHADOW_MAPPING".into(), 1), ("LIGHTS_SHADOW_MAPPING_QUALITY".into(), 2)]);
-                    }
-                }
-                let n = lights(LightKind::Spot, false, true);
-                if n > 0 {
-                    combos.insert("LIGHTS_SPOT_COOKIE".into(), n as i32);
-                }
-                if light_cookie(&sc.lights).is_some() {
-                    combos.insert("LIGHTS_COOKIE".into(), 1);
-                }
+                add_light_combos(&sc.lights, &mut combos);
             }
             let skinned = k == 0 && puppet_data.is_some();
             if skinned {
@@ -2494,7 +2666,21 @@ impl Renderer {
                     let ib = gpu.buffer(bytes(&indices), vk::BufferUsageFlags::INDEX_BUFFER)?;
                     let f_bones = sh.ubo_fields.iter().find(|f| f.name == "g_Bones").cloned();
                     let f_bones_alpha = sh.ubo_fields.iter().find(|f| f.name == "g_BonesAlpha").cloned();
-                    let caster = if img.cast_shadow { bone_slots(f_bones.as_ref(), f_bones_alpha.as_ref()) } else { None };
+                    let caster = if is_mesh {
+                        if mesh_data.as_ref().is_some_and(|(m, _)| m.cast_shadow) {
+                            if nb > 0 {
+                                bone_slots(f_bones.as_ref(), None)
+                            } else {
+                                Some(BoneSlots { bones: 0, alphas: u32::MAX, count: 0 })
+                            }
+                        } else {
+                            None
+                        }
+                    } else if img.cast_shadow {
+                        bone_slots(f_bones.as_ref(), f_bones_alpha.as_ref())
+                    } else {
+                        None
+                    };
                     Some(PuppetRig {
                         caster,
                         mdl: m_mdl,
@@ -2537,7 +2723,7 @@ impl Renderer {
                     let ib = gpu.buffer(bytes(&mesh.indices), vk::BufferUsageFlags::INDEX_BUFFER)?;
                     Some(PassMesh::Static(StaticMesh { vb, ib, index_count: mesh.indices.len() as u32, cast_shadow: m.cast_shadow }))
                 }
-                Some((_, None)) => Some(PassMesh::Skinned),
+                Some((m, None)) => Some(PassMesh::Skinned { cast_shadow: m.cast_shadow }),
                 None => None,
             };
             ubo_bytes[ubo_off..ubo_off + sh.ubo_size].copy_from_slice(&ubo_init);
@@ -2625,6 +2811,7 @@ impl Renderer {
                 fx_id: sp.fx_id,
                 fx_fields,
                 light_fields,
+                primary_material,
                 size: pass_size,
                 fullscreen_passthrough: img.fullscreen && img.passthrough,
                 slots,
@@ -2706,11 +2893,31 @@ impl Renderer {
                         d.cmd_draw_indexed(cb, m.index_count, 1, 0, 0, 0);
                     }
                 }
+                if let Some((layout, pipe)) = sh.skinned {
+                    d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, pipe);
+                    for (di, dr) in self.draws.iter().enumerate() {
+                        let Draw::ImageLayer { world_visible: true, passes, .. } = dr else { continue };
+                        for p in passes {
+                            let (Some(PassMesh::Skinned { cast_shadow: true }), Some(rig)) = (&p.mesh, &p.rig) else { continue };
+                            let Some(bones) = rig.caster else { continue };
+                            let world = p.model * anchors[di] * Mat4::from_scale(Vec3::new(p.size[0], p.size[1], 1.0));
+                            let push = skinned_caster_push(v.vp * world, bones);
+                            d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::GRAPHICS, layout, 0, &[self.ubo_set], &[p.ubo_off as u32]);
+                            d.cmd_push_constants(cb, layout, vk::ShaderStageFlags::VERTEX, 0, bytes(std::slice::from_ref(&push)));
+                            d.cmd_bind_vertex_buffers(cb, 0, &[rig.vb.0], &[0]);
+                            d.cmd_bind_index_buffer(cb, rig.ib.0, 0, vk::IndexType::UINT16);
+                            d.cmd_draw_indexed(cb, rig.index_count, 1, 0, 0, 0);
+                        }
+                    }
+                }
                 let Some((layout, pipe)) = sh.image else { continue };
                 d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, pipe);
                 for (di, dr) in self.draws.iter().enumerate() {
                     let Draw::ImageLayer { world_visible: true, alpha, manual_tex_frame, passes, .. } = dr else { continue };
                     for p in passes {
+                        if p.mesh.is_some() {
+                            continue;
+                        }
                         let (Some(rig), Some(TexRef::Asset(ti))) = (&p.rig, &p.slots[0]) else { continue };
                         let Some(bones) = rig.caster else { continue };
                         let t = &self.texs[*ti];
@@ -2937,7 +3144,7 @@ impl Renderer {
             self.scene_format = self.format;
             self.halve_textures = false;
             if let Some(s) = self.shadow.take() {
-                for (layout, pipe) in s.image.into_iter().chain([(s.layout, s.pipe)]) {
+                for (layout, pipe) in s.image.into_iter().chain(s.skinned).chain([(s.layout, s.pipe)]) {
                     d.destroy_pipeline(pipe, None);
                     d.destroy_pipeline_layout(layout, None);
                 }
@@ -2965,6 +3172,10 @@ impl Renderer {
         self.audio_zero_pending = false;
         self.scripts = None;
         self.timelines = None;
+        self.camera_rig = None;
+        self.fade_set = vk::DescriptorSet::null();
+        self.fade_alpha = 0.0;
+        self.camera_layer_frame = None;
         self.sound_cmds.clear();
         self.sound_props.clear();
         self.media = None;
@@ -3070,6 +3281,54 @@ impl Renderer {
         }
     }
 
+    fn apply_camera_frame(&mut self, frame: crate::camera_path::CameraFrame) {
+        if self.scene_camera.is_some() {
+            self.camera = frame.camera.or(self.scene_camera);
+            self.cam_fov = frame.fov.unwrap_or(self.scene_fov);
+        } else {
+            self.zoom = frame.zoom.unwrap_or(self.scene_zoom);
+        }
+        self.fade_alpha = frame.fade_alpha;
+    }
+
+    fn update_effective_camera(&mut self, dt: f32, advance: bool) {
+        let tod = Some(crate::playlist::today() as f32);
+        if self.scripts.is_none() {
+            if let Some(rig) = self.camera_rig.as_mut() {
+                rig.sync_visibility(&self.meta_state);
+                let frame = if advance { rig.step_with_tod(dt, tod) } else { rig.sample_current() };
+                self.apply_camera_frame(frame);
+            }
+        } else if let Some(frame) = self.camera_layer_frame {
+            self.apply_camera_frame(frame);
+        } else if let Some(frame) = self.camera_rig.as_mut().and_then(|r| if advance { r.step_legacy_with_tod(dt, tod) } else { r.sample_legacy() }) {
+            self.apply_camera_frame(frame);
+        } else {
+            self.camera = self.scene_camera;
+            self.cam_fov = self.scene_fov;
+            self.zoom = self.scene_zoom;
+            self.fade_alpha = 0.0;
+        }
+    }
+
+    unsafe fn draw_fade(&self, d: &ash::Device, cb: vk::CommandBuffer, rect: vk::Rect2D) {
+        if self.fade_set == vk::DescriptorSet::null() {
+            return;
+        }
+        let Some(push) = fade_overlay_push(self.fade_color, self.fade_alpha) else {
+            return;
+        };
+        unsafe {
+            d.cmd_set_viewport(cb, 0, &[viewport(rect)]);
+            d.cmd_set_scissor(cb, 0, &[rect]);
+            d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, self.fade_pipe);
+            d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::GRAPHICS, self.refract_layout, 0, &[self.fade_set], &[]);
+            d.cmd_push_constants(cb, self.refract_layout, vk::ShaderStageFlags::VERTEX, 0, bytes(std::slice::from_ref(&push)));
+            d.cmd_bind_vertex_buffers(cb, 0, &[self.quad_ndc.0], &[0]);
+            d.cmd_draw(cb, 6, 1, 0, 0);
+        }
+    }
+
     fn apply_patch(&mut self, gpu: &Gpu, patch: &ScriptPatch) {
         self.sound_cmds.extend_from_slice(&patch.sounds);
         self.sound_props.extend_from_slice(&patch.sound_props);
@@ -3089,15 +3348,16 @@ impl Renderer {
                 m.destroy(&gpu.device);
             }
         }
-        // only a scene drawn in 3D has a camera for scripts to move; a 2D scene keeps its 2D camera
-        if self.camera.is_some() {
+        // Always update base scene camera/fov even while a camera layer is active so deactivating restores them.
+        if self.scene_camera.is_some() {
             if let Some(c) = patch.camera {
-                self.camera = Some(c);
+                self.scene_camera = Some(c);
             }
             if let Some(f) = patch.fov {
-                self.cam_fov = f;
+                self.scene_fov = f;
             }
         }
+        self.camera_layer_frame = patch.camera_layer;
         let mut dirty_ids: Vec<i64> = Vec::with_capacity(patch.layers.len() + patch.parents.len());
         let mut lights_dirty = false;
         if let Some(order) = &patch.order {
@@ -3244,17 +3504,32 @@ impl Renderer {
         if lights_dirty && !self.ubo_ptr.is_null() {
             let u = shader::light_uniforms(&self.lights);
             for dr in &self.draws {
-                let Draw::ImageLayer { passes, .. } = dr else { continue };
-                for p in passes {
-                    if p.light_fields.iter().all(Option::is_none) {
-                        continue;
-                    }
-                    let dst_slice = unsafe { std::slice::from_raw_parts_mut(self.ubo_ptr.add(p.ubo_off), p.ubo_init.len()) };
-                    for (name, vals) in &u {
-                        if let Some(fld) = LIGHT_COLOR_UNIFORMS.iter().position(|n| n == name).and_then(|i| p.light_fields[i].as_ref()) {
-                            write_field_slice(dst_slice, fld, vals);
+                match dr {
+                    Draw::ImageLayer { passes, .. } => {
+                        for p in passes {
+                            if p.light_fields.iter().all(Option::is_none) {
+                                continue;
+                            }
+                            let dst_slice = unsafe { std::slice::from_raw_parts_mut(self.ubo_ptr.add(p.ubo_off), p.ubo_init.len()) };
+                            for (name, vals) in &u {
+                                if let Some(fld) = LIGHT_COLOR_UNIFORMS.iter().position(|n| n == name).and_then(|i| p.light_fields[i].as_ref()) {
+                                    write_field_slice(dst_slice, fld, vals);
+                                }
+                            }
                         }
                     }
+                    Draw::Particles { lit: Some(lp), .. } => {
+                        if lp.light_fields.iter().all(Option::is_none) {
+                            continue;
+                        }
+                        let dst_slice = unsafe { std::slice::from_raw_parts_mut(self.ubo_ptr.add(lp.ubo_off), lp.ubo_size) };
+                        for (name, vals) in &u {
+                            if let Some(fld) = LIGHT_COLOR_UNIFORMS.iter().position(|n| n == name).and_then(|i| lp.light_fields[i].as_ref()) {
+                                write_field_slice(dst_slice, fld, vals);
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -3303,7 +3578,7 @@ impl Renderer {
                         if let Draw::ImageLayer { passes, .. } = &self.draws[di] {
                             for p in passes {
                                 // a model's own material constants come as MATERIAL_PASS
-                                if p.fx_id == Some((fp.fx_idx, fp.pass_idx)) || (p.mesh.is_some() && fp.fx_idx == scene::MATERIAL_PASS) {
+                                if p.fx_id == Some((fp.fx_idx, fp.pass_idx)) || (p.mesh.is_some() && p.primary_material && fp.fx_idx == scene::MATERIAL_PASS) {
                                     if let Some((_, fld)) = p.fx_fields.iter().find(|(k, _)| k.eq_ignore_ascii_case(&fp.name)) {
                                         unsafe {
                                             let dst_slice = std::slice::from_raw_parts_mut(self.ubo_ptr.add(p.ubo_off), p.ubo_init.len());
@@ -3504,8 +3779,10 @@ impl Renderer {
     fn build_particle_node(
         &mut self,
         gpu: &Gpu,
+        sc: &Scene,
         assets: &Assets,
         cache: &mut HashMap<String, usize>,
+        ubo_bytes: &mut Vec<u8>,
         p: &scene::Particles,
         sys: &Value,
         mat: &Option<Material>,
@@ -3520,12 +3797,136 @@ impl Renderer {
         let idx = *seq;
         *seq += 1;
         let Some(mat) = mat else { return Ok(()) };
-        let name = mat.textures.first().cloned().unwrap_or_else(|| "util/white".into());
+        let name = mat.textures.first().filter(|s| !s.is_empty()).cloned().unwrap_or_else(|| "util/white".into());
         let Some(tex) = self.texture(gpu, assets, cache, &name) else {
             self.notes.push(format!("particles '{}': texture {name} not loadable", p.name));
             return Ok(());
         };
-        let norm_tex = if mat.refract {
+        let seed = ((p.id as u64) << 16) | (idx & 0xFFFF);
+        let template = Sim::new(sys, &p.over, seed);
+        for u in &template.unknown {
+            self.notes.push(format!("particles '{}': block '{u}' not simulated yet", p.name));
+        }
+
+        let lit = if particle_is_lit(mat) {
+            let mut slots: [Option<TexRef>; FX_SLOTS] = std::array::from_fn(|_| None);
+            slots[0] = Some(TexRef::Asset(tex));
+            let mut bound_slots = vec![(0usize, self.texs[tex].components)];
+            for (si, tname) in mat.textures.iter().enumerate().skip(1).take(FX_SLOTS - 1) {
+                if !tname.is_empty()
+                    && let Some(ti) = self.texture(gpu, assets, cache, tname)
+                {
+                    slots[si] = Some(TexRef::Asset(ti));
+                    bound_slots.push((si, self.texs[ti].components));
+                }
+            }
+            let fmt0 = self.texs[tex].fmt_code;
+            let fmt1 = match slots[1] {
+                Some(TexRef::Asset(ti)) => self.texs[ti].fmt_code,
+                _ => 0,
+            };
+            let shader_name = particle_shader_name(&mat.shader, template.renderer);
+            let combos = particle_lit_combos(mat, &sc.lights, self.hdr.is_some());
+            match shader::compile_particle_shader(assets, shader_name, &combos, &bound_slots, fmt0, fmt1) {
+                Ok(sh) if sh.ubo_size as u64 > gpu.max_ubo_range() => {
+                    self.notes.push(format!(
+                        "particles '{}': lit shader '{}' needs {} bytes of uniforms (limit {}); drawing unlit",
+                        p.name, shader_name, sh.ubo_size, gpu.max_ubo_range()
+                    ));
+                    None
+                }
+                Ok(sh) => {
+                    let mut needs_full_fb = false;
+                    for (di, dn) in &sh.default_textures {
+                        if *di >= FX_SLOTS || slots[*di].is_some() {
+                            continue;
+                        }
+                        if dn == "_rt_FullFrameBuffer" || dn == "_rt_MipMappedFrameBuffer" {
+                            slots[*di] = Some(TexRef::FullFb);
+                            needs_full_fb = true;
+                        } else if dn == "_rt_shadowAtlas" {
+                            slots[*di] = Some(TexRef::ShadowAtlas);
+                        } else if dn == "_alias_lightCookie" {
+                            if let Some(cookie) = light_cookie(&self.lights).map(str::to_string)
+                                && let Some(ci) = self.texture(gpu, assets, cache, &cookie).or_else(|| self.texture(gpu, assets, cache, scene::DEFAULT_COOKIE))
+                            {
+                                cache.insert(cookie, ci);
+                                slots[*di] = Some(TexRef::Asset(ci));
+                            }
+                        } else if !dn.starts_with("_alias_") && !dn.starts_with("_rt_") {
+                            slots[*di] = self.texture(gpu, assets, cache, dn).map(TexRef::Asset);
+                        }
+                    }
+                    let depth_cull = (mat.depth_test || mat.depth_write || mat.cull).then_some((mat.depth_test, mat.depth_write, mat.cull));
+                    match self.fx_pipeline(gpu, self.scene_format, &sh.vert_spv, &sh.frag_spv, mat.blend, false, VertexLayout::ParticleInst, depth_cull, self.msaa_samples) {
+                        Ok(pipeline) => match unsafe { d.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(self.pool).set_layouts(&[self.fx_set_layout])) } {
+                            Ok(sets) => {
+                                let desc_set = sets[0];
+                                self.needs_full_fb |= needs_full_fb;
+                                self.needs_depth |= mat.depth_test || mat.depth_write;
+                                let align = gpu.ubo_align as usize;
+                                let aligned = sh.ubo_size.next_multiple_of(align);
+                                let ubo_off = ubo_bytes.len();
+                                ubo_bytes.resize(ubo_off + aligned, 0);
+                                let mut ubo_init = vec![0u8; sh.ubo_size];
+                                write_particle_static_uniforms(&sh, &mut ubo_init, sc.ambient, sc.skylight, &sc.lights, &mat.constants, self.texs[tex].uv, &slots);
+                                for (si, tr) in slots.iter().enumerate() {
+                                    if let Some(TexRef::Asset(ti)) = tr {
+                                        sh.write_f32(&mut ubo_init, &format!("g_Texture{si}Resolution"), &self.texs[*ti].res);
+                                    }
+                                }
+                                ubo_bytes[ubo_off..ubo_off + sh.ubo_size].copy_from_slice(&ubo_init);
+                                let find_f = |n: &str| sh.ubo_fields.iter().find(|f| f.name == n).cloned();
+                                Some(Box::new(LitParticlePass {
+                                    pipeline,
+                                    desc_set,
+                                    desc_gen: u64::MAX,
+                                    slots,
+                                    ubo_off,
+                                    ubo_size: sh.ubo_size,
+                                    needs_full_fb,
+                                    depth_cull,
+                                    f_mvp: find_f("g_ModelViewProjectionMatrix"),
+                                    f_model: find_f("g_ModelMatrix"),
+                                    f_eye: find_f("g_EyePosition"),
+                                    f_orient_right: find_f("g_OrientationRight"),
+                                    f_orient_up: find_f("g_OrientationUp"),
+                                    f_view_right: find_f("g_ViewRight"),
+                                    f_view_up: find_f("g_ViewUp"),
+                                    f_color_scale: find_f("g_ParticleColorScale"),
+                                    f_shadow_proj: find_f("g_LFeature_ShadowProjection"),
+                                    f_time: find_f("g_Time"),
+                                    f_screen: find_f("g_Screen"),
+                                    light_fields: LIGHT_COLOR_UNIFORMS.map(find_f),
+                                    is_sprite: matches!(template.renderer, particles::Renderer::Sprite),
+                                }))
+                            }
+                            Err(e) => {
+                                self.notes.push(format!("particles '{}': lit descriptor set failed ({e}); drawing unlit", p.name));
+                                None
+                            }
+                        },
+                        Err(e) => {
+                            self.notes.push(format!("particles '{}': lit pipeline failed ({e}); drawing unlit", p.name));
+                            None
+                        }
+                    }
+                }
+                Err(e) => {
+                    self.notes.push(format!(
+                        "particles '{}': lit shader '{}' failed ({}); drawing unlit",
+                        p.name,
+                        shader_name,
+                        e.split("--- source ---").next().unwrap_or(&e).trim()
+                    ));
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        let norm_tex = if lit.is_none() && mat.refract {
             self.needs_full_fb = true;
             let nname = mat.textures.get(1).filter(|s| !s.is_empty()).map(String::as_str).unwrap_or("util/flatnormal");
             let ni = self.texture(gpu, assets, cache, nname).unwrap_or(tex);
@@ -3534,11 +3935,6 @@ impl Renderer {
         } else {
             None
         };
-        let seed = ((p.id as u64) << 16) | (idx & 0xFFFF);
-        let template = Sim::new(sys, &p.over, seed);
-        for u in &template.unknown {
-            self.notes.push(format!("particles '{}': block '{u}' not simulated yet", p.name));
-        }
         let flags = template.flags;
         let brightness = template.brightness;
         let uses_cursor = template.uses_cursor();
@@ -3597,6 +3993,7 @@ impl Renderer {
             count: 0,
             spawned: vec![],
             dead: vec![],
+            lit,
         });
         for ch in children {
             match ch.kind {
@@ -3607,11 +4004,11 @@ impl Renderer {
                     }
                     let c_offset = scene::fold_xform(local_offset, ch.xform);
                     let c_xf = scene::fold_xform(xf, ch.xform);
-                    self.build_particle_node(gpu, assets, cache, p, &ch.system, &ch.material, c_xf, c_offset, None, None, &ch.children, seq)?;
+                    self.build_particle_node(gpu, sc, assets, cache, ubo_bytes, p, &ch.system, &ch.material, c_xf, c_offset, None, None, &ch.children, seq)?;
                 }
                 ParticleChildKind::EventFollow | ParticleChildKind::EventSpawn | ParticleChildKind::EventDeath => {
                     // Event children operate in their parent draw's coordinate space.
-                    self.build_particle_node(gpu, assets, cache, p, &ch.system, &ch.material, xf, local_offset, Some(di), Some(ch), &ch.children, seq)?;
+                    self.build_particle_node(gpu, sc, assets, cache, ubo_bytes, p, &ch.system, &ch.material, xf, local_offset, Some(di), Some(ch), &ch.children, seq)?;
                 }
             }
         }
@@ -3773,11 +4170,12 @@ impl Renderer {
                     [0.0, 0.0, 1.0, 1.0]
                 };
                 let uv = [base[0], base[1] + inst.v_span[0] * base[3], base[2], base[3] * inst.v_span[1]];
+                let fin = |x: f32, d: f32| if x.is_finite() { x } else { d };
                 let o = i * 16;
-                dst[o..o + 4].copy_from_slice(&[inst.pos[0], inst.pos[1], inst.pos[2], inst.rot]);
-                dst[o + 4..o + 8].copy_from_slice(&[inst.size[0], inst.size[1], 0.0, 0.0]);
-                dst[o + 8..o + 12].copy_from_slice(&inst.color);
-                dst[o + 12..o + 16].copy_from_slice(&uv);
+                dst[o..o + 4].copy_from_slice(&[fin(inst.pos[0], 0.0), fin(inst.pos[1], 0.0), fin(inst.pos[2], 0.0), fin(inst.rot, 0.0)]);
+                dst[o + 4..o + 8].copy_from_slice(&[fin(inst.size[0], 0.0), fin(inst.size[1], 0.0), 0.0, 0.0]);
+                dst[o + 8..o + 12].copy_from_slice(&[fin(inst.color[0], 0.0), fin(inst.color[1], 0.0), fin(inst.color[2], 0.0), fin(inst.color[3], 0.0)]);
+                dst[o + 12..o + 16].copy_from_slice(&[fin(uv[0], 0.0), fin(uv[1], 0.0), fin(uv[2], 1.0), fin(uv[3], 1.0)]);
             }
             *count = n as u32;
         }
@@ -4046,7 +4444,7 @@ impl Renderer {
             tl_patch.alignments = patch.alignments;
             tl_patch.parents = patch.parents;
             tl_patch.fx_vis = patch.fx_vis;
-            (tl_patch.camera, tl_patch.fov) = (patch.camera, patch.fov);
+            (tl_patch.camera, tl_patch.fov, tl_patch.camera_layer) = (patch.camera, patch.fov, patch.camera_layer);
             tl_patch.model_verts = patch.model_verts;
             tl_patch.order = patch.order;
             tl_patch.freed_models = patch.freed_models;
@@ -4055,6 +4453,7 @@ impl Renderer {
         if self.scripts.is_some() || self.timelines.is_some() {
             self.apply_patch(gpu, &tl_patch);
         }
+        self.update_effective_camera(dt, true);
         let persp = self.persp_view(out_sz, place_n, flip, px, shake);
         let _ = self.ensure_targets(gpu, full, extent);
         let msaa_active = self.msaa_samples != vk::SampleCountFlags::TYPE_1;
@@ -4385,7 +4784,7 @@ impl Renderer {
                                         }
                                     }
                                     // a skinned model has a rig, drawn above
-                                    Some(PassMesh::Skinned) => {}
+                                    Some(PassMesh::Skinned { .. }) => {}
                                     None => {
                                         d.cmd_bind_vertex_buffers(cb, 0, &[vb], &[0]);
                                         d.cmd_draw(cb, 6, 1, 0, 0);
@@ -4409,8 +4808,106 @@ impl Renderer {
                             }
                         }
                     }
-                    Draw::Particles { world_visible, tex, norm_tex, refract_amount, xform, flags, overbright, brightness, blend, buf, count, .. } => {
+                    Draw::Particles { world_visible, tex, norm_tex, refract_amount, xform, flags, overbright, brightness, blend, buf, count, lit, .. } => {
                         if !*world_visible || *count == 0 {
+                            continue;
+                        }
+                        if let Some(lp) = lit {
+                            if lp.needs_full_fb
+                                && let Some(full_fb) = &self.full_fb
+                            {
+                                end_scene(d, &mut in_scene_rp);
+                                resolve_scene(d, &mut msaa_dirty, &mut scene_dst_layout);
+                                gvk::copy_image(d, cb, scene_img, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, full_fb.image, vk::ImageLayout::UNDEFINED, rect);
+                            }
+                            if lp.desc_gen != self.target_gen {
+                                let mut writes = [vk::DescriptorImageInfo::default(); FX_SLOTS];
+                                for s in 0..FX_SLOTS {
+                                    let (view, sampler) = match &lp.slots[s] {
+                                        Some(TexRef::Asset(ti)) => {
+                                            let t = &self.texs[*ti];
+                                            (t.images[0].view, self.samplers[t.sampler])
+                                        }
+                                        Some(TexRef::FullFb) => (self.full_fb.as_ref().map_or(self.dummy.view, |t| t.view), self.samplers[2]),
+                                        Some(TexRef::ShadowAtlas) => self.shadow.as_ref().map_or((self.dummy.view, self.samplers[2]), |s| (s.atlas.view, s.sampler)),
+                                        _ => (self.dummy.view, self.samplers[2]),
+                                    };
+                                    writes[s] = vk::DescriptorImageInfo::default().sampler(sampler).image_view(view).image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+                                }
+                                let wd: Vec<_> = (0..FX_SLOTS).map(|s| vk::WriteDescriptorSet::default().dst_set(lp.desc_set).dst_binding(s as u32).descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(std::slice::from_ref(&writes[s]))).collect();
+                                d.update_descriptor_sets(&wd, &[]);
+                                lp.desc_gen = self.target_gen;
+                            }
+                            let par = pars.get(di).copied().unwrap_or(Mat4::IDENTITY);
+                            let use_depth = lp.depth_cull.is_some_and(|(dt, dw, _)| dt || dw);
+                            let pv = particle_lighting_view(self.ortho, self.scene_size, out_sz, place_n, vp, par, &persp, ortho_eye, self.fov, persp_shake, *flags, *xform, use_depth, lp.is_sprite);
+                            let hdr_bright = layer_brightness(*brightness, self.hdr.is_some());
+                            let hdr_bright = if hdr_bright.is_finite() { hdr_bright } else { 1.0 };
+                            if !self.ubo_ptr.is_null() {
+                                let dst_slice = std::slice::from_raw_parts_mut(self.ubo_ptr.add(lp.ubo_off), lp.ubo_size);
+                                let wr = |buf: &mut [u8], f: &Option<UboField>, vals: &[f32]| {
+                                    if let Some(fld) = f {
+                                        write_field_slice(buf, fld, vals);
+                                    }
+                                };
+                                wr(dst_slice, &lp.f_mvp, &pv.mvp.to_cols_array());
+                                wr(dst_slice, &lp.f_model, &pv.model.to_cols_array());
+                                wr(dst_slice, &lp.f_eye, &pv.eye.to_array());
+                                wr(dst_slice, &lp.f_orient_right, &pv.orient_right.to_array());
+                                wr(dst_slice, &lp.f_orient_up, &pv.orient_up.to_array());
+                                wr(dst_slice, &lp.f_view_right, &pv.view_right.to_array());
+                                wr(dst_slice, &lp.f_view_up, &pv.view_up.to_array());
+                                wr(dst_slice, &lp.f_color_scale, &[hdr_bright, hdr_bright, hdr_bright, 1.0]);
+                                wr(dst_slice, &lp.f_shadow_proj, &shadow_proj);
+                                wr(dst_slice, &lp.f_time, &[time]);
+                                wr(dst_slice, &lp.f_screen, &[px[0], px[1], px[0] / px[1].max(1.0)]);
+                            }
+                            let depth_fb = use_depth.then_some(self.depth_fb.as_ref());
+                            if lp.depth_cull.is_some() {
+                                if matches!(depth_fb, Some(None)) {
+                                    continue;
+                                }
+                                if !scene_cleared {
+                                    begin_scene(d, &mut scene_cleared, &mut in_scene_rp, &mut msaa_dirty);
+                                }
+                                end_scene(d, &mut in_scene_rp);
+                                let att = [vk::RenderingAttachmentInfo::default()
+                                    .image_view(draw_view)
+                                    .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                                    .load_op(vk::AttachmentLoadOp::LOAD)
+                                    .store_op(vk::AttachmentStoreOp::STORE)];
+                                let area = vk::Rect2D { offset: vk::Offset2D::default(), extent: full };
+                                let mut datt = vk::RenderingAttachmentInfo::default();
+                                if let Some(Some(t)) = depth_fb {
+                                    let from = if depth_cleared { vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL } else { vk::ImageLayout::UNDEFINED };
+                                    gvk::depth_barrier(d, cb, t.image, from);
+                                    datt = datt
+                                        .image_view(t.view)
+                                        .image_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL)
+                                        .load_op(if depth_cleared { vk::AttachmentLoadOp::LOAD } else { vk::AttachmentLoadOp::CLEAR })
+                                        .store_op(vk::AttachmentStoreOp::STORE)
+                                        .clear_value(vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: 1.0, stencil: 0 } });
+                                    depth_cleared = true;
+                                }
+                                let info = vk::RenderingInfo::default().render_area(area).layer_count(1).color_attachments(&att);
+                                d.cmd_begin_rendering(cb, &if depth_fb.is_some() { info.depth_attachment(&datt) } else { info });
+                                d.cmd_set_viewport(cb, 0, &[viewport(rect)]);
+                                d.cmd_set_scissor(cb, 0, &[rect]);
+                                // lwpe_corners is counter-clockwise (like 3D meshes); face_model is IDENTITY for 3D & flags&4
+                                d.cmd_set_front_face(cb, persp_front_face(pv.face_vp, pv.face_model, true));
+                                if msaa_active {
+                                    msaa_dirty = true;
+                                }
+                            } else {
+                                begin_scene(d, &mut scene_cleared, &mut in_scene_rp, &mut msaa_dirty);
+                            }
+                            d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, lp.pipeline);
+                            d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::GRAPHICS, self.fx_layout, 0, &[lp.desc_set, self.ubo_set], &[lp.ubo_off as u32]);
+                            d.cmd_bind_vertex_buffers(cb, 0, &[*buf], &[0]);
+                            d.cmd_draw(cb, 6, *count, 0, 0);
+                            if lp.depth_cull.is_some() {
+                                d.cmd_end_rendering(cb);
+                            }
                             continue;
                         }
                         let light = *overbright * if self.hdr.is_some() { *brightness } else { 1.0 };
@@ -4528,20 +5025,44 @@ impl Renderer {
                 d.cmd_push_constants(cb, self.refract_layout, vk::ShaderStageFlags::VERTEX, 0, bytes(std::slice::from_ref(&push)));
                 d.cmd_bind_vertex_buffers(cb, 0, &[self.quad_ndc.0], &[0]);
                 d.cmd_draw(cb, 6, 1, 0, 0);
+                self.draw_fade(d, cb, rect);
                 d.cmd_end_rendering(cb);
                 present(d, cb, swap_image, [vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, to], full, rect, strip);
-            } else if scene_img != swap_image {
-                gvk::barrier(d, cb, scene_img, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, 1);
-                gvk::barrier(d, cb, swap_image, vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL, 1);
-                let sub = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
-                let region = [vk::ImageCopy::default().src_subresource(sub).dst_subresource(sub).extent(vk::Extent3D { width: full.width, height: full.height, depth: 1 })];
-                d.cmd_copy_image(cb, scene_img, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, swap_image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &region);
-                present(d, cb, swap_image, [vk::ImageLayout::TRANSFER_DST_OPTIMAL, to], full, rect, strip);
             } else {
-                present(d, cb, swap_image, [vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, to], full, rect, strip);
+                if self.fade_set != vk::DescriptorSet::null() && self.fade_alpha > 0.0 {
+                    let att = [vk::RenderingAttachmentInfo::default().image_view(scene_view).image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL).load_op(vk::AttachmentLoadOp::LOAD).store_op(vk::AttachmentStoreOp::STORE)];
+                    let area = vk::Rect2D { offset: vk::Offset2D::default(), extent: full };
+                    d.cmd_begin_rendering(cb, &vk::RenderingInfo::default().render_area(area).layer_count(1).color_attachments(&att));
+                    self.draw_fade(d, cb, rect);
+                    d.cmd_end_rendering(cb);
+                }
+                if scene_img != swap_image {
+                    gvk::barrier(d, cb, scene_img, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, 1);
+                    gvk::barrier(d, cb, swap_image, vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL, 1);
+                    let sub = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
+                    let region = [vk::ImageCopy::default().src_subresource(sub).dst_subresource(sub).extent(vk::Extent3D { width: full.width, height: full.height, depth: 1 })];
+                    d.cmd_copy_image(cb, scene_img, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, swap_image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &region);
+                    present(d, cb, swap_image, [vk::ImageLayout::TRANSFER_DST_OPTIMAL, to], full, rect, strip);
+                } else {
+                    present(d, cb, swap_image, [vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, to], full, rect, strip);
+                }
             }
         }
     }
+}
+
+/// Push constants for the translucent fullscreen camera-fade overlay (`video.frag` mode 2 with `dummy` white texture).
+fn fade_overlay_push(fade_color: [f32; 3], fade_alpha: f32) -> Option<Push> {
+    if !fade_alpha.is_finite() || fade_alpha <= 0.0 {
+        return None;
+    }
+    Some(Push {
+        mvp: Mat4::IDENTITY.to_cols_array(),
+        uv: [0.0; 4],
+        color: [fade_color[0], fade_color[1], fade_color[2], fade_alpha.clamp(0.0, 1.0)],
+        size: [1.0, 1.0],
+        extra: [0.0, 2.0],
+    })
 }
 
 unsafe fn begin_offscreen(d: &ash::Device, cb: vk::CommandBuffer, tgt: &Texture, ext: vk::Extent2D, load: vk::AttachmentLoadOp) {
@@ -4713,6 +5234,211 @@ fn write_static_uniforms(
     };
     apply_consts(mat_c, buf);
     apply_consts(ov_c, buf);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_particle_static_uniforms(
+    sh: &CompiledShader,
+    buf: &mut [u8],
+    ambient: [f32; 3],
+    skylight: [f32; 3],
+    lights: &[Light],
+    mat_c: &[(String, Value)],
+    tex0_uv: [f32; 4],
+    slots: &[Option<TexRef>; FX_SLOTS],
+) {
+    sh.write_f32(buf, "g_LightAmbientColor", &ambient);
+    sh.write_f32(buf, "g_LightSkylightColor", &skylight);
+    for (name, vals) in shader::light_uniforms(lights) {
+        sh.write_f32(buf, name, &vals);
+    }
+    let tiles = shader::shadow_tiles(lights);
+    if tiles > 0 {
+        let [w, h] = shadow_atlas_size(tiles).map(|v| v as f32);
+        let texel = [1.0 / w, 1.0 / h, w, h];
+        for (si, tr) in slots.iter().enumerate() {
+            if matches!(tr, Some(TexRef::ShadowAtlas)) {
+                sh.write_f32(buf, &format!("g_Texture{si}Texel"), &texel);
+            }
+        }
+    }
+    let ident3 = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+    let ident4 = Mat4::IDENTITY.to_cols_array();
+    sh.write_f32(buf, "g_Brightness", &[1.0]);
+    sh.write_f32(buf, "g_UserAlpha", &[1.0]);
+    sh.write_f32(buf, "g_Alpha", &[1.0]);
+    sh.write_f32(buf, "g_Color", &[1.0, 1.0, 1.0]);
+    sh.write_f32(buf, "g_Color4", &[1.0, 1.0, 1.0, 1.0]);
+    sh.write_f32(buf, "g_CompositeColor", &[1.0, 1.0, 1.0]);
+    sh.write_f32(buf, "g_TextureReductionScale", &[1.0]);
+    sh.write_f32(buf, "g_NormalModelMatrix", &ident3);
+    sh.write_f32(buf, "g_ModelMatrix", &ident4);
+    sh.write_f32(buf, "g_ModelViewProjectionMatrix", &ident4);
+    sh.write_f32(buf, "g_EyePosition", &[0.0, 0.0, 1000.0]);
+    sh.write_f32(buf, "g_OrientationRight", &[1.0, 0.0, 0.0]);
+    sh.write_f32(buf, "g_OrientationUp", &[0.0, 1.0, 0.0]);
+    sh.write_f32(buf, "g_ViewRight", &[1.0, 0.0, 0.0]);
+    sh.write_f32(buf, "g_ViewUp", &[0.0, 1.0, 0.0]);
+    sh.write_f32(buf, "g_Texture0UvRect", &tex0_uv);
+    sh.write_f32(buf, "g_ParticleColorScale", &[1.0, 1.0, 1.0, 1.0]);
+    for p in &sh.params {
+        if !p.default.is_empty() {
+            sh.write_f32(buf, &p.glsl_name, &p.default);
+        }
+    }
+    for (k, v) in mat_c {
+        let kt = k.trim();
+        if let Some(p) = sh.params.iter().find(|p| p.material_key.trim() == kt)
+            .or_else(|| sh.params.iter().find(|p| p.material_key.trim().eq_ignore_ascii_case(kt)))
+        {
+            let vals = shader::parse_vec(v);
+            if !vals.is_empty() && vals.iter().all(|x| x.is_finite()) {
+                sh.write_f32(buf, &p.glsl_name, &vals);
+            }
+        }
+    }
+}
+
+fn count_particle_nodes(children: &[ParticleChild]) -> usize {
+    children.iter().map(|c| 1 + count_particle_nodes(&c.children)).sum()
+}
+
+fn add_light_combos(lights: &[Light], combos: &mut BTreeMap<String, i32>) {
+    for (kind, key) in [(LightKind::Point, "LIGHTS_POINT"), (LightKind::Spot, "LIGHTS_SPOT"), (LightKind::Tube, "LIGHTS_TUBE"), (LightKind::Directional, "LIGHTS_DIRECTIONAL")] {
+        let n = lights.iter().filter(|l| l.kind == kind).count();
+        if n > 0 {
+            combos.insert(key.into(), n as i32);
+        }
+    }
+    let count = |kind, shadow, cookie| lights.iter().filter(|l| l.kind == kind && l.shadow == shadow && l.cookie.is_some() == cookie).count();
+    for (kind, cookie, key) in [
+        (LightKind::Point, false, "LIGHTS_POINT_SHADOW"),
+        (LightKind::Spot, false, "LIGHTS_SPOT_SHADOW"),
+        (LightKind::Directional, false, "LIGHTS_DIRECTIONAL_SHADOW"),
+        (LightKind::Spot, true, "LIGHTS_SPOT_SHADOW_COOKIE"),
+    ] {
+        let n = count(kind, true, cookie);
+        if n > 0 {
+            // every lit material receives, as in WE; quality 2 is its Shadows setting Medium (9-tap PCF)
+            combos.extend([(key.into(), n as i32), ("LIGHTS_SHADOW_MAPPING".into(), 1), ("LIGHTS_SHADOW_MAPPING_QUALITY".into(), 2)]);
+        }
+    }
+    let n = count(LightKind::Spot, false, true);
+    if n > 0 {
+        combos.insert("LIGHTS_SPOT_COOKIE".into(), n as i32);
+    }
+    if light_cookie(lights).is_some() {
+        combos.insert("LIGHTS_COOKIE".into(), 1);
+    }
+}
+
+fn particle_is_lit(mat: &Material) -> bool {
+    mat.combos.iter().any(|(k, v)| k.eq_ignore_ascii_case("LIGHTING") && *v != 0)
+}
+
+/// Wallpaper Engine overrides `genericparticle` to `genericropeparticle` for rope/ropetrail renderers
+/// (`wallpaper64.exe` `0x1401d0419..0x1401d0430`, `0x1401d236d..0x1401d2391`).
+fn particle_shader_name(mat_shader: &str, renderer: particles::Renderer) -> &str {
+    let is_rope = matches!(renderer, particles::Renderer::Rope { .. } | particles::Renderer::RopeTrail { .. });
+    let base = mat_shader.trim().trim_start_matches("shaders/");
+    if base.is_empty() || base.eq_ignore_ascii_case("genericparticle") {
+        if is_rope { "genericropeparticle" } else { "genericparticle" }
+    } else {
+        base
+    }
+}
+
+fn particle_lit_combos(mat: &Material, lights: &[Light], hdr: bool) -> Vec<(String, i32)> {
+    let mut combos: BTreeMap<String, i32> = BTreeMap::new();
+    for (ck, cv) in &mat.combos {
+        let key = ck.to_ascii_uppercase();
+        if key.starts_with("LIGHTS_")
+            || matches!(
+                key.as_str(),
+                "GS_ENABLED" | "SPRITESHEET" | "SPRITESHEETBLEND" | "SOFTBLENDING" | "DEPTHOFFSET" | "HDR" | "SCENE_ORTHO"
+            )
+        {
+            continue;
+        }
+        combos.insert(key, *cv);
+    }
+    combos.insert("LIGHTING".into(), 1);
+    add_light_combos(lights, &mut combos);
+    if hdr {
+        combos.insert("HDR".into(), 1);
+    }
+    combos.into_iter().collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn particle_lighting_view(
+    ortho: bool,
+    scene: [f32; 2],
+    out: [f32; 2],
+    place_n: Mat4,
+    vp: Mat4,
+    par: Mat4,
+    persp: &PerspView,
+    ortho_eye: Vec3,
+    fov: f32,
+    persp_shake: [f32; 3],
+    flags: u32,
+    x: Xform,
+    use_depth: bool,
+    is_sprite: bool,
+) -> ParticleView {
+    let model = x.matrix();
+    if !ortho {
+        let (orient_right, orient_up, face_model) = if is_sprite {
+            let m3 = glam::Mat3::from_mat4(model);
+            let inv = if m3.determinant().abs() > 1e-8 { m3.inverse() } else { glam::Mat3::IDENTITY };
+            ((inv * persp.right).normalize_or(Vec3::X), (inv * persp.up).normalize_or(Vec3::Y), Mat4::IDENTITY)
+        } else {
+            (Vec3::X, Vec3::Y, model)
+        };
+        ParticleView {
+            mvp: persp.vp * par * model,
+            model,
+            face_vp: persp.face,
+            face_model,
+            eye: persp.eye,
+            orient_right,
+            orient_up,
+            view_right: persp.right,
+            view_up: persp.up,
+        }
+    } else if flags & 4 != 0 {
+        let mvp = place_n * persp_mvp_shaken(scene, out, fov, persp_shake, x);
+        ParticleView {
+            mvp,
+            model,
+            face_vp: mvp,
+            face_model: Mat4::IDENTITY,
+            eye: Vec3::new(scene[0] * 0.5 + persp_shake[0], scene[1] * 0.5 + persp_shake[1], 1000.0 + persp_shake[2]),
+            orient_right: Vec3::X,
+            orient_up: Vec3::Y,
+            view_right: Vec3::X,
+            view_up: Vec3::Y,
+        }
+    } else {
+        let (mvp, lit_model) = if use_depth {
+            (ortho_depth() * vp * model, model)
+        } else {
+            let flat_model = Mat4::from_translation(Vec3::from(x.origin)) * Mat4::from_rotation_z(x.angle) * Mat4::from_scale(Vec3::from(x.scale));
+            (vp * Mat4::from_scale(Vec3::new(1.0, 1.0, 0.0)) * flat_model, flat_model)
+        };
+        ParticleView {
+            mvp,
+            model: lit_model,
+            face_vp: vp,
+            face_model: lit_model,
+            eye: ortho_eye,
+            orient_right: Vec3::X,
+            orient_up: Vec3::Y,
+            view_right: Vec3::X,
+            view_up: Vec3::Y,
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5184,6 +5910,74 @@ fn bone_slots(bones: Option<&UboField>, alphas: Option<&UboField>) -> Option<Bon
     })
 }
 
+/// Pre-parsed submesh passed from `build_model_layer` into `build_layer_draw`.
+enum PreloadedMesh {
+    Static(mdl::Mesh),
+    Skinned(mdl::Mdl, Vec<mdl::Vertex>, Vec<u16>),
+}
+
+/// Descriptor-pool and shadow-pipeline budget computed from a scene's `.mdl` model layers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ModelBudget {
+    /// Additional submeshes beyond the first per model layer.
+    extra_submeshes: usize,
+    /// True if any casting model layer has at least one skinned submesh.
+    skinned_caster: bool,
+}
+
+fn scene_model_budget(layers: &[Layer], assets: &Assets) -> ModelBudget {
+    let mut extra_submeshes = 0usize;
+    let mut skinned_caster = false;
+    for l in layers {
+        let Layer::Image(im) = l else { continue };
+        let Some(scene::Model { mesh: ModelMesh::File(path), cast_shadow, .. }) = &im.model else { continue };
+        let Some(bytes) = assets.read(path) else { continue };
+        let Ok(info) = mdl::inspect(&bytes) else { continue };
+        extra_submeshes = extra_submeshes.saturating_add(info.mesh_count.saturating_sub(1));
+        if *cast_shadow && info.has_skinned {
+            skinned_caster = true;
+        }
+    }
+    ModelBudget { extra_submeshes, skinned_caster }
+}
+
+fn resolve_pass_str<'a>(val: Option<&'a Value>, user_props: &'a HashMap<String, Value>) -> Option<&'a str> {
+    let v = val?;
+    if let Some(s) = v.as_str() {
+        return Some(s);
+    }
+    if let Some(u) = v.get("user").and_then(Value::as_str).and_then(|k| user_props.get(k))
+        && let Some(s) = u.as_str()
+    {
+        return Some(s);
+    }
+    v.get("value").and_then(Value::as_str)
+}
+
+/// Resolves a submesh's material and depth/cull state, matching WE 2.8.42 model defaults:
+/// `depthtest`, `depthwrite`, and `cullmode` default to enabled unless explicitly disabled/`"nocull"`.
+fn submesh_material(assets: &Assets, mat_path: &str, user_props: &HashMap<String, Value>) -> Option<(Material, bool, bool, bool)> {
+    let mat = scene::material(assets, mat_path, user_props)?;
+    let pass = assets.json(mat_path).and_then(|j| j.get("passes")?.get(0).cloned()).unwrap_or(Value::Null);
+    let dt = resolve_pass_str(pass.get("depthtest"), user_props) != Some("disabled");
+    let dw = resolve_pass_str(pass.get("depthwrite"), user_props) != Some("disabled");
+    let cull = resolve_pass_str(pass.get("cullmode"), user_props) != Some("nocull");
+    Some((mat, dt, dw, cull))
+}
+
+/// shadow_skinned.vert's push constants for depth-only skinned 3D model shadows.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SkinnedCasterPush {
+    mvp: [f32; 16],
+    bones: u32,
+    bone_count: u32,
+}
+
+fn skinned_caster_push(mvp: Mat4, bones: BoneSlots) -> SkinnedCasterPush {
+    SkinnedCasterPush { mvp: mvp.to_cols_array(), bones: bones.bones, bone_count: bones.count }
+}
+
 /// shadow_image.vert's push constants; the fragment shader reads `opaque`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -5239,9 +6033,14 @@ fn shadow_atlas_size(tiles: usize) -> [u32; 2] {
     [shader::SHADOW_TILE * tiles as u32, shader::SHADOW_TILE]
 }
 
-/// The shadow atlas and caster pipelines, only for scenes with a shadowed light (which implies a caster). `image_sets` are
-/// the set layouts of the puppets' pipeline: their texture and their lit pass's uniforms.
-fn build_shadows(gpu: &Gpu, lights: &[Light], image_sets: Option<[vk::DescriptorSetLayout; 2]>) -> R<Option<Shadows>> {
+/// The shadow atlas and caster pipelines, only for scenes with a shadowed light (which implies a caster). `skinned_set`
+/// is the lit pass's uniform set layout for skinned 3D models; `image_sets` are the texture and uniform set layouts for puppets.
+fn build_shadows(
+    gpu: &Gpu,
+    lights: &[Light],
+    skinned_set: Option<vk::DescriptorSetLayout>,
+    image_sets: Option<[vk::DescriptorSetLayout; 2]>,
+) -> R<Option<Shadows>> {
     let tiles = shader::shadow_tiles(lights);
     if tiles == 0 {
         return Ok(None);
@@ -5270,27 +6069,46 @@ fn build_shadows(gpu: &Gpu, lights: &[Light], image_sets: Option<[vk::Descriptor
         };
         let mut layout = vk::PipelineLayout::null();
         let mut pipe = vk::Pipeline::null();
+        let mut skin_layout = vk::PipelineLayout::null();
+        let mut skin_pipe = vk::Pipeline::null();
         let mut img_layout = vk::PipelineLayout::null();
-        let res = (|| -> R<Option<(vk::PipelineLayout, vk::Pipeline)>> {
+        let res = (|| -> R<(Option<(vk::PipelineLayout, vk::Pipeline)>, Option<(vk::PipelineLayout, vk::Pipeline)>)> {
             let range = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::VERTEX).size(64)];
             layout = d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&range), None)?;
             let va = [vk::VertexInputAttributeDescription::default().location(0).format(vk::Format::R32G32B32_SFLOAT).offset(0)];
             pipe = caster_pipeline(d, layout, SHADOW_VERT, None, 48, &va)?;
-            match image_sets {
+            let skinned = match skinned_set {
+                Some(ubo) => {
+                    let sets = [ubo];
+                    let range = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::VERTEX).size(size_of::<SkinnedCasterPush>() as u32)];
+                    skin_layout = d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&sets).push_constant_ranges(&range), None)?;
+                    skin_pipe = caster_pipeline(d, skin_layout, SHADOW_SKINNED_VERT, None, size_of::<mdl::Vertex>() as u32, &SKINNED_ATTRIBUTES)?;
+                    Some((skin_layout, skin_pipe))
+                }
+                None => None,
+            };
+            let image = match image_sets {
                 Some(sets) => {
                     let range = [vk::PushConstantRange::default().stage_flags(CASTER_STAGES).size(size_of::<CasterPush>() as u32)];
                     img_layout = d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&sets).push_constant_ranges(&range), None)?;
                     let img_pipe = caster_pipeline(d, img_layout, SHADOW_IMAGE_VERT, Some(SHADOW_IMAGE_FRAG), size_of::<mdl::Vertex>() as u32, &SKINNED_ATTRIBUTES)?;
-                    Ok(Some((img_layout, img_pipe)))
+                    Some((img_layout, img_pipe))
                 }
-                None => Ok(None),
-            }
+                None => None,
+            };
+            Ok((skinned, image))
         })();
         match res {
-            Ok(image) => Ok(Some(Shadows { atlas, sampler, layout, pipe, image })),
+            Ok((skinned, image)) => Ok(Some(Shadows { atlas, sampler, layout, pipe, skinned, image })),
             Err(e) => {
                 if img_layout != vk::PipelineLayout::null() {
                     d.destroy_pipeline_layout(img_layout, None);
+                }
+                if skin_pipe != vk::Pipeline::null() {
+                    d.destroy_pipeline(skin_pipe, None);
+                }
+                if skin_layout != vk::PipelineLayout::null() {
+                    d.destroy_pipeline_layout(skin_layout, None);
                 }
                 if pipe != vk::Pipeline::null() {
                     d.destroy_pipeline(pipe, None);
@@ -5419,8 +6237,10 @@ fn check_mip_sizes(fmt: vk::Format, mips: &[tex::Mip]) -> R<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{light_cookie, bone_slots, clear_stray_bones, ortho_depth, ortho_eye, layer_view, pass_transform, PerspView, caster_push, tex_frame, BoneSlots, CasterPush, SHADOW_IMAGE_FRAG, SHADOW_IMAGE_VERT, SKINNED_ATTRIBUTES, custom_view_proj_3d, proj_3d, event_to_parent, image_model, is_morph_slot, keep_full_texture_path, layer_brightness, layer_color, layer_local_persp, layer_writes, normal_matrix, particle_cursor_local, particle_mvp, pass0_blend, passthrough_blend, persp_front_face, persp_mvp_shaken, resolve_shape_quad_points, scene_auto_projection, shadow_atlas_size, shadow_scissor, shadow_views, ShadowView, shape_quad_verts, texture_uv_and_res, Align, bloom_sizes, hdr_bloom_sizes, hdr_passes, hdr_threshold, front_face, model_view_proj, model_view_proj_3d, scene_camera, shake_offset, shake_offset_3d, anchor_offset, scene_insets, EffectFailed, PosTex, Scaling, image_rect, cover, edge_blits, strip_layout, frame_uv, is_render_target, mip_count, scene_scratch, PassDst, TexRef, rgba_mips, screen_footprint, Cursor, cursor_events, cursor_world, layer_local, parallax_offset, parallax_step, persp_mvp, place, pointer_uv, refit, retry_without_failing_effects, write_field_slice};
-    use crate::scene::{self, Blend, HdrBloom, Light, LightKind};
+    use super::{light_cookie, bone_slots, clear_stray_bones, ortho_depth, ortho_eye, layer_view, pass_transform, PerspView, caster_push, skinned_caster_push, submesh_material, scene_model_budget, ModelBudget, tex_frame, BoneSlots, CasterPush, SkinnedCasterPush, SHADOW_IMAGE_FRAG, SHADOW_IMAGE_VERT, SHADOW_SKINNED_VERT, SKINNED_ATTRIBUTES, custom_view_proj_3d, proj_3d, event_to_parent, image_model, is_morph_slot, keep_full_texture_path, layer_brightness, layer_color, layer_local_persp, layer_writes, normal_matrix, particle_cursor_local, particle_is_lit, particle_lighting_view, particle_lit_combos, particle_mvp, particle_shader_name, pass0_blend, passthrough_blend, persp_front_face, persp_mvp_shaken, resolve_shape_quad_points, scene_auto_projection, shadow_atlas_size, shadow_scissor, shadow_views, ShadowView, shape_quad_verts, texture_uv_and_res, write_particle_static_uniforms, Align, FX_SLOTS, bloom_sizes, hdr_bloom_sizes, hdr_passes, hdr_threshold, front_face, model_view_proj, model_view_proj_3d, scene_camera, shake_offset, shake_offset_3d, anchor_offset, scene_insets, EffectFailed, PosTex, Scaling, image_rect, cover, edge_blits, strip_layout, frame_uv, is_render_target, mip_count, scene_scratch, PassDst, TexRef, rgba_mips, screen_footprint, Cursor, cursor_events, cursor_world, layer_local, parallax_offset, parallax_step, persp_mvp, place, pointer_uv, refit, retry_without_failing_effects, write_field_slice};
+    use crate::particles;
+    use crate::scene::{self, Assets, Blend, HdrBloom, Light, LightKind};
+    use std::collections::BTreeMap;
     use crate::tex::TextureResolution;
     use ash::vk;
     use crate::scene::Xform;
@@ -6466,5 +7286,453 @@ mod tests {
         let tt = (non_uniform * Vec4::new(-1.0, 1.0, 0.0, 0.0)).truncate();
         assert!(nt.dot(tt).abs() < 1e-4, "normal {nt:?} not perpendicular to tangent {tt:?}");
         assert!((nt.x.abs() - 0.5).abs() < 1e-4 || (nt.y.abs() - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn skinned_model_caster_shader_matches_its_push_constants_and_vertex_layout() {
+        let decorations = |spv: &[u8], kind: u32| {
+            let words: Vec<u32> = spv.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect();
+            assert_eq!(words[0], 0x0723_0203);
+            let (mut i, mut out) = (5, vec![]);
+            while i < words.len() {
+                let (len, op) = ((words[i] >> 16) as usize, words[i] & 0xffff);
+                let at = match op { 71 => 2, 72 => 3, _ => 0 };
+                if at > 0 && words[i + at] == kind && len > at + 1 {
+                    out.push(words[i + at + 1]);
+                }
+                i += len;
+            }
+            out.sort_unstable();
+            out
+        };
+        const LOCATION: u32 = 30;
+        const OFFSET: u32 = 35;
+        let want_offsets = [
+            0u32,
+            0,
+            std::mem::offset_of!(SkinnedCasterPush, bones) as u32,
+            std::mem::offset_of!(SkinnedCasterPush, bone_count) as u32,
+        ];
+        assert_eq!(decorations(SHADOW_SKINNED_VERT, OFFSET), want_offsets);
+        assert!(size_of::<SkinnedCasterPush>() <= 128);
+        assert_eq!(decorations(SHADOW_SKINNED_VERT, LOCATION), [0, 4, 5]);
+        assert!(SKINNED_ATTRIBUTES.iter().any(|a| a.location == 0 && a.offset == 0));
+        assert!(SKINNED_ATTRIBUTES.iter().any(|a| a.location == 4 && a.offset == 40));
+        assert!(SKINNED_ATTRIBUTES.iter().any(|a| a.location == 5 && a.offset == 56));
+    }
+
+    #[test]
+    fn skinned_model_caster_reads_generic4_bones_without_alpha_slots() {
+        let slots = BoneSlots { bones: 12, alphas: u32::MAX, count: 19 };
+        let world = Mat4::from_translation(Vec3::new(10.0, 20.0, -5.0));
+        let p = skinned_caster_push(world, slots);
+        assert_eq!((p.bones, p.bone_count), (12, 19));
+        assert_eq!(p.mvp, world.to_cols_array());
+        // Boneless 80-byte fallback (bone_count == 0) packs cleanly without panic.
+        let p0 = skinned_caster_push(world, BoneSlots { bones: 0, alphas: u32::MAX, count: 0 });
+        assert_eq!((p0.bones, p0.bone_count), (0, 0));
+
+        let Some(g) = crate::ctl::assets().filter(|p| p.join("shaders/common.h").exists()) else { return };
+        let a = scene::Assets::open(&std::env::temp_dir(), Some(g)).unwrap();
+        let combos = [("SKINNING", 1), ("BONECOUNT", 25), ("LIGHTING", 1), ("LIGHTS_SPOT", 1)].map(|(k, v)| (k.to_string(), v));
+        let c = shader::compile_shader(&a, None, "generic4", &combos, &[(0, 0)], 0, 0).expect("skinned generic4");
+        let f_bones = c.ubo_fields.iter().find(|f| f.name == "g_Bones");
+        let s = bone_slots(f_bones, None).expect("g_Bones in generic4 uniform block");
+        assert_eq!((s.count, s.alphas), (25, u32::MAX));
+        let mut buf = vec![0u8; c.ubo_size];
+        let bones: Vec<f32> = (0..25 * 12).map(|v| v as f32).collect();
+        write_field_slice(&mut buf, f_bones.unwrap(), &bones);
+        let vec3 = |i: usize| [0, 1, 2].map(|k| f32::from_ne_bytes(buf[i * 16 + k * 4..][..4].try_into().unwrap()));
+        for (bone, col) in [(0, 0), (5, 3), (24, 2)] {
+            let v = (bone * 12 + col * 3) as f32;
+            assert_eq!(vec3(s.bones as usize + bone * 4 + col), [v, v + 1.0, v + 2.0]);
+        }
+    }
+
+    #[test]
+    fn submesh_material_resolves_per_mesh_material_and_default_cull() {
+        let dir = std::env::temp_dir().join(format!("rust_lwpe_submesh_mat_{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("materials")).unwrap();
+        std::fs::write(
+            dir.join("materials/default_cull.json"),
+            br#"{"passes":[{"shader":"generic4","depthtest":"enabled","depthwrite":"enabled","constantshadervalues":{"ui_editor_properties_overbright":2.5}}]}"#,
+        ).unwrap();
+        std::fs::write(
+            dir.join("materials/nocull.json"),
+            br#"{"passes":[{"shader":"generic4","cullmode":"nocull","blending":"additive"}]}"#,
+        ).unwrap();
+        std::fs::write(
+            dir.join("materials/user_cull.json"),
+            br#"{"passes":[{"shader":"generic4","cullmode":{"user":"cull_opt","value":"normal"}}]}"#,
+        ).unwrap();
+        let assets = scene::Assets::open(&dir, None).unwrap();
+        let empty = std::collections::HashMap::new();
+
+        let (m0, dt0, dw0, cull0) = submesh_material(&assets, "materials/default_cull.json", &empty).unwrap();
+        assert_eq!((dt0, dw0, cull0, m0.overbright), (true, true, true, 2.5));
+
+        let (m1, dt1, dw1, cull1) = submesh_material(&assets, "materials/nocull.json", &empty).unwrap();
+        assert_eq!((dt1, dw1, cull1, m1.blend), (true, true, false, Blend::Additive));
+
+        let (_, _, _, cull_default) = submesh_material(&assets, "materials/user_cull.json", &empty).unwrap();
+        assert!(cull_default);
+        let mut props = std::collections::HashMap::new();
+        props.insert("cull_opt".into(), serde_json::Value::String("nocull".into()));
+        let (_, _, _, cull_over) = submesh_material(&assets, "materials/user_cull.json", &props).unwrap();
+        assert!(!cull_over);
+
+        assert!(submesh_material(&assets, "materials/missing.json", &empty).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scene_model_budget_counts_submeshes_and_detects_skinned_casters() {
+        let dir = std::env::temp_dir().join(format!("rust_lwpe_model_budget_{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("models")).unwrap();
+        // Build a 2-mesh MDLV0023 (static + skinned)
+        let mut raw = b"MDLV0023\0".to_vec();
+        for v in [0xfu32, 1, 2] {
+            raw.extend(v.to_le_bytes());
+        }
+        for (mat, vflags, stride) in [("a.json", 0xfu32, 48usize), ("b.json", 0x180_000f, 80)] {
+            raw.extend(mat.as_bytes());
+            raw.push(0);
+            raw.extend(0u32.to_le_bytes());
+            raw.extend([0u8; 24]);
+            raw.extend(vflags.to_le_bytes());
+            raw.extend((stride as u32 * 3).to_le_bytes());
+            raw.extend(vec![0u8; stride * 3]);
+            raw.extend(6u32.to_le_bytes());
+            for i in [0u16, 1, 2] {
+                raw.extend(i.to_le_bytes());
+            }
+            raw.extend([0u8; 6]);
+        }
+        raw.push(0);
+        std::fs::write(dir.join("models/multi.mdl"), &raw).unwrap();
+        // Static-only 1-mesh model
+        std::fs::write(dir.join("models/static.mdl"), crate::mdl::static_mdl_bytes("a.json")).unwrap();
+        let assets = scene::Assets::open(&dir, None).unwrap();
+
+        let make_layer = |path: &str, cast_shadow: bool| scene::Layer::Image(scene::Image {
+            id: 1,
+            parent: None,
+            name: "m".into(),
+            visible: true,
+            xform: Xform { origin: [0.0; 3], scale: [1.0; 3], angle: 0.0, angles: [0.0; 3] },
+            local_xform: Xform { origin: [0.0; 3], scale: [1.0; 3], angle: 0.0, angles: [0.0; 3] },
+            size: [0.0; 2],
+            fullscreen: false,
+            passthrough: false,
+            solidlayer: false,
+            copy_background: false,
+            alignment: "center".into(),
+            alpha: 1.0,
+            brightness: 1.0,
+            color: [1.0; 3],
+            color_blend: 0,
+            material: scene::Material {
+                shader: "generic4".into(),
+                refract: false,
+                refract_amount: 0.0,
+                blend: Blend::Opaque,
+                overbright: 1.0,
+                depth_test: true,
+                depth_write: true,
+                cull: true,
+                textures: vec![],
+                combos: vec![],
+                constants: vec![],
+            },
+            effects: vec![],
+            puppet: None,
+            anim_layers: vec![],
+            model: Some(scene::Model { mesh: scene::ModelMesh::File(path.into()), depth_test: true, depth_write: true, cull: true, cast_shadow }),
+            shape_quad: false,
+            perspective: true,
+            cast_shadow: false,
+        });
+
+        assert_eq!(
+            scene_model_budget(&[make_layer("models/multi.mdl", false)], &assets),
+            ModelBudget { extra_submeshes: 1, skinned_caster: false }
+        );
+        assert_eq!(
+            scene_model_budget(&[make_layer("models/multi.mdl", true)], &assets),
+            ModelBudget { extra_submeshes: 1, skinned_caster: true }
+        );
+        assert_eq!(
+            scene_model_budget(&[make_layer("models/static.mdl", true)], &assets),
+            ModelBudget { extra_submeshes: 0, skinned_caster: false }
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lit_particle_shader_and_combo_selection_matches_we() {
+        let mut mat = scene::Material {
+            shader: "genericparticle".into(),
+            refract: false,
+            refract_amount: 0.05,
+            blend: Blend::Translucent,
+            overbright: 1.0,
+            depth_test: false,
+            depth_write: false,
+            cull: false,
+            textures: vec!["particle/halo".into()],
+            combos: vec![],
+            constants: vec![],
+        };
+        assert!(!particle_is_lit(&mat));
+        mat.combos.push(("LIGHTING".into(), 0));
+        assert!(!particle_is_lit(&mat));
+        mat.combos = vec![("lighting".into(), 1)];
+        assert!(particle_is_lit(&mat));
+
+        assert_eq!(particle_shader_name("genericparticle", particles::Renderer::Sprite), "genericparticle");
+        assert_eq!(
+            particle_shader_name("genericparticle", particles::Renderer::SpriteTrail { length: 0.1, min_len: 0.0, max_len: 10.0 }),
+            "genericparticle"
+        );
+        assert_eq!(
+            particle_shader_name("genericparticle", particles::Renderer::Rope { subdiv: 2, uv_scale: 1.0 }),
+            "genericropeparticle"
+        );
+        assert_eq!(
+            particle_shader_name("", particles::Renderer::RopeTrail { length: 1.0, segments: 4, subdiv: 1, uv_scale: 1.0 }),
+            "genericropeparticle"
+        );
+        assert_eq!(
+            particle_shader_name("custom_particle", particles::Renderer::Rope { subdiv: 2, uv_scale: 1.0 }),
+            "custom_particle"
+        );
+
+        mat.combos = vec![
+            ("LIGHTING".into(), 1),
+            ("AMBIENTLIGHTING".into(), 0),
+            ("DOUBLESIDEDLIGHTING".into(), 1),
+            ("CUTOUT".into(), 1),
+            ("NORMALMAP".into(), 0),
+            ("GS_ENABLED".into(), 1),
+            ("SPRITESHEET".into(), 1),
+            ("SPRITESHEETBLEND".into(), 1),
+            ("SOFTBLENDING".into(), 1),
+            ("DEPTHOFFSET".into(), 1),
+        ];
+        let mut lights = vec![
+            Light { id: 1, kind: LightKind::Point, color: [1.0; 3], intensity: 2.0, radius: 400.0, exponent: 2.0, cones: [20.0, 30.0], origin: [0.0; 3], axis: [0.0, 0.0, -1.0], up: [0.0, 1.0, 0.0], end: [0.0; 3], shadow: true, cookie: None, near: 1.0, cascades: [3.0, 10.0, 100.0] },
+            Light { id: 2, kind: LightKind::Spot, color: [1.0; 3], intensity: 1.0, radius: 500.0, exponent: 1.0, cones: [20.0, 35.0], origin: [10.0; 3], axis: [0.0, 0.0, -1.0], up: [0.0, 1.0, 0.0], end: [0.0; 3], shadow: true, cookie: Some("cookie/window".into()), near: 1.0, cascades: [3.0, 10.0, 100.0] },
+            Light { id: 3, kind: LightKind::Directional, color: [1.0; 3], intensity: 1.0, radius: 0.0, exponent: 1.0, cones: [20.0, 30.0], origin: [0.0; 3], axis: [0.0, -1.0, 0.0], up: [0.0, 0.0, 1.0], end: [0.0; 3], shadow: false, cookie: None, near: 1.0, cascades: [3.0, 10.0, 100.0] },
+        ];
+        let combos: BTreeMap<String, i32> = particle_lit_combos(&mat, &lights, true).into_iter().collect();
+        assert_eq!(combos.get("LIGHTING"), Some(&1));
+        assert_eq!(combos.get("AMBIENTLIGHTING"), Some(&0));
+        assert_eq!(combos.get("DOUBLESIDEDLIGHTING"), Some(&1));
+        assert_eq!(combos.get("CUTOUT"), Some(&1));
+        assert_eq!(combos.get("HDR"), Some(&1));
+        assert_eq!(combos.get("LIGHTS_POINT"), Some(&1));
+        assert_eq!(combos.get("LIGHTS_POINT_SHADOW"), Some(&1));
+        assert_eq!(combos.get("LIGHTS_SPOT"), Some(&1));
+        assert_eq!(combos.get("LIGHTS_SPOT_SHADOW_COOKIE"), Some(&1));
+        assert_eq!(combos.get("LIGHTS_DIRECTIONAL"), Some(&1));
+        assert_eq!(combos.get("LIGHTS_SHADOW_MAPPING"), Some(&1));
+        assert_eq!(combos.get("LIGHTS_SHADOW_MAPPING_QUALITY"), Some(&2));
+        assert_eq!(combos.get("LIGHTS_COOKIE"), Some(&1));
+        assert_eq!(combos.get("NORMALMAP"), Some(&0));
+        for stripped in ["GS_ENABLED", "SPRITESHEET", "SPRITESHEETBLEND", "SOFTBLENDING", "DEPTHOFFSET", "SCENE_ORTHO"] {
+            assert!(!combos.contains_key(stripped), "unexpected combo {stripped} in {combos:?}");
+        }
+        lights.clear();
+        let no_hdr: BTreeMap<String, i32> = particle_lit_combos(&mat, &lights, false).into_iter().collect();
+        assert!(!no_hdr.contains_key("HDR"));
+        assert!(!no_hdr.contains_key("LIGHTS_SHADOW_MAPPING"));
+    }
+
+    #[test]
+    fn lit_particle_view_preserves_world_z_and_camera_spaces() {
+        let scene = [1920.0, 1080.0];
+        let out = [1920.0, 1080.0];
+        let place_n = Mat4::IDENTITY;
+        let vp = place_n * cover(scene, out);
+        let par = Mat4::IDENTITY;
+        let oeye = ortho_eye(scene, [0.0, 0.0]);
+        let persp = PerspView {
+            vp: model_view_proj_3d(scene, out, 50.0, 1.0, [0.0; 3]).0,
+            face: Mat4::IDENTITY,
+            eye: Vec3::new(10.0, 20.0, 300.0),
+            right: Vec3::new(0.0, 0.0, 1.0),
+            up: Vec3::Y,
+        };
+        let xf = Xform { origin: [128.0, 319.0, 0.0], scale: [0.5, 0.5, 0.5], angle: 0.0, angles: [0.0; 3] };
+
+        // 1. 2D ortho without depth test: world model keeps z, mvp matches particle_mvp, eye is ortho_eye.
+        let v_flat = particle_lighting_view(true, scene, out, place_n, vp, par, &persp, oeye, 50.0, [0.0; 3], 0, xf, false, true);
+        assert_eq!(v_flat.eye, oeye);
+        assert!((v_flat.model.transform_point3(Vec3::new(0.0, 0.0, 200.0)).z - 100.0).abs() < 1e-4);
+        assert_eq!(v_flat.mvp, particle_mvp(scene, out, place_n, vp, 50.0, 0, xf, [0.0; 3]));
+        // CCW lwpe_corners in Vulkan y-down ortho maps +x right, +y down, so COUNTER_CLOCKWISE is front-facing.
+        assert_eq!(persp_front_face(v_flat.face_vp, v_flat.face_model, true), vk::FrontFace::COUNTER_CLOCKWISE);
+
+        // 2. 2D ortho with depth test: z maps through ortho_depth() matching ortho 3D models.
+        let v_depth = particle_lighting_view(true, scene, out, place_n, vp, par, &persp, oeye, 50.0, [0.0; 3], 0, xf, true, true);
+        let z0 = v_depth.mvp.project_point3(Vec3::ZERO).z;
+        let z_front = v_depth.mvp.project_point3(Vec3::new(0.0, 0.0, 2000.0)).z; // world z = +1000
+        let z_back = v_depth.mvp.project_point3(Vec3::new(0.0, 0.0, -2000.0)).z; // world z = -1000
+        assert!((z0 - 0.5).abs() < 1e-4 && (z_front - 0.25).abs() < 1e-4 && (z_back - 0.75).abs() < 1e-4, "{z0} {z_front} {z_back}");
+
+        // 3. 2D ortho perspective particle (flags & 4): eye sits at (scene/2 + shake.xy, 1000 + shake.z).
+        let shake = [12.0, -8.0, 5.0];
+        let v_p = particle_lighting_view(true, scene, out, place_n, vp, par, &persp, oeye, 50.0, shake, 4, xf, false, true);
+        assert_eq!(v_p.eye, Vec3::new(972.0, 532.0, 1005.0));
+        assert_eq!(v_p.mvp, particle_mvp(scene, out, place_n, vp, 50.0, 4, xf, shake));
+        assert_eq!(v_p.face_model, Mat4::IDENTITY);
+
+        // 4. 3D scene (ortho = false): sprites billboard into camera axes; trails/ropes keep local XY.
+        let xf_rot = Xform { origin: [0.0; 3], scale: [1.0; 3], angle: std::f32::consts::FRAC_PI_2, angles: [0.0, 0.0, std::f32::consts::FRAC_PI_2] };
+        let v_3d = particle_lighting_view(false, scene, out, place_n, vp, par, &persp, oeye, 50.0, [0.0; 3], 0, xf_rot, true, true);
+        assert_eq!(v_3d.eye, persp.eye);
+        assert_eq!(v_3d.view_right, persp.right);
+        assert_eq!(v_3d.view_up, persp.up);
+        assert_eq!(v_3d.face_model, Mat4::IDENTITY);
+        let world_r = v_3d.model.transform_vector3(v_3d.orient_right).normalize();
+        assert!((world_r - persp.right).length() < 1e-4, "world_r={world_r:?} vs persp.right={:?}", persp.right);
+
+        let v_3d_trail = particle_lighting_view(false, scene, out, place_n, vp, par, &persp, oeye, 50.0, [0.0; 3], 0, xf_rot, true, false);
+        assert_eq!((v_3d_trail.orient_right, v_3d_trail.orient_up), (Vec3::X, Vec3::Y));
+        assert_eq!(v_3d_trail.face_model, v_3d_trail.model);
+
+        // Untrusted LIGHTS_* combos from material files are stripped.
+        let bad_mat = scene::Material {
+            shader: "genericparticle".into(),
+            refract: false,
+            refract_amount: 0.05,
+            blend: Blend::Translucent,
+            overbright: 1.0,
+            depth_test: false,
+            depth_write: false,
+            cull: false,
+            textures: vec![],
+            combos: vec![("LIGHTING".into(), 1), ("LIGHTS_POINT".into(), 100_000), ("LIGHTS_SHADOW_MAPPING".into(), 1), ("NORMALMAP".into(), 0)],
+            constants: vec![],
+        };
+        let sanitized = particle_lit_combos(&bad_mat, &[], false);
+        assert!(!sanitized.iter().any(|(k, _)| k.starts_with("LIGHTS_")));
+        assert!(sanitized.contains(&("NORMALMAP".into(), 0)));
+    }
+
+    #[test]
+    fn lit_particle_static_uniforms_write_shadow_atlas_texel_slot4_and_overbright() {
+        let Some(g) = crate::ctl::assets().filter(|p| p.join("shaders/common.h").exists()) else { return };
+        let assets = Assets::open(&g, Some(g.clone())).unwrap();
+        let lights = vec![Light {
+            id: 28,
+            kind: LightKind::Point,
+            color: [6.44, 6.44, 6.44],
+            intensity: 6.44,
+            radius: 811.69,
+            exponent: 2.0,
+            cones: [20.0, 30.0],
+            origin: [281.8, 315.2, 162.0],
+            axis: [0.0, 0.0, -1.0],
+            up: [0.0, 1.0, 0.0],
+            end: [0.0; 3],
+            shadow: true,
+            cookie: None,
+            near: 1.0,
+            cascades: [3.0, 10.0, 100.0],
+        }];
+        let mat = scene::Material {
+            shader: "genericparticle".into(),
+            refract: false,
+            refract_amount: 0.05,
+            blend: Blend::Translucent,
+            overbright: 2.5,
+            depth_test: true,
+            depth_write: false,
+            cull: false,
+            textures: vec!["particle/halo".into()],
+            combos: vec![("LIGHTING".into(), 1)],
+            constants: vec![("ui_editor_properties_overbright".into(), serde_json::json!(2.5))],
+        };
+        let combos = particle_lit_combos(&mat, &lights, false);
+        let sh = shader::compile_particle_shader(&assets, "genericparticle", &combos, &[(0, 0)], 0, 0).expect("compile");
+        let mut buf = vec![0u8; sh.ubo_size];
+        let mut slots: [Option<TexRef>; FX_SLOTS] = std::array::from_fn(|_| None);
+        slots[4] = Some(TexRef::ShadowAtlas);
+        write_particle_static_uniforms(&sh, &mut buf, [0.2, 0.3, 0.4], [0.1, 0.2, 0.3], &lights, &mat.constants, [0.0, 0.0, 0.5, 0.5], &slots);
+
+        let read_f32s = |name: &str, n: usize| -> Vec<f32> {
+            let f = sh.ubo_fields.iter().find(|f| f.name == name).unwrap_or_else(|| panic!("missing {name}"));
+            (0..n).map(|i| f32::from_ne_bytes(buf[f.offset + i * 4..f.offset + i * 4 + 4].try_into().unwrap())).collect()
+        };
+        assert_eq!(read_f32s("g_LightAmbientColor", 3), [0.2, 0.3, 0.4]);
+        assert_eq!(read_f32s("g_Overbright", 1), [2.5]);
+        assert_eq!(read_f32s("g_Texture0UvRect", 4), [0.0, 0.0, 0.5, 0.5]);
+        let [w, h] = shadow_atlas_size(1).map(|v| v as f32);
+        assert_eq!(read_f32s("g_Texture4Texel", 4), [1.0 / w, 1.0 / h, w, h]);
+        assert_eq!(read_f32s("g_LPoint_Color", 4), [6.44, 6.44, 6.44, 811.69]);
+        assert_eq!(read_f32s("g_LPoint_Origin", 4), [281.8, 315.2, 162.0, 2.0]);
+
+        // Non-finite Workshop constant values must not poison valid defaults.
+        let bad_consts = vec![("ui_editor_properties_overbright".into(), serde_json::json!("NaN"))];
+        let mut buf2 = vec![0u8; sh.ubo_size];
+        write_particle_static_uniforms(&sh, &mut buf2, [0.0; 3], [0.0; 3], &lights, &bad_consts, [0.0, 0.0, 1.0, 1.0], &slots);
+        let f = sh.ubo_fields.iter().find(|f| f.name == "g_Overbright").unwrap();
+        let ob = f32::from_ne_bytes(buf2[f.offset..f.offset + 4].try_into().unwrap());
+        assert_eq!(ob, 1.0);
+    }
+
+    #[test]
+    fn we_collisionmodel_preview_lit_particle_scene_parses_and_compiles() {
+        let Some(g) = crate::ctl::assets().filter(|p| p.join("shaders/common.h").exists()) else { return };
+        let preview = g.join("scenes/particleelementpreviews/collisionmodel");
+        if !preview.join("scene.json").exists() {
+            return;
+        }
+        let assets = Assets::open(&preview, Some(g)).unwrap();
+        let sc = scene::load(&assets).unwrap();
+        let p = sc.layers.iter().find_map(|l| match l {
+            scene::Layer::Particles(p) => Some(p),
+            _ => None,
+        }).expect("collisionmodel preview has a particle layer");
+        let mat = p.material.as_ref().expect("particle material");
+        assert!(particle_is_lit(mat));
+        assert!(mat.depth_test && !mat.depth_write);
+        assert_eq!(sc.lights.len(), 1);
+        assert_eq!(sc.lights[0].kind, LightKind::Point);
+        // collisionmodel's sphere does not set castshadow, so limit_shadows clears shadow.
+        assert!(!sc.lights[0].shadow);
+
+        let sim = particles::Sim::new(&p.system, &p.over, 1);
+        let sh_name = particle_shader_name(&mat.shader, sim.renderer);
+        assert_eq!(sh_name, "genericparticle");
+        let combos = particle_lit_combos(mat, &sc.lights, false);
+        let sh = shader::compile_particle_shader(&assets, sh_name, &combos, &[(0, 0)], 0, 0)
+            .expect("compile collisionmodel lit particle shader");
+        assert!(sh.ubo_fields.iter().any(|f| f.name == "g_LPoint_Color"));
+        assert!(sh.default_textures.iter().all(|(_, n)| n != "_rt_shadowAtlas"));
+
+        // With a shadow caster present, the same lit particle material binds _rt_shadowAtlas on slot 4.
+        let mut shadowed_lights = sc.lights.clone();
+        shadowed_lights[0].shadow = true;
+        let sh_combos = particle_lit_combos(mat, &shadowed_lights, false);
+        let sh_shadow = shader::compile_particle_shader(&assets, sh_name, &sh_combos, &[(0, 0)], 0, 0)
+            .expect("compile shadowed collisionmodel lit particle shader");
+        assert!(sh_shadow.default_textures.contains(&(4, "_rt_shadowAtlas".into())));
+        assert!(sh_shadow.ubo_fields.iter().any(|f| f.name == "g_Texture4Texel"));
+        assert!(sh_shadow.ubo_fields.iter().any(|f| f.name == "g_LFeature_ShadowPointProjection"));
+    }
+
+    #[test]
+    fn fade_overlay_push_uses_scaled_schemecolor_and_skips_zero_or_nan_alpha() {
+        let tint = crate::camera_path::fade_color([1.0, 0.5, 0.25]);
+        assert!(super::fade_overlay_push(tint, 0.0).is_none());
+        assert!(super::fade_overlay_push(tint, -0.2).is_none());
+        assert!(super::fade_overlay_push(tint, f32::NAN).is_none());
+        let p = super::fade_overlay_push(tint, 0.5).expect("positive alpha draws fade quad");
+        assert_eq!(p.mvp, Mat4::IDENTITY.to_cols_array());
+        assert_eq!(p.extra, [0.0, 2.0]);
+        assert!((p.color[0] - 0.7).abs() < 1e-5 && (p.color[1] - 0.35).abs() < 1e-5 && (p.color[2] - 0.175).abs() < 1e-5 && (p.color[3] - 0.5).abs() < 1e-5);
+        assert_eq!(super::fade_overlay_push(tint, 2.0).unwrap().color[3], 1.0);
     }
 }

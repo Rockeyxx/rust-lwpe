@@ -33,6 +33,11 @@ const VRAM_MAX_RETRY_POLLS: u32 = 640;
 const VRAM_SETTLED_POLLS: u32 = 30;
 const THEME_POLL_INTERVAL: Duration = Duration::from_secs(15);
 const DAYNIGHT_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+const PROC_POLL_INTERVAL: Duration = Duration::from_secs(2);
+
+fn should_poll_procs(has_running_rule: bool, last_poll: Option<Instant>, now: Instant) -> bool {
+    has_running_rule && last_poll.is_none_or(|t| now.saturating_duration_since(t) >= PROC_POLL_INTERVAL)
+}
 
 unsafe extern "C" {
     fn kill(pid: i32, sig: i32) -> i32;
@@ -313,6 +318,14 @@ impl Wallpaper {
         }
     }
 
+    fn reap_web(&mut self) -> bool {
+        let exited = reap_web_helpers(&mut self.web, &mut self.frozen);
+        if exited {
+            self.drop_sound();
+        }
+        exited
+    }
+
     fn drop_sound(&mut self) {
         self.sound = None;
         self.sound_on.clear();
@@ -472,6 +485,7 @@ pub struct Engine {
     listener: Option<crate::sound::Listener>,
     battery: (Option<Instant>, bool),
     sleep: (Option<Instant>, HashMap<String, bool>),
+    running_procs: (Option<Instant>, Vec<crate::ctl::RunningProcess>),
     pub pause_vram: bool,
     vram_check: Option<Instant>,
     vram: VramGuard,
@@ -906,6 +920,7 @@ impl Engine {
             listener: None,
             battery: (None, false),
             sleep: (None, HashMap::new()),
+            running_procs: (None, Vec::new()),
             pause_vram: false,
             vram_check: None,
             vram: VramGuard::default(),
@@ -972,6 +987,7 @@ impl Engine {
             listener: None,
             battery: (None, false),
             sleep: (None, HashMap::new()),
+            running_procs: (None, Vec::new()),
             pause_vram: false,
             vram_check: None,
             vram: VramGuard::default(),
@@ -1709,7 +1725,7 @@ impl Engine {
     /// The profile the application rules want: the first `load*` rule matching on any screen, when
     /// that is a `loadprofile` rule. A profile covers every screen, so **Apply to** does not limit it.
     fn wanted_profile(&self, audio_apps: &[String]) -> Option<LoadTarget> {
-        let first = crate::ctl::matching_load_rule(&self.application_rules, self.wl.state.windows(None), audio_apps);
+        let first = crate::ctl::matching_load_rule_with_procs(&self.application_rules, self.wl.state.windows(None), audio_apps, &self.running_procs.1);
         first.filter(|t| matches!(t, LoadTarget::Profile(_))).cloned()
     }
 
@@ -1721,7 +1737,7 @@ impl Engine {
         }
         let outputs = self.groups[gi].group.members.iter().filter_map(|m| self.region_output_id(m.0));
         let windows = outputs.flat_map(|out| self.wl.state.windows(self.playback_each.then_some(out)));
-        let first = crate::ctl::matching_load_rule(&self.application_rules, windows, audio_apps);
+        let first = crate::ctl::matching_load_rule_with_procs(&self.application_rules, windows, audio_apps, &self.running_procs.1);
         first.filter(|t| !matches!(t, LoadTarget::Profile(_))).cloned()
     }
 
@@ -2611,6 +2627,13 @@ impl Engine {
         }
         let audio_apps = self.audio_apps();
         let loud = self.listener.as_ref().and_then(|l| l.loud());
+        let has_running_rule = crate::ctl::has_running_rule(&self.application_rules);
+        let now = Instant::now();
+        if should_poll_procs(has_running_rule, self.running_procs.0, now) {
+            self.running_procs = (Some(now), crate::ctl::poll_running_processes(&self.application_rules));
+        } else if !has_running_rule && !self.running_procs.1.is_empty() {
+            self.running_procs = (None, Vec::new());
+        }
         if self.application_rules.iter().any(|r| matches!(r.action, RuleAction::Load(_))) {
             self.follow_load_rules(&audio_apps, loud, battery)?;
         }
@@ -2651,7 +2674,7 @@ impl Engine {
                         self.wl.state.outputs.get(&out_id).is_some_and(|o| self.sleep.1.get(&o.info.name).copied().unwrap_or(false))
                     };
                 let on = self.playback_each.then_some(out_id);
-                crate::ctl::action_with_apps_and_audio(self.rules, &self.application_rules, self.wl.state.windows(on), audio_apps, loud, battery, asleep)
+                crate::ctl::action_with_apps_audio_and_procs(self.rules, &self.application_rules, self.wl.state.windows(on), audio_apps, &self.running_procs.1, loud, battery, asleep)
             })
             .min()
             .unwrap_or(Action::Run)
@@ -2682,6 +2705,9 @@ impl Engine {
                 (_, Action::Stop) => self.stop_group(gi),
                 _ => {
                     w.set_paused(true);
+                    if !self.groups[gi].w.web.is_empty() && self.groups[gi].w.reap_web() {
+                        self.reclaim_screens(gi);
+                    }
                     if !vram_paused {
                         self.tick_playlist(gi, true);
                     }
@@ -2693,21 +2719,13 @@ impl Engine {
         w.renderer.set_audio_recording(self.recording_enabled);
         self.tick_playlist(gi, false);
         self.restart(gi);
-        let w = &mut self.groups[gi].w;
-        if !w.web.is_empty() {
-            let before = w.web.len();
-            w.web.retain_mut(|ch| match ch.try_wait() {
-                Ok(Some(st)) => {
-                    eprintln!("rust-lwpe: web helper exited unexpectedly ({st})");
-                    false
-                }
-                _ => true,
-            });
-            if w.web.is_empty() && before > 0 {
+        if !self.groups[gi].w.web.is_empty() {
+            if self.groups[gi].w.reap_web() {
                 self.reclaim_screens(gi);
             }
             return Ok(idle);
         }
+        let w = &mut self.groups[gi].w;
         let animated = w.renderer.animated;
         let transitioning = w.renderer.in_transition();
         let ready = self.groups[gi]
@@ -2962,6 +2980,38 @@ fn start_helpers<T>(pages: &[T], muted: bool, mut spawn: impl FnMut(&T, bool) ->
         crate::web::set_muted(first, true);
     }
     Ok(started)
+}
+
+/// Check every web helper with `try_wait` and remove any that exited. Returns whether any exited.
+fn reap_exited_helpers(helpers: &mut Vec<Child>) -> bool {
+    let mut exited = false;
+    helpers.retain_mut(|ch| match ch.try_wait() {
+        Ok(Some(st)) => {
+            eprintln!("rust-lwpe: web helper exited unexpectedly ({st})");
+            exited = true;
+            false
+        }
+        Err(e) => {
+            eprintln!("rust-lwpe: web helper status check failed ({e})");
+            true
+        }
+        Ok(None) => true,
+    });
+    exited
+}
+
+/// Reap any exited web helper. If any helper in a group exits unexpectedly, thaw any frozen
+/// processes and stop and reap all remaining siblings so the group does not leave a dead
+/// helper's screen hidden or leak siblings. Returns whether the group lost its helpers.
+fn reap_web_helpers(helpers: &mut Vec<Child>, frozen: &mut Vec<i32>) -> bool {
+    if helpers.is_empty() || !reap_exited_helpers(helpers) {
+        return false;
+    }
+    if !frozen.is_empty() {
+        freeze(&std::mem::take(frozen), false);
+    }
+    end_helpers(helpers);
+    true
 }
 
 fn end_helpers(helpers: &mut Vec<Child>) {
@@ -3747,5 +3797,87 @@ mod tests {
         assert_eq!((follow(&mut load, &mut shown, None, None, false), shown), (LoadStep::Forget, "picked"));
         assert_eq!((follow(&mut load, &mut shown, Some(&x), Some("x"), false), shown), (LoadStep::Load, "x"));
         assert_eq!((follow(&mut load, &mut shown, None, None, false), shown), (LoadStep::Restore, "picked"));
+    }
+
+    #[test]
+    fn proc_poll_only_runs_when_running_rule_exists_and_is_rate_limited() {
+        let t0 = Instant::now();
+        assert!(!should_poll_procs(false, None, t0));
+        assert!(!should_poll_procs(false, Some(t0), t0 + PROC_POLL_INTERVAL));
+        assert!(should_poll_procs(true, None, t0));
+        assert!(!should_poll_procs(true, Some(t0), t0));
+        assert!(!should_poll_procs(true, Some(t0), t0 + PROC_POLL_INTERVAL - Duration::from_millis(1)));
+        assert!(should_poll_procs(true, Some(t0), t0 + PROC_POLL_INTERVAL));
+    }
+
+    #[test]
+    fn live_web_helpers_stay_running_without_reclaiming() {
+        let mut helpers = vec![piped("sleep", "60"), piped("sleep", "60")];
+        let pids: Vec<i32> = helpers.iter().map(|c| c.id() as i32).collect();
+        let mut frozen = Vec::new();
+        assert!(!reap_web_helpers(&mut helpers, &mut frozen));
+        assert_eq!(helpers.len(), 2);
+        assert!(pids.iter().all(|p| Path::new(&format!("/proc/{p}")).exists()));
+        end_helpers(&mut helpers);
+    }
+
+    #[test]
+    fn partial_web_helper_exit_kills_siblings_and_reclaims_screens() {
+        for kill_idx in [0, 1, 2] {
+            let mut helpers = vec![piped("sleep", "60"), piped("sleep", "60"), piped("sleep", "60")];
+            let pids: Vec<i32> = helpers.iter().map(|c| c.id() as i32).collect();
+            let _ = helpers[kill_idx].kill();
+            // Wait briefly for the killed child to exit so try_wait observes it.
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline && state(pids[kill_idx]) != 'Z' {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let mut frozen = Vec::new();
+            let reclaimed = reap_web_helpers(&mut helpers, &mut frozen);
+            let alive: Vec<i32> = pids.iter().copied().filter(|p| Path::new(&format!("/proc/{p}")).exists()).collect();
+            end_helpers(&mut helpers);
+            signal_all(&alive, 9);
+            assert!(reclaimed, "kill_idx={kill_idx}: partial helper exit must trigger screen reclaim");
+            assert!(helpers.is_empty(), "kill_idx={kill_idx}: remaining helpers must be cleared");
+            assert!(alive.is_empty(), "kill_idx={kill_idx}: sibling helpers leaked: {alive:?}");
+            assert!(needs_composite(false, "web", helpers.len()));
+        }
+    }
+
+    #[test]
+    fn partial_web_helper_exit_while_frozen_thaws_and_reaps_siblings() {
+        let a = std::process::Command::new("sh").args(["-c", "sleep 30 & wait"]).spawn().unwrap();
+        let b = piped("sleep", "60");
+        std::thread::sleep(Duration::from_millis(150));
+        let (a_pid, b_pid) = (a.id() as i32, b.id() as i32);
+        let grandkids = descendants(a_pid);
+        assert_eq!(grandkids.len(), 1);
+        let mut frozen = freeze(&[a_pid, b_pid], true);
+        std::thread::sleep(Duration::from_millis(80));
+        assert_eq!(state(a_pid), 'T');
+        assert_eq!(state(grandkids[0]), 'T');
+
+        let mut helpers = vec![a, b];
+        let _ = helpers[1].kill();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && state(b_pid) != 'Z' {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let reclaimed = reap_web_helpers(&mut helpers, &mut frozen);
+        std::thread::sleep(Duration::from_millis(80));
+        let gk_stopped = Path::new(&format!("/proc/{}", grandkids[0])).exists() && state(grandkids[0]) == 'T';
+        let sibling_alive = Path::new(&format!("/proc/{a_pid}")).exists();
+        // Clean up any test leftovers before asserting.
+        if !frozen.is_empty() {
+            freeze(&frozen, false);
+        }
+        end_helpers(&mut helpers);
+        signal_all(&grandkids, 9);
+        assert!(reclaimed);
+        assert!(helpers.is_empty());
+        assert!(frozen.is_empty());
+        assert!(!sibling_alive, "sibling helper leaked");
+        assert!(!gk_stopped, "sibling descendant stayed frozen (SIGSTOP)");
     }
 }

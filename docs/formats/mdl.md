@@ -1,6 +1,6 @@
 # Model and puppet files (`.mdl`)
 
-Used by puppet-warped 2D image layers (`models/.../*.mdl`) and read for vertex meshes, skeletons (`MDLS`), and animations (`MDLA`). Verified on the six `.mdl` samples extracted from items `2955378002` (`MDLV0019`, `MDLS0002`, `MDLA0005`) and `3451208575` (`MDLV0023`, `MDLS0004`, `MDLA0006`).
+Used by puppet-warped 2D image layers (`models/.../*.mdl`) and 3D model layers (static, animated/skinned, orthographic, and multi-mesh), read for vertex meshes, skeletons (`MDLS`), and animations (`MDLA`). Verified against Wallpaper Engine 2.8.42 (`wallpaper64.exe` `0x1402618b0..0x1402623a0`) and installed default projects and Workshop `.mdl` files across `MDLV0004`–`MDLV0026`.
 
 ## File header and mesh blocks (`MDLV`)
 
@@ -8,20 +8,23 @@ All integers and floats are little-endian. Strings are NUL-terminated.
 
 | Field | Type | Notes |
 |---|---|---|
-| `magic` | `cstr` | `"MDLV0019"`..`"MDLV0023"` (`ver` = decimal suffix) |
-| `vfmt` | `u32` | vertex format id |
-| `mat_count` | `u32` | material slots per mesh |
-| `mesh_count` | `u32` | number of meshes |
+| `magic` | `cstr` | `"MDLV0004"`..`"MDLV0026"` (`ver` = decimal suffix) |
+| `vfmt` | `u32` | header vertex format bitmask (shared by all meshes when `ver < 15`) |
+| `mat_count` | `u32` | material slots per mesh (stored in `Mesh.materials`; slot 0 is rendered) |
+| `mesh_count` | `u32` | number of submeshes (all usable submeshes are drawn with their own material) |
 
 For each mesh:
 
 - `mat_count` material path strings (`cstr`)
 - if `ver >= 4`: `u32 mesh_flags`; if `mesh_flags & 2 != 0`: extra `u32`
 - if `ver >= 17`: bounding box `6 * f32` (`min.xyz`, `max.xyz`)
-- `u32 vflags`, `u32 vbytes_len`, followed by raw vertex bytes (`vbytes_len`)
+- if `ver >= 15`: per-mesh `u32 vflags` (when `ver < 15`, uses the header `vfmt`)
+- `u32 vbytes_len`, followed by raw vertex bytes (`vbytes_len`), unpacked across all 26 Wallpaper Engine vertex attributes into either the 48-byte static layout or the 80-byte skinned `Vertex` layout (requiring both blend indices and blend weights, with weights normalized)
 - `u32 ibytes_len`, followed by raw `u16` triangle index bytes (`ibytes_len`)
 - if `ver > 20`: `u8 has_a` (if nonzero: `u32`, `u32 len`, `len` bytes), `u8 has_b` (if nonzero: `u32 len`, `len` bytes)
 - if `ver > 22`: `u32 sub_count` records of `(u64, cstr, u32, u32 c1 + c1 * 4B, u32 c2 + c2 * 4B)`
+
+Skinned 3D models with `castshadow: true` cast depth-only shadows through `shaders/shadow_skinned.vert` using the same evaluated `g_Bones` matrix block as `generic4`.
 
 ### Vertex layout (`vflags = 0x180000f`, stride 80 bytes)
 

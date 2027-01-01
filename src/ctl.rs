@@ -9,7 +9,7 @@ use crate::tex::TextureResolution;
 use crate::vk::{Msaa, R};
 use crate::wl::{LayerLevel, WinState};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -453,10 +453,151 @@ impl Settings {
     }
 }
 
+/// A running Linux process discovered from `/proc` for `AppCondition::Running` rules.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct RunningProcess {
+    pub comm: String,
+    pub exe: Option<String>,
+}
+
+impl RunningProcess {
+    pub fn matches(&self, pattern: &str) -> bool {
+        app_matches(pattern, &self.comm) || self.exe.as_deref().is_some_and(|e| app_matches(pattern, e))
+    }
+}
+
+pub fn has_running_rule(app_rules: &[ApplicationRule]) -> bool {
+    app_rules.iter().any(|r| r.condition == AppCondition::Running)
+}
+
+const PF_KTHREAD: u64 = 0x0020_0000;
+
+/// Parse `(<comm>) <state> <ppid> ... <flags>` from a Linux `/proc/<pid>/stat` line.
+fn parse_proc_stat(stat: &str) -> Option<(&str, char, u32, u64)> {
+    let open = stat.find('(')?;
+    let close = stat.rfind(')')?;
+    if close <= open {
+        return None;
+    }
+    let comm = &stat[open + 1..close];
+    let mut fields = stat[close + 1..].split_whitespace();
+    let state = fields.next()?.chars().next()?;
+    let ppid: u32 = fields.next()?.parse().ok()?;
+    // After ") ", field 3 (state) is index 0, field 4 (ppid) is index 1, so field 9 (flags) is 4 skips after ppid.
+    let flags: u64 = fields.nth(4)?.parse().ok()?;
+    Some((comm, state, ppid, flags))
+}
+
+fn exe_basename(target: &Path) -> Option<String> {
+    let raw = target.to_str()?;
+    let trimmed = raw.strip_suffix(" (deleted)").unwrap_or(raw);
+    let name = Path::new(trimmed).file_name()?.to_str()?.trim();
+    (!name.is_empty()).then(|| name.to_string())
+}
+
+/// Collect `root_pid` and all of its live descendants via `/proc/<pid>/task/*/children`, so the
+/// daemon never triggers `running` rules on itself or its own helpers (`ffmpeg`, `rust-lwpe-web`, ...).
+fn own_process_tree(root_pid: u32) -> HashSet<u32> {
+    let mut seen = HashSet::new();
+    let mut stack = vec![root_pid];
+    while let Some(pid) = stack.pop() {
+        if !seen.insert(pid) {
+            continue;
+        }
+        for task in std::fs::read_dir(format!("/proc/{pid}/task")).into_iter().flatten().flatten() {
+            if let Ok(children) = std::fs::read_to_string(task.path().join("children")) {
+                for child in children.split_whitespace().filter_map(|s| s.parse::<u32>().ok()) {
+                    if !seen.contains(&child) {
+                        stack.push(child);
+                    }
+                }
+            }
+        }
+    }
+    seen
+}
+
+fn scan_running_processes_in(
+    proc_root: &Path,
+    exclude_pids: &HashSet<u32>,
+    exclude_ppid: Option<u32>,
+    app_rules: &[ApplicationRule],
+) -> Vec<RunningProcess> {
+    let patterns: Vec<String> = app_rules
+        .iter()
+        .filter(|r| r.condition == AppCondition::Running)
+        .filter_map(|r| sanitize_app_name(&r.app))
+        .map(|s| s.to_lowercase())
+        .collect();
+    if patterns.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for entry in std::fs::read_dir(proc_root).into_iter().flatten().flatten() {
+        let fname = entry.file_name();
+        let Some(pid_str) = fname.to_str() else { continue };
+        if pid_str.is_empty() || !pid_str.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(pid) = pid_str.parse::<u32>() else { continue };
+        if exclude_pids.contains(&pid) {
+            continue;
+        }
+        let dir = entry.path();
+        let Ok(stat) = std::fs::read_to_string(dir.join("stat")) else { continue };
+        let Some((stat_comm, state, ppid, flags)) = parse_proc_stat(&stat) else { continue };
+        if matches!(state, 'Z' | 'X' | 'x' | 'I') || (flags & PF_KTHREAD) != 0 {
+            continue;
+        }
+        if exclude_ppid.is_some_and(|p| ppid == p) {
+            continue;
+        }
+        let comm = std::fs::read_to_string(dir.join("comm"))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| stat_comm.trim().to_string());
+        let exe = std::fs::read_link(dir.join("exe")).ok().and_then(|p| exe_basename(&p));
+        if comm.is_empty() && exe.is_none() {
+            continue;
+        }
+        let comm_lc = comm.to_lowercase();
+        let exe_lc = exe.as_deref().map(str::to_lowercase);
+        let matches_any = patterns.iter().any(|p| {
+            (!comm_lc.is_empty() && comm_lc.contains(p)) || exe_lc.as_deref().is_some_and(|e| e.contains(p))
+        });
+        if !matches_any {
+            continue;
+        }
+        let proc = RunningProcess { comm, exe };
+        if seen.insert(proc.clone()) {
+            out.push(proc);
+        }
+    }
+    out
+}
+
+pub fn poll_running_processes(app_rules: &[ApplicationRule]) -> Vec<RunningProcess> {
+    if !has_running_rule(app_rules) {
+        return Vec::new();
+    }
+    let pid = std::process::id();
+    scan_running_processes_in(Path::new("/proc"), &own_process_tree(pid), Some(pid), app_rules)
+}
+
 /// The playback action of the first rule for `condition` that matches `app`. `load*` rules are skipped.
 fn playback_rule(app_rules: &[ApplicationRule], condition: AppCondition, app: &str) -> Option<Action> {
     app_rules.iter().find_map(|r| match r.action {
         RuleAction::Playback(a) if r.condition == condition && app_matches(&r.app, app) => Some(a),
+        _ => None,
+    })
+}
+
+/// The playback action of the first `"running"` rule that matches `proc` (by `comm` or `exe` basename).
+fn playback_rule_proc(app_rules: &[ApplicationRule], proc: &RunningProcess) -> Option<Action> {
+    app_rules.iter().find_map(|r| match r.action {
+        RuleAction::Playback(a) if r.condition == AppCondition::Running && proc.matches(&r.app) => Some(a),
         _ => None,
     })
 }
@@ -467,10 +608,21 @@ fn playback_rule(app_rules: &[ApplicationRule], condition: AppCondition, app: &s
 /// the other: a `load*` rule does not exempt a window from the global maximized or fullscreen rule,
 /// and a wallpaper that a rule loaded is still muted, paused or stopped. As with playback rules,
 /// maximized and fullscreen windows match while unfocused.
+#[cfg(test)]
 pub fn matching_load_rule<'r, 'a>(
     app_rules: &'r [ApplicationRule],
     windows: impl IntoIterator<Item = (&'a str, WinState)>,
     audio_apps: &[String],
+) -> Option<&'r LoadTarget> {
+    matching_load_rule_with_procs(app_rules, windows, audio_apps, &[])
+}
+
+/// [`matching_load_rule`], also matching non-window running processes for `"running"` rules.
+pub fn matching_load_rule_with_procs<'r, 'a>(
+    app_rules: &'r [ApplicationRule],
+    windows: impl IntoIterator<Item = (&'a str, WinState)>,
+    audio_apps: &[String],
+    running_procs: &[RunningProcess],
 ) -> Option<&'r LoadTarget> {
     let first = |app: &str, meets: &dyn Fn(AppCondition) -> bool| {
         app_rules.iter().position(|r| matches!(r.action, RuleAction::Load(_)) && meets(r.condition) && app_matches(&r.app, app))
@@ -485,7 +637,10 @@ pub fn matching_load_rule<'r, 'a>(
         })
     });
     let on_audio = audio_apps.iter().filter_map(|name| first(name, &|c| c == AppCondition::Audio));
-    match &app_rules[on_window.chain(on_audio).min()?].action {
+    let on_proc = running_procs.iter().filter_map(|proc| {
+        app_rules.iter().position(|r| matches!(r.action, RuleAction::Load(_)) && r.condition == AppCondition::Running && proc.matches(&r.app))
+    });
+    match &app_rules[on_window.chain(on_audio).chain(on_proc).min()?].action {
         RuleAction::Load(target) => Some(target),
         RuleAction::Playback(_) => None,
     }
@@ -499,7 +654,7 @@ pub fn matching_load_rule<'r, 'a>(
 ///   - `maximized` and `fullscreen` match the first applicable `application_rules` entry whenever the raw
 ///     flag is set (even if unfocused). Without a matching application rule, global `rules.maximized` and
 ///     `rules.fullscreen` only apply while `state.focused` is true.
-/// - The first matching `"running"` rule for each window adds its action on top.
+/// - The first matching `"running"` rule for each window or headless running process adds its action on top.
 /// - The first matching `"audio"` rule for each name in `audio_apps` adds its action on top, whether
 ///   or not that app has a window. Like `"running"`, it never lowers another result: `"play"` does
 ///   not exempt an app from the global `audio` rule, because `loud` does not say which app it heard.
@@ -519,11 +674,27 @@ pub fn action_with_apps<'a>(
 }
 
 /// [`action_with_apps`], with the names of the apps playing audio for `"audio"` rules.
+#[cfg(test)]
 pub fn action_with_apps_and_audio<'a>(
     rules: Rules,
     app_rules: &[ApplicationRule],
     windows: impl IntoIterator<Item = (&'a str, WinState)>,
     audio_apps: &[String],
+    loud: Option<bool>,
+    battery: bool,
+    asleep: bool,
+) -> Action {
+    action_with_apps_audio_and_procs(rules, app_rules, windows, audio_apps, &[], loud, battery, asleep)
+}
+
+/// [`action_with_apps`], with audio stream names (`"audio"`) and running processes (`"running"`).
+#[allow(clippy::too_many_arguments)]
+pub fn action_with_apps_audio_and_procs<'a>(
+    rules: Rules,
+    app_rules: &[ApplicationRule],
+    windows: impl IntoIterator<Item = (&'a str, WinState)>,
+    audio_apps: &[String],
+    running_procs: &[RunningProcess],
     loud: Option<bool>,
     battery: bool,
     asleep: bool,
@@ -556,6 +727,11 @@ pub fn action_with_apps_and_audio<'a>(
             win_action = win_action.max(a);
         }
         best = best.max(win_action);
+    }
+    for proc in running_procs {
+        if let Some(a) = playback_rule_proc(app_rules, proc) {
+            best = best.max(a);
+        }
     }
     for name in audio_apps {
         if let Some(a) = playback_rule(app_rules, AppCondition::Audio, name) {
@@ -2526,5 +2702,225 @@ mod tests {
         // Destination is a directory, so atomic replace fails cleanly.
         assert!(try_save_screens(&dir, &m).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_proc_stat_handles_comm_with_parens_spaces_and_flags() {
+        assert_eq!(
+            parse_proc_stat("123 (blender) S 1 1 1 0 -1 4194304 0 0"),
+            Some(("blender", 'S', 1, 4_194_304))
+        );
+        assert_eq!(
+            parse_proc_stat("456 (my (cool) app) R 42 42 42 0 -1 4194560 0"),
+            Some(("my (cool) app", 'R', 42, 4_194_560))
+        );
+        assert_eq!(
+            parse_proc_stat("2 (kthreadd) S 0 0 0 0 -1 2129984 0"),
+            Some(("kthreadd", 'S', 0, 2_129_984))
+        );
+        assert_ne!(parse_proc_stat("2 (kthreadd) S 0 0 0 0 -1 2129984 0").unwrap().3 & PF_KTHREAD, 0);
+        assert_eq!(parse_proc_stat("789 (defunct) Z 1 1 1 0 -1 4194304"), Some(("defunct", 'Z', 1, 4_194_304)));
+        assert_eq!(parse_proc_stat("bad"), None);
+        assert_eq!(parse_proc_stat("123 (unclosed S 1 1 1 0 -1 0"), None);
+        assert_eq!(parse_proc_stat("123 (short) S 1 2"), None);
+    }
+
+    #[test]
+    fn exe_basename_strips_path_and_deleted_suffix() {
+        assert_eq!(exe_basename(Path::new("/usr/bin/blender")), Some("blender".into()));
+        assert_eq!(exe_basename(Path::new("/opt/app/headless-worker (deleted)")), Some("headless-worker".into()));
+        assert_eq!(exe_basename(Path::new("/usr/bin/my app (deleted)")), Some("my app".into()));
+        assert_eq!(exe_basename(Path::new("/ (deleted)")), None);
+        assert_eq!(exe_basename(Path::new("")), None);
+    }
+
+    #[test]
+    fn scan_running_processes_matches_comm_and_exe_and_skips_zombies_kthreads_and_excluded() {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().join(format!("rust_lwpe_proc_scan_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("sys")).unwrap();
+        std::fs::write(root.join("meminfo"), "MemTotal: 1 kB\n").unwrap();
+
+        let add = |pid: u32, comm: &str, state: char, ppid: u32, flags: u64, exe: Option<&str>| {
+            let dir = root.join(pid.to_string());
+            std::fs::create_dir_all(&dir).unwrap();
+            let stat_comm = &comm[..comm.len().min(15)];
+            std::fs::write(dir.join("stat"), format!("{pid} ({stat_comm}) {state} {ppid} 1 1 0 -1 {flags} 0\n")).unwrap();
+            std::fs::write(dir.join("comm"), format!("{stat_comm}\n")).unwrap();
+            if let Some(target) = exe {
+                symlink(target, dir.join("exe")).unwrap();
+            }
+        };
+
+        // Live headless process matching via comm (no exe symlink, simulating EACCES on root daemon).
+        add(100, "MyDaemon", 'S', 1, 4_194_304, None);
+        // Live headless process with >15-char name matching via exe basename.
+        add(101, "very-long-daemo", 'R', 1, 4_194_304, Some("/usr/local/bin/very-long-daemon-service"));
+        // Upgraded live process with " (deleted)" exe target.
+        add(102, "worker", 'S', 1, 4_194_304, Some("/usr/bin/headless-worker (deleted)"));
+        // Duplicate of 100 to verify deduplication.
+        add(103, "MyDaemon", 'S', 1, 4_194_304, None);
+        // Unmatched live process.
+        add(104, "unrelated", 'S', 1, 4_194_304, Some("/usr/bin/unrelated"));
+        // Zombie, dead, idle kernel, and PF_KTHREAD kernel threads must all be skipped.
+        add(200, "MyDaemon", 'Z', 1, 4_194_304, Some("/usr/bin/MyDaemon"));
+        add(201, "MyDaemon", 'X', 1, 4_194_304, Some("/usr/bin/MyDaemon"));
+        add(202, "MyDaemon", 'x', 1, 4_194_304, Some("/usr/bin/MyDaemon"));
+        add(203, "MyDaemon", 'I', 2, 0, None);
+        add(204, "MyDaemon", 'S', 2, PF_KTHREAD, None);
+        // Excluded self PID and direct child of excluded PPID must be skipped.
+        add(300, "MyDaemon", 'S', 1, 4_194_304, Some("/usr/bin/MyDaemon"));
+        add(301, "ffmpeg", 'S', 300, 4_194_304, Some("/usr/bin/ffmpeg"));
+
+        let rule = |app: &str, condition: AppCondition, action: Action| ApplicationRule {
+            app: app.into(),
+            condition,
+            action: RuleAction::Playback(action),
+        };
+        let exclude = HashSet::from([300u32]);
+
+        // Without any `running` rule, nothing is scanned or returned.
+        let non_running = [
+            rule("MyDaemon", AppCondition::Focused, Action::Pause),
+            rule("worker", AppCondition::Audio, Action::Mute),
+        ];
+        assert!(!has_running_rule(&non_running));
+        assert!(scan_running_processes_in(&root, &exclude, Some(300), &non_running).is_empty());
+
+        let rules = [
+            rule("mydaemon", AppCondition::Running, Action::Stop),
+            rule("daemon-service", AppCondition::Running, Action::Pause),
+            rule("headless-worker", AppCondition::Running, Action::Mute),
+            rule("deleted", AppCondition::Running, Action::Stop),
+            rule("ffmpeg", AppCondition::Running, Action::Stop),
+        ];
+        assert!(has_running_rule(&rules));
+        let mut found = scan_running_processes_in(&root, &exclude, Some(300), &rules);
+        found.sort_by(|a, b| a.comm.cmp(&b.comm).then_with(|| a.exe.cmp(&b.exe)));
+        assert_eq!(
+            found,
+            vec![
+                RunningProcess { comm: "MyDaemon".into(), exe: None },
+                RunningProcess { comm: "very-long-daemo".into(), exe: Some("very-long-daemon-service".into()) },
+                RunningProcess { comm: "worker".into(), exe: Some("headless-worker".into()) },
+            ]
+        );
+        // Ensure "deleted" suffix never matched anything.
+        assert!(!found.iter().any(|p| p.matches("deleted")));
+
+        // Verify zombie/dead/kthread/excluded PIDs alone produce no matches.
+        let only_bad_rules = [rule("ffmpeg", AppCondition::Running, Action::Stop)];
+        assert!(scan_running_processes_in(&root, &exclude, Some(300), &only_bad_rules).is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn headless_running_processes_drive_playback_and_load_rules_with_precedence() {
+        let r = Rules::default();
+        let pb = |app: &str, condition: AppCondition, action: Action| ApplicationRule {
+            app: app.into(),
+            condition,
+            action: RuleAction::Playback(action),
+        };
+        let proc = |comm: &str, exe: Option<&str>| RunningProcess {
+            comm: comm.into(),
+            exe: exe.map(str::to_string),
+        };
+        let ws = |focused, maximized, fullscreen| WinState { focused, maximized, fullscreen };
+
+        let daemon = [proc("backup-daemon", Some("backup-daemon-cli"))];
+
+        // Matches running playback rule with no windows and no audio.
+        let stop_daemon = [pb("backup-daemon", AppCondition::Running, Action::Stop)];
+        assert_eq!(action_with_apps_audio_and_procs(r, &stop_daemon, [], &[], &daemon, Some(false), false, false), Action::Stop);
+
+        // Matches via exe basename when comm is truncated.
+        let truncated = [proc("my-long-tool-ru", Some("my-long-tool-runner"))];
+        let pause_runner = [pb("RUNNER", AppCondition::Running, Action::Pause)];
+        assert_eq!(action_with_apps_audio_and_procs(r, &pause_runner, [], &[], &truncated, Some(false), false, false), Action::Pause);
+
+        // First matching rule wins per process (specific exe exemption before broader comm rule).
+        let exempt_first = [
+            pb("my-long-tool-runner", AppCondition::Running, Action::Run),
+            pb("my-long-tool", AppCondition::Running, Action::Stop),
+        ];
+        assert_eq!(action_with_apps_audio_and_procs(r, &exempt_first, [], &[], &truncated, Some(false), false, false), Action::Run);
+
+        // Headless running processes do not satisfy window or audio conditions.
+        let focused_only = [pb("backup-daemon", AppCondition::Focused, Action::Stop)];
+        let audio_only = [pb("backup-daemon", AppCondition::Audio, Action::Stop)];
+        assert_eq!(action_with_apps_audio_and_procs(r, &focused_only, [], &[], &daemon, Some(false), false, false), Action::Run);
+        assert_eq!(action_with_apps_audio_and_procs(r, &audio_only, [], &[], &daemon, Some(false), false, false), Action::Run);
+
+        // A "play" running rule never weakens global window/audio/battery/sleep rules.
+        let play_daemon = [pb("backup-daemon", AppCondition::Running, Action::Run)];
+        assert_eq!(
+            action_with_apps_audio_and_procs(r, &play_daemon, [("code", ws(true, true, false))], &[], &daemon, Some(false), false, false),
+            Action::Pause
+        );
+        assert_eq!(
+            action_with_apps_audio_and_procs(r, &play_daemon, [], &[], &daemon, Some(true), false, false),
+            Action::Mute
+        );
+
+        // Load rules match headless running processes in list order alongside windows and audio.
+        let load_rules = [
+            ApplicationRule { app: "backup-daemon-cli".into(), condition: AppCondition::Running, action: RuleAction::Load(LoadTarget::Profile("Quiet".into())) },
+            load_rule("mpv", AppCondition::Focused, "2"),
+        ];
+        assert_eq!(
+            matching_load_rule_with_procs(&load_rules, [("mpv", ws(true, false, false))], &[], &daemon),
+            Some(&LoadTarget::Profile("Quiet".into()))
+        );
+        // When window rule appears earlier in list order, window rule still wins.
+        let win_first = [
+            load_rule("mpv", AppCondition::Focused, "2"),
+            load_rule("backup-daemon", AppCondition::Running, "9"),
+        ];
+        assert_eq!(
+            matching_load_rule_with_procs(&win_first, [("mpv", ws(true, false, false))], &[], &daemon),
+            Some(&LoadTarget::Wallpaper("2".into()))
+        );
+        assert_eq!(
+            matching_load_rule_with_procs(&win_first, [], &[], &daemon),
+            Some(&LoadTarget::Wallpaper("9".into()))
+        );
+        // Playback rule before load rule does not hide load rule, and vice versa.
+        let mixed = [
+            pb("backup-daemon", AppCondition::Running, Action::Mute),
+            load_rule("backup-daemon", AppCondition::Running, "7"),
+        ];
+        assert_eq!(action_with_apps_audio_and_procs(r, &mixed, [], &[], &daemon, Some(false), false, false), Action::Mute);
+        assert_eq!(matching_load_rule_with_procs(&mixed, [], &[], &daemon), Some(&LoadTarget::Wallpaper("7".into())));
+    }
+
+    #[test]
+    fn poll_running_processes_sees_external_process_and_excludes_own_children() {
+        let unique = format!("lwpe_t_{}", std::process::id());
+        let link = std::env::temp_dir().join(&unique);
+        let _ = std::fs::remove_file(&link);
+        let sleep_bin = Path::new("/bin/sleep").exists().then_some("/bin/sleep").unwrap_or("/usr/bin/sleep");
+        std::os::unix::fs::symlink(sleep_bin, &link).unwrap();
+        let mut child = std::process::Command::new(&link).arg("30").spawn().unwrap();
+        let child_pid = child.id();
+        let tree = own_process_tree(std::process::id());
+        let rules = [ApplicationRule {
+            app: unique.clone(),
+            condition: AppCondition::Running,
+            action: RuleAction::Playback(Action::Pause),
+        }];
+        // Excluding only self (treating the spawned child as an external process) finds it in /proc.
+        let found = scan_running_processes_in(Path::new("/proc"), &HashSet::from([std::process::id()]), None, &rules);
+        // Excluding our own process tree skips our child helper.
+        let excluded = scan_running_processes_in(Path::new("/proc"), &tree, None, &rules);
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_file(&link);
+        assert!(tree.contains(&std::process::id()));
+        assert!(tree.contains(&child_pid));
+        assert!(found.iter().any(|p| p.matches(&unique)), "expected {unique} in {found:?}");
+        assert!(excluded.is_empty(), "own child should be excluded, got {excluded:?}");
     }
 }

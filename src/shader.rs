@@ -493,6 +493,104 @@ pub fn parse_vec(v: &Value) -> Vec<f32> {
     }
 }
 
+const PARTICLE_INST_VERT: &str = "\
+attribute vec4 a_InstPos;
+attribute vec4 a_InstSize;
+attribute vec4 a_InstColor;
+attribute vec4 a_InstUv;
+
+uniform mat4 g_ModelViewProjectionMatrix;
+uniform vec4 g_Texture0UvRect;
+uniform vec4 g_ParticleColorScale;
+uniform vec3 g_OrientationRight;
+uniform vec3 g_OrientationUp;
+
+#if FOG_DIST || FOG_HEIGHT || LIGHTING
+uniform mat4 g_ModelMatrix;
+uniform vec3 g_EyePosition;
+varying vec4 v_ViewDir;
+#endif
+
+#if LIGHTING
+varying vec3 v_WorldPos;
+varying vec3 v_WorldRight;
+#endif
+
+#if REFRACT || SOFTBLENDING
+varying vec4 v_ScreenCoord;
+#endif
+
+#if REFRACT && NORMALMAP
+uniform vec3 g_ViewRight;
+uniform vec3 g_ViewUp;
+uniform float g_RefractAmount; // {\"material\":\"ui_editor_properties_refract_amount\",\"default\":0.05,\"range\":[-1,1]}
+varying vec4 v_ScreenTangents;
+#endif
+
+varying vec2 v_TexCoord;
+varying vec4 v_Color;
+
+const vec2 lwpe_corners[6] = vec2[](
+    vec2(0.0, 0.0), vec2(1.0, 0.0), vec2(0.0, 1.0),
+    vec2(0.0, 1.0), vec2(1.0, 0.0), vec2(1.0, 1.0)
+);
+
+void main() {
+    vec2 c = lwpe_corners[gl_VertexID];
+    float s = sin(a_InstPos.w);
+    float k = cos(a_InstPos.w);
+    vec3 right = g_OrientationRight * k + g_OrientationUp * s;
+    vec3 up = -g_OrientationRight * s + g_OrientationUp * k;
+    vec2 local = (c - 0.5) * a_InstSize.xy;
+    vec3 pos = a_InstPos.xyz + right * local.x + up * local.y;
+
+    gl_Position = mul(vec4(pos, 1.0), g_ModelViewProjectionMatrix);
+    v_TexCoord = g_Texture0UvRect.xy + (a_InstUv.xy + vec2(c.x, 1.0 - c.y) * a_InstUv.zw) * g_Texture0UvRect.zw;
+    v_Color = g_ParticleColorScale * a_InstColor;
+
+#if FOG_DIST || FOG_HEIGHT || LIGHTING
+    vec3 worldPos = mul(vec4(pos, 1.0), g_ModelMatrix).xyz;
+    vec3 viewDelta = g_EyePosition - worldPos;
+    if (dot(viewDelta, viewDelta) < 1e-8) {
+        viewDelta = vec3(0.0, 0.0, 1.0);
+    }
+    v_ViewDir = vec4(viewDelta, worldPos.y);
+#endif
+
+#if LIGHTING
+    v_WorldPos = worldPos;
+    vec3 worldRight = mul(right, CAST3X3(g_ModelMatrix));
+    float rLen = length(worldRight);
+    v_WorldRight = rLen > 1e-6 ? worldRight / rLen : vec3(1.0, 0.0, 0.0);
+#endif
+
+#if REFRACT && NORMALMAP
+    v_ScreenCoord = gl_Position;
+#if LIGHTING
+    vec3 nRight = v_WorldRight;
+    vec3 worldUp = mul(up, CAST3X3(g_ModelMatrix));
+    float uLen = length(worldUp);
+    vec3 nUp = uLen > 1e-6 ? worldUp / uLen : vec3(0.0, 1.0, 0.0);
+#else
+    float rLen2 = length(right);
+    vec3 nRight = rLen2 > 1e-6 ? right / rLen2 : vec3(1.0, 0.0, 0.0);
+    float uLen2 = length(up);
+    vec3 nUp = uLen2 > 1e-6 ? up / uLen2 : vec3(0.0, 1.0, 0.0);
+#endif
+    // genericparticle.frag / genericropeparticle.frag negate screenRefractionOffset.y under `#ifndef HLSL`,
+    // while our Vulkan clip space is already y-down; negate the nUp components to match WE's HLSL path.
+    v_ScreenTangents = vec4(
+        dot(nRight, g_ViewRight),
+        -dot(nUp, g_ViewRight),
+        dot(nRight, g_ViewUp),
+        -dot(nUp, g_ViewUp)
+    ) * g_RefractAmount;
+#elif REFRACT || SOFTBLENDING
+    v_ScreenCoord = gl_Position;
+#endif
+}
+";
+
 pub fn compile_shader(
     assets: &Assets,
     effect_dir: Option<&str>,
@@ -504,10 +602,50 @@ pub fn compile_shader(
 ) -> Result<CompiledShader, String> {
     let v_raw = read_shader(assets, effect_dir, shader_name, "vert")?;
     let f_raw = read_shader(assets, effect_dir, shader_name, "frag")?;
+    compile_shader_sources(assets, effect_dir, shader_name, &v_raw, &f_raw, combos, bound_slots, tex0_fmt, tex1_fmt)
+}
+
+/// Compile Wallpaper Engine's particle fragment shader (`genericparticle`, `genericropeparticle`,
+/// or a custom particle shader) paired with our instanced quad vertex shader so CPU-simulated
+/// sprites, trails, and ropes receive WE-exact lighting, normal maps, shadows, and cookies.
+pub fn compile_particle_shader(
+    assets: &Assets,
+    shader_name: &str,
+    combos: &[(String, i32)],
+    bound_slots: &[(usize, u32)],
+    tex0_fmt: i32,
+    tex1_fmt: i32,
+) -> Result<CompiledShader, String> {
+    let f_raw = read_shader(assets, None, shader_name, "frag")?;
+    let sanitized: Vec<(String, i32)> = combos
+        .iter()
+        .filter(|(k, _)| {
+            !matches!(
+                k.to_ascii_uppercase().as_str(),
+                "GS_ENABLED" | "SPRITESHEET" | "SPRITESHEETBLEND" | "SOFTBLENDING" | "DEPTHOFFSET"
+            )
+        })
+        .cloned()
+        .collect();
+    compile_shader_sources(assets, None, shader_name, PARTICLE_INST_VERT, &f_raw, &sanitized, bound_slots, tex0_fmt, tex1_fmt)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compile_shader_sources(
+    assets: &Assets,
+    effect_dir: Option<&str>,
+    shader_name: &str,
+    v_raw: &str,
+    f_raw: &str,
+    combos: &[(String, i32)],
+    bound_slots: &[(usize, u32)],
+    tex0_fmt: i32,
+    tex1_fmt: i32,
+) -> Result<CompiledShader, String> {
     let count = |k: &str| combos.iter().find(|(n, _)| n.eq_ignore_ascii_case(k)).map_or(0, |&(_, v)| v.max(0) as usize);
     let lights = LIGHT_COMBOS.map(count);
-    let v_exp = expand_includes(assets, effect_dir, &v_raw, 0, lights);
-    let f_exp = expand_includes(assets, effect_dir, &f_raw, 0, lights);
+    let v_exp = expand_includes(assets, effect_dir, v_raw, 0, lights);
+    let f_exp = expand_includes(assets, effect_dir, f_raw, 0, lights);
 
     let mut active: BTreeMap<String, i32> = combos.iter().map(|(k, v)| (k.to_ascii_uppercase(), *v)).collect();
     active.entry("GLSL".into()).or_insert(1);
@@ -519,6 +657,7 @@ pub fn compile_shader(
     let f_meta = parse_unit_meta(&f_exp);
     apply_meta_combos(&v_meta, &bound, &mut active);
     apply_meta_combos(&f_meta, &bound, &mut active);
+    strip_zero_sampler_combos(&v_meta, &f_meta, &mut active);
 
     let key = cache_hash(&v_exp, &f_exp, &active);
     if let Some(hit) = load_cache(&key) {
@@ -684,6 +823,17 @@ fn parse_unit_meta(src: &str) -> UnitMeta {
         }
     }
     m
+}
+
+fn strip_zero_sampler_combos(v_meta: &UnitMeta, f_meta: &UnitMeta, active: &mut BTreeMap<String, i32>) {
+    // Sampler combos like NORMALMAP are checked with #ifdef/#ifndef in WE shaders
+    // (e.g. genericparticle.frag `#ifndef NORMALMAP`, generic4.frag `#ifdef NORMALMAP`),
+    // so drop explicit 0 values AFTER both stages have run to prevent stage 2 re-enabling a bound slot.
+    for (_, combo, _, _, _) in v_meta.sampler_combos.iter().chain(&f_meta.sampler_combos) {
+        if active.get(combo) == Some(&0) {
+            active.remove(combo);
+        }
+    }
 }
 
 fn apply_meta_combos(m: &UnitMeta, bound: &BTreeMap<usize, u32>, active: &mut BTreeMap<String, i32>) {
@@ -906,12 +1056,12 @@ fn collect_attrs(attrs: &[Decl]) -> Vec<(u32, String)> {
         .iter()
         .map(|a| {
             let loc = match a.name.as_str() {
-                "a_Position" | "a_PositionVec4" => 0,
-                "a_TexCoord" => 1,
+                "a_Position" | "a_PositionVec4" | "a_InstPos" => 0,
+                "a_TexCoord" | "a_InstSize" => 1,
                 // the same slot with four floats; a shader that declares both keeps a_TexCoord there
                 "a_TexCoordVec4" if !attrs.iter().any(|x| x.name == "a_TexCoord") => 1,
-                "a_Normal" => 2,
-                "a_Tangent4" => 3,
+                "a_Normal" | "a_InstColor" => 2,
+                "a_Tangent4" | "a_InstUv" => 3,
                 "a_BlendIndices" => 4,
                 "a_BlendWeights" => 5,
                 "a_Color" => 6,
@@ -2154,5 +2304,159 @@ mod tests {
             .and_then(Value::as_array)
             .map(|a| a.iter().enumerate().filter_map(|(i, x)| x.as_str().map(|_| (i, 0))).collect())
             .unwrap_or_default()
+    }
+
+    #[test]
+    fn lit_genericparticle_compiles_with_ambient_doublesided_normalmap_shadows_and_cookies() {
+        let Some(a) = we_assets() else { return };
+        let base_lights = [
+            ("LIGHTING".into(), 1),
+            ("LIGHTS_POINT".into(), 1),
+            ("LIGHTS_SPOT".into(), 1),
+            ("LIGHTS_TUBE".into(), 1),
+            ("LIGHTS_DIRECTIONAL".into(), 1),
+        ];
+        let c = compile_particle_shader(&a, "genericparticle", &base_lights, &[(0, 0)], 0, 0)
+            .expect("lit genericparticle without normalmap");
+        assert!(c.vert_spv.starts_with(&[0x03, 0x02, 0x23, 0x07]));
+        assert!(c.frag_spv.starts_with(&[0x03, 0x02, 0x23, 0x07]));
+        assert_eq!(
+            c.attrs,
+            [
+                (0, "a_InstPos".to_string()),
+                (1, "a_InstSize".to_string()),
+                (2, "a_InstColor".to_string()),
+                (3, "a_InstUv".to_string()),
+            ]
+        );
+        let ty = |sh: &CompiledShader, n: &str| sh.ubo_fields.iter().find(|f| f.name == n).map(|f| f.ty.clone());
+        assert_eq!(ty(&c, "g_ModelViewProjectionMatrix"), Some(UniformTy::Mat4));
+        assert_eq!(ty(&c, "g_ModelMatrix"), Some(UniformTy::Mat4));
+        assert_eq!(ty(&c, "g_EyePosition"), Some(UniformTy::Vec3));
+        assert_eq!(ty(&c, "g_OrientationRight"), Some(UniformTy::Vec3));
+        assert_eq!(ty(&c, "g_OrientationUp"), Some(UniformTy::Vec3));
+        assert_eq!(ty(&c, "g_Texture0UvRect"), Some(UniformTy::Vec4));
+        assert_eq!(ty(&c, "g_ParticleColorScale"), Some(UniformTy::Vec4));
+        assert_eq!(ty(&c, "g_Overbright"), Some(UniformTy::Float));
+        assert_eq!(ty(&c, "g_LightAmbientColor"), Some(UniformTy::Vec3));
+        assert_eq!(ty(&c, "g_LPoint_Color"), Some(UniformTy::Vec4Arr(1)));
+        assert_eq!(ty(&c, "g_LSpot_Color"), Some(UniformTy::Vec4Arr(1)));
+        assert_eq!(ty(&c, "g_LTube_Color"), Some(UniformTy::Vec4Arr(1)));
+        assert_eq!(ty(&c, "g_LDirectional_Color"), Some(UniformTy::Vec4Arr(1)));
+        assert!(c.default_textures.iter().all(|(_, n)| n != "_rt_shadowAtlas" && n != "_alias_lightCookie"));
+
+        // AMBIENTLIGHTING=0 compiles out g_LightAmbientColor.
+        let mut no_amb = base_lights.to_vec();
+        no_amb.push(("AMBIENTLIGHTING".into(), 0));
+        let c_no_amb = compile_particle_shader(&a, "genericparticle", &no_amb, &[(0, 0)], 0, 0).expect("AMBIENTLIGHTING=0");
+        assert_eq!(ty(&c_no_amb, "g_LightAmbientColor"), None);
+
+        // Normal map formats (RGBA8888=0, RG88=8, BC7=12) with DOUBLESIDEDLIGHTING 0 and 1.
+        for (fmt1, dbl) in [(0, 0), (8, 0), (12, 1)] {
+            let mut nm = base_lights.to_vec();
+            nm.push(("DOUBLESIDEDLIGHTING".into(), dbl));
+            let c_nm = compile_particle_shader(&a, "genericparticle", &nm, &[(0, 0), (1, 0)], 0, fmt1)
+                .unwrap_or_else(|e| panic!("normalmap fmt1={fmt1} dbl={dbl}: {e}"));
+            assert!(c_nm.frag_spv.starts_with(&[0x03, 0x02, 0x23, 0x07]));
+        }
+
+        // Explicit NORMALMAP=0 (even with slot 1 bound) must leave NORMALMAP undefined so genericparticle.frag's
+        // `#ifndef NORMALMAP -> #define DOUBLESIDEDLIGHTING 1` still activates.
+        let mut explicit_zero = base_lights.to_vec();
+        explicit_zero.push(("NORMALMAP".into(), 0));
+        let f_raw = read_shader(&a, None, "genericparticle", "frag").unwrap();
+        let f_exp = expand_includes(&a, None, &f_raw, 0, [1, 1, 1, 1, 0, 0, 0, 0, 0]);
+        let mut active: BTreeMap<String, i32> = explicit_zero.iter().map(|(k, v)| (k.to_ascii_uppercase(), *v)).collect();
+        active.insert("GLSL".into(), 1);
+        let f_meta = parse_unit_meta(&f_exp);
+        let bound_with_slot1 = BTreeMap::from([(0, 0), (1, 0)]);
+        apply_meta_combos(&f_meta, &bound_with_slot1, &mut active);
+        apply_meta_combos(&f_meta, &bound_with_slot1, &mut active);
+        strip_zero_sampler_combos(&f_meta, &f_meta, &mut active);
+        assert!(!active.contains_key("NORMALMAP"), "NORMALMAP=0 must not be defined: {active:?}");
+        let f_pp = preprocess_stage(&f_exp, &active).unwrap();
+        assert!(f_pp.contains("abs(dNL)"), "expected DOUBLESIDEDLIGHTING=1 when NORMALMAP is absent");
+
+        // Shadows (slot 4 + g_Texture4Texel) and cookies (slot 5) across point, spot, and directional lights.
+        let shadowed = [
+            ("LIGHTING".into(), 1),
+            ("LIGHTS_POINT".into(), 1),
+            ("LIGHTS_POINT_SHADOW".into(), 1),
+            ("LIGHTS_SPOT".into(), 2),
+            ("LIGHTS_SPOT_SHADOW".into(), 1),
+            ("LIGHTS_SPOT_SHADOW_COOKIE".into(), 1),
+            ("LIGHTS_DIRECTIONAL".into(), 1),
+            ("LIGHTS_DIRECTIONAL_SHADOW".into(), 1),
+            ("LIGHTS_SHADOW_MAPPING".into(), 1),
+            ("LIGHTS_SHADOW_MAPPING_QUALITY".into(), 2),
+            ("LIGHTS_COOKIE".into(), 1),
+            ("HDR".into(), 1),
+        ];
+        let c_sh = compile_particle_shader(&a, "genericparticle", &shadowed, &[(0, 0)], 0, 0).expect("shadowed + cookie genericparticle");
+        assert!(c_sh.default_textures.contains(&(4, "_rt_shadowAtlas".into())), "{:?}", c_sh.default_textures);
+        assert!(c_sh.default_textures.contains(&(5, "_alias_lightCookie".into())), "{:?}", c_sh.default_textures);
+        assert_eq!(ty(&c_sh, "g_Texture4Texel"), Some(UniformTy::Vec4));
+        assert_eq!(ty(&c_sh, "g_LFeature_ShadowProjection"), Some(UniformTy::Mat4Arr(5)));
+        assert_eq!(ty(&c_sh, "g_LFeature_ShadowProjectionTransform"), Some(UniformTy::Vec4Arr(5)));
+        assert_eq!(ty(&c_sh, "g_LFeature_ShadowPointProjection"), Some(UniformTy::Vec4Arr(1)));
+        assert_eq!(ty(&c_sh, "g_LFeature_ShadowPointProjectionTransform"), Some(UniformTy::Vec4Arr(1)));
+
+        // LIGHTING + REFRACT + NORMALMAP + CUTOUT + untrusted GS_ENABLED/SPRITESHEET/SOFTBLENDING combos.
+        let combined = [
+            ("LIGHTING".into(), 1),
+            ("LIGHTS_POINT".into(), 1),
+            ("REFRACT".into(), 1),
+            ("CUTOUT".into(), 1),
+            ("GS_ENABLED".into(), 1),
+            ("SPRITESHEET".into(), 1),
+            ("SPRITESHEETBLEND".into(), 1),
+            ("SOFTBLENDING".into(), 1),
+        ];
+        let c_all = compile_particle_shader(&a, "genericparticle", &combined, &[(0, 0), (1, 0)], 0, 0)
+            .expect("combined lit refract cutout particle");
+        assert!(c_all.default_textures.contains(&(3, "_rt_FullFrameBuffer".into())));
+        assert!(c_all.default_textures.iter().all(|(_, n)| n != "_rt_FullDepthBuffer"));
+        assert_eq!(ty(&c_all, "g_RefractAmount"), Some(UniformTy::Float));
+        assert_eq!(ty(&c_all, "g_CutoutStart"), Some(UniformTy::Float));
+        assert_eq!(ty(&c_all, "g_CutoutEnd"), Some(UniformTy::Float));
+        assert_eq!(ty(&c_all, "g_CutoutOpacity"), Some(UniformTy::Float));
+    }
+
+    #[test]
+    fn lit_genericropeparticle_compiles_with_lights_normalmap_shadows_and_cookies() {
+        let Some(a) = we_assets() else { return };
+        let combos = [
+            ("LIGHTING".into(), 1),
+            ("LIGHTS_POINT".into(), 1),
+            ("LIGHTS_SPOT".into(), 1),
+            ("LIGHTS_SPOT_SHADOW_COOKIE".into(), 1),
+            ("LIGHTS_DIRECTIONAL".into(), 1),
+            ("LIGHTS_DIRECTIONAL_SHADOW".into(), 1),
+            ("LIGHTS_SHADOW_MAPPING".into(), 1),
+            ("LIGHTS_SHADOW_MAPPING_QUALITY".into(), 2),
+            ("LIGHTS_COOKIE".into(), 1),
+        ];
+        let c_plain = compile_particle_shader(&a, "genericropeparticle", &combos, &[(0, 0)], 0, 0)
+            .expect("lit genericropeparticle");
+        assert!(c_plain.vert_spv.starts_with(&[0x03, 0x02, 0x23, 0x07]));
+        assert!(c_plain.frag_spv.starts_with(&[0x03, 0x02, 0x23, 0x07]));
+        assert!(c_plain.default_textures.contains(&(4, "_rt_shadowAtlas".into())));
+        assert!(c_plain.default_textures.contains(&(5, "_alias_lightCookie".into())));
+        assert!(c_plain.ubo_fields.iter().any(|f| f.name == "g_Texture4Texel" && f.ty == UniformTy::Vec4));
+
+        // genericropeparticle with normal map + DOUBLESIDEDLIGHTING=1 + REFRACT=1 + HDR=1.
+        let mut nm_combos = combos.to_vec();
+        nm_combos.extend([("DOUBLESIDEDLIGHTING".into(), 1), ("REFRACT".into(), 1), ("HDR".into(), 1)]);
+        let c_nm = compile_particle_shader(&a, "genericropeparticle", &nm_combos, &[(0, 0), (1, 0)], 0, 8)
+            .expect("lit normalmapped refract genericropeparticle");
+        assert!(c_nm.default_textures.contains(&(3, "_rt_FullFrameBuffer".into())));
+
+        // Unlike genericparticle, genericropeparticle.frag respects DOUBLESIDEDLIGHTING=0 even without a normal map.
+        let f_raw = read_shader(&a, None, "genericropeparticle", "frag").unwrap();
+        let f_exp = expand_includes(&a, None, &f_raw, 0, [1, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let mut active = BTreeMap::from([("GLSL".into(), 1), ("LIGHTING".into(), 1), ("LIGHTS_POINT".into(), 1)]);
+        apply_meta_combos(&parse_unit_meta(&f_exp), &BTreeMap::from([(0, 0)]), &mut active);
+        let f_pp = preprocess_stage(&f_exp, &active).unwrap();
+        assert!(!f_pp.contains("abs(dNL)"), "genericropeparticle should not force DOUBLESIDEDLIGHTING without normalmap");
     }
 }

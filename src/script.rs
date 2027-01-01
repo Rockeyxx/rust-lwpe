@@ -120,6 +120,8 @@ pub struct ScriptPatch {
     pub camera: Option<scene::Camera>,
     /// A new `thisScene.fov`, in degrees.
     pub fov: Option<f32>,
+    /// Active `ICamera` layer frame when a visible camera layer drives the view this tick.
+    pub camera_layer: Option<crate::camera_path::CameraFrame>,
     /// Only the first tick, which runs while the scene loads, creates models and their layers. Layers come in draw order.
     pub models: Vec<ModelData>,
     pub model_layers: Vec<ModelLayer>,
@@ -529,6 +531,28 @@ globalThis.thisScene = {
     m.destroyed = true;
     globalThis.__freeModel(m);
   },
+  getActiveCamera() {
+    const c = globalThis.__camActive;
+    if (!c || !__alive(c)) return null;
+    globalThis.__watchId(c.id);
+    return c;
+  },
+  setActiveCamera(camera) {
+    if (camera === null) {
+      globalThis.__camOverride = null;
+      return true;
+    }
+    let l = null;
+    if (typeof camera === 'string') {
+      l = globalThis.__order.find(o => o.name === camera && __alive(o) && globalThis.__camStates.has(o)) || null;
+    } else if (camera !== null && typeof camera === 'object') {
+      const raw = globalThis.__findLayer(camera);
+      if (raw && globalThis.__camStates.has(raw)) l = raw;
+    }
+    if (!l || !__isWorldVisible(l)) return false;
+    globalThis.__camOverride = l;
+    return true;
+  },
   // CameraTransforms (lib.sceneScript.d.ts): copies, so writing to one changes nothing until setCameraTransforms
   getCameraTransforms() {
     const c = globalThis.__cam;
@@ -657,6 +681,441 @@ globalThis.__takeModelLayers = function() {
     else out.push([l.id, l.name, model.id, index]);
   }
   return out;
+};
+// Camera layers (ICamera / ICameraPath / CameraEvent) matching WE 2.8.42.
+if (typeof globalThis.CameraEvent === 'undefined') {
+  class CameraEvent {
+    static TYPE_PATH_STARTED = 'pathstarted';
+    static TYPE_PATH_COMPLETED = 'pathcompleted';
+    static TYPE_ALL_PATHS_COMPLETED = 'allpathscompleted';
+    static TYPE_CAMERA_ACTIVATED = 'cameraactivated';
+    static TYPE_CAMERA_DEACTIVATED = 'cameradeactivated';
+  }
+  globalThis.CameraEvent = Object.freeze(CameraEvent);
+}
+if (typeof globalThis.ICamera === 'undefined') {
+  globalThis.ICamera = Object.freeze({ QUEUE_RANDOM: 'random', QUEUE_SEQUENTIAL: 'sequential' });
+}
+globalThis.__camFadeEnabled = true;
+globalThis.__camOrtho = false;
+globalThis.__camStates = new Map();
+globalThis.__camActive = null;
+globalThis.__camOverride = null;
+globalThis.__camOut = null;
+function __isWorldVisible(l) {
+  let cur = l;
+  for (let i = 0; i < 32 && cur; i++) {
+    if (!__alive(cur) || !cur.visible) return false;
+    cur = cur.__parent === null ? null : (globalThis.__layers[cur.__parent] || null);
+  }
+  return true;
+}
+function __camRng(st) {
+  let x = st.rng >>> 0;
+  x ^= (x << 13) >>> 0;
+  x ^= x >>> 17;
+  x ^= (x << 5) >>> 0;
+  st.rng = (x >>> 0) || 1;
+  return (st.rng >>> 8) / 16777216;
+}
+function __sampleCamPath(p, t) {
+  const tr = p.transforms;
+  if (!tr || tr.length === 0) return null;
+  let next = 0;
+  while (next < tr.length && tr[next].timestamp <= t) next++;
+  const a = tr[Math.max(0, next - 1)], b = tr[next] || a;
+  const span = b.timestamp - a.timestamp;
+  const s = Number.isFinite(span) && span > 0 ? Math.max(0, Math.min(1, (t - a.timestamp) / span)) : 0;
+  const mix = (x, y) => x * (1 - s) + y * s;
+  const mix3 = (x, y) => [mix(x[0], y[0]), mix(x[1], y[1]), mix(x[2], y[2])];
+  const u = mix3(a.up, b.up), ul = Math.hypot(u[0], u[1], u[2]);
+  const up = ul > 1e-6 && Number.isFinite(ul) ? [u[0] / ul, u[1] / ul, u[2] / ul] : a.up.slice();
+  const fov = a.fov !== null && b.fov !== null ? mix(a.fov, b.fov) : (a.fov ?? b.fov);
+  return { eye: mix3(a.eye, b.eye), center: mix3(a.center, b.center), up, zoom: mix(a.zoom ?? 1, b.zoom ?? 1), fov };
+}
+function __camFadeAlpha(t, duration, enabled) {
+  const ramp = Math.min(0.5, duration / 2);
+  if (!enabled || !Number.isFinite(t) || !Number.isFinite(duration) || ramp <= 0) return 0;
+  return Math.max(0, Math.min(1, 1 - Math.min(t, duration - t) / ramp));
+}
+function __fireCameraEvent(layer, type, pathState) {
+  const ev = { type };
+  if (type === 'pathstarted' || type === 'pathcompleted') {
+    ev.path = pathState ? pathState.name : '';
+    ev.pathid = pathState ? pathState.id : '';
+  }
+  for (const s of globalThis.__scripts) {
+    if (s.layer === layer && s.mod._cameraEvent) {
+      try {
+        const r = s.mod._cameraEvent(ev, __readSlot(s));
+        if (r !== undefined && r !== null) __writeSlot(s, r);
+      } catch(_) {}
+    }
+  }
+}
+function __camEligible(st) { return st.paths.filter(p => p.visible); }
+function __camRemaining(st) { return st.paths.filter(p => p.visible && !st.visited.has(p)); }
+function __camPickNext(st, allowNewPass) {
+  if (st.queued && st.queued.visible) {
+    const q = st.queued;
+    st.queued = null;
+    st.visited.add(q);
+    return q;
+  }
+  st.queued = null;
+  let rem = __camRemaining(st);
+  if (rem.length === 0) {
+    if (!allowNewPass || !st.repeatsequence) return null;
+    st.visited.clear();
+    rem = __camEligible(st);
+    if (rem.length === 0) return null;
+    if (st.queuemode === 'random' && rem.length > 1 && st.current) {
+      const others = rem.filter(p => p !== st.current);
+      if (others.length > 0) rem = others;
+    }
+  }
+  const chosen = st.queuemode === 'random' ? rem[Math.floor(__camRng(st) * rem.length) % rem.length] : rem[0];
+  st.visited.add(chosen);
+  return chosen;
+}
+function __camResolveSelector(st, sel) {
+  if (typeof sel === 'number') return Number.isInteger(sel) && sel >= 0 && sel < st.paths.length ? st.paths[sel] : null;
+  if (typeof sel === 'string') return st.paths.find(p => p.name === sel) || st.paths.find(p => p.id === sel) || null;
+  if (sel !== null && typeof sel === 'object') {
+    const byObj = st.paths.find(p => p.obj === sel);
+    if (byObj) return byObj;
+    if (typeof sel.id === 'string') return st.paths.find(p => p.id === sel.id) || null;
+  }
+  return null;
+}
+function __makeCamPath(st, raw, idx) {
+  const p = {
+    id: String(raw.id ?? idx),
+    name: String(raw.name ?? ''),
+    visible: raw.visible !== false,
+    clockSource: raw.clockSource || 'local',
+    fps: Number.isFinite(raw.fps) && raw.fps > 0 ? raw.fps : 30,
+    frameCount: Number.isFinite(raw.frameCount) && raw.frameCount >= 0 ? raw.frameCount : (Number(raw.duration) || 0) * 30,
+    duration: Number.isFinite(raw.duration) && raw.duration >= 0 ? raw.duration : 0,
+    rate: Number.isFinite(raw.rate) ? Math.max(0, raw.rate) : 1,
+    transforms: raw.transforms || [],
+    time: 0,
+    playing: true,
+    obj: null
+  };
+  const obj = {
+    get id() { return p.id; },
+    get name() { return p.name; },
+    set name(v) { p.name = String(v); },
+    get visible() { return p.visible; },
+    set visible(v) { p.visible = !!v; },
+    get clockSource() { return p.clockSource; },
+    get fps() { return p.fps; },
+    get frameCount() { return p.frameCount; },
+    get duration() { return p.duration; },
+    get rate() { return p.rate; },
+    set rate(v) { const n = Number(v); if (Number.isFinite(n)) p.rate = Math.max(0, n); },
+    play() {
+      st.finished = false;
+      p.playing = true;
+      if (p.duration > 0 && p.time >= p.duration) p.time = 0;
+      st.pendingPlay = p;
+    },
+    pause() { p.playing = false; },
+    stop() { p.playing = false; p.time = 0; },
+    reset() { p.time = 0; },
+    restart() {
+      st.finished = false;
+      p.time = 0;
+      p.playing = true;
+      st.pendingPlay = p;
+    },
+    isPlaying() { return p.clockSource === 'timeofday' ? true : p.playing; },
+    getFrame() {
+      if (p.clockSource === 'timeofday') return globalThis.engine.timeOfDay * p.frameCount;
+      return p.time * p.fps;
+    },
+    setFrame(frame) {
+      const n = Number(frame);
+      if (!Number.isFinite(n)) return;
+      const clamped = Math.max(0, Math.min(p.frameCount, n));
+      p.time = p.fps > 0 ? clamped / p.fps : 0;
+    }
+  };
+  p.obj = globalThis.__markValid(obj);
+  return p;
+}
+globalThis.__setupCamera = function(id, cfg) {
+  const l = globalThis.__layers[id];
+  if (!l || globalThis.__camStates.has(l)) return;
+  const st = {
+    layer: l,
+    fov: Number.isFinite(cfg.fov) ? Math.min(179, Math.max(1, cfg.fov)) : 50,
+    zoom: Number.isFinite(cfg.zoom) && cfg.zoom > 0 ? cfg.zoom : 1,
+    queuemode: cfg.queuemode === 'random' ? 'random' : 'sequential',
+    repeatsequence: cfg.repeatsequence !== false,
+    disableaftercompletion: !!cfg.disableaftercompletion,
+    backgroundplay: cfg.backgroundplay !== false,
+    transform: cfg.transform || null,
+    paths: [],
+    current: null,
+    pendingPlay: null,
+    queued: null,
+    visited: new Set(),
+    finished: false,
+    startedCurrent: false,
+    pendingAllDone: false,
+    restartedInEvent: false,
+    rng: ((Math.abs(id) + 1) * 2654435761) >>> 0 || 1
+  };
+  st.paths = (cfg.paths || []).map((raw, idx) => __makeCamPath(st, raw, idx));
+  Object.defineProperties(l, {
+    fov: {
+      get() { return st.fov; },
+      set(v) { const n = typeof v === 'number' ? v : typeof v === 'string' && v.trim() !== '' ? Number(v) : NaN; if (Number.isFinite(n)) st.fov = Math.min(179, Math.max(1, n)); },
+      enumerable: true, configurable: true
+    },
+    zoom: {
+      get() { return st.zoom; },
+      set(v) { const n = typeof v === 'number' ? v : typeof v === 'string' && v.trim() !== '' ? Number(v) : NaN; if (Number.isFinite(n) && n > 0) st.zoom = n; },
+      enumerable: true, configurable: true
+    },
+    queuemode: {
+      get() { return st.queuemode; },
+      set(v) { if (v === 'random' || v === 'sequential') st.queuemode = v; },
+      enumerable: true, configurable: true
+    },
+    repeatsequence: {
+      get() { return st.repeatsequence; },
+      set(v) { st.repeatsequence = !!v; },
+      enumerable: true, configurable: true
+    },
+    disableaftercompletion: {
+      get() { return st.disableaftercompletion; },
+      set(v) { st.disableaftercompletion = !!v; },
+      enumerable: true, configurable: true
+    },
+    backgroundplay: {
+      get() { return st.backgroundplay; },
+      set(v) { st.backgroundplay = !!v; },
+      enumerable: true, configurable: true
+    }
+  });
+  l.getPathCount = () => st.paths.length;
+  l.getPath = nameOrIndex => {
+    if (typeof nameOrIndex === 'number') return Number.isInteger(nameOrIndex) && nameOrIndex >= 0 && nameOrIndex < st.paths.length ? st.paths[nameOrIndex].obj : null;
+    if (typeof nameOrIndex === 'string') { const p = st.paths.find(x => x.name === nameOrIndex); return p ? p.obj : null; }
+    return null;
+  };
+  l.getCurrentPath = () => st.current ? st.current.obj : null;
+  l.playPath = sel => {
+    const p = __camResolveSelector(st, sel);
+    if (!p || !p.visible) return false;
+    st.finished = false;
+    st.pendingAllDone = false;
+    if (p.clockSource === 'local' && p.duration > 0 && p.time >= p.duration) p.time = 0;
+    p.playing = true;
+    st.pendingPlay = p;
+    return true;
+  };
+  l.queuePath = sel => {
+    if (st.finished) return false;
+    const p = __camResolveSelector(st, sel);
+    if (!p || !p.visible) return false;
+    st.queued = p;
+    return true;
+  };
+  l.skipPath = () => {
+    if (st.finished) return;
+    const eligible = __camEligible(st);
+    if (eligible.length === 0) return;
+    if (eligible.length === 1 && st.repeatsequence && (!st.queued || st.queued === st.current)) return;
+    const next = __camPickNext(st, true);
+    if (!next) {
+      st.finished = true;
+      if (st.current) st.current.time = st.current.duration;
+      st.pendingAllDone = true;
+      return;
+    }
+    st.current = next;
+    if (next.clockSource === 'local') { next.time = 0; next.playing = true; }
+    st.startedCurrent = false;
+  };
+  l.restartSequence = () => {
+    st.finished = false;
+    st.pendingAllDone = false;
+    st.restartedInEvent = true;
+    st.visited.clear();
+    st.queued = null;
+    st.pendingPlay = null;
+    st.current = null;
+    st.startedCurrent = false;
+    for (const p of st.paths) {
+      if (p.clockSource === 'local') { p.time = 0; p.playing = true; }
+    }
+  };
+  l.isSequenceFinished = () => st.finished;
+  globalThis.__camStates.set(l, st);
+};
+function __pickActiveCamera() {
+  if (globalThis.__camOverride && (!__alive(globalThis.__camOverride) || !__isWorldVisible(globalThis.__camOverride) || !globalThis.__camStates.has(globalThis.__camOverride))) {
+    globalThis.__camOverride = null;
+  }
+  if (globalThis.__camOverride) return globalThis.__camOverride;
+  const order = globalThis.__order;
+  for (let i = order.length - 1; i >= 0; i--) {
+    const o = order[i];
+    if (globalThis.__camStates.has(o) && __isWorldVisible(o)) return o;
+  }
+  return null;
+}
+function __finishSequence(st) {
+  st.finished = true;
+  st.pendingAllDone = false;
+  st.restartedInEvent = false;
+  __fireCameraEvent(st.layer, 'allpathscompleted', null);
+  if (st.restartedInEvent) {
+    st.restartedInEvent = false;
+    const next = __camPickNext(st, true);
+    if (next) {
+      st.current = next;
+      if (next.clockSource === 'local') { next.time = 0; next.playing = true; }
+      st.startedCurrent = true;
+      __fireCameraEvent(st.layer, 'pathstarted', next);
+    }
+  } else if (st.pendingPlay && st.pendingPlay.visible) {
+    st.current = st.pendingPlay;
+    st.pendingPlay = null;
+    st.visited.add(st.current);
+    st.startedCurrent = true;
+    __fireCameraEvent(st.layer, 'pathstarted', st.current);
+  } else if (st.finished && st.disableaftercompletion) {
+    st.layer.visible = false;
+    globalThis.__watchId(st.layer.id);
+  }
+}
+globalThis.__stepCameras = function(dt) {
+  if (globalThis.__camStates.size === 0) { globalThis.__camOut = null; return; }
+  const preSelected = __pickActiveCamera();
+  for (const l of globalThis.__order.slice()) {
+    const st = globalThis.__camStates.get(l);
+    if (!st) continue;
+    // Global-clock paths keep advancing in the background and wrap by duration.
+    if (dt > 0) {
+      for (const p of st.paths) {
+        if (p.clockSource === 'global' && p !== st.current && p.playing && p.duration > 0) {
+          const r = Number.isFinite(p.rate) ? Math.max(0, p.rate) : 1;
+          p.time = (p.time + dt * r) % p.duration;
+        }
+      }
+    }
+    if (!__isWorldVisible(l)) continue;
+    const isSelected = l === preSelected;
+    if (st.pendingPlay) {
+      const target = st.pendingPlay;
+      st.pendingPlay = null;
+      if (target.visible) {
+        st.current = target;
+        st.visited.add(target);
+        st.startedCurrent = false;
+      }
+    }
+    if (!st.current && !st.finished) {
+      const first = __camPickNext(st, true);
+      if (first) {
+        st.current = first;
+        if (first.clockSource === 'local') { first.time = 0; first.playing = true; }
+        st.startedCurrent = false;
+      }
+    }
+    if (st.pendingAllDone) {
+      __finishSequence(st);
+      continue;
+    }
+    if (st.current) {
+      if (!st.startedCurrent) {
+        st.startedCurrent = true;
+        __fireCameraEvent(l, 'pathstarted', st.current);
+      }
+      if (!st.finished && dt > 0 && (isSelected || st.backgroundplay)) {
+        const cur = st.current;
+        if (cur.clockSource === 'timeofday') {
+          cur.time = globalThis.engine.timeOfDay * cur.duration;
+        } else if (cur.playing) {
+          const allZero = st.repeatsequence && __camEligible(st).every(p => p.duration <= 0);
+          if (!allZero) {
+            const rate = Number.isFinite(cur.rate) ? Math.max(0, cur.rate) : 1;
+            const rawNext = cur.time + dt * rate;
+            if (cur.duration <= 0 || rawNext >= cur.duration) {
+              const overflow = cur.duration > 0 ? Math.max(0, rawNext - cur.duration) : 0;
+              cur.time = cur.clockSource === 'global' && cur.duration > 0 ? overflow % cur.duration : cur.duration;
+              __fireCameraEvent(l, 'pathcompleted', cur);
+              if (st.pendingPlay && st.pendingPlay.visible) {
+                st.current = st.pendingPlay;
+                st.pendingPlay = null;
+                st.visited.add(st.current);
+                st.startedCurrent = true;
+                __fireCameraEvent(l, 'pathstarted', st.current);
+              } else if (st.current !== cur) {
+                // Callback already switched paths (e.g. skipPath / restartSequence).
+                if (st.pendingAllDone) {
+                  __finishSequence(st);
+                } else if (st.current && !st.startedCurrent) {
+                  st.startedCurrent = true;
+                  __fireCameraEvent(l, 'pathstarted', st.current);
+                }
+              } else {
+                const next = __camPickNext(st, true);
+                if (next) {
+                  st.current = next;
+                  if (next.clockSource === 'local') {
+                    next.time = next.duration > 0 ? Math.min(overflow, next.duration) : 0;
+                    next.playing = true;
+                  }
+                  st.startedCurrent = true;
+                  __fireCameraEvent(l, 'pathstarted', next);
+                } else {
+                  __finishSequence(st);
+                }
+              }
+            } else {
+              cur.time = rawNext;
+            }
+          }
+        }
+      }
+    }
+  }
+  const nextActive = __pickActiveCamera();
+  if (nextActive !== globalThis.__camActive) {
+    const prev = globalThis.__camActive;
+    globalThis.__camActive = nextActive;
+    if (prev && __alive(prev)) __fireCameraEvent(prev, 'cameradeactivated', null);
+    if (nextActive && __alive(nextActive)) __fireCameraEvent(nextActive, 'cameraactivated', null);
+  }
+  const active = globalThis.__camActive && __alive(globalThis.__camActive) && __isWorldVisible(globalThis.__camActive) ? globalThis.__camActive : null;
+  if (!active) { globalThis.__camOut = null; return; }
+  const st = globalThis.__camStates.get(active);
+  if (!st) { globalThis.__camOut = null; return; }
+  if (st.current) {
+    const t = st.current.clockSource === 'timeofday' ? globalThis.engine.timeOfDay * st.current.duration : st.current.time;
+    const s = __sampleCamPath(st.current, t);
+    const held = st.finished || (!st.repeatsequence && !st.disableaftercompletion && __camRemaining(st).length === 0);
+    const fadeT = held ? Math.min(t, st.current.duration / 2) : t;
+    const fa = __camFadeAlpha(fadeT, st.current.duration, globalThis.__camFadeEnabled);
+    globalThis.__camOut = s
+      ? { eye: s.eye, center: s.center, up: s.up, fov: s.fov ?? st.fov, zoom: st.zoom * s.zoom, fadeAlpha: fa }
+      : { eye: st.transform ? st.transform.eye : null, center: st.transform ? st.transform.center : null, up: st.transform ? st.transform.up : null, fov: st.fov, zoom: st.zoom, fadeAlpha: 0 };
+  } else {
+    globalThis.__camOut = {
+      eye: st.transform ? st.transform.eye : null,
+      center: st.transform ? st.transform.center : null,
+      up: st.transform ? st.transform.up : null,
+      fov: st.fov,
+      zoom: st.zoom,
+      fadeAlpha: 0
+    };
+  }
 };
 // The scene camera scripts see; `dirty` and `fovDirty` mark what the renderer has not picked up yet.
 globalThis.__cam = { eye: [0, 0, 0], center: [0, 0, -1], up: [0, 1, 0], zoom: 1, fov: 50, dirty: false, fovDirty: false };
@@ -1130,6 +1589,13 @@ globalThis.__bury = function() {
     const model = globalThis.__modelLayers.get(l);
     globalThis.__modelLayers.delete(l);
     if (model) globalThis.__freeModel(model);
+    const camSt = globalThis.__camStates.get(l);
+    if (camSt) {
+      for (const p of camSt.paths) globalThis.__validObjects.delete(p.obj);
+      if (globalThis.__camOverride === l) globalThis.__camOverride = null;
+      if (globalThis.__camActive === l) globalThis.__camActive = null;
+      globalThis.__camStates.delete(l);
+    }
     for (const n of Object.keys(names).filter(n => names[n] === l)) {
       names[n] = order.find(o => o.name === n);
     }
@@ -1287,6 +1753,7 @@ globalThis.__tickAll = function(time, dt, loading) {
     });
     globalThis.__bury();
   }
+  globalThis.__stepCameras(dt);
 };
 "#;
 
@@ -1357,6 +1824,15 @@ class Vec4 {
 class Mat4 {
   constructor(m) { this.m = Array.isArray(m) && m.length === 16 ? m.slice() : [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]; }
 }
+class CameraEvent {
+  static TYPE_PATH_STARTED = 'pathstarted';
+  static TYPE_PATH_COMPLETED = 'pathcompleted';
+  static TYPE_ALL_PATHS_COMPLETED = 'allpathscompleted';
+  static TYPE_CAMERA_ACTIVATED = 'cameraactivated';
+  static TYPE_CAMERA_DEACTIVATED = 'cameradeactivated';
+}
+Object.freeze(CameraEvent);
+globalThis.ICamera = Object.freeze({ QUEUE_RANDOM: 'random', QUEUE_SEQUENTIAL: 'sequential' });
 globalThis.IEngineAnimationOptions = Object.freeze({ EASING_LINEAR: 'linear', EASING_EASE_IN: 'easeIn', EASING_EASE_OUT: 'easeOut', EASING_EASE_IN_OUT: 'easeInOut' });
 globalThis.MediaPropertiesEvent = Object.freeze({ CONTENT_TYPE_UNKNOWN: '', CONTENT_TYPE_MUSIC: 'music', CONTENT_TYPE_VIDEO: 'video', CONTENT_TYPE_IMAGE: 'image' });
 globalThis.IScene = Object.freeze({ BEFORE: 'before', AFTER: 'after' });
@@ -2093,6 +2569,67 @@ impl ScriptRuntime {
                 let volume = if s.volume.is_finite() { s.volume } else { 1.0 };
                 let _ = eval_str(&format!("if (__layers[{0}]) Object.assign(__layers[{0}], {{ volume: {volume}, __playing: {1} }});", s.id, !s.silent), "sound state");
             }
+            eval_str(&format!("globalThis.__camFadeEnabled = {}; globalThis.__camOrtho = {};", sc.camera_fade, sc.ortho), "camera globals")?;
+            for c in &sc.cameras {
+                let paths: Vec<serde_json::Value> = c
+                    .paths
+                    .iter()
+                    .map(|p| {
+                        let transforms: Vec<serde_json::Value> = p
+                            .transforms()
+                            .iter()
+                            .map(|k| serde_json::json!({ "timestamp": k.timestamp, "eye": k.eye, "center": k.center, "up": k.up, "zoom": k.zoom, "fov": k.fov }))
+                            .collect();
+                        serde_json::json!({
+                            "id": p.id(),
+                            "name": p.name(),
+                            "visible": p.visible(),
+                            "clockSource": p.clock_source().as_str(),
+                            "fps": p.fps(),
+                            "frameCount": p.frame_count(),
+                            "duration": p.duration(),
+                            "rate": p.rate(),
+                            "transforms": transforms,
+                        })
+                    })
+                    .collect();
+                let xf = c.transform.map(|t| serde_json::json!({ "eye": t.eye, "center": t.center, "up": t.up }));
+                let cfg = serde_json::json!({
+                    "fov": c.fov,
+                    "zoom": c.zoom,
+                    "queuemode": c.config.mode.as_str(),
+                    "repeatsequence": c.config.repeat_sequence,
+                    "disableaftercompletion": c.config.disable_after_completion,
+                    "backgroundplay": c.config.background_play,
+                    "transform": xf,
+                    "paths": paths,
+                });
+                let _ = eval_str(&format!("__setupCamera({}, {});", c.id, cfg), "camera setup");
+            }
+            // Watch any camera layer or ancestor that has a keyframed Visible timeline so sync_timelines delivers it.
+            let vis_tl_ids: HashSet<i64> = sc
+                .timelines
+                .iter()
+                .filter_map(|t| match t.target {
+                    ScriptTarget::Visible(id) => Some(id),
+                    _ => None,
+                })
+                .collect();
+            let parent_by_id: HashMap<i64, Option<i64>> = sc.all_layers.iter().map(|m| (m.id, m.parent)).collect();
+            let mut cam_watch: Vec<i64> = vec![];
+            for c in &sc.cameras {
+                let mut cur = Some(c.id);
+                for _ in 0..32 {
+                    let Some(cid) = cur else { break };
+                    if vis_tl_ids.contains(&cid) {
+                        cam_watch.push(cid);
+                    }
+                    cur = parent_by_id.get(&cid).copied().flatten();
+                }
+            }
+            for cid in &cam_watch {
+                let _ = eval_str(&format!("globalThis.__watchId({cid});"), "camera timeline watch");
+            }
             eval_str(&layer_props(sc, assets), "layer properties")?;
 
             if sc.scripts.iter().any(|b| b.source.contains("getAnimation")) && !sc.timelines.is_empty() {
@@ -2117,7 +2654,7 @@ impl ScriptRuntime {
                     eval_str(&format!("__layers[{0}].instance = __fxObject({0}, {1}, 0, {vals});", p.id, scene::INSTANCE_PASS as i64), "particle instance")?;
                 }
             }
-            let mut watched = HashSet::new();
+            let mut watched: HashSet<i64> = cam_watch.into_iter().collect();
             for b in &sc.scripts {
                 let body = strip_es_module(&b.source, None);
                 let seed_json = if b.props.is_object() { b.props.to_string() } else { "null".into() };
@@ -2226,6 +2763,7 @@ impl ScriptRuntime {
       _applyGeneral: (typeof applyGeneralSettings === 'function') ? applyGeneralSettings : null,
       _destroy: (typeof destroy === 'function') ? destroy : null,
       _resize: (typeof resizeScreen === 'function') ? resizeScreen : null,
+      _cameraEvent: (typeof cameraEvent === 'function') ? cameraEvent : null,
       _on: {{ cursorEnter: typeof cursorEnter === 'function' && cursorEnter, cursorLeave: typeof cursorLeave === 'function' && cursorLeave,
         cursorMove: typeof cursorMove === 'function' && cursorMove, cursorDown: typeof cursorDown === 'function' && cursorDown,
         cursorUp: typeof cursorUp === 'function' && cursorUp, cursorClick: typeof cursorClick === 'function' && cursorClick }},
@@ -2431,6 +2969,20 @@ impl ScriptRuntime {
                 .collect();
             self.anims.extend(ctx.eval::<Vec<usize>, _>("__animNew.splice(0)").unwrap_or_default());
 
+            if let Ok(Some(co)) = ctx.eval::<Option<Object>, _>("__camOut") {
+                let camera = if let (Ok(eye), Ok(center), Ok(up)) = (co.get::<_, Vec<f64>>("eye"), co.get::<_, Vec<f64>>("center"), co.get::<_, Vec<f64>>("up"))
+                    && let (&[ex, ey, ez], &[cx, cy, cz], &[ux, uy, uz]) = (eye.as_slice(), center.as_slice(), up.as_slice())
+                {
+                    let v = |x: f64, y: f64, z: f64| [x as f32, y as f32, z as f32];
+                    scene::Camera::new(v(ex, ey, ez), v(cx, cy, cz), v(ux, uy, uz))
+                } else {
+                    None
+                };
+                let fov = co.get::<_, f64>("fov").ok().filter(|f| f.is_finite()).map(|f| (f as f32).clamp(1.0, 179.0));
+                let zoom = co.get::<_, f64>("zoom").ok().filter(|z| z.is_finite() && *z > 0.0).map(|z| z as f32);
+                let fade_alpha = co.get::<_, f64>("fadeAlpha").ok().filter(|fa| fa.is_finite()).map_or(0.0, |fa| (fa as f32).clamp(0.0, 1.0));
+                out.camera_layer = Some(crate::camera_path::CameraFrame { camera, fov, zoom, fade_alpha });
+            }
             if let Ok(Some(c)) = ctx.eval::<Option<Vec<f64>>, _>("__cam.dirty ? (__cam.dirty = false, __cam.eye.concat(__cam.center, __cam.up)) : null")
                 && let &[ex, ey, ez, cx, cy, cz, ux, uy, uz] = c.as_slice()
             {
@@ -4698,5 +5250,267 @@ export function update() { localStorage.set('up', 1); return log.join('|'); }"#;
 
         let ci = strip_es_module("import { /* c */ a } from 'WEMath'; import def, { b } from 'WEMath';", None);
         assert!(ci.contains("const { a: a } =") && ci.contains("const { b: b } =") && !ci.contains("import "), "{ci}");
+    }
+
+    #[test]
+    fn icamera_selection_override_and_activation_events() {
+        let dir = std::env::temp_dir().join(format!("rust_lwpe_icamera_sel_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("project.json"), r#"{"type": "scene", "file": "scene.json"}"#).unwrap();
+        let ev_script = |tag: &str| {
+            format!(
+                "'use strict';\nexport function cameraEvent(ev, v) {{\n  shared.log = shared.log || [];\n  shared.log.push({{ cam: '{tag}', type: ev.type, path: ev.path, pathid: ev.pathid, hasPath: 'path' in ev, hasId: 'pathid' in ev }});\n  return v;\n}}"
+            )
+        };
+        let doc = serde_json::json!({
+            "general": {"fov": 50, "camerafade": true},
+            "objects": [
+                {
+                    "id": 1, "name": "cam1", "camera": "", "visible": true, "fov": 60,
+                    "origin": {"value": "0 0 0", "script": ev_script("cam1")},
+                    "paths": [{"id": "c1p0", "name": "Shot1", "duration": 4, "transforms": [{"timestamp": 0, "eye": "1 0 5", "center": "1 0 0", "up": "0 1 0"}]}]
+                },
+                {
+                    "id": 2, "name": "cam2", "camera": "", "visible": true, "fov": 45,
+                    "origin": {"value": "0 0 0", "script": ev_script("cam2")},
+                    "paths": [{"id": "c2p0", "name": "Shot2", "duration": 4, "transforms": [{"timestamp": 0, "eye": "2 0 5", "center": "2 0 0", "up": "0 1 0"}]}]
+                },
+                {
+                    "id": 3, "name": "cam3", "camera": "", "visible": false, "fov": 30,
+                    "paths": [{"id": "c3p0", "name": "Shot3", "duration": 4, "transforms": [{"timestamp": 0, "eye": "3 0 5", "center": "3 0 0", "up": "0 1 0"}]}]
+                }
+            ]
+        });
+        std::fs::write(dir.join("scene.json"), doc.to_string()).unwrap();
+        let a = Assets::open(&dir, None).unwrap();
+        let sc = scene::load(&a).unwrap();
+        let mut rt = ScriptRuntime::new(&sc, &a).unwrap();
+
+        // Constants exist and are frozen
+        assert!(js::<bool>(&rt, "CameraEvent.TYPE_PATH_STARTED === 'pathstarted' && CameraEvent.TYPE_PATH_COMPLETED === 'pathcompleted' && CameraEvent.TYPE_ALL_PATHS_COMPLETED === 'allpathscompleted' && CameraEvent.TYPE_CAMERA_ACTIVATED === 'cameraactivated' && CameraEvent.TYPE_CAMERA_DEACTIVATED === 'cameradeactivated' && ICamera.QUEUE_RANDOM === 'random' && ICamera.QUEUE_SEQUENTIAL === 'sequential'"));
+
+        // Initial tick picks last visible camera (cam2); pathstarted precedes cameraactivated
+        let p0 = rt.tick(0.0, 0.0);
+        let c0 = p0.camera_layer.expect("cam2 active");
+        assert_eq!(c0.camera.unwrap().eye[0], 2.0);
+        assert_eq!(c0.fov, Some(45.0));
+        assert!((c0.fade_alpha - 1.0).abs() < 1e-4);
+        assert!(js::<bool>(&rt, "thisScene.getActiveCamera() === thisScene.getLayer('cam2')"));
+        assert!(js::<bool>(&rt, "shared.log.map(e => e.cam + ':' + e.type).join(',') === 'cam1:pathstarted,cam2:pathstarted,cam2:cameraactivated'"));
+        assert!(js::<bool>(&rt, "shared.log[1].path === 'Shot2' && shared.log[1].pathid === 'c2p0' && !shared.log[2].hasPath && !shared.log[2].hasId"));
+
+        // setActiveCamera rejects hidden camera, accepts visible camera by name
+        assert!(js::<bool>(&rt, "thisScene.setActiveCamera('cam3') === false && thisScene.setActiveCamera('cam1') === true"));
+        js::<bool>(&rt, "shared.log.length = 0; true");
+        let p1 = rt.tick(0.25, 0.25);
+        let c1 = p1.camera_layer.expect("cam1 active");
+        assert_eq!(c1.camera.unwrap().eye[0], 1.0);
+        assert_eq!(c1.fov, Some(60.0));
+        assert!((c1.fade_alpha - 0.5).abs() < 1e-4);
+        assert!(js::<bool>(&rt, "thisScene.getActiveCamera() === thisScene.getLayer('cam1')"));
+        assert!(js::<bool>(&rt, "shared.log.map(e => e.cam + ':' + e.type).join(',') === 'cam2:cameradeactivated,cam1:cameraactivated'"));
+
+        // Releasing override via null returns to cam2; destroying cam2 invalidates its paths and falls back to cam1
+        assert!(js::<bool>(&rt, "thisScene.setActiveCamera(null) === true"));
+        let p2 = rt.tick(0.5, 0.25);
+        assert_eq!(p2.camera_layer.unwrap().camera.unwrap().eye[0], 2.0);
+        assert!(js::<bool>(&rt, "shared.p2 = thisScene.getLayer('cam2').getPath(0); engine.isObjectValid(shared.p2) && thisScene.destroyLayer('cam2')"));
+        let p3 = rt.tick(0.75, 0.25);
+        assert_eq!(p3.camera_layer.unwrap().camera.unwrap().eye[0], 1.0);
+        assert!(js::<bool>(&rt, "!engine.isObjectValid(shared.p2) && thisScene.getActiveCamera() === thisScene.getLayer('cam1')"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn icamera_path_methods_queue_skip_and_lifecycle_events() {
+        let dir = std::env::temp_dir().join(format!("rust_lwpe_icamera_life_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("project.json"), r#"{"type": "scene", "file": "scene.json"}"#).unwrap();
+        let script = "'use strict';
+export function cameraEvent(ev, v) {
+  shared.events = shared.events || [];
+  shared.events.push(ev.type + (ev.pathid ? ':' + ev.pathid : ''));
+  if (ev.type === CameraEvent.TYPE_ALL_PATHS_COMPLETED && shared.restartOnce) {
+    shared.restartOnce = false;
+    thisLayer.restartSequence();
+    return 0.5;
+  }
+  return v;
+}";
+        let doc = serde_json::json!({
+            "general": {"fov": 50, "camerafade": false},
+            "objects": [{
+                "id": 10, "name": "HeroCam", "camera": "", "visible": true, "fov": 55,
+                "repeatsequence": false, "disableaftercompletion": true, "queuemode": "sequential",
+                "alpha": {"value": 1.0, "script": script},
+                "paths": [
+                    {"id": "p0", "name": "ShotA", "duration": 2, "options": {"fps": 30, "length": 60}, "transforms": [{"timestamp": 0, "eye": "0 0 5", "center": "0 0 0", "up": "0 1 0"}]},
+                    {"id": "p1", "name": "Hidden", "visible": false, "duration": 2, "transforms": [{"timestamp": 0, "eye": "9 0 5", "center": "9 0 0", "up": "0 1 0"}]},
+                    {"id": "p2", "name": "ShotB", "duration": 2, "options": {"fps": 30, "length": 60}, "transforms": [{"timestamp": 0, "eye": "4 0 5", "center": "4 0 0", "up": "0 1 0"}]}
+                ]
+            }]
+        });
+        std::fs::write(dir.join("scene.json"), doc.to_string()).unwrap();
+        let a = Assets::open(&dir, None).unwrap();
+        let sc = scene::load(&a).unwrap();
+        let mut rt = ScriptRuntime::new(&sc, &a).unwrap();
+        js::<bool>(&rt, "shared.restartOnce = true; true");
+
+        rt.tick(0.0, 0.0);
+        assert!(js::<bool>(&rt, "(() => { const c = thisScene.getLayer('HeroCam'); const p0 = c.getPath(0); return c.getPathCount() === 3 && c.getPath('ShotB').id === 'p2' && c.getCurrentPath() === p0 && p0.fps === 30 && p0.frameCount === 60 && p0.duration === 2 && p0.clockSource === 'local' && p0.isPlaying() && c.playPath('Hidden') === false && c.queuePath({ id: 'p2' }) === true; })()"));
+
+        // Pause / setFrame / getFrame / play
+        assert!(js::<bool>(&rt, "(() => { const p = thisScene.getLayer('HeroCam').getCurrentPath(); p.pause(); p.setFrame(15); return !p.isPlaying() && Math.abs(p.getFrame() - 15) < 1e-4; })()"));
+        rt.tick(0.5, 0.5);
+        assert!(js::<bool>(&rt, "Math.abs(thisScene.getLayer('HeroCam').getCurrentPath().getFrame() - 15) < 1e-4"), "paused path does not advance");
+        assert!(js::<bool>(&rt, "thisScene.getLayer('HeroCam').getCurrentPath().play(); true"));
+
+        // Finish p0 (1.5s left) -> transitions to p2 -> finish p2 (2.0s) -> allpathscompleted triggers restartSequence & returns alpha=0.5!
+        rt.tick(2.1, 1.6);
+        assert!(js::<bool>(&rt, "thisScene.getLayer('HeroCam').getCurrentPath().id === 'p2'"));
+        rt.tick(4.2, 2.1);
+        assert!(js::<bool>(&rt, "thisScene.getLayer('HeroCam').visible === true && !thisScene.getLayer('HeroCam').isSequenceFinished() && thisScene.getLayer('HeroCam').alpha === 0.5"), "restartSequence inside allpathscompleted cancels disableaftercompletion and applies return value");
+
+        // Now let sequence complete without restarting -> camera disables itself and deactivates
+        rt.tick(6.3, 2.1);
+        let end = rt.tick(8.4, 2.1);
+        assert!(end.camera_layer.is_none());
+        assert!(js::<bool>(&rt, "thisScene.getLayer('HeroCam').isSequenceFinished() === true && thisScene.getLayer('HeroCam').visible === false && thisScene.getActiveCamera() === null"));
+        assert!(js::<bool>(&rt, "shared.events.includes('allpathscompleted') && shared.events.lastIndexOf('cameradeactivated') > shared.events.lastIndexOf('allpathscompleted')"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn icamera_backgroundplay_skip_stop_reset_parent_visibility_and_2d_zoom() {
+        let dir = std::env::temp_dir().join(format!("rust_lwpe_icamera_edge_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("project.json"), r#"{"type": "scene", "file": "scene.json"}"#).unwrap();
+        let doc = serde_json::json!({
+            "general": {"orthogonalprojection": {"width": 1920, "height": 1080}, "camerafade": false},
+            "objects": [
+                {"id": 1, "name": "Group", "visible": true, "origin": {"value": "0 0 0", "script": "export function update(v) { return v; }"}},
+                {
+                    "id": 2, "name": "BgCam", "parent": 1, "camera": "", "visible": true, "zoom": 1.25, "backgroundplay": false,
+                    "paths": [
+                        {"id": "a", "name": "A", "duration": 4, "options": {"fps": 10, "length": 40}, "transforms": [{"timestamp": 0, "eye": "0 0 5", "center": "0 0 0", "up": "0 1 0", "zoom": 2.0}]},
+                        {"id": "b", "name": "B", "duration": 4, "options": {"fps": 10, "length": 40}, "transforms": [{"timestamp": 0, "eye": "1 0 5", "center": "1 0 0", "up": "0 1 0", "zoom": 3.0}]}
+                    ]
+                },
+                {
+                    "id": 3, "name": "TopCam", "camera": "", "visible": true, "zoom": 2.0,
+                    "paths": [{"id": "t0", "name": "Only", "duration": 5, "options": {"fps": 10, "length": 50}, "transforms": [{"timestamp": 0, "eye": "2 0 5", "center": "2 0 0", "up": "0 1 0"}]}]
+                }
+            ]
+        });
+        std::fs::write(dir.join("scene.json"), doc.to_string()).unwrap();
+        let a = Assets::open(&dir, None).unwrap();
+        let sc = scene::load(&a).unwrap();
+        let mut rt = ScriptRuntime::new(&sc, &a).unwrap();
+
+        // TopCam is active; BgCam has backgroundplay=false so its local clock stays paused
+        let p0 = rt.tick(0.0, 0.0);
+        assert_eq!(p0.camera_layer.unwrap().zoom, Some(2.0));
+        rt.tick(1.0, 1.0);
+        assert!(js::<bool>(&rt, "Math.abs(thisScene.getLayer('TopCam').getCurrentPath().getFrame() - 10) < 1e-4 && thisScene.getLayer('BgCam').getCurrentPath().getFrame() === 0"));
+
+        // Sole repeating path on TopCam continues uninterrupted on skipPath()
+        assert!(js::<bool>(&rt, "thisScene.getLayer('TopCam').skipPath(); Math.abs(thisScene.getLayer('TopCam').getCurrentPath().getFrame() - 10) < 1e-4"));
+
+        // Select BgCam -> advances and applies 2D zoom (1.25 * path zoom 2.0 = 2.5); skipPath advances to B (1.25 * 3.0 = 3.75)
+        assert!(js::<bool>(&rt, "thisScene.setActiveCamera('BgCam') === true"));
+        let p1 = rt.tick(1.5, 0.5);
+        assert_eq!(p1.camera_layer.unwrap().zoom, Some(2.5));
+        assert!(js::<bool>(&rt, "Math.abs(thisScene.getLayer('BgCam').getCurrentPath().getFrame() - 5) < 1e-4"));
+        assert!(js::<bool>(&rt, "(() => { const p = thisScene.getLayer('BgCam').getCurrentPath(); p.reset(); return p.getFrame() === 0 && p.isPlaying(); })()"));
+        assert!(js::<bool>(&rt, "(() => { const p = thisScene.getLayer('BgCam').getCurrentPath(); p.stop(); return p.getFrame() === 0 && !p.isPlaying(); })()"));
+        assert!(js::<bool>(&rt, "thisScene.getLayer('BgCam').skipPath(); true"));
+        let p2 = rt.tick(2.0, 0.5);
+        assert_eq!(p2.camera_layer.unwrap().zoom, Some(3.75));
+        assert!(js::<bool>(&rt, "thisScene.getLayer('BgCam').getCurrentPath().id === 'b'"));
+
+        // Hiding parent Group hides BgCam and releases override back to TopCam
+        assert!(js::<bool>(&rt, "thisScene.getLayer('Group').visible = false; true"));
+        let p3 = rt.tick(2.5, 0.5);
+        assert_eq!(p3.camera_layer.unwrap().zoom, Some(2.0));
+        assert!(js::<bool>(&rt, "thisScene.getActiveCamera() === thisScene.getLayer('TopCam')"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn icamera_global_clock_playpath_rewind_skip_in_callback_and_reshown_fade() {
+        let dir = std::env::temp_dir().join(format!("rust_lwpe_icamera_rev_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("project.json"), r#"{"type": "scene", "file": "scene.json"}"#).unwrap();
+        let cb = "export function cameraEvent(ev, v) {
+  shared.ev = shared.ev || [];
+  shared.ev.push(ev.type + (ev.pathid ? ':' + ev.pathid : ''));
+  if (ev.type === CameraEvent.TYPE_PATH_COMPLETED && ev.pathid === 'a' && shared.skipInCb) {
+    shared.skipInCb = false;
+    thisLayer.skipPath();
+  }
+  if (ev.type === CameraEvent.TYPE_ALL_PATHS_COMPLETED && shared.playInDone) {
+    shared.playInDone = false;
+    thisLayer.playPath('a');
+  }
+  return v;
+}";
+        let doc = serde_json::json!({
+            "general": {"fov": 50, "camerafade": true},
+            "objects": [
+                {
+                    "id": 1, "name": "GlobalCam", "camera": "", "visible": true, "repeatsequence": true,
+                    "paths": [{"id": "g0", "name": "G", "duration": 2.0, "options": {"mode": "global", "rate": 1.0}, "transforms": [{"timestamp": 0, "eye": "0 0 5", "center": "0 0 0", "up": "0 1 0"}]}]
+                },
+                {
+                    "id": 2, "name": "SeqCam", "camera": "", "visible": false, "repeatsequence": false, "disableaftercompletion": true,
+                    "alpha": {"value": 1.0, "script": cb},
+                    "paths": [
+                        {"id": "a", "name": "A", "duration": 2.0, "transforms": [{"timestamp": 0, "eye": "1 0 5", "center": "1 0 0", "up": "0 1 0"}]},
+                        {"id": "b", "name": "B", "duration": 2.0, "transforms": [{"timestamp": 0, "eye": "2 0 5", "center": "2 0 0", "up": "0 1 0"}]},
+                        {"id": "c", "name": "C", "duration": 2.0, "transforms": [{"timestamp": 0, "eye": "3 0 5", "center": "3 0 0", "up": "0 1 0"}]}
+                    ]
+                }
+            ]
+        });
+        std::fs::write(dir.join("scene.json"), doc.to_string()).unwrap();
+        let a = Assets::open(&dir, None).unwrap();
+        let sc = scene::load(&a).unwrap();
+        let mut rt = ScriptRuntime::new(&sc, &a).unwrap();
+
+        // Global clock wraps cleanly instead of getting stuck at fade_alpha == 1
+        rt.tick(0.0, 0.0);
+        rt.tick(2.1, 2.1);
+        let p_mid = rt.tick(2.9, 0.8);
+        assert!(p_mid.camera_layer.unwrap().fade_alpha < 0.01, "global path should wrap out of fade");
+
+        // Negative rate is clamped to 0 and never drives time negative
+        assert!(js::<bool>(&rt, "const gp = thisScene.getLayer('GlobalCam').getPath(0); gp.rate = -5; gp.rate === 0"));
+
+        // Switch to SeqCam: skipPath inside pathcompleted('a') advances to 'b', not 'c'
+        assert!(js::<bool>(&rt, "shared.skipInCb = true; shared.playInDone = true; thisScene.getLayer('SeqCam').visible = true; true"));
+        rt.tick(3.0, 0.0);
+        rt.tick(5.1, 2.1);
+        assert!(js::<bool>(&rt, "thisScene.getLayer('SeqCam').getCurrentPath().id === 'b'"), "skipPath in pathcompleted must not double-skip");
+
+        // Finish b and c -> playPath('a') inside allpathscompleted cancels disableaftercompletion and rewinds 'a'
+        rt.tick(7.2, 2.1);
+        rt.tick(9.3, 2.1);
+        assert!(js::<bool>(&rt, "thisScene.getLayer('SeqCam').visible === true && thisScene.getLayer('SeqCam').getCurrentPath().id === 'a'"));
+        let p_rewound = rt.tick(10.1, 0.8);
+        assert!(p_rewound.camera_layer.unwrap().fade_alpha < 0.01, "playPath rewound 'a' so it did not end immediately");
+
+        // Let sequence finish and disable, then re-show finished camera -> fade must stay 0 (held)
+        rt.tick(11.5, 1.4);
+        rt.tick(13.6, 2.1);
+        rt.tick(15.7, 2.1);
+        assert!(js::<bool>(&rt, "thisScene.getLayer('SeqCam').visible === false && thisScene.getLayer('SeqCam').isSequenceFinished()"));
+        assert!(js::<bool>(&rt, "thisScene.getLayer('SeqCam').visible = true; true"));
+        let p_reshown = rt.tick(16.0, 0.3);
+        assert_eq!(p_reshown.camera_layer.unwrap().fade_alpha, 0.0, "re-shown finished camera must not be covered by fade");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
