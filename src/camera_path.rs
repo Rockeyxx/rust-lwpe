@@ -592,14 +592,15 @@ impl CameraRig {
                 return CameraFrame {
                     camera: if self.ortho { None } else { Camera::new(s.eye, s.center, s.up).or(cam.transform).or(self.static_camera) },
                     fov: (!self.ortho).then_some(s.fov.unwrap_or(cam.fov)),
-                    zoom: self.ortho.then_some(cam.zoom * s.zoom),
+                    // Verified in WE 2.9.23 (`vm_campath_2d`): 2D camera layer zoom multiplies general.zoom.
+                    zoom: self.ortho.then_some(self.scene_zoom * cam.zoom * s.zoom),
                     fade_alpha: s.fade_alpha,
                 };
             }
             return CameraFrame {
                 camera: if self.ortho { None } else { cam.transform.or(self.static_camera) },
                 fov: (!self.ortho).then_some(cam.fov),
-                zoom: self.ortho.then_some(cam.zoom),
+                zoom: self.ortho.then_some(self.scene_zoom * cam.zoom),
                 fade_alpha: 0.0,
             };
         }
@@ -1067,5 +1068,41 @@ mod tests {
         let second = fallback.step(2.25);
         assert_eq!(second.camera.unwrap().eye[0], 20.0);
         assert!(near(second.fade_alpha, 0.5));
+    }
+
+    #[test]
+    fn camera_rig_2d_zoom_multiplies_scene_zoom_like_we() {
+        let cam_with_path = crate::scene::CameraLayer {
+            id: 1,
+            parent: None,
+            visible: true,
+            fov: 50.0,
+            zoom: 2.0,
+            config: CameraQueueConfig::default(),
+            paths: vec![CameraPath::new("p".into(), 10.0, vec![CameraKeyframe {
+                timestamp: 0.0,
+                eye: [300.0, 0.0, 5.0],
+                center: [300.0, 0.0, 0.0],
+                up: [0.0, 1.0, 0.0],
+                zoom: Some(1.25),
+                fov: None,
+            }]).unwrap()],
+            transform: None,
+        };
+        let rig = CameraRig::from_parts(true, None, 50.0, 1.5, false, vec![], &[cam_with_path]).unwrap();
+        assert!(near(rig.sample_current().zoom.unwrap(), 1.5 * 2.0 * 1.25));
+
+        let cam_no_path = crate::scene::CameraLayer {
+            id: 2,
+            parent: None,
+            visible: true,
+            fov: 50.0,
+            zoom: 2.0,
+            config: CameraQueueConfig::default(),
+            paths: vec![],
+            transform: None,
+        };
+        let rig2 = CameraRig::from_parts(true, None, 50.0, 1.5, false, vec![], &[cam_no_path]).unwrap();
+        assert!(near(rig2.sample_current().zoom.unwrap(), 1.5 * 2.0));
     }
 }
