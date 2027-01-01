@@ -150,7 +150,7 @@ impl Timeline {
         if f <= first.frame {
             return first.value;
         }
-        if let Some(w) = keys.windows(2).find(|w| f <= w[1].frame) {
+        if let Some(w) = keys.windows(2).find(|w| f < w[1].frame) {
             return segment(&w[0], &w[1], f);
         }
         if self.wrap && self.mode == Mode::Loop && self.len > last.frame {
@@ -373,12 +373,13 @@ mod tests {
     }
 
     #[test]
-    fn step_key_holds_the_previous_value() {
+    fn a_step_key_holds_the_previous_value_until_its_own_frame() {
         let mut k = key(10.0, 10.0, false);
         k["step"] = json!(true);
         let t = tl(json!({"fps": 30, "length": 20}), vec![key(0.0, 0.0, false), k]);
         assert_eq!(at(&t, 9.0), 0.0);
-        assert_eq!(at(&t, 10.0), 0.0);
+        assert_eq!(at(&t, 9.99), 0.0);
+        assert_eq!(at(&t, 10.0), 10.0, "WE 2.9.23 0x14029d276");
         assert_eq!(at(&t, 12.0), 10.0);
     }
 
@@ -478,9 +479,11 @@ mod tests {
             ],
         );
         assert_eq!(at(&bool_tl, 0.0), 0.0);
-        assert_eq!(at(&bool_tl, 10.0), 0.0);
+        assert_eq!(at(&bool_tl, 9.0), 0.0);
+        assert_eq!(at(&bool_tl, 10.0), 1.0);
         assert_eq!(at(&bool_tl, 11.0), 1.0);
-        assert_eq!(at(&bool_tl, 20.0), 1.0);
+        assert_eq!(at(&bool_tl, 19.0), 1.0);
+        assert_eq!(at(&bool_tl, 20.0), 0.0);
         assert_eq!(at(&bool_tl, 21.0), 0.0);
 
         let num_tl = tl(

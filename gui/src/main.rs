@@ -735,8 +735,8 @@ fn daynight_settings(ui: &mut egui::Ui, s: &mut Value) {
         .horizontal(|ui| {
             let source = setting_combo(ui, s, "daynightsource", "Determine day and night by", &DAYNIGHT_SOURCES);
             match source {
-                "theme" => _ = info_tip(ui, "Night while the system prefers a dark theme, day while it prefers light. The sunrise and sunset times of Times below apply when the system states no preference."),
-                "location" => _ = info_tip(ui, "Sunrise and sunset are calculated from the coordinates you enter here; your location is not asked from the system. The times below apply without coordinates, and on days when the sun does not rise or set."),
+                "theme" => _ = info_tip(ui, "Night while the system prefers a dark theme, day while it prefers light. Day also when the system states no preference."),
+                "location" => _ = info_tip(ui, "Sunrise and sunset are calculated from the coordinates you enter here; your location is not asked from the system. Without coordinates it stays day."),
                 _ => {}
             }
             source
@@ -745,7 +745,7 @@ fn daynight_settings(ui: &mut egui::Ui, s: &mut Value) {
     if source == "location" {
         coordinates_editor(ui, s);
     }
-    if source != "theme" {
+    if source == "user" {
         clock_editor(ui, s, "sunrise", "Sunrise", 7 * 60);
         clock_editor(ui, s, "sunset", "Sunset", 20 * 60);
     }

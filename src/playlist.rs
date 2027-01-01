@@ -586,19 +586,31 @@ fn degrees(v: &Value, limit: f64) -> Option<f64> {
 }
 
 /// Whether `minute` is between `sunrise` and `sunset`. A sunrise later than the sunset
-/// makes the day run over midnight; equal times leave no day at all.
+/// makes the day run over midnight; equal times are always day, as in Wallpaper Engine.
 pub fn is_day_at(minute: u16, sunrise: u16, sunset: u16) -> bool {
-    if sunrise <= sunset {
+    if sunrise == sunset {
+        true
+    } else if sunrise < sunset {
         (sunrise..sunset).contains(&minute)
     } else {
         minute >= sunrise || minute < sunset
     }
 }
 
-/// Local sunrise and sunset in minutes since midnight, from NOAA's general solar position
-/// equations (accurate to a few minutes). `None` for invalid input, or when the sun does not
-/// rise or does not set that day.
-pub fn solar_sunrise_sunset(year: i32, month: u32, day: u32, lat_deg: f64, lon_deg: f64, tz_offset_mins: i32) -> Option<(u16, u16)> {
+/// The sun on one day at one place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sun {
+    /// Local sunrise and sunset in minutes since midnight.
+    Times(u16, u16),
+    /// It does not set.
+    AlwaysUp,
+    /// It does not rise.
+    AlwaysDown,
+}
+
+/// Sunrise and sunset from NOAA's general solar position equations (accurate to a few minutes).
+/// `None` for invalid input.
+pub fn solar_sunrise_sunset(year: i32, month: u32, day: u32, lat_deg: f64, lon_deg: f64, tz_offset_mins: i32) -> Option<Sun> {
     if !(-90.0..=90.0).contains(&lat_deg) || !(-180.0..=180.0).contains(&lon_deg) {
         return None;
     }
@@ -618,17 +630,18 @@ pub fn solar_sunrise_sunset(year: i32, month: u32, day: u32, lat_deg: f64, lon_d
         + 0.00148 * (3.0 * g).sin();
     let lat = lat_deg.to_radians();
     let cos_hour_angle = 90.833_f64.to_radians().cos() / (lat.cos() * decl.cos()) - lat.tan() * decl.tan();
-    if !(-1.0..=1.0).contains(&cos_hour_angle) {
-        return None;
+    if cos_hour_angle < -1.0 {
+        return Some(Sun::AlwaysUp);
+    }
+    if cos_hour_angle > 1.0 {
+        return Some(Sun::AlwaysDown);
     }
     let hour_angle = cos_hour_angle.acos().to_degrees();
     let local = |angle: f64| {
         let utc = 720.0 - 4.0 * (lon_deg + angle) - eqtime;
         (utc.round() + f64::from(tz_offset_mins)).rem_euclid(1440.0) as u16
     };
-    let (rise, set) = (local(hour_angle), local(-hour_angle));
-    // A day within a minute of 24 hours rounds to equal times, which would read as no day.
-    (rise != set).then_some((rise, set))
+    Some(Sun::Times(local(hour_angle), local(-hour_angle)))
 }
 
 /// Reads `busctl --json=short` output of the settings portal's `color-scheme`, a `u32`
@@ -681,19 +694,18 @@ pub fn group_indices(list: &Playlist, period: DayNightPeriod) -> Vec<usize> {
     if group.is_empty() { all.collect() } else { group }
 }
 
-/// Day or night at `minute`. `theme` is the desktop's preference and `solar` the calculated
-/// `(sunrise, sunset)`; each counts only for its `daynightsource`, and without it the
-/// playlist's own times decide.
-pub fn effective_period(list: &Playlist, minute: u16, theme: Option<DayNightPeriod>, solar: Option<(u16, u16)>) -> DayNightPeriod {
-    if list.daynight_source == DayNightSource::Theme
-        && let Some(period) = theme
-    {
-        return period;
-    }
-    let (sunrise, sunset) = solar
-        .filter(|_| list.daynight_source == DayNightSource::Location)
-        .unwrap_or((list.sunrise_mins, list.sunset_mins));
-    if is_day_at(minute, sunrise, sunset) { DayNightPeriod::Day } else { DayNightPeriod::Night }
+/// Day or night at `minute`. `theme` is the desktop's preference and `sun` the calculated sunrise
+/// and sunset; each counts only for its `daynightsource`. Without a preference or coordinates it is
+/// day, as in Wallpaper Engine (2.9.23 `0x1400679c0`); the playlist's own times count only for `User`.
+pub fn effective_period(list: &Playlist, minute: u16, theme: Option<DayNightPeriod>, sun: Option<Sun>) -> DayNightPeriod {
+    let day = match (list.daynight_source, sun) {
+        (DayNightSource::Theme, _) => return theme.unwrap_or(DayNightPeriod::Day),
+        (DayNightSource::User, _) => is_day_at(minute, list.sunrise_mins, list.sunset_mins),
+        (DayNightSource::Location, Some(Sun::Times(sunrise, sunset))) => is_day_at(minute, sunrise, sunset),
+        (DayNightSource::Location, Some(Sun::AlwaysUp) | None) => true,
+        (DayNightSource::Location, Some(Sun::AlwaysDown)) => false,
+    };
+    if day { DayNightPeriod::Day } else { DayNightPeriod::Night }
 }
 
 /// The first item to show from `period`'s group.
@@ -826,11 +838,11 @@ impl Playlist {
     /// Day or night right now; `theme` is the desktop's preference, when known.
     pub fn period_now(&self, theme: Option<DayNightPeriod>) -> DayNightPeriod {
         let (year, month, day, tz_offset_mins, minute) = local_date_and_tz();
-        let solar = match (self.daynight_source, self.daynight_coords) {
+        let sun = match (self.daynight_source, self.daynight_coords) {
             (DayNightSource::Location, Some((lat, lon))) => solar_sunrise_sunset(year, month, day, lat, lon, tz_offset_mins),
             _ => None,
         };
-        effective_period(self, minute, theme, solar)
+        effective_period(self, minute, theme, sun)
     }
 
     /// The item to show after `cur` (None: the first one). `day` is 0..1, `weekday` is 0 (Mon)..6 (Sun). `r` is a random number.
@@ -1576,32 +1588,34 @@ mod tests {
             assert_eq!(is_day_at(minute, 1200, 120), day, "{minute}");
         }
         for minute in [0, 599, 600, 601, 1439] {
-            assert!(!is_day_at(minute, 600, 600), "{minute}");
+            assert!(is_day_at(minute, 600, 600), "{minute}");
         }
     }
 
     #[test]
     fn solar_times_follow_latitude_longitude_and_utc_offset() {
-        let (rise, set) = solar_sunrise_sunset(2026, 3, 20, 0.0, 0.0, 0).unwrap();
+        let times = |sun: Option<Sun>| match sun { Some(Sun::Times(rise, set)) => (rise, set), other => panic!("{other:?}") };
+        let (rise, set) = times(solar_sunrise_sunset(2026, 3, 20, 0.0, 0.0, 0));
         assert!((355..=375).contains(&rise) && (1080..=1100).contains(&set), "equinox {rise} {set}");
         // Moving 15 degrees of longitude with the matching hour of offset keeps the local times.
         for (lon, tz) in [(-75.0, -300), (135.0, 540)] {
-            assert_eq!(solar_sunrise_sunset(2026, 3, 20, 0.0, lon, tz), Some((rise, set)), "{lon} {tz}");
+            assert_eq!(solar_sunrise_sunset(2026, 3, 20, 0.0, lon, tz), Some(Sun::Times(rise, set)), "{lon} {tz}");
         }
-        assert_eq!(solar_sunrise_sunset(2026, 3, 20, 0.0, 0.0, 180), Some((rise + 180, set + 180)));
+        assert_eq!(solar_sunrise_sunset(2026, 3, 20, 0.0, 0.0, 180), Some(Sun::Times(rise + 180, set + 180)));
         // An offset that pushes sunrise into the previous day wraps around midnight.
-        assert_eq!(solar_sunrise_sunset(2026, 3, 20, 0.0, 0.0, -420), Some((rise + 1020, set - 420)));
-        let (june_rise, june_set) = solar_sunrise_sunset(2026, 6, 21, 51.5, 0.0, 0).unwrap();
+        assert_eq!(solar_sunrise_sunset(2026, 3, 20, 0.0, 0.0, -420), Some(Sun::Times(rise + 1020, set - 420)));
+        let (june_rise, june_set) = times(solar_sunrise_sunset(2026, 6, 21, 51.5, 0.0, 0));
         assert!((210..=235).contains(&june_rise) && (1210..=1235).contains(&june_set), "London June {june_rise} {june_set}");
         assert!(solar_sunrise_sunset(2028, 2, 29, 31.9, 35.9, 180).is_some(), "leap day");
     }
 
     #[test]
-    fn solar_times_are_none_for_polar_days_and_invalid_input() {
-        for (month, day) in [(6, 21), (12, 21)] {
-            assert_eq!(solar_sunrise_sunset(2026, month, day, 80.0, 0.0, 0), None, "polar {month}");
+    fn the_sun_stays_up_or_down_near_the_poles_and_invalid_input_has_none() {
+        for (month, day, sun) in [(6, 21, Sun::AlwaysUp), (12, 21, Sun::AlwaysDown)] {
+            assert_eq!(solar_sunrise_sunset(2026, month, day, 80.0, 0.0, 0), Some(sun), "polar {month}");
         }
-        assert_eq!(solar_sunrise_sunset(2026, 6, 21, 90.0, 0.0, 0), None);
+        assert_eq!(solar_sunrise_sunset(2026, 6, 21, 90.0, 0.0, 0), Some(Sun::AlwaysUp));
+        assert_eq!(solar_sunrise_sunset(2026, 12, 21, 90.0, 0.0, 0), Some(Sun::AlwaysDown));
         for (y, m, d, lat, lon) in [
             (2026, 0, 1, 0.0, 0.0),
             (2026, 13, 1, 0.0, 0.0),
@@ -1649,15 +1663,17 @@ mod tests {
         use DayNightPeriod::{Day, Night};
         let mut p = daynight("dn", false);
         let noon = 720;
-        assert_eq!(effective_period(&p, noon, Some(Night), Some((0, 1))), Day, "times below");
-        assert_eq!(effective_period(&p, 1300, Some(Day), Some((0, 1439))), Night, "times below");
+        assert_eq!(effective_period(&p, noon, Some(Night), Some(Sun::Times(0, 1))), Day, "times below");
+        assert_eq!(effective_period(&p, 1300, Some(Day), Some(Sun::Times(0, 1439))), Night, "times below");
         p.daynight_source = DayNightSource::Theme;
         assert_eq!(effective_period(&p, noon, Some(Night), None), Night);
         assert_eq!(effective_period(&p, 1300, Some(Day), None), Day);
-        assert_eq!(effective_period(&p, noon, None, Some((0, 1))), Day, "no preference uses the times");
+        assert_eq!(effective_period(&p, 1300, None, None), Day, "no preference counts as light, whatever the times say");
         p.daynight_source = DayNightSource::Location;
-        assert_eq!(effective_period(&p, noon, Some(Day), Some((800, 900))), Night);
-        assert_eq!(effective_period(&p, noon, Some(Night), None), Day, "no coordinates uses the times");
+        assert_eq!(effective_period(&p, noon, Some(Day), Some(Sun::Times(800, 900))), Night);
+        assert_eq!(effective_period(&p, 1300, None, Some(Sun::AlwaysUp)), Day, "polar summer");
+        assert_eq!(effective_period(&p, noon, None, Some(Sun::AlwaysDown)), Night, "polar winter");
+        assert_eq!(effective_period(&p, 1300, Some(Night), None), Day, "no coordinates stays on day, whatever the times say");
     }
 
     #[test]

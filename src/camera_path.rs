@@ -3,8 +3,9 @@
 
 use crate::particles::rng_f32;
 use crate::scene::{Camera, CameraLayer, Scene, b, f, val, vec};
+use crate::timeline::Timeline;
 use glam::Vec3;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 /// Limits on path files, which come from the Workshop. The longest installed path lasts 450 s and has 2 keyframes.
 pub const MAX_PATHS: usize = 256;
@@ -54,6 +55,28 @@ impl ClockSource {
     }
 }
 
+/// What a path does at its last frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Playback {
+    /// Ends, so the next path of the sequence follows.
+    #[default]
+    Once,
+    /// Starts over and never ends on its own.
+    Loop,
+    /// Runs back to the start and never ends on its own.
+    Mirror,
+}
+
+impl Playback {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Once => "once",
+            Self::Loop => "loop",
+            Self::Mirror => "mirror",
+        }
+    }
+}
+
 /// The camera at one moment of a path.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CameraKeyframe {
@@ -77,6 +100,7 @@ pub struct CameraPath {
     frame_count: f32,
     rate: f32,
     clock_source: ClockSource,
+    playback: Playback,
     /// Never empty, sorted by timestamp, every value finite and every `up` of length 1.
     transforms: Vec<CameraKeyframe>,
 }
@@ -166,12 +190,12 @@ impl CameraPath {
             frame_count: duration * 30.0,
             rate: 1.0,
             clock_source: ClockSource::Local,
+            playback: Playback::Once,
             transforms,
         })
     }
 
     pub fn id(&self) -> &str { &self.id }
-    pub fn set_id(&mut self, id: String) { self.id = id; }
     pub fn name(&self) -> &str { &self.name }
     pub fn visible(&self) -> bool { self.visible }
     pub fn duration(&self) -> f32 { self.duration }
@@ -179,6 +203,7 @@ impl CameraPath {
     pub fn frame_count(&self) -> f32 { self.frame_count }
     pub fn rate(&self) -> f32 { self.rate }
     pub fn clock_source(&self) -> ClockSource { self.clock_source }
+    pub fn playback(&self) -> Playback { self.playback }
     pub fn transforms(&self) -> &[CameraKeyframe] { &self.transforms }
 
     /// The camera `t` seconds in, without the fade. It holds the first keyframe before its timestamp and the
@@ -275,9 +300,72 @@ pub fn parse_path_file(json: &Value) -> Vec<CameraPath> {
     parse_paths_inner(json, false)
 }
 
-/// Authored paths on a camera layer (`ICamera`), preserving hidden paths so `ICamera.getPathCount()` includes them.
+/// Paths for a camera layer in tests, written as keyframes. Real layers use [`parse_layer_path_file`].
+#[cfg(test)]
 pub fn parse_camera_paths(json: &Value) -> Vec<CameraPath> {
     parse_paths_inner(json, true)
+}
+
+/// The paths of the file a camera layer names in `path`: one keyframe curve per axis of `eye`, `center` and
+/// `up` (`{"c0": [...], "c1": [...], "c2": [...]}`) and one for `zoom` and `fov`. An axis without keys keeps
+/// its value from `pose`, the layer's own camera (WE 2.9.23 `0x14024fff0`, sampler `0x140251b50`).
+/// Left out: paths without a positive `fps` and `length`, and those on a shared `global` clock.
+pub fn parse_layer_path_file(json: &Value, pose: &Camera) -> Vec<CameraPath> {
+    let paths = json.get("paths").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
+    paths.iter().take(MAX_PATHS).enumerate().filter_map(|(i, p)| curve_path(p, i, pose)).collect()
+}
+
+fn curve_path(p: &Value, index: usize, pose: &Camera) -> Option<CameraPath> {
+    let opts = p.get("options")?;
+    let positive = |k: &str| opts.get(k).map(|v| f(Some(v), 0.0)).filter(|v| v.is_finite() && *v > 0.0);
+    let (fps, length) = (positive("fps")?, positive("length")?.trunc());
+    if opts.get("scope").and_then(Value::as_str) == Some("global") || length < 1.0 || length / fps > MAX_DURATION {
+        return None;
+    }
+    let curves = |axes: [Option<&Value>; 3]| {
+        let [c0, c1, c2] = axes.map(|a| a.filter(|a| a.is_array()).cloned().unwrap_or_else(|| json!([])));
+        Timeline::parse(&json!({"animation": {"options": opts, "c0": c0, "c1": c1, "c2": c2}}))
+    };
+    let axes = |k: &str| p.get(k).and_then(|t| curves(["c0", "c1", "c2"].map(|c| t.get(c))));
+    let scalar = |k: &str| curves([p.get(k), None, None]);
+    let (eye, center, up, zoom, fov) = (axes("eye"), axes("center"), axes("up"), scalar("zoom"), scalar("fov"));
+    let at = |tl: &Option<Timeline>, base: [f32; 3], frame: f32| match tl {
+        Some(tl) => {
+            let [x, y, z, _] = tl.value(frame, [base[0], base[1], base[2], 0.0], 3);
+            [x, y, z]
+        }
+        None => base,
+    };
+    let num = |tl: &Option<Timeline>, frame: f32| tl.as_ref().map(|tl| tl.value(frame, [0.0; 4], 1)[0]);
+    let keyframe = |frame: f32| CameraKeyframe {
+        timestamp: frame / fps,
+        eye: at(&eye, pose.eye, frame),
+        center: at(&center, pose.center, frame),
+        up: at(&up, pose.up, frame),
+        zoom: num(&zoom, frame),
+        fov: num(&fov, frame),
+    };
+    // WE reads the curves at whole frames and blends between two of them, as `CameraPath::sample` does
+    let step = (length / (MAX_KEYFRAMES - 1) as f32).ceil() as usize;
+    let frames = (0..length as usize).step_by(step).map(|i| i as f32).chain([length]);
+    let mut path = CameraPath::new(p.get("name").map(val).and_then(Value::as_str).unwrap_or_default().to_string(), length / fps, frames.map(keyframe).collect())?;
+    path.id = match p.get("id").map(val) {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Number(n)) => n.to_string(),
+        _ => index.to_string(),
+    };
+    path.visible = b(p.get("visible"), true);
+    (path.fps, path.frame_count) = (fps, length);
+    let rate = f(opts.get("rate"), 1.0);
+    path.rate = if rate.is_finite() { rate.max(0.0) } else { 1.0 };
+    let mode = opts.get("mode").and_then(Value::as_str);
+    path.clock_source = if mode == Some("timeofday") { ClockSource::TimeOfDay } else { ClockSource::Local };
+    path.playback = match mode {
+        Some("single") => Playback::Once,
+        Some("mirror") => Playback::Mirror,
+        _ => Playback::Loop,
+    };
+    Some(path)
 }
 
 /// Opacity of the camera fade (`general.camerafade`) `t` seconds into a path: 1 to 0 over the first
@@ -348,6 +436,11 @@ impl CameraPlayer {
             return;
         }
         self.time += (dt * rate) as f64;
+        match self.paths[self.current].playback {
+            Playback::Once => {}
+            Playback::Loop => return self.time %= self.duration(),
+            Playback::Mirror => return self.time %= 2.0 * self.duration(),
+        }
         // one pass at most, so a long pause does not replay hours of short paths
         for _ in 0..self.paths.len() {
             let left = self.time - self.duration();
@@ -394,7 +487,10 @@ impl CameraPlayer {
     /// The camera now. `fade` is `general.camerafade`.
     pub fn sample(&self, fade: bool) -> CameraSample {
         let path = &self.paths[self.current];
-        let t = self.time as f32;
+        let t = match path.playback {
+            Playback::Mirror => path.duration - (path.duration - self.time as f32).abs(),
+            _ => self.time as f32,
+        };
         // the end of the last path stays in view, so that path does not fade out
         let held = !self.config.repeat_sequence && !self.config.disable_after_completion && self.pending.is_empty();
         let fade_t = if held { t.min(path.duration / 2.0) } else { t };
@@ -441,7 +537,10 @@ impl CameraPlayer {
     }
 }
 
-/// Camera pose and fade overlay sampled for one frame.
+/// The fov of a camera layer's path without a `fov` track.
+pub const PATH_FOV: f32 = 50.0;
+
+/// Camera pose and fade overlay sampled for one frame. In a 2D scene `camera.eye` pans the view.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CameraFrame {
     pub camera: Option<Camera>,
@@ -514,7 +613,7 @@ impl CameraRig {
             }
             false
         };
-        let mut rig = Self::from_parts(sc.ortho, sc.camera, sc.fov, sc.zoom, sc.camera_fade, sc.camera_paths.clone(), &resolved)?;
+        let mut rig = Self::from_parts(sc.ortho, sc.camera.filter(|_| !sc.ortho), sc.fov, sc.zoom, sc.camera_fade, sc.camera_paths.clone(), &resolved)?;
         for (rc, c) in rig.cameras.iter_mut().zip(&sc.cameras) {
             rc.has_vis_track = has_vis_track(c);
         }
@@ -588,17 +687,18 @@ impl CameraRig {
         if let Some(idx) = self.active_index() {
             let cam = &self.cameras[idx];
             if let Some(ref p) = cam.player {
-                let s = p.sample(self.camera_fade);
+                // WE fades only between the scene's own paths, never a camera layer's (2.9.23 `0x140171376`)
+                let s = p.sample(false);
                 return CameraFrame {
-                    camera: if self.ortho { None } else { Camera::new(s.eye, s.center, s.up).or(cam.transform).or(self.static_camera) },
-                    fov: (!self.ortho).then_some(s.fov.unwrap_or(cam.fov)),
-                    // Verified in WE 2.9.23 (`vm_campath_2d`): 2D camera layer zoom multiplies general.zoom.
-                    zoom: self.ortho.then_some(self.scene_zoom * cam.zoom * s.zoom),
-                    fade_alpha: s.fade_alpha,
+                    camera: Camera::new(s.eye, s.center, s.up).or(cam.transform).or(self.static_camera),
+                    // the path's fov and zoom replace the layer's, also when it has no track for them (`0x1401703f4`)
+                    fov: (!self.ortho).then_some(s.fov.unwrap_or(PATH_FOV)),
+                    zoom: self.ortho.then_some(self.scene_zoom * s.zoom),
+                    fade_alpha: 0.0,
                 };
             }
             return CameraFrame {
-                camera: if self.ortho { None } else { cam.transform.or(self.static_camera) },
+                camera: cam.transform.or(self.static_camera),
                 fov: (!self.ortho).then_some(cam.fov),
                 zoom: self.ortho.then_some(self.scene_zoom * cam.zoom),
                 fade_alpha: 0.0,
@@ -616,7 +716,7 @@ impl CameraRig {
         let p = self.legacy.as_ref()?;
         let s = p.sample(self.camera_fade);
         Some(CameraFrame {
-            camera: if self.ortho { None } else { Camera::new(s.eye, s.center, s.up).or(self.static_camera) },
+            camera: Camera::new(s.eye, s.center, s.up).or(self.static_camera),
             // Leave fov as None when the path does not override it so the renderer keeps live `thisScene.fov`.
             fov: if self.ortho { None } else { s.fov },
             zoom: self.ortho.then_some(self.scene_zoom * s.zoom),
@@ -1050,8 +1150,8 @@ mod tests {
         let f0 = rig.step(0.0);
         // last visible camera layer (cam2) wins
         assert_eq!(f0.camera.unwrap().eye[0], 2.0);
-        assert_eq!(f0.fov, Some(40.0));
-        assert!(near(f0.fade_alpha, 1.0));
+        assert_eq!(f0.fov, Some(50.0), "a path without a fov track uses 50, not the layer's fov");
+        assert_eq!(f0.fade_alpha, 0.0, "only the scene's own paths fade");
 
         // when no camera layer is visible, legacy paths play sequentially and fade
         let hidden_only = crate::scene::CameraLayer {
@@ -1071,7 +1171,7 @@ mod tests {
     }
 
     #[test]
-    fn camera_rig_2d_zoom_multiplies_scene_zoom_like_we() {
+    fn a_2d_path_pans_and_its_zoom_replaces_the_layers() {
         let cam_with_path = crate::scene::CameraLayer {
             id: 1,
             parent: None,
@@ -1090,7 +1190,9 @@ mod tests {
             transform: None,
         };
         let rig = CameraRig::from_parts(true, None, 50.0, 1.5, false, vec![], &[cam_with_path]).unwrap();
-        assert!(near(rig.sample_current().zoom.unwrap(), 1.5 * 2.0 * 1.25));
+        let frame = rig.sample_current();
+        assert!(near(frame.zoom.unwrap(), 1.5 * 1.25));
+        assert_eq!(frame.camera.unwrap().eye[0], 300.0);
 
         let cam_no_path = crate::scene::CameraLayer {
             id: 2,
@@ -1104,5 +1206,56 @@ mod tests {
         };
         let rig2 = CameraRig::from_parts(true, None, 50.0, 1.5, false, vec![], &[cam_no_path]).unwrap();
         assert!(near(rig2.sample_current().zoom.unwrap(), 1.5 * 2.0));
+    }
+
+    const POSE: Camera = Camera { eye: [7.0, 8.0, 9.0], center: [7.0, 8.0, 4.0], up: [0.0, 1.0, 0.0] };
+
+    /// One layer path: 10 fps, 20 frames, `eye.x` from 0 to 10 in a straight line.
+    fn curve_doc(mode: &str, extra: Value) -> Value {
+        let mut p = json!({"id": 3, "name": "Shot", "options": {"fps": 10, "length": 20, "mode": mode}, "eye": {"c0": [{"frame": 0, "value": 0}, {"frame": 20, "value": 10}]}});
+        p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        json!({"paths": [p]})
+    }
+
+    #[test]
+    fn layer_paths_read_a_curve_per_axis_and_keep_the_layers_pose_elsewhere() {
+        let extra = json!({"center": {"c2": [{"frame": 0, "value": -1}]}, "zoom": [{"frame": 0, "value": 1}, {"frame": 10, "value": 3, "step": true}]});
+        let p = parse_layer_path_file(&curve_doc("single", extra), &POSE).remove(0);
+        assert_eq!((p.id(), p.name(), p.visible(), p.duration(), p.frame_count(), p.playback()), ("3", "Shot", true, 2.0, 20.0, Playback::Once));
+        assert_eq!((p.sample(0.0).eye, p.sample(2.0).eye), ([0.0, 8.0, 9.0], [10.0, 8.0, 9.0]), "y and z have no keys");
+        assert!(near(p.sample(1.0).eye[0], 5.0));
+        assert_eq!(p.sample(1.0).center, [7.0, 8.0, -1.0]);
+        assert_eq!((p.sample(0.5).zoom, p.sample(0.9).zoom, p.sample(1.0).zoom), (1.0, 1.0, 3.0), "a step key cuts on its own frame");
+        assert_eq!(p.sample(1.0).fov, None);
+    }
+
+    #[test]
+    fn layer_paths_loop_mirror_or_end_as_their_mode_says() {
+        let rig = |mode: &str| {
+            let layer = CameraLayer {
+                id: 1, parent: None, visible: true, fov: 40.0, zoom: 1.0, config: ONCE, transform: Some(POSE),
+                paths: [parse_layer_path_file(&curve_doc(mode, json!({})), &POSE), vec![still(99.0, 5.0)]].concat(),
+            };
+            CameraRig::from_parts(false, None, 50.0, 1.0, true, vec![], &[layer]).unwrap()
+        };
+        let x = |r: &mut CameraRig, dt: f32| r.step(dt).camera.unwrap().eye[0];
+        let (mut looping, mut mirror, mut single) = (rig("loop"), rig("mirror"), rig("single"));
+        for (dt, l, m, s) in [(0.5, 2.5, 2.5, 2.5), (2.0, 2.5, 7.5, 99.0), (1.0, 7.5, 2.5, 99.0), (1.0, 2.5, 2.5, 99.0)] {
+            let got = [x(&mut looping, dt), x(&mut mirror, dt), x(&mut single, dt)];
+            assert!(near(got[0], l) && near(got[1], m) && near(got[2], s), "{got:?} want {l} {m} {s}");
+        }
+    }
+
+    #[test]
+    fn broken_layer_paths_are_left_out() {
+        for options in [json!(null), json!({"fps": 10}), json!({"fps": 0, "length": 20}), json!({"fps": 10, "length": -1}), json!({"fps": 1e-9, "length": 20}), json!({"scope": "global", "globalanimation": 1, "fps": 10, "length": 20})] {
+            assert!(parse_layer_path_file(&curve_doc("loop", json!({"options": options.clone()})), &POSE).is_empty(), "{options}");
+        }
+        for doc in [json!(null), json!([]), json!({"paths": 3}), json!({"paths": [1, null, "x"]})] {
+            assert!(parse_layer_path_file(&doc, &POSE).is_empty(), "{doc}");
+        }
+        let long = curve_doc("loop", json!({"options": {"fps": 60, "length": 360_000}}));
+        let p = parse_layer_path_file(&long, &POSE).remove(0);
+        assert!(p.transforms().len() <= MAX_KEYFRAMES && near(p.duration(), 6000.0), "{}", p.transforms().len());
     }
 }

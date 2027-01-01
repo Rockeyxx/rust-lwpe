@@ -587,7 +587,7 @@ pub fn poll_running_processes(app_rules: &[ApplicationRule]) -> Vec<RunningProce
 }
 
 /// The playback action of the first rule for `condition` that matches `app`. `load*` rules are skipped.
-fn playback_rule(app_rules: &[ApplicationRule], condition: AppCondition, app: &str) -> Option<Action> {
+pub fn playback_rule(app_rules: &[ApplicationRule], condition: AppCondition, app: &str) -> Option<Action> {
     app_rules.iter().find_map(|r| match r.action {
         RuleAction::Playback(a) if r.condition == condition && app_matches(&r.app, app) => Some(a),
         _ => None,
@@ -656,8 +656,8 @@ pub fn matching_load_rule_with_procs<'r, 'a>(
 ///     `rules.fullscreen` only apply while `state.focused` is true.
 /// - The first matching `"running"` rule for each window or headless running process adds its action on top.
 /// - The first matching `"audio"` rule for each name in `audio_apps` adds its action on top, whether
-///   or not that app has a window. Like `"running"`, it never lowers another result: `"play"` does
-///   not exempt an app from the global `audio` rule, because `loud` does not say which app it heard.
+///   or not that app has a window. Like `"running"`, it never lowers another result. `"play"` exempts the
+///   app from the global `audio` rule earlier: `loud` does not count its streams (`sound::Listener`).
 /// - System-wide rules (`audio`, `battery`, `sleep`) fold in with `Action::max`.
 /// - Across all windows and conditions, the strongest action wins (`Run < Mute < Pause < Stop`).
 /// - `load*` rules play no part here; see [`matching_load_rule`].
@@ -2155,7 +2155,7 @@ mod tests {
             }
         }
 
-        // "play" does not exempt an app from the global audio rule.
+        // `loud` leaves out apps with a "play" rule, so here another app was heard.
         let exempt = [rule("spotify", AppCondition::Audio, Action::Run)];
         assert_eq!(act(&exempt, &[], &["spotify"], Some(true)), Action::Mute);
 

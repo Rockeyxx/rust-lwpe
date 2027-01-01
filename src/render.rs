@@ -1125,6 +1125,8 @@ pub struct Renderer {
     camera_rig: Option<crate::camera_path::CameraRig>,
     fade_color: [f32; 3],
     fade_alpha: f32,
+    /// Where a camera path or camera layer moved the camera of a 2D scene, in scene pixels.
+    pan: [f32; 2],
     camera_layer_frame: Option<crate::camera_path::CameraFrame>,
     parallax_cam: [f32; 2],
     depth: HashMap<i64, [f32; 2]>,
@@ -1375,6 +1377,7 @@ impl Renderer {
                 camera_rig: None,
                 fade_color: crate::camera_path::fade_color(crate::camera_path::DEFAULT_FADE_TINT),
                 fade_alpha: 0.0,
+                pan: [0.0; 2],
                 camera_layer_frame: None,
                 parallax_cam: [960.0, 540.0],
                 depth: HashMap::new(),
@@ -1678,6 +1681,7 @@ impl Renderer {
         self.camera_rig = crate::camera_path::CameraRig::new(sc);
         self.fade_color = crate::camera_path::fade_color(sc.scheme_color);
         self.fade_alpha = 0.0;
+        self.pan = [0.0; 2];
         self.camera_layer_frame = None;
         if sc.camera_fade && self.camera_rig.is_some() {
             let set = unsafe { d.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(self.pool).set_layouts(&[self.fx_set_layout]))?[0] };
@@ -3175,6 +3179,7 @@ impl Renderer {
         self.camera_rig = None;
         self.fade_set = vk::DescriptorSet::null();
         self.fade_alpha = 0.0;
+        self.pan = [0.0; 2];
         self.camera_layer_frame = None;
         self.sound_cmds.clear();
         self.sound_props.clear();
@@ -3287,8 +3292,14 @@ impl Renderer {
             self.cam_fov = frame.fov.unwrap_or(self.scene_fov);
         } else {
             self.zoom = frame.zoom.unwrap_or(self.scene_zoom);
+            self.pan = frame.camera.map_or([0.0; 2], |c| [c.eye[0], c.eye[1]]);
         }
         self.fade_alpha = frame.fade_alpha;
+    }
+
+    /// The camera's offset from the middle of the scene: WE adds the shake to the camera position (2.9.23 `0x14017b93c`).
+    fn panned(&self, [x, y, z]: [f32; 3]) -> [f32; 3] {
+        [x + self.pan[0], y + self.pan[1], z]
     }
 
     fn update_effective_camera(&mut self, dt: f32, advance: bool) {
@@ -3308,6 +3319,7 @@ impl Renderer {
             self.cam_fov = self.scene_fov;
             self.zoom = self.scene_zoom;
             self.fade_alpha = 0.0;
+            self.pan = [0.0; 2];
         }
     }
 
@@ -4382,7 +4394,6 @@ impl Renderer {
             _ => ScriptPatch::default(),
         };
         let shake = self.shake.map_or([0.0; 3], |s| shake_offset_3d(s, self.ortho, self.scene_size[1], time));
-        let shake_xy = [shake[0], shake[1]];
         let persp_shake = if self.ortho { [0.0; 3] } else { shake };
         if let Some(mut rt) = self.scripts.take() {
             if let (Some(p), Some(v)) = (&self.timelines, &tl_vals) {
@@ -4401,7 +4412,7 @@ impl Renderer {
                 let world = cursor_world(screen_pointer, self.scene_size, out_sz, place_n);
                 let ndc = [screen_pointer[0] * 2.0 - 1.0, screen_pointer[1] * 2.0 - 1.0];
                 // cursor hits see last frame's camera; drawing below sees the one scripts set this frame
-                let persp_vp = self.persp_view(out_sz, place_n, flip, px, shake).vp;
+                let persp_vp = self.persp_view(out_sz, place_n, flip, px, self.panned(shake)).vp;
                 let mut cursor = std::mem::take(&mut self.cursor);
                 let local = |id: i64, size: Option<[f32; 2]>| {
                     self.draws_by_id.get(&id)?.iter().find_map(|&di| self.hit_box(di)).and_then(|(m, s, persp)| {
@@ -4454,6 +4465,8 @@ impl Renderer {
             self.apply_patch(gpu, &tl_patch);
         }
         self.update_effective_camera(dt, true);
+        let shake = self.panned(shake);
+        let shake_xy = [shake[0], shake[1]];
         let persp = self.persp_view(out_sz, place_n, flip, px, shake);
         let _ = self.ensure_targets(gpu, full, extent);
         let msaa_active = self.msaa_samples != vk::SampleCountFlags::TYPE_1;
