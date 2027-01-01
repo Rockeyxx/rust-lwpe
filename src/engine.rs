@@ -53,12 +53,67 @@ fn trim() {
 struct Running {
     name: String,
     list: Playlist,
-    at: usize,
+    /// Active item index in `list.items`, or `None` when a `daynight` playlist is armed in an empty half.
+    at: Option<usize>,
     since: Instant,
     /// The day or night group a `daynight` playlist is on.
     period: DayNightPeriod,
     /// When a `daynight` playlist last looked for a change between day and night.
     checked: Instant,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DaylightStep {
+    /// Period did not change, or the active item already belongs to the new group.
+    Keep,
+    /// The new period's group is empty: clear any active wallpaper and stay armed with `at: None`.
+    Clear { had_item: bool },
+    /// The new period's group is non-empty and differs from `at`: load an item from it.
+    Advance,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NextStep {
+    /// Already showing the only item in the playlist or active day/night group.
+    Keep,
+    /// Load item `idx`.
+    Show(usize),
+    /// Current day/night half has no items; keep playlist armed and report an error.
+    EmptyHalf { had_item: bool },
+}
+
+impl Running {
+    /// Apply a newly observed day/night `period` and decide what the engine must do.
+    fn apply_period(&mut self, period: DayNightPeriod, now: Instant) -> DaylightStep {
+        if period == self.period {
+            return DaylightStep::Keep;
+        }
+        self.period = period;
+        let group = playlist::group_indices(&self.list, period);
+        if group.is_empty() {
+            let had_item = self.at.take().is_some();
+            self.since = now;
+            return DaylightStep::Clear { had_item };
+        }
+        if self.at.is_some_and(|at| group.contains(&at)) {
+            return DaylightStep::Keep;
+        }
+        DaylightStep::Advance
+    }
+
+    /// Decide how `Engine::next` handles this running playlist for the current `period`.
+    fn next_step(&mut self, has_shown: bool, now: Instant, r: u64) -> NextStep {
+        let Some(next) = self.list.next_index(self.at, 0.0, 0, self.period, r) else {
+            let had_item = self.at.take().is_some();
+            self.since = now;
+            return NextStep::EmptyHalf { had_item };
+        };
+        if Some(next) == self.at && has_shown {
+            NextStep::Keep
+        } else {
+            NextStep::Show(next)
+        }
+    }
 }
 
 /// The desktop's light or dark preference for `daynight` playlists that follow it.
@@ -673,15 +728,16 @@ fn effective_action(action: Action, manual_paused: bool, vram_paused: bool) -> A
     if manual_paused || vram_paused { action.max(Action::Pause) } else { action }
 }
 
-fn playlist_should_tick(paused: bool, list: &Playlist, cur: usize, elapsed_secs: u64, day: f64, weekday: u8) -> bool {
+fn playlist_should_tick(paused: bool, list: &Playlist, cur: Option<usize>, elapsed_secs: u64, day: f64, weekday: u8) -> bool {
+    let Some(cur) = cur else { return false };
     (!paused || list.update_on_pause) && list.due_at(cur, elapsed_secs, day, weekday)
 }
 
 /// The item a due playlist changes to from `at`, or None when it stays on `at` (a Time of day or
-/// Day of week slot that has not moved, a one-item list or group).
-fn playlist_step(list: &Playlist, at: usize, day: f64, weekday: u8, period: DayNightPeriod, r: u64) -> Option<usize> {
-    let next = list.next_index(at, day, weekday, period, r);
-    (next != at).then_some(next)
+/// Day of week slot that has not moved, a one-item list or group, or an empty day/night group).
+fn playlist_step(list: &Playlist, at: Option<usize>, day: f64, weekday: u8, period: DayNightPeriod, r: u64) -> Option<usize> {
+    let next = list.next_index(at, day, weekday, period, r)?;
+    (Some(next) != at).then_some(next)
 }
 
 /// Hysteresis state machine for pausing playback under GPU memory pressure.
@@ -1210,7 +1266,7 @@ impl Engine {
         }
         for ((run, g), flipped) in kept.into_iter().zip(fresh.drain(..)).zip(fresh_flips.drain(..)) {
             let mut run = run.unwrap();
-            let fresh = run.w.shown.current.is_none() && run.w.shown.loaded.is_none();
+            let fresh = run.w.shown.current.is_none() && run.w.shown.loaded.is_none() && run.playlist.is_none();
             let resized = out_size(&run.group, &old_regions, &self.screens) != out_size(&g, &self.regions, &self.screens);
             let moved = group_member_rects(&run.group, &old_regions, &self.screens) != group_member_rects(&g, &self.regions, &self.screens)
                 || web_pages(&run.group, &old_regions) != web_pages(&g, &self.regions);
@@ -1329,7 +1385,7 @@ impl Engine {
                         }
                         self.logon_done.insert((region_key, name));
                     }
-                    if (did_logon || is_daynight) && res != Some(picked) {
+                    if (did_logon || is_daynight) && (res != picked || (saved.is_some() && picked.is_none())) {
                         self.save_shown(gi);
                     }
                     return;
@@ -1349,7 +1405,7 @@ impl Engine {
     pub fn restore_all(&mut self, assets: Option<&Path>) {
         self.assets = assets.map(Path::to_owned);
         for gi in 0..self.groups.len() {
-            if self.groups[gi].w.shown.current.is_none() {
+            if self.groups[gi].w.shown.current.is_none() && self.groups[gi].playlist.is_none() {
                 self.restore(gi, true);
             }
         }
@@ -1607,7 +1663,8 @@ impl Engine {
 
     /// Run a playlist on a group, from item `resume` or from its initial pick.
     /// `startup` is true only on initial daemon restore so `logon` advances once.
-    fn start(&mut self, gi: usize, name: String, resume: Option<usize>, list: Playlist, startup: bool) -> R<usize> {
+    /// Returns the loaded item index, or `None` when a `daynight` playlist's active half is empty.
+    fn start(&mut self, gi: usize, name: String, resume: Option<usize>, list: Playlist, startup: bool) -> R<Option<usize>> {
         if list.items.is_empty() {
             return Err(format!("playlist {name} is empty").into());
         }
@@ -1617,16 +1674,25 @@ impl Engine {
             playlist::Mode::DayOfWeek => (0.0, playlist::today_weekday()),
             _ => (0.0, 0),
         };
-        let (period, at) = if list.mode == playlist::Mode::DayNight {
+        let (period, initial) = if list.mode == playlist::Mode::DayNight {
             if list.daynight_source == DayNightSource::Theme {
                 self.theme.read_now();
             }
             let period = self.theme.period_for(&list);
             (period, list.start_in_period(resume, startup, period, playlist::random()))
         } else {
-            (DayNightPeriod::default(), list.start_index(resume, startup, day, weekday, playlist::random()))
+            (DayNightPeriod::default(), Some(list.start_index(resume, startup, day, weekday, playlist::random())))
         };
-        let at = self.show(gi, &list, at, period)?;
+        let at = match initial {
+            Some(idx) => Some(self.show(gi, &list, idx, period)?),
+            None => {
+                self.clear_group_wallpaper(gi);
+                if self.groups[gi].load.base.is_none() && self.profile_load.base.is_none() {
+                    self.changed = true;
+                }
+                None
+            }
+        };
         let now = Instant::now();
         self.groups[gi].playlist = Some(Running { name, list, at, since: now, period, checked: now });
         Ok(at)
@@ -1648,8 +1714,8 @@ impl Engine {
         if let Some(next) = playlist_step(&p.list, p.at, day, weekday, p.period, playlist::random()) {
             match self.show(gi, &p.list, next, p.period) {
                 Ok(i) => {
-                    moved = i != p.at;
-                    p.at = i;
+                    moved = Some(i) != p.at;
+                    p.at = Some(i);
                 }
                 Err(e) => eprintln!("rust-lwpe: playlist {}: {e}", p.name),
             }
@@ -1669,18 +1735,23 @@ impl Engine {
         if p.list.mode != playlist::Mode::DayNight || (paused && !p.list.update_on_pause) || p.checked.elapsed() < DAYNIGHT_CHECK_INTERVAL {
             return false;
         }
-        p.checked = Instant::now();
+        let now = Instant::now();
+        p.checked = now;
         let period = self.theme.period_for(&p.list);
-        if period == p.period {
-            return false;
+        match p.apply_period(period, now) {
+            DaylightStep::Keep => false,
+            DaylightStep::Clear { had_item } => {
+                self.clear_group_wallpaper(gi);
+                if had_item {
+                    self.save_shown(gi);
+                }
+                true
+            }
+            DaylightStep::Advance => {
+                self.advance(gi, 0.0, 0);
+                true
+            }
         }
-        p.period = period;
-        // An empty group uses every item, so the one showing may already belong.
-        if playlist::group_indices(&p.list, period).contains(&p.at) {
-            return false;
-        }
-        self.advance(gi, 0.0, 0);
-        true
     }
 
     fn tick_playlist(&mut self, gi: usize, paused: bool) {
@@ -1829,7 +1900,7 @@ impl Engine {
             },
             None => {
                 self.unload_group(gi);
-                false
+                true
             }
         };
         if restored {
@@ -2245,34 +2316,45 @@ impl Engine {
                 self.groups[gi].playlist = Some(p);
                 return Err(format!("playlist {pname} changes by {why}").into());
             }
+            let now = Instant::now();
             if p.list.mode == playlist::Mode::DayNight {
                 // Paused playback does not follow day and night, so look before choosing.
                 if p.list.daynight_source == playlist::DayNightSource::Theme && self.groups[gi].w.paused {
                     self.theme.read_now();
                 }
                 p.period = self.theme.period_for(&p.list);
-                p.checked = Instant::now();
+                p.checked = now;
             }
-            let next = p.list.next_index(p.at, 0.0, 0, p.period, playlist::random());
-            if next == p.at && self.groups[gi].w.shown.current.is_some() {
-                let id = self.groups[gi].w.shown.current.clone().unwrap_or_default();
-                self.groups[gi].playlist = Some(p);
-                return Ok(id);
-            }
-            match self.show(gi, &p.list, next, p.period) {
-                Ok(i) => {
-                    p.at = i;
-                    p.since = Instant::now();
-                    self.groups[gi].w.paused = false;
+            let has_shown = self.groups[gi].w.shown.current.is_some();
+            match p.next_step(has_shown, now, playlist::random()) {
+                NextStep::EmptyHalf { had_item } => {
+                    self.groups[gi].playlist = Some(p);
+                    if had_item {
+                        self.clear_group_wallpaper(gi);
+                        self.save_shown(gi);
+                    }
+                    return Err("no wallpaper in the current day/night half".into());
+                }
+                NextStep::Keep => {
                     let id = self.groups[gi].w.shown.current.clone().unwrap_or_default();
                     self.groups[gi].playlist = Some(p);
-                    self.save_shown(gi);
                     return Ok(id);
                 }
-                Err(e) => {
-                    self.groups[gi].playlist = Some(p);
-                    return Err(e);
-                }
+                NextStep::Show(next) => match self.show(gi, &p.list, next, p.period) {
+                    Ok(i) => {
+                        p.at = Some(i);
+                        p.since = Instant::now();
+                        self.groups[gi].w.paused = false;
+                        let id = self.groups[gi].w.shown.current.clone().unwrap_or_default();
+                        self.groups[gi].playlist = Some(p);
+                        self.save_shown(gi);
+                        return Ok(id);
+                    }
+                    Err(e) => {
+                        self.groups[gi].playlist = Some(p);
+                        return Err(e);
+                    }
+                },
             }
         }
         let ids: Vec<String> = crate::ctl::items().into_iter().filter(crate::ctl::Item::supported).map(|i| i.id).collect();
@@ -2319,20 +2401,26 @@ impl Engine {
         Ok(self.remember(gi))
     }
 
-    fn unload_group(&mut self, gi: usize) {
+    /// Release any loaded wallpaper on group `gi` and clear its screens to black,
+    /// keeping any active playlist and manual pause flag intact.
+    fn clear_group_wallpaper(&mut self, gi: usize) {
         let gpu = self.gpu.as_ref().expect("gpu");
         let run = &mut self.groups[gi];
         run.w.set_paused(false);
-        run.w.paused = false;
         kill_web(run);
         run.w.drop_sound();
         run.w.renderer.unload(gpu);
         run.w.mouse = false;
         run.pic_ready = false;
         (run.w.shown, run.w.dirty) = (Shown::default(), true);
-        run.playlist = None;
         self.reclaim_screens(gi);
         trim();
+    }
+
+    fn unload_group(&mut self, gi: usize) {
+        self.clear_group_wallpaper(gi);
+        self.groups[gi].w.paused = false;
+        self.groups[gi].playlist = None;
     }
 
     pub fn unload(&mut self, name: Option<&str>) -> R<String> {
@@ -3676,20 +3764,27 @@ mod tests {
     #[test]
     fn a_playlist_that_stays_on_its_item_is_no_change() {
         let list = |v: serde_json::Value| playlist::parse(&v);
-        let day = DayNightPeriod::Day;
+        let (day, night) = (DayNightPeriod::Day, DayNightPeriod::Night);
         let sorted = list(serde_json::json!({"settings": {"order": "sorted"}, "items": ["a", "b", "c"]}));
-        assert_eq!(playlist_step(&sorted, 0, 0.0, 0, day, 0), Some(1));
-        assert_eq!(playlist_step(&sorted, 2, 0.0, 0, day, 0), Some(0));
+        assert_eq!(playlist_step(&sorted, Some(0), 0.0, 0, day, 0), Some(1));
+        assert_eq!(playlist_step(&sorted, Some(2), 0.0, 0, day, 0), Some(0));
         let one = list(serde_json::json!({"items": ["a"]}));
-        assert_eq!(playlist_step(&one, 0, 0.0, 0, day, 5), None, "one item: nothing to save");
+        assert_eq!(playlist_step(&one, Some(0), 0.0, 0, day, 5), None, "one item: nothing to save");
         let daytime = list(serde_json::json!({"settings": {"mode": "daytime"}, "items": [{"file": "a", "daytimeend": 0.5}, "b"]}));
-        assert_eq!(playlist_step(&daytime, 0, 0.25, 0, day, 0), None, "a finished video inside its time slot stays");
-        assert_eq!(playlist_step(&daytime, 0, 0.75, 0, day, 0), Some(1));
+        assert_eq!(playlist_step(&daytime, Some(0), 0.25, 0, day, 0), None, "a finished video inside its time slot stays");
+        assert_eq!(playlist_step(&daytime, Some(0), 0.75, 0, day, 0), Some(1));
         let week = list(serde_json::json!({"settings": {"mode": "dayofweek"}, "items": ["a", "b"]}));
-        assert_eq!(playlist_step(&week, 0, 0.0, 1, day, 0), None);
-        assert_eq!(playlist_step(&week, 0, 0.0, 6, day, 0), Some(1));
+        assert_eq!(playlist_step(&week, Some(0), 0.0, 1, day, 0), None);
+        assert_eq!(playlist_step(&week, Some(0), 0.0, 6, day, 0), Some(1));
         let daynight = list(serde_json::json!({"settings": {"mode": "daynight"}, "items": ["a", {"file": "b", "tag": "night"}]}));
-        assert_eq!(playlist_step(&daynight, 0, 0.0, 0, day, 3), None, "a one-item group stays");
+        assert_eq!(playlist_step(&daynight, Some(0), 0.0, 0, day, 3), None, "a one-item group stays");
+        assert_eq!(playlist_step(&daynight, None, 0.0, 0, night, 3), Some(1), "empty half enters populated group");
+
+        let day_only = list(serde_json::json!({"settings": {"mode": "daynight", "order": "sorted"}, "items": ["a", "b"]}));
+        assert_eq!(playlist_step(&day_only, Some(0), 0.0, 0, night, 0), None, "empty night half has no next item");
+        assert_eq!(playlist_step(&day_only, None, 0.0, 0, night, 0), None);
+        assert_eq!(playlist_step(&day_only, None, 0.0, 0, day, 0), Some(0), "leaving empty half picks first day item");
+        assert_eq!(playlist_step(&day_only, Some(0), 0.0, 0, day, 0), Some(1));
     }
 
     #[test]
@@ -3698,26 +3793,26 @@ mod tests {
             "settings": {"mode": "timer", "delay": 1, "updateonpause": false},
             "items": ["1", "2"]
         }));
-        assert!(!playlist_should_tick(true, &p, 0, 120, 0.0, 0));
-        assert!(playlist_should_tick(false, &p, 0, 120, 0.0, 0));
-        assert!(!playlist_should_tick(false, &p, 0, 30, 0.0, 0));
+        assert!(!playlist_should_tick(true, &p, Some(0), 120, 0.0, 0));
+        assert!(playlist_should_tick(false, &p, Some(0), 120, 0.0, 0));
+        assert!(!playlist_should_tick(false, &p, Some(0), 30, 0.0, 0));
 
         p.update_on_pause = true;
-        assert!(playlist_should_tick(true, &p, 0, 120, 0.0, 0));
+        assert!(playlist_should_tick(true, &p, Some(0), 120, 0.0, 0));
 
         let dow = playlist::parse(&serde_json::json!({
             "settings": {"mode": "dayofweek", "updateonpause": true},
             "items": ["1", "2", "3", "4", "5", "6", "7"]
         }));
-        assert!(playlist_should_tick(true, &dow, 6, 0, 0.0, 0));
-        assert!(!playlist_should_tick(true, &dow, 6, 99999, 0.0, 6));
+        assert!(playlist_should_tick(true, &dow, Some(6), 0, 0.0, 0));
+        assert!(!playlist_should_tick(true, &dow, Some(6), 99999, 0.0, 6));
 
         let logon = playlist::parse(&serde_json::json!({
             "settings": {"mode": "logon", "updateonpause": true},
             "items": ["1", "2"]
         }));
-        assert!(!playlist_should_tick(false, &logon, 0, 99999, 0.0, 0));
-        assert!(!playlist_should_tick(true, &logon, 0, 99999, 0.0, 0));
+        assert!(!playlist_should_tick(false, &logon, Some(0), 99999, 0.0, 0));
+        assert!(!playlist_should_tick(true, &logon, Some(0), 99999, 0.0, 0));
     }
 
     #[test]
@@ -3728,13 +3823,96 @@ mod tests {
                 "items": ["1", "2"]
             }))
         };
-        assert!(playlist_should_tick(false, &list("timer", false), 0, 60, 0.0, 0));
-        assert!(!playlist_should_tick(false, &list("timer", false), 0, 59, 0.0, 0));
-        assert!(!playlist_should_tick(true, &list("timer", false), 0, 60, 0.0, 0));
-        assert!(playlist_should_tick(true, &list("timer", true), 0, 60, 0.0, 0));
+        assert!(playlist_should_tick(false, &list("timer", false), Some(0), 60, 0.0, 0));
+        assert!(!playlist_should_tick(false, &list("timer", false), Some(0), 59, 0.0, 0));
+        assert!(!playlist_should_tick(true, &list("timer", false), Some(0), 60, 0.0, 0));
+        assert!(playlist_should_tick(true, &list("timer", true), Some(0), 60, 0.0, 0));
+        assert!(!playlist_should_tick(false, &list("timer", false), None, 99999, 0.0, 0), "empty half never ticks");
+        assert!(!playlist_should_tick(true, &list("timer", true), None, 99999, 0.0, 0), "empty half never ticks while paused");
         for timing in ["logon", "never"] {
-            assert!(!playlist_should_tick(false, &list(timing, true), 0, 99999, 0.0, 0), "{timing}");
+            assert!(!playlist_should_tick(false, &list(timing, true), Some(0), 99999, 0.0, 0), "{timing}");
         }
+    }
+
+    #[test]
+    fn daynight_empty_half_start_arms_without_an_active_item() {
+        let (day, night) = (DayNightPeriod::Day, DayNightPeriod::Night);
+        let list = playlist::parse(&serde_json::json!({
+            "settings": {"mode": "daynight", "order": "sorted", "delay": 1, "updateonpause": true},
+            "items": ["1", "2"]
+        }));
+        assert_eq!(list.start_in_period(None, false, night, 0), None);
+        assert_eq!(list.start_in_period(Some(0), false, night, 0), None, "resume from opposite half does not load");
+        assert_eq!(list.start_in_period(Some(1), true, night, 0), None);
+        assert_eq!(list.start_in_period(Some(1), false, day, 0), Some(1));
+
+        let now = Instant::now();
+        let running = Running { name: "day-only".into(), list, at: None, since: now, period: night, checked: now };
+        assert!(!playlist_should_tick(false, &running.list, running.at, 3600, 0.0, 0));
+        assert!(!playlist_should_tick(true, &running.list, running.at, 3600, 0.0, 0));
+    }
+
+    #[test]
+    fn daynight_flips_from_populated_to_empty_and_back_to_populated() {
+        let (day, night) = (DayNightPeriod::Day, DayNightPeriod::Night);
+        let list = playlist::parse(&serde_json::json!({
+            "settings": {"mode": "daynight", "order": "sorted"},
+            "items": ["1", "2"]
+        }));
+        let now = Instant::now();
+        let mut p = Running { name: "day-only".into(), list, at: Some(0), since: now, period: day, checked: now };
+
+        assert_eq!(p.apply_period(day, now), DaylightStep::Keep);
+        assert_eq!(p.at, Some(0));
+
+        assert_eq!(p.apply_period(night, now), DaylightStep::Clear { had_item: true });
+        assert_eq!((p.period, p.at), (night, None));
+
+        assert_eq!(p.apply_period(night, now), DaylightStep::Keep);
+        assert_eq!(p.at, None);
+
+        assert_eq!(p.apply_period(day, now), DaylightStep::Advance);
+        assert_eq!((p.period, p.at), (day, None));
+        let next = playlist_step(&p.list, p.at, 0.0, 0, p.period, 0);
+        assert_eq!(next, Some(0));
+        p.at = next;
+
+        assert_eq!(p.apply_period(night, now), DaylightStep::Clear { had_item: true });
+        assert_eq!((p.period, p.at), (night, None));
+    }
+
+    #[test]
+    fn daynight_next_on_empty_half_keeps_playlist_armed_and_reports_empty() {
+        let (day, night) = (DayNightPeriod::Day, DayNightPeriod::Night);
+        let list = playlist::parse(&serde_json::json!({
+            "settings": {"mode": "daynight", "order": "sorted"},
+            "items": ["1", "2"]
+        }));
+        let now = Instant::now();
+        let mut p = Running { name: "day-only".into(), list, at: None, since: now, period: night, checked: now };
+
+        assert_eq!(p.next_step(false, now, 0), NextStep::EmptyHalf { had_item: false });
+        assert_eq!(p.at, None);
+
+        // Paused in populated day, then night arrives before `next` runs: clears item and reports empty.
+        p.period = night;
+        p.at = Some(0);
+        assert_eq!(p.next_step(true, now, 0), NextStep::EmptyHalf { had_item: true });
+        assert_eq!(p.at, None);
+
+        // Period flips back to day before `next` runs: loads first day item.
+        p.period = day;
+        assert_eq!(p.next_step(false, now, 0), NextStep::Show(0));
+        p.at = Some(0);
+        assert_eq!(p.next_step(true, now, 0), NextStep::Show(1));
+
+        // Single-item day group stays on its item.
+        let one = playlist::parse(&serde_json::json!({
+            "settings": {"mode": "daynight", "order": "sorted"},
+            "items": ["1"]
+        }));
+        let mut single = Running { name: "one".into(), list: one, at: Some(0), since: now, period: day, checked: now };
+        assert_eq!(single.next_step(true, now, 0), NextStep::Keep);
     }
 
     /// Drives a `LoadState` whose base is the wallpaper the user had. Returns the step taken.

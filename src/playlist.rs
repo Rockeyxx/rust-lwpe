@@ -687,11 +687,9 @@ pub fn system_theme_period() -> Option<Option<DayNightPeriod>> {
     (status.success() && complete).then(|| parse_portal_color_scheme(&reply))
 }
 
-/// The items of `period`'s group; every item when that group is empty.
+/// The items belonging to `period`'s group (empty when no item has that tag).
 pub fn group_indices(list: &Playlist, period: DayNightPeriod) -> Vec<usize> {
-    let all = 0..list.items.len();
-    let group: Vec<usize> = all.clone().filter(|&i| list.tags.get(i).copied().unwrap_or_default() == period).collect();
-    if group.is_empty() { all.collect() } else { group }
+    (0..list.items.len()).filter(|&i| list.tags.get(i).copied().unwrap_or_default() == period).collect()
 }
 
 /// Day or night at `minute`. `theme` is the desktop's preference and `sun` the calculated sunrise
@@ -708,19 +706,27 @@ pub fn effective_period(list: &Playlist, minute: u16, theme: Option<DayNightPeri
     if day { DayNightPeriod::Day } else { DayNightPeriod::Night }
 }
 
-/// The first item to show from `period`'s group.
+/// The first item to show from `period`'s group, or `None` when that group is empty.
 pub fn pick_in_group(list: &Playlist, period: DayNightPeriod, r: u64) -> Option<usize> {
     let group = group_indices(list, period);
-    let at = if list.random { r as usize % group.len().max(1) } else { 0 };
-    group.get(at).copied()
+    if group.is_empty() {
+        return None;
+    }
+    let at = if list.random { r as usize % group.len() } else { 0 };
+    Some(group[at])
 }
 
 /// The item after `cur` in `period`'s group (never `cur` again when there is another one);
-/// a first pick when `cur` belongs to the other group.
-pub fn next_in_group(list: &Playlist, cur: usize, period: DayNightPeriod, r: u64) -> Option<usize> {
+/// a first pick when `cur` is `None` or belongs to the other group, and `None` when `period`'s
+/// group is empty.
+pub fn next_in_group(list: &Playlist, cur: Option<usize>, period: DayNightPeriod, r: u64) -> Option<usize> {
     let group = group_indices(list, period);
-    let Some(pos) = group.iter().position(|&i| i == cur) else {
-        return pick_in_group(list, period, r);
+    if group.is_empty() {
+        return None;
+    }
+    let Some(pos) = cur.and_then(|c| group.iter().position(|&i| i == c)) else {
+        let at = if list.random { r as usize % group.len() } else { 0 };
+        return Some(group[at]);
     };
     let n = group.len();
     let step = if list.random && n > 1 { 1 + r as usize % (n - 1) } else { 1 };
@@ -798,20 +804,24 @@ impl Playlist {
 
     /// `start_index` for a `daynight` playlist: `resume` stays while it is in `period`'s group.
     /// `startup` moves past it once per login when the timing is `logon`.
-    pub fn start_in_period(&self, resume: Option<usize>, startup: bool, period: DayNightPeriod, r: u64) -> usize {
+    /// Returns `None` when no item belongs to `period`'s group.
+    pub fn start_in_period(&self, resume: Option<usize>, startup: bool, period: DayNightPeriod, r: u64) -> Option<usize> {
         match resume {
-            Some(cur) if startup && self.advances_at_logon() => next_in_group(self, cur, period, r),
+            Some(cur) if startup && self.advances_at_logon() => next_in_group(self, Some(cur), period, r),
             Some(cur) if group_indices(self, period).contains(&cur) => Some(cur),
             _ => pick_in_group(self, period, r),
         }
-        .unwrap_or(0)
     }
 
-    /// The item after `cur`; a `daynight` playlist stays in `period`'s group.
-    pub fn next_index(&self, cur: usize, day: f64, weekday: u8, period: DayNightPeriod, r: u64) -> usize {
+    /// The item after `cur`; a `daynight` playlist stays in `period`'s group and returns `None`
+    /// when that group is empty.
+    pub fn next_index(&self, cur: Option<usize>, day: f64, weekday: u8, period: DayNightPeriod, r: u64) -> Option<usize> {
+        if self.items.is_empty() {
+            return None;
+        }
         match self.mode {
-            Mode::DayNight => next_in_group(self, cur, period, r).unwrap_or(cur),
-            _ => self.pick_at(Some(cur), day, weekday, r),
+            Mode::DayNight => next_in_group(self, cur, period, r),
+            _ => Some(self.pick_at(cur, day, weekday, r)),
         }
     }
 
@@ -1648,14 +1658,17 @@ mod tests {
     }
 
     #[test]
-    fn groups_split_by_tag_and_an_empty_group_uses_every_item() {
+    fn groups_split_by_tag_and_an_empty_group_stays_empty() {
         use DayNightPeriod::{Day, Night};
         let p = daynight("dndn", false);
         assert_eq!(group_indices(&p, Day), [0, 2]);
         assert_eq!(group_indices(&p, Night), [1, 3]);
-        assert_eq!(group_indices(&daynight("ddd", false), Night), [0, 1, 2]);
-        assert_eq!(group_indices(&daynight("nn", false), Day), [0, 1]);
+        assert!(group_indices(&daynight("ddd", false), Night).is_empty());
+        assert_eq!(group_indices(&daynight("ddd", false), Day), [0, 1, 2]);
+        assert!(group_indices(&daynight("nn", false), Day).is_empty());
+        assert_eq!(group_indices(&daynight("nn", false), Night), [0, 1]);
         assert!(group_indices(&daynight("", false), Day).is_empty());
+        assert!(group_indices(&daynight("", false), Night).is_empty());
     }
 
     #[test]
@@ -1682,43 +1695,79 @@ mod tests {
         let p = daynight("dndnd", false);
         assert_eq!(pick_in_group(&p, Day, 9), Some(0));
         assert_eq!(pick_in_group(&p, Night, 9), Some(1));
-        assert_eq!(next_in_group(&p, 0, Day, 9), Some(2));
-        assert_eq!(next_in_group(&p, 4, Day, 9), Some(0), "wraps within the group");
-        assert_eq!(next_in_group(&p, 0, Night, 9), Some(1), "the other group's item starts over");
-        assert_eq!(p.next_index(3, 0.0, 0, Night, 9), 1);
+        assert_eq!(next_in_group(&p, Some(0), Day, 9), Some(2));
+        assert_eq!(next_in_group(&p, Some(4), Day, 9), Some(0), "wraps within the group");
+        assert_eq!(next_in_group(&p, Some(0), Night, 9), Some(1), "the other group's item starts over");
+        assert_eq!(next_in_group(&p, None, Night, 9), Some(1), "none picks the first item of the group");
+        assert_eq!(p.next_index(Some(3), 0.0, 0, Night, 9), Some(1));
+        assert_eq!(p.next_index(None, 0.0, 0, Night, 9), Some(1));
 
         let p = daynight("dndnd", true);
         let mut first = std::collections::HashSet::new();
+        let mut from_none = std::collections::HashSet::new();
         for r in 0..30 {
             assert!([1, 3].contains(&pick_in_group(&p, Night, r).unwrap()));
             for cur in [0, 2, 4] {
-                let n = next_in_group(&p, cur, Day, r).unwrap();
+                let n = next_in_group(&p, Some(cur), Day, r).unwrap();
                 assert!([0, 2, 4].contains(&n) && n != cur, "cur {cur} r {r} -> {n}");
             }
-            first.insert(next_in_group(&p, 1, Day, r).unwrap());
+            first.insert(next_in_group(&p, Some(1), Day, r).unwrap());
+            from_none.insert(next_in_group(&p, None, Day, r).unwrap());
         }
         assert_eq!(first.len(), 3, "a change of group can reach every item of the new one");
+        assert_eq!(from_none.len(), 3, "starting from an empty half can reach every item of the new group");
 
         let one = daynight("dn", true);
-        assert_eq!(next_in_group(&one, 0, Day, 5), Some(0));
+        assert_eq!(next_in_group(&one, Some(0), Day, 5), Some(0));
         assert_eq!(pick_in_group(&daynight("", true), Day, 5), None);
-        assert_eq!(next_in_group(&daynight("", false), 0, Day, 5), None);
+        assert_eq!(next_in_group(&daynight("", false), Some(0), Day, 5), None);
+        assert_eq!(next_in_group(&daynight("", false), None, Day, 5), None);
+
+        // Empty active half never falls back to the other half's entries.
+        let day_only = daynight("ddd", false);
+        assert_eq!(pick_in_group(&day_only, Night, 0), None);
+        assert_eq!(next_in_group(&day_only, Some(0), Night, 0), None);
+        assert_eq!(next_in_group(&day_only, None, Night, 0), None);
+        assert_eq!(day_only.next_index(Some(0), 0.0, 0, Night, 0), None);
+        assert_eq!(day_only.next_index(None, 0.0, 0, Night, 0), None);
+        assert_eq!(day_only.next_index(None, 0.0, 0, Day, 0), Some(0));
+
+        let night_only = daynight("nn", true);
+        assert_eq!(pick_in_group(&night_only, Day, 7), None);
+        assert_eq!(next_in_group(&night_only, Some(1), Day, 7), None);
+        assert_eq!(night_only.next_index(Some(1), 0.0, 0, Day, 7), None);
     }
 
     #[test]
     fn daynight_start_keeps_the_resumed_item_until_its_group_or_login_changes() {
         use DayNightPeriod::{Day, Night};
         let mut p = daynight("dndn", false);
-        assert_eq!(p.start_in_period(Some(2), true, Day, 0), 2);
-        assert_eq!(p.start_in_period(Some(2), true, Night, 0), 1, "resumed item is from the day");
-        assert_eq!(p.start_in_period(None, false, Night, 0), 1);
+        assert_eq!(p.start_in_period(Some(2), true, Day, 0), Some(2));
+        assert_eq!(p.start_in_period(Some(2), true, Night, 0), Some(1), "resumed item is from the day");
+        assert_eq!(p.start_in_period(None, false, Night, 0), Some(1));
         assert!(!p.advances_at_logon());
 
         p.daynight_timing = DayNightTiming::Logon;
         assert!(p.advances_at_logon());
-        assert_eq!(p.start_in_period(Some(0), true, Day, 0), 2, "once per login moves on");
-        assert_eq!(p.start_in_period(Some(0), false, Day, 0), 0);
-        assert_eq!(p.start_in_period(Some(0), true, Night, 0), 1);
+        assert_eq!(p.start_in_period(Some(0), true, Day, 0), Some(2), "once per login moves on");
+        assert_eq!(p.start_in_period(Some(0), false, Day, 0), Some(0));
+        assert_eq!(p.start_in_period(Some(0), true, Night, 0), Some(1));
+
+        // Empty active half returns None even when resume points to the other half.
+        let mut day_only = daynight("dd", false);
+        assert_eq!(day_only.start_in_period(None, false, Night, 0), None);
+        assert_eq!(day_only.start_in_period(Some(0), false, Night, 0), None);
+        assert_eq!(day_only.start_in_period(Some(0), true, Night, 0), None);
+        day_only.daynight_timing = DayNightTiming::Logon;
+        assert_eq!(day_only.start_in_period(Some(0), true, Night, 0), None);
+        assert_eq!(day_only.start_in_period(Some(0), false, Night, 0), None);
+        assert_eq!(day_only.start_in_period(Some(0), true, Day, 0), Some(1));
+
+        let night_only = daynight("nn", true);
+        assert_eq!(night_only.start_in_period(None, false, Day, 3), None);
+        assert_eq!(night_only.start_in_period(Some(1), false, Day, 3), None);
+        assert_eq!(night_only.start_in_period(Some(1), true, Day, 3), None);
+        assert!(matches!(night_only.start_in_period(None, false, Night, 3), Some(0 | 1)));
     }
 
     #[test]
@@ -1742,6 +1791,7 @@ mod tests {
         assert_eq!(timer(3, false).load_order(1, Day), [1, 2, 0]);
         assert!(p.has_other_item(Night));
         assert!(!daynight("dnn", false).has_other_item(Day));
+        assert!(!daynight("nn", false).has_other_item(Day));
         assert!(!timer(1, false).has_other_item(Day));
     }
 }

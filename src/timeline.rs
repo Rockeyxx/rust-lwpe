@@ -3,7 +3,7 @@
 //! handle x scaled by half the segment, `step` keys hold, `wraploop` bends the end back to the first key.
 
 use crate::scene::{LayerMeta, ScriptTarget};
-use crate::script::{FxPatch, LayerPatch, ScriptPatch};
+use crate::script::{CameraPatch, FxPatch, LayerPatch, ScriptPatch};
 use serde_json::Value;
 use std::collections::HashMap;
 
@@ -226,6 +226,8 @@ pub fn addr(t: &ScriptTarget) -> Option<Addr<'_>> {
         ScriptTarget::Origin(id) => (*id, None, "origin"),
         ScriptTarget::Scale(id) => (*id, None, "scale"),
         ScriptTarget::Angles(id) => (*id, None, "angles"),
+        ScriptTarget::Fov(id) => (*id, None, "fov"),
+        ScriptTarget::Zoom(id) => (*id, None, "zoom"),
         ScriptTarget::FxConst { obj_id, fx_idx, pass_idx, name } => (*obj_id, Some((*fx_idx, *pass_idx)), name.as_str()),
         _ => return None,
     })
@@ -306,6 +308,17 @@ impl Player {
             if let ScriptTarget::FxConst { obj_id, fx_idx, pass_idx, name } = &t.target {
                 out.fx.push(FxPatch { obj_id: *obj_id, fx_idx: *fx_idx, pass_idx: *pass_idx, name: name.clone(), vals: v, len: t.n });
                 continue;
+            }
+            match t.target {
+                ScriptTarget::Fov(id) => {
+                    out.cameras.push(CameraPatch { id, fov: Some(v[0]), zoom: None });
+                    continue;
+                }
+                ScriptTarget::Zoom(id) => {
+                    out.cameras.push(CameraPatch { id, fov: None, zoom: Some(v[0]) });
+                    continue;
+                }
+                _ => {}
             }
             let Some((id, None, prop)) = addr(&t.target) else { continue };
             let Some(base) = self.base.get(&id) else { continue };
@@ -569,5 +582,19 @@ mod tests {
         let t = Timeline::parse(&mixed).unwrap();
         assert_eq!(at(&t, 0.0), 0.0);
         assert_eq!(at(&t, 6.0), 1.0);
+    }
+
+    #[test]
+    fn camera_lens_timelines_go_to_the_camera_and_not_to_the_layer() {
+        let anim = json!({"animation": {"c0": [key(0.0, 40.0, false), key(10.0, 60.0, false)], "options": {"fps": 10, "length": 10}}});
+        let tracks: Vec<Track> = [ScriptTarget::Fov(4), ScriptTarget::Zoom(4)].into_iter().map(|t| Track::parse(t, Some(&anim), &[50.0]).unwrap()).collect();
+        assert_eq!(addr(&tracks[0].target), Some((4, None, "fov")));
+        assert_eq!(addr(&tracks[1].target), Some((4, None, "zoom")));
+        let mut p = Player::new(&tracks, &[]).unwrap();
+        let vals = p.advance(0.5);
+        let patch = p.patch(&vals);
+        assert!(patch.layers.is_empty());
+        assert_eq!((patch.cameras[0].id, patch.cameras[0].zoom, patch.cameras[1].fov), (4, None, None));
+        assert!((patch.cameras[0].fov.unwrap() - 50.0).abs() < 1e-3 && (patch.cameras[1].zoom.unwrap() - 50.0).abs() < 1e-3);
     }
 }

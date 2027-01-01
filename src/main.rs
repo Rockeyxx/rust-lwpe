@@ -1,6 +1,7 @@
 mod audio;
 mod camera_path;
 mod ctl;
+mod dbus;
 mod engine;
 mod mdl;
 mod media;
@@ -17,6 +18,7 @@ mod sound;
 mod tex;
 mod text;
 mod timeline;
+mod tray;
 mod video;
 mod vk;
 mod web;
@@ -44,6 +46,7 @@ const USAGE: &str = "usage: rust-lwpe <command>
   autostart [on|off]            start the daemon at login (no argument: show on/off)
   daemon [--output NAME] [--fps N] [--layer background|bottom|above]   run the background service
   run <id|folder> [--output NAME] [--fps N] [--layer background|bottom|above] [--window] [--size WxH]   play in the foreground (testing)
+  --settings                    open the desktop app on its Settings
   inspect <scene.pkg>           print a package index and texture headers
   spike [--output NAME] [--layer background|bottom|above]         step-2 floor: clear the layer once";
 
@@ -143,6 +146,7 @@ fn main() {
             }
         },
         (Some("autostart"), a) => ctl::autostart(a),
+        (Some("--settings"), _) => open_settings(),
         (Some("inspect"), Some(p)) => inspect(std::path::Path::new(p)),
         (Some("spike"), _) => spike(output.as_deref(), layer),
         _ => {
@@ -154,6 +158,14 @@ fn main() {
         eprintln!("rust-lwpe: {e}");
         std::process::exit(1);
     }
+}
+
+/// The AppImage hands every argument to this program, so `--settings` is passed on to the desktop app.
+fn open_settings() -> R<()> {
+    use std::os::unix::process::CommandExt;
+    let gui = tray::gui_path(std::env::current_exe().ok().as_deref());
+    let e = std::process::Command::new(&gui).arg("--settings").exec();
+    Err(format!("cannot start {}: {e}", gui.display()).into())
 }
 
 fn opt(args: &[String], name: &str) -> Option<String> {

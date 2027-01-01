@@ -40,6 +40,14 @@ pub struct AnimPatch {
     pub blend: Option<f32>,
 }
 
+/// A new `fov` or `zoom` of a camera layer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CameraPatch {
+    pub id: i64,
+    pub fov: Option<f32>,
+    pub zoom: Option<f32>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum SoundCmd {
     Play(Option<f32>),
@@ -122,6 +130,8 @@ pub struct ScriptPatch {
     pub fov: Option<f32>,
     /// Active `ICamera` layer frame when a visible camera layer drives the view this tick.
     pub camera_layer: Option<crate::camera_path::CameraFrame>,
+    /// Values timelines give camera layers. With scripts in the scene, `camera_layer` has them already.
+    pub cameras: Vec<CameraPatch>,
     /// Only the first tick, which runs while the scene loads, creates models and their layers. Layers come in draw order.
     pub models: Vec<ModelData>,
     pub model_layers: Vec<ModelLayer>,
@@ -682,7 +692,14 @@ globalThis.__takeModelLayers = function() {
   }
   return out;
 };
-// Camera layers (ICamera / ICameraPath / CameraEvent) matching WE 2.8.42.
+// Camera layers (ICamera / ICameraPath / CameraEvent / AnimationEvent) matching WE 2.9.23.
+// baseclasses.js of a Wallpaper Engine older than camera paths has no AnimationEvent
+if (typeof AnimationEvent === 'undefined') {
+  globalThis.AnimationEvent = Object.freeze(class AnimationEvent {
+    static LIFECYCLE_ENTER = 'enter';
+    static LIFECYCLE_EXIT = 'exit';
+  });
+}
 if (typeof globalThis.CameraEvent === 'undefined') {
   class CameraEvent {
     static TYPE_PATH_STARTED = 'pathstarted';
@@ -700,6 +717,8 @@ globalThis.__camStates = new Map();
 globalThis.__camActive = null;
 globalThis.__camOverride = null;
 globalThis.__camOut = null;
+// The clocks of scene.json's `globalanimations`, by their place in the list. `from` and `delta` are this frame's step.
+globalThis.__sharedClocks = [];
 function __isWorldVisible(l) {
   let cur = l;
   for (let i = 0; i < 32 && cur; i++) {
@@ -716,7 +735,28 @@ function __camRng(st) {
   st.rng = (x >>> 0) || 1;
   return (st.rng >>> 8) / 16777216;
 }
-function __sampleCamPath(p, t) {
+// The view along a layer's own -Z, in the space of its parent, as scene::Camera::of_layer has it.
+function __layerView(l) {
+  const r = __layerRotation(l), o = __toVec3(l.origin, new Vec3(0, 0, 0));
+  return { eye: [o.x, o.y, o.z], center: [o.x - 5 * r[6], o.y - 5 * r[7], o.z - 5 * r[8]], up: [r[3], r[4], r[5]] };
+}
+// A view of a layer carried along by the layer's parents, as scene::Camera::in_parent does it. Null when it points nowhere.
+function __viewInWorld(l, v) {
+  const parent = l.__parent === null ? null : globalThis.__layers[l.__parent];
+  if (!parent) return v;
+  const m = globalThis.__worldMatrix(parent).m;
+  const unit = a => { const n = Math.hypot(a[0], a[1], a[2]); return n > 1e-12 && Number.isFinite(n) ? a.map(c => c / n) : null; };
+  const turned = a => unit([0, 1, 2].map(i => m[i] * a[0] + m[4 + i] * a[1] + m[8 + i] * a[2]));
+  const ahead = unit(v.center.map((c, i) => c - v.eye[i])), right = ahead && unit(__cross(ahead, v.up));
+  const f = right && turned(ahead), up = right && turned(__cross(right, ahead));
+  if (!f || !up) return null;
+  const pt = a => [0, 1, 2].map(i => m[i] * a[0] + m[4 + i] * a[1] + m[8 + i] * a[2] + m[12 + i]);
+  const eye = pt(v.eye), center = pt(v.center);
+  if (!unit(center.map((c, i) => c - eye[i]))) return null;
+  return { eye, center, up };
+}
+// The path at `t` seconds. Axes it has no keys for come from `pose`.
+function __sampleCamPath(p, t, pose) {
   const tr = p.transforms;
   if (!tr || tr.length === 0) return null;
   let next = 0;
@@ -725,15 +765,64 @@ function __sampleCamPath(p, t) {
   const span = b.timestamp - a.timestamp;
   const s = Number.isFinite(span) && span > 0 ? Math.max(0, Math.min(1, (t - a.timestamp) / span)) : 0;
   const mix = (x, y) => x * (1 - s) + y * s;
-  const mix3 = (x, y) => [mix(x[0], y[0]), mix(x[1], y[1]), mix(x[2], y[2])];
-  const u = mix3(a.up, b.up), ul = Math.hypot(u[0], u[1], u[2]);
-  const up = ul > 1e-6 && Number.isFinite(ul) ? [u[0] / ul, u[1] / ul, u[2] / ul] : a.up.slice();
+  const mix3 = (x, y, keyed, own) => [0, 1, 2].map(i => keyed[i] ? mix(x[i], y[i]) : own[i]);
+  const u = mix3(a.up, b.up, p.keyed[2], pose.up), ul = Math.hypot(u[0], u[1], u[2]);
+  const up = ul > 1e-6 && Number.isFinite(ul) ? [u[0] / ul, u[1] / ul, u[2] / ul] : mix3(a.up, a.up, p.keyed[2], pose.up);
   const fov = a.fov !== null && b.fov !== null ? mix(a.fov, b.fov) : (a.fov ?? b.fov);
-  return { eye: mix3(a.eye, b.eye), center: mix3(a.center, b.center), up, zoom: mix(a.zoom ?? 1, b.zoom ?? 1), fov };
+  return { eye: mix3(a.eye, b.eye, p.keyed[0], pose.eye), center: mix3(a.center, b.center, p.keyed[1], pose.center), up, zoom: mix(a.zoom ?? 1, b.zoom ?? 1), fov };
 }
 function __camPathTime(p) {
   if (p.clockSource === 'timeofday') return globalThis.engine.timeOfDay * p.duration;
-  return p.playback === 'mirror' ? p.duration - Math.abs(p.duration - p.time) : p.time;
+  const t = p.clock.time;
+  return p.playback === 'mirror' ? p.duration - Math.abs(p.duration - t) : t;
+}
+// Moves the clock `c` by `delta` seconds through the timeline `p` and returns where it would be without an end. A mirrored
+// clock runs to twice the duration, its second half backwards; back at the start it reads twice the duration, not 0, so that
+// the marker there, which fired on arrival, does not fire again.
+function __camStepClock(c, p, delta) {
+  const raw = c.time + delta;
+  if (p.playback === 'once') {
+    c.time = Math.max(0, Math.min(p.duration, raw));
+  } else {
+    const n = p.playback === 'mirror' ? 2 * p.duration : p.duration, r = raw % n;
+    c.time = r < 0 ? r + n : r === 0 && raw > 0 && p.playback === 'mirror' ? n : r;
+  }
+  return raw;
+}
+function __stepSharedClocks(dt) {
+  for (const c of globalThis.__sharedClocks) {
+    c.from = c.time;
+    c.delta = dt > 0 && c.playing && !c.finished ? dt * c.rate : 0;
+    if (c.delta === 0) continue;
+    const raw = __camStepClock(c, c, c.delta);
+    c.finished = c.playback === 'once' && (c.delta > 0 ? raw >= c.duration : raw <= 0);
+  }
+}
+// The markers a step of `delta` seconds from `from` passed, in that order (WE 2.9.74 `0x14029ec20`). One marker fires when the
+// step leaves its frame, so one under setFrame() fires on the next step; markers where the path ends, starts over or turns
+// fire on arrival, once.
+const __MAX_CAM_MARKS = 1024;
+function __camCrossed(p, from, delta) {
+  const out = [], d = p.duration;
+  if (p.events.length === 0 || !(d > 0) || !Number.isFinite(delta) || delta === 0) return out;
+  const mirror = p.playback === 'mirror', period = mirror ? 2 * d : d, back = delta < 0;
+  const marks = [];
+  for (const e of p.events) {
+    marks.push([back && !mirror ? d - e.time : e.time, e]);
+    if (mirror && e.time > 0 && e.time < d) marks.push([period - e.time, e]);
+  }
+  marks.sort((a, b) => a[0] - b[0]);
+  if (back) from = period - from;
+  const to = from + Math.abs(delta);
+  for (let k = 0; p.playback !== 'once' || k === 0; k++) {
+    for (const [t, e] of marks) {
+      const at = k * period + t, arrival = t === d || (mirror && t === 0 && k > 0);
+      if (arrival ? at > to : at >= to) return out;
+      if (arrival ? at > from : at >= from) out.push(e);
+      if (out.length >= __MAX_CAM_MARKS) return out;
+    }
+  }
+  return out;
 }
 function __fireCameraEvent(layer, type, pathState) {
   const ev = { type };
@@ -750,10 +839,32 @@ function __fireCameraEvent(layer, type, pathState) {
     }
   }
 }
-function __camEligible(st) { return st.paths.filter(p => p.visible); }
-function __camRemaining(st) { return st.paths.filter(p => p.visible && !st.visited.has(p)); }
+// Markers call animationEvent with all the keys the file gives them.
+function __fireMarkers(layer, marks) {
+  for (const e of marks) {
+    for (const s of globalThis.__scripts) {
+      if (s.layer === layer && s.mod._animationEvent) {
+        try {
+          const r = s.mod._animationEvent(Object.assign(new AnimationEvent(), JSON.parse(e.json)), __readSlot(s));
+          if (r !== undefined && r !== null) __writeSlot(s, r);
+        } catch(_) {}
+      }
+    }
+  }
+}
+function __camCanPlay(p) { return p.visible && p.playable; }
+// A path on a shared clock that reached its end is not picked again (WE 2.9.74 `0x140251aff`).
+function __camEligible(st) { return st.paths.filter(p => __camCanPlay(p) && !(p.clockSource === 'global' && p.clock.finished)); }
+function __camRemaining(st) { return __camEligible(st).filter(p => !st.visited.has(p)); }
+// Lets the path's clock run; an animation that is over starts again.
+function __camResume(p) {
+  const c = p.clock;
+  if (p.playback === 'once' && p.duration > 0 && (c.finished || c.time >= p.duration)) c.time = 0;
+  c.finished = false;
+  c.playing = true;
+}
 function __camPickNext(st, allowNewPass) {
-  if (st.queued && st.queued.visible) {
+  if (st.queued && __camCanPlay(st.queued)) {
     const q = st.queued;
     st.queued = null;
     st.visited.add(q);
@@ -797,10 +908,16 @@ function __makeCamPath(st, raw, idx) {
     duration: Number.isFinite(raw.duration) && raw.duration >= 0 ? raw.duration : 0,
     rate: Number.isFinite(raw.rate) ? Math.max(0, raw.rate) : 1,
     transforms: raw.transforms || [],
+    keyed: raw.keyed,
+    events: (raw.events || []).filter(e => e.time >= 0 && e.time <= raw.duration),
+    playable: raw.playable !== false,
     time: 0,
     playing: true,
+    finished: false,
+    lastTod: null,
     obj: null
   };
+  p.clock = Number.isInteger(raw.shared) ? globalThis.__sharedClocks[raw.shared] : p;
   const obj = {
     get id() { return p.id; },
     get name() { return p.name; },
@@ -815,20 +932,18 @@ function __makeCamPath(st, raw, idx) {
     set rate(v) { const n = Number(v); if (Number.isFinite(n)) p.rate = Math.max(0, n); },
     play() {
       st.finished = false;
-      p.playing = true;
-      if (p.playback === 'once' && p.duration > 0 && p.time >= p.duration) p.time = 0;
+      __camResume(p);
       st.pendingPlay = p;
     },
-    pause() { p.playing = false; },
-    stop() { p.playing = false; p.time = 0; },
-    reset() { p.time = 0; },
+    pause() { p.clock.playing = false; },
+    stop() { Object.assign(p.clock, { playing: false, time: 0, finished: false }); },
+    reset() { Object.assign(p.clock, { time: 0, finished: false }); },
     restart() {
       st.finished = false;
-      p.time = 0;
-      p.playing = true;
+      Object.assign(p.clock, { playing: true, time: 0, finished: false });
       st.pendingPlay = p;
     },
-    isPlaying() { return p.clockSource === 'timeofday' ? true : p.playing; },
+    isPlaying() { return p.clockSource === 'timeofday' ? true : p.clock.playing && !p.clock.finished; },
     getFrame() {
       if (p.clockSource === 'timeofday') return globalThis.engine.timeOfDay * p.frameCount;
       return __camPathTime(p) * p.fps;
@@ -837,7 +952,8 @@ function __makeCamPath(st, raw, idx) {
       const n = Number(frame);
       if (!Number.isFinite(n)) return;
       const clamped = Math.max(0, Math.min(p.frameCount, n));
-      p.time = p.fps > 0 ? clamped / p.fps : 0;
+      p.clock.time = p.fps > 0 ? Math.min(p.duration, Math.fround(clamped / p.fps)) : 0;
+      p.clock.finished = false;
     }
   };
   p.obj = globalThis.__markValid(obj);
@@ -854,7 +970,6 @@ globalThis.__setupCamera = function(id, cfg) {
     repeatsequence: cfg.repeatsequence !== false,
     disableaftercompletion: !!cfg.disableaftercompletion,
     backgroundplay: cfg.backgroundplay !== false,
-    transform: cfg.transform || null,
     paths: [],
     current: null,
     pendingPlay: null,
@@ -908,18 +1023,17 @@ globalThis.__setupCamera = function(id, cfg) {
   l.getCurrentPath = () => st.current ? st.current.obj : null;
   l.playPath = sel => {
     const p = __camResolveSelector(st, sel);
-    if (!p || !p.visible) return false;
+    if (!p || !__camCanPlay(p)) return false;
     st.finished = false;
     st.pendingAllDone = false;
-    if (p.clockSource === 'local' && p.playback === 'once' && p.duration > 0 && p.time >= p.duration) p.time = 0;
-    p.playing = true;
+    __camResume(p);
     st.pendingPlay = p;
     return true;
   };
   l.queuePath = sel => {
     if (st.finished) return false;
     const p = __camResolveSelector(st, sel);
-    if (!p || !p.visible) return false;
+    if (!p || !__camCanPlay(p)) return false;
     st.queued = p;
     return true;
   };
@@ -931,7 +1045,7 @@ globalThis.__setupCamera = function(id, cfg) {
     const next = __camPickNext(st, true);
     if (!next) {
       st.finished = true;
-      if (st.current) st.current.time = st.current.duration;
+      if (st.current && st.current.clockSource === 'local') st.current.time = st.current.duration;
       st.pendingAllDone = true;
       return;
     }
@@ -970,6 +1084,7 @@ function __pickActiveCamera() {
 function __finishSequence(st) {
   st.finished = true;
   st.pendingAllDone = false;
+  if (st.repeatsequence) return; // nothing left to repeat: the camera holds its view, but the sequence did not complete
   st.restartedInEvent = false;
   __fireCameraEvent(st.layer, 'allpathscompleted', null);
   if (st.restartedInEvent) {
@@ -981,7 +1096,7 @@ function __finishSequence(st) {
       st.startedCurrent = true;
       __fireCameraEvent(st.layer, 'pathstarted', next);
     }
-  } else if (st.pendingPlay && st.pendingPlay.visible) {
+  } else if (st.pendingPlay && __camCanPlay(st.pendingPlay)) {
     st.current = st.pendingPlay;
     st.pendingPlay = null;
     st.visited.add(st.current);
@@ -992,27 +1107,56 @@ function __finishSequence(st) {
     globalThis.__watchId(st.layer.id);
   }
 }
+// The current path `cur` reached its end, `overflow` seconds ago.
+function __camPathOver(st, cur, overflow) {
+  const l = st.layer;
+  __fireCameraEvent(l, 'pathcompleted', cur);
+  if (st.pendingPlay && __camCanPlay(st.pendingPlay)) {
+    st.current = st.pendingPlay;
+    st.pendingPlay = null;
+    st.visited.add(st.current);
+    st.startedCurrent = true;
+    __fireCameraEvent(l, 'pathstarted', st.current);
+  } else if (st.current !== cur) {
+    // Callback already switched paths (e.g. skipPath / restartSequence).
+    if (st.pendingAllDone) {
+      __finishSequence(st);
+    } else if (st.current && !st.startedCurrent) {
+      st.startedCurrent = true;
+      __fireCameraEvent(l, 'pathstarted', st.current);
+    }
+  } else {
+    const next = __camPickNext(st, true);
+    if (next) {
+      st.current = next;
+      if (next.clockSource === 'local') {
+        next.time = next.duration > 0 ? Math.min(overflow, next.duration) : 0;
+        next.playing = true;
+      }
+      st.startedCurrent = true;
+      const from = next.time;
+      __fireCameraEvent(l, 'pathstarted', next);
+      // the time left over from `cur` already passed markers of this path, unless the script moved it
+      if (next.clockSource === 'local' && st.current === next && next.time === from) __fireMarkers(l, __camCrossed(next, 0, from));
+    } else {
+      __finishSequence(st);
+    }
+  }
+}
 globalThis.__stepCameras = function(dt) {
   if (globalThis.__camStates.size === 0) { globalThis.__camOut = null; return; }
+  // shared clocks run also while no camera on them is shown (WE 2.9.74 `0x140170a42`)
+  __stepSharedClocks(dt);
   const preSelected = __pickActiveCamera();
   for (const l of globalThis.__order.slice()) {
     const st = globalThis.__camStates.get(l);
     if (!st) continue;
-    // Global-clock paths keep advancing in the background and wrap by duration.
-    if (dt > 0) {
-      for (const p of st.paths) {
-        if (p.clockSource === 'global' && p !== st.current && p.playing && p.duration > 0) {
-          const r = Number.isFinite(p.rate) ? Math.max(0, p.rate) : 1;
-          p.time = (p.time + dt * r) % p.duration;
-        }
-      }
-    }
     if (!__isWorldVisible(l)) continue;
     const isSelected = l === preSelected;
     if (st.pendingPlay) {
       const target = st.pendingPlay;
       st.pendingPlay = null;
-      if (target.visible) {
+      if (__camCanPlay(target)) {
         st.current = target;
         st.visited.add(target);
         st.startedCurrent = false;
@@ -1030,61 +1174,38 @@ globalThis.__stepCameras = function(dt) {
       __finishSequence(st);
       continue;
     }
-    if (st.current) {
-      if (!st.startedCurrent) {
-        st.startedCurrent = true;
-        __fireCameraEvent(l, 'pathstarted', st.current);
-      }
-      if (!st.finished && dt > 0 && (isSelected || st.backgroundplay)) {
-        const cur = st.current;
-        if (cur.clockSource === 'timeofday') {
-          cur.time = globalThis.engine.timeOfDay * cur.duration;
-        } else if (cur.playing) {
-          const allZero = st.repeatsequence && __camEligible(st).every(p => p.duration <= 0);
-          if (!allZero) {
-            const rate = Number.isFinite(cur.rate) ? Math.max(0, cur.rate) : 1;
-            const rawNext = cur.time + dt * rate;
-            if (cur.playback !== 'once' && cur.duration > 0) {
-              cur.time = rawNext % (cur.playback === 'mirror' ? 2 * cur.duration : cur.duration);
-            } else if (cur.duration <= 0 || rawNext >= cur.duration) {
-              const overflow = cur.duration > 0 ? Math.max(0, rawNext - cur.duration) : 0;
-              cur.time = cur.clockSource === 'global' && cur.duration > 0 ? overflow % cur.duration : cur.duration;
-              __fireCameraEvent(l, 'pathcompleted', cur);
-              if (st.pendingPlay && st.pendingPlay.visible) {
-                st.current = st.pendingPlay;
-                st.pendingPlay = null;
-                st.visited.add(st.current);
-                st.startedCurrent = true;
-                __fireCameraEvent(l, 'pathstarted', st.current);
-              } else if (st.current !== cur) {
-                // Callback already switched paths (e.g. skipPath / restartSequence).
-                if (st.pendingAllDone) {
-                  __finishSequence(st);
-                } else if (st.current && !st.startedCurrent) {
-                  st.startedCurrent = true;
-                  __fireCameraEvent(l, 'pathstarted', st.current);
-                }
-              } else {
-                const next = __camPickNext(st, true);
-                if (next) {
-                  st.current = next;
-                  if (next.clockSource === 'local') {
-                    next.time = next.duration > 0 ? Math.min(overflow, next.duration) : 0;
-                    next.playing = true;
-                  }
-                  st.startedCurrent = true;
-                  __fireCameraEvent(l, 'pathstarted', next);
-                } else {
-                  __finishSequence(st);
-                }
-              }
-            } else {
-              cur.time = rawNext;
-            }
-          }
-        }
-      }
+    if (!st.current) continue;
+    if (!st.startedCurrent) {
+      st.startedCurrent = true;
+      __fireCameraEvent(l, 'pathstarted', st.current);
     }
+    const cur = st.current;
+    if (!cur || st.finished || !(dt > 0)) continue;
+    let marks = [], over = false, overflow = 0;
+    if (cur.clockSource === 'timeofday') {
+      const now = globalThis.engine.timeOfDay * cur.duration, half = cur.duration / 2;
+      // the short way round midnight; the first look at the clock passes nothing (WE 2.9.74 `0x14029edd0`)
+      let delta = cur.lastTod === null ? 0 : now - cur.lastTod;
+      if (delta > half) delta -= cur.duration;
+      else if (delta < -half) delta += cur.duration;
+      if (delta !== 0) marks = __camCrossed(cur, cur.lastTod, delta);
+      cur.lastTod = now;
+    } else if (cur.clockSource === 'global') {
+      marks = __camCrossed(cur, cur.clock.from, cur.clock.delta);
+      over = cur.clock.finished;
+    } else if (cur.playing && (isSelected || st.backgroundplay)) {
+      if (st.repeatsequence && __camEligible(st).every(p => p.duration <= 0)) continue;
+      const from = cur.time, delta = dt * cur.rate;
+      if (cur.playback === 'once' || cur.duration > 0) {
+        const raw = __camStepClock(cur, cur, delta);
+        over = cur.playback === 'once' && raw >= cur.duration;
+        overflow = cur.duration > 0 ? Math.max(0, raw - cur.duration) : 0;
+      }
+      marks = __camCrossed(cur, from, delta);
+    }
+    __fireMarkers(l, marks);
+    // a script that skipped the path in animationEvent has ended it already
+    if (over && st.current === cur && !st.pendingAllDone) __camPathOver(st, cur, overflow);
   }
   const nextActive = __pickActiveCamera();
   if (nextActive !== globalThis.__camActive) {
@@ -1097,9 +1218,11 @@ globalThis.__stepCameras = function(dt) {
   if (!active) { globalThis.__camOut = null; return; }
   const st = globalThis.__camStates.get(active);
   if (!st) { globalThis.__camOut = null; return; }
-  const s = st.current ? __sampleCamPath(st.current, __camPathTime(st.current)) : null;
-  // the path's fov and zoom replace the layer's, as in CameraRig::sample_current
-  const { eye, center, up } = s ?? st.transform ?? { eye: null, center: null, up: null };
+  const own = __layerView(active);
+  const s = st.current ? __sampleCamPath(st.current, __camPathTime(st.current), own) : null;
+  // the path's fov and zoom replace the layer's, and a view that points nowhere the layer's own, as in CameraRig::sample_current
+  const local = s && __camOk(s.eye, s.center, s.up) ? s : own;
+  const { eye, center, up } = __viewInWorld(active, local) ?? { eye: null, center: null, up: null };
   globalThis.__camOut = {
     eye, center, up,
     fov: s ? s.fov ?? 50 : st.fov,
@@ -1491,6 +1614,7 @@ function __writeSlot(s, v) {
     const p = s.prop;
     if (p === 'visible') s.layer.visible = __toBool(v);
     else if (p === 'alpha') { const n = Number(v); if (Number.isFinite(n)) s.layer.alpha = n; }
+    else if (p === 'fov' || p === 'zoom') s.layer[p] = v;
     else if (p === 'text') s.layer.text = String(v);
     else s.layer[p] = __toVec3(v, s.layer[p]);
   } else if (s.kind === 1) {
@@ -1821,6 +1945,11 @@ class CameraEvent {
   static TYPE_CAMERA_DEACTIVATED = 'cameradeactivated';
 }
 Object.freeze(CameraEvent);
+class AnimationEvent {
+  static LIFECYCLE_ENTER = 'enter';
+  static LIFECYCLE_EXIT = 'exit';
+}
+Object.freeze(AnimationEvent);
 globalThis.ICamera = Object.freeze({ QUEUE_RANDOM: 'random', QUEUE_SEQUENTIAL: 'sequential' });
 globalThis.IEngineAnimationOptions = Object.freeze({ EASING_LINEAR: 'linear', EASING_EASE_IN: 'easeIn', EASING_EASE_OUT: 'easeOut', EASING_EASE_IN_OUT: 'easeInOut' });
 globalThis.MediaPropertiesEvent = Object.freeze({ CONTENT_TYPE_UNKNOWN: '', CONTENT_TYPE_MUSIC: 'music', CONTENT_TYPE_VIDEO: 'video', CONTENT_TYPE_IMAGE: 'image' });
@@ -2558,6 +2687,17 @@ impl ScriptRuntime {
                 let volume = if s.volume.is_finite() { s.volume } else { 1.0 };
                 let _ = eval_str(&format!("if (__layers[{0}]) Object.assign(__layers[{0}], {{ volume: {volume}, __playing: {1} }});", s.id, !s.silent), "sound state");
             }
+            let clocks: Vec<serde_json::Value> = sc
+                .global_animations
+                .iter()
+                .map(|g| {
+                    serde_json::json!({
+                        "duration": g.duration(), "rate": g.rate, "playback": g.playback.as_str(), "playing": !g.start_paused,
+                        "time": 0, "finished": false, "from": 0, "delta": 0,
+                    })
+                })
+                .collect();
+            eval_str(&format!("globalThis.__sharedClocks = {};", serde_json::Value::from(clocks)), "global animations")?;
             for c in &sc.cameras {
                 let paths: Vec<serde_json::Value> = c
                     .paths
@@ -2578,11 +2718,15 @@ impl ScriptRuntime {
                             "frameCount": p.frame_count(),
                             "duration": p.duration(),
                             "rate": p.rate(),
+                            "shared": p.shared(),
+                            "playable": p.playable(),
+                            "keyed": p.keyed(),
+                            // a JSON text, so that each script gets its own copy
+                            "events": p.events().iter().map(|e| serde_json::json!({ "time": e.frame / p.fps(), "json": e.json.to_string() })).collect::<Vec<_>>(),
                             "transforms": transforms,
                         })
                     })
                     .collect();
-                let xf = c.transform.map(|t| serde_json::json!({ "eye": t.eye, "center": t.center, "up": t.up }));
                 let cfg = serde_json::json!({
                     "fov": c.fov,
                     "zoom": c.zoom,
@@ -2590,27 +2734,19 @@ impl ScriptRuntime {
                     "repeatsequence": c.config.repeat_sequence,
                     "disableaftercompletion": c.config.disable_after_completion,
                     "backgroundplay": c.config.background_play,
-                    "transform": xf,
                     "paths": paths,
                 });
                 let _ = eval_str(&format!("__setupCamera({}, {});", c.id, cfg), "camera setup");
             }
-            // Watch any camera layer or ancestor that has a keyframed Visible timeline so sync_timelines delivers it.
-            let vis_tl_ids: HashSet<i64> = sc
-                .timelines
-                .iter()
-                .filter_map(|t| match t.target {
-                    ScriptTarget::Visible(id) => Some(id),
-                    _ => None,
-                })
-                .collect();
+            // Watch any camera layer or ancestor with a timeline of its own, so sync_timelines delivers what moves the view.
+            let tl_ids: HashSet<i64> = sc.timelines.iter().filter_map(|t| timeline::addr(&t.target)).filter(|a| a.1.is_none()).map(|a| a.0).collect();
             let parent_by_id: HashMap<i64, Option<i64>> = sc.all_layers.iter().map(|m| (m.id, m.parent)).collect();
             let mut cam_watch: Vec<i64> = vec![];
             for c in &sc.cameras {
                 let mut cur = Some(c.id);
                 for _ in 0..32 {
                     let Some(cid) = cur else { break };
-                    if vis_tl_ids.contains(&cid) {
+                    if tl_ids.contains(&cid) {
                         cam_watch.push(cid);
                     }
                     cur = parent_by_id.get(&cid).copied().flatten();
@@ -2672,6 +2808,8 @@ impl ScriptRuntime {
                         watched.insert(*id);
                         (0, *id, "prop: 'angles'".to_string())
                     }
+                    ScriptTarget::Fov(id) => (0, *id, "prop: 'fov'".to_string()),
+                    ScriptTarget::Zoom(id) => (0, *id, "prop: 'zoom'".to_string()),
                     ScriptTarget::Text(id) => {
                         watched.insert(*id);
                         (0, *id, "prop: 'text'".to_string())
@@ -2753,6 +2891,7 @@ impl ScriptRuntime {
       _destroy: (typeof destroy === 'function') ? destroy : null,
       _resize: (typeof resizeScreen === 'function') ? resizeScreen : null,
       _cameraEvent: (typeof cameraEvent === 'function') ? cameraEvent : null,
+      _animationEvent: (typeof animationEvent === 'function') ? animationEvent : null,
       _on: {{ cursorEnter: typeof cursorEnter === 'function' && cursorEnter, cursorLeave: typeof cursorLeave === 'function' && cursorLeave,
         cursorMove: typeof cursorMove === 'function' && cursorMove, cursorDown: typeof cursorDown === 'function' && cursorDown,
         cursorUp: typeof cursorUp === 'function' && cursorUp, cursorClick: typeof cursorClick === 'function' && cursorClick }},
@@ -5240,12 +5379,14 @@ export function update() { localStorage.set('up', 1); return log.join('|'); }"#;
         assert!(ci.contains("const { a: a } =") && ci.contains("const { b: b } =") && !ci.contains("import "), "{ci}");
     }
 
-    /// The scene, with the keyframes `doc` lists under each camera layer as that layer's paths.
+    /// The scene, with the keyframes `doc` lists under camera layers as the paths of those layers.
     fn load_with_camera_paths(a: &Assets, doc: &serde_json::Value) -> Scene {
         let mut sc = scene::load(a).unwrap();
         for c in &mut sc.cameras {
             let layer = doc["objects"].as_array().unwrap().iter().find(|o| o["id"] == c.id).unwrap();
-            c.paths = crate::camera_path::parse_camera_paths(&layer["paths"]);
+            if let Some(paths) = layer.get("paths") {
+                c.paths = crate::camera_path::parse_camera_paths(paths);
+            }
         }
         sc
     }
@@ -5441,7 +5582,12 @@ export function cameraEvent(ev, v) {
     fn icamera_global_clock_playpath_rewind_skip_in_callback_and_reshown_camera() {
         let dir = std::env::temp_dir().join(format!("rust_lwpe_icamera_rev_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(dir.join("cameras")).unwrap();
+        std::fs::write(
+            dir.join("cameras/g.json"),
+            serde_json::json!({"paths": [{"id": "g0", "name": "G", "options": {"scope": "global", "globalanimation": 5}, "eye": {"c2": [{"frame": 0, "value": 5}]}}]}).to_string(),
+        )
+        .unwrap();
         std::fs::write(dir.join("project.json"), r#"{"type": "scene", "file": "scene.json"}"#).unwrap();
         let cb = "export function cameraEvent(ev, v) {
   shared.ev = shared.ev || [];
@@ -5458,11 +5604,9 @@ export function cameraEvent(ev, v) {
 }";
         let doc = serde_json::json!({
             "general": {"fov": 50, "camerafade": true},
+            "globalanimations": [{"id": 5, "options": {"fps": 30, "length": 60, "mode": "loop"}}],
             "objects": [
-                {
-                    "id": 1, "name": "GlobalCam", "camera": "", "visible": true, "repeatsequence": true,
-                    "paths": [{"id": "g0", "name": "G", "duration": 2.0, "options": {"mode": "global", "rate": 1.0}, "transforms": [{"timestamp": 0, "eye": "0 0 5", "center": "0 0 0", "up": "0 1 0"}]}]
-                },
+                {"id": 1, "name": "GlobalCam", "camera": "", "visible": true, "repeatsequence": true, "path": "cameras/g.json"},
                 {
                     "id": 2, "name": "SeqCam", "camera": "", "visible": false, "repeatsequence": false, "disableaftercompletion": true,
                     "alpha": {"value": 1.0, "script": cb},
@@ -5589,5 +5733,266 @@ export function cameraEvent(ev, v) {
         let after_play_path = rt.tick(2.9, 0.2).camera_layer.unwrap();
         assert!((after_play_path.camera.unwrap().eye[0] - 5.5).abs() < 1e-3, "playPath() reset mirror path: {:?}", after_play_path.camera);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A wallpaper with camera path files, and its script runtime. The folder goes when it is dropped.
+    struct CameraScene {
+        dir: std::path::PathBuf,
+        rt: ScriptRuntime,
+        sc: Scene,
+        time: f32,
+    }
+
+    impl CameraScene {
+        fn new(name: &str, files: &[(&str, serde_json::Value)], doc: serde_json::Value) -> Self {
+            let dir = std::env::temp_dir().join(format!("rust_lwpe_{name}_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join("cameras")).unwrap();
+            std::fs::write(dir.join("project.json"), r#"{"type": "scene", "file": "scene.json"}"#).unwrap();
+            for (f, v) in files {
+                std::fs::write(dir.join("cameras").join(f), v.to_string()).unwrap();
+            }
+            std::fs::write(dir.join("scene.json"), doc.to_string()).unwrap();
+            let a = Assets::open(&dir, None).unwrap();
+            let sc = scene::load(&a).unwrap();
+            let rt = ScriptRuntime::new(&sc, &a).unwrap();
+            let mut s = CameraScene { dir, rt, sc, time: 0.0 };
+            s.step(0.0);
+            s
+        }
+
+        fn step(&mut self, dt: f32) -> Option<crate::camera_path::CameraFrame> {
+            self.time += dt;
+            self.rt.tick(self.time, dt).camera_layer
+        }
+
+        fn view(&mut self, dt: f32) -> scene::Camera {
+            self.step(dt).expect("a camera layer is on").camera.expect("a usable view")
+        }
+
+        fn run(&self, code: &str) {
+            js::<bool>(&self.rt, &format!("{{ {code} }} true"));
+        }
+
+        /// What the scripts logged since the last call, joined by spaces.
+        fn log(&self) -> String {
+            js(&self.rt, "(() => { const l = (shared.log || []).join(' '); shared.log = []; return l; })()")
+        }
+    }
+
+    impl Drop for CameraScene {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    const LOG_EVENTS: &str = "export function animationEvent(e, v) {
+  (shared.log ??= []).push(e.name + '@' + e.frame + (e.extra ? '+' + e.extra : ''));
+  shared.isEvent = e instanceof AnimationEvent;
+  if (shared.onMarker) shared.onMarker(e);
+}
+export function cameraEvent(e, v) { (shared.log ??= []).push(e.type.replace('path', '') + ':' + e.pathid); }";
+
+    fn camera_keys(from: f32, to: f32) -> serde_json::Value {
+        serde_json::json!([{"frame": 0, "value": from}, {"frame": 20, "value": to}])
+    }
+
+    fn near3(a: [f32; 3], b: [f32; 3]) -> bool {
+        a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-3)
+    }
+
+    #[test]
+    fn path_markers_call_animation_event_once_in_order() {
+        let path = |id: &str, mode: &str, events: serde_json::Value| serde_json::json!({"id": id, "name": id, "options": {"fps": 10, "length": 20, "mode": mode}, "eye": {"c2": camera_keys(5.0, 6.0)}, "events": events});
+        // the file is not in order, and two markers share a frame
+        let marks = serde_json::json!([{"name": "end", "frame": 20}, {"name": "mid", "frame": 5, "extra": "x"}, {"name": "start", "frame": 0}, {"name": "mid2", "frame": 5}, {"name": "past", "frame": 21}, {"name": "before", "frame": -1}]);
+        let scene = |name: &str, paths: Vec<serde_json::Value>| {
+            let doc = serde_json::json!({"general": {}, "objects": [{"id": 1, "name": "Cam", "camera": "", "path": "cameras/p.json", "repeatsequence": false, "origin": {"value": "0 0 0", "script": LOG_EVENTS}}]});
+            CameraScene::new(name, &[("p.json", serde_json::json!({"paths": paths}))], doc)
+        };
+
+        // start, markers, end; the next path's markers follow its own start, also those the leftover time passes
+        let mut s = scene("cam_ev_once", vec![path("a", "single", marks.clone()), path("b", "single", marks.clone())]);
+        assert_eq!(s.log(), "started:a cameraactivated:undefined");
+        s.step(0.5);
+        assert_eq!(s.log(), "start@0", "a marker fires when the path leaves its frame");
+        assert!(js::<bool>(&s.rt, "shared.isEvent"));
+        s.step(0.25);
+        assert_eq!(s.log(), "mid@5+x mid2@5");
+        s.step(1.5);
+        assert_eq!(s.log(), "end@20 completed:a started:b start@0");
+        s.step(2.0);
+        assert_eq!(s.log(), "mid@5+x mid2@5 end@20 completed:b allscompleted:undefined");
+        s.step(2.0);
+        assert_eq!(s.log(), "", "a held path is silent");
+
+        let mut s = scene("cam_ev_loop", vec![path("a", "loop", marks.clone())]);
+        s.log();
+        s.step(2.0);
+        assert_eq!(s.log(), "start@0 mid@5+x mid2@5 end@20", "the end fires on arrival");
+        s.step(0.25);
+        assert_eq!(s.log(), "start@0", "and the first frame of the next round on its own");
+        s.step(4.0);
+        assert_eq!(s.log(), "mid@5+x mid2@5 end@20 start@0 mid@5+x mid2@5 end@20 start@0", "a long step misses no round");
+
+        let mut s = scene("cam_ev_mirror", vec![path("a", "mirror", marks)]);
+        s.log();
+        s.step(2.0);
+        assert_eq!(s.log(), "start@0 mid@5+x mid2@5 end@20");
+        s.step(2.0);
+        assert_eq!(s.log(), "mid@5+x mid2@5 start@0", "no second marker at the turn");
+        s.step(1.0);
+        assert_eq!(s.log(), "mid@5+x mid2@5");
+
+        // seeking is silent, and the marker under the new frame fires with the next step
+        s.run("globalThis.__p = thisScene.getLayer('Cam').getCurrentPath(); __p.setFrame(19)");
+        assert_eq!(s.log(), "");
+        s.run("__p.setFrame(5)");
+        s.step(0.1);
+        assert_eq!(s.log(), "mid@5+x mid2@5");
+        s.run("__p.pause()");
+        s.step(5.0);
+        assert_eq!(s.log(), "", "paused");
+        s.run("__p.play(); __p.rate = 0");
+        s.step(5.0);
+        assert!(!s.log().contains('@'), "standing still");
+    }
+
+    #[test]
+    fn scripts_may_steer_the_path_from_a_marker_and_floods_are_capped() {
+        let path = |id: &str, length: u32, events: serde_json::Value| serde_json::json!({"id": id, "name": id, "options": {"fps": 1000, "length": length, "mode": if id == "a" { "single" } else { "loop" }}, "events": events});
+        let doc = serde_json::json!({"general": {}, "objects": [{"id": 1, "name": "Cam", "camera": "", "path": "cameras/p.json", "origin": {"value": "0 0 0", "script": LOG_EVENTS}}]});
+        let files = [("p.json", serde_json::json!({"paths": [path("a", 2000, serde_json::json!([{"name": "skip", "frame": 1000}])), path("b", 1, serde_json::json!([{"name": "tick", "frame": 1}]))]}))];
+        let mut s = CameraScene::new("cam_ev_steer", &files, doc);
+        s.log();
+        s.run("shared.onMarker = e => { if (e.name === 'skip') thisScene.getLayer('Cam').skipPath(); }");
+        s.step(1.5);
+        assert_eq!(s.log(), "skip@1000", "the skipped path does not complete");
+        s.step(0.0);
+        assert_eq!(s.log(), "started:b");
+        s.step(3600.0);
+        assert_eq!(js::<usize>(&s.rt, "shared.log.length"), 1024);
+    }
+
+    #[test]
+    fn cameras_share_global_animations_and_scripts_drive_the_shared_clock() {
+        let shared_path = |id: &str, global: u32, to: f32| serde_json::json!({"id": id, "name": id, "options": {"scope": "global", "globalanimation": global}, "eye": {"c0": camera_keys(0.0, to)}, "center": {"c0": camera_keys(0.0, to)}, "events": [{"name": id, "frame": 10}]});
+        let files = [
+            ("one.json", serde_json::json!({"paths": [shared_path("one", 1, 10.0), shared_path("gone", 9, 1.0)]})),
+            ("two.json", serde_json::json!({"paths": [shared_path("two", 1, 100.0)]})),
+            ("once.json", serde_json::json!({"paths": [shared_path("once", 2, 10.0)]})),
+        ];
+        let log = |v: &str| serde_json::json!({"value": v, "script": LOG_EVENTS});
+        let doc = serde_json::json!({
+            "general": {},
+            "globalanimations": [{"id": 1, "options": {"fps": 10, "length": 20, "mode": "loop"}}, {"id": 2, "options": {"fps": 10, "length": 20, "mode": "single", "startpaused": true}}],
+            "objects": [
+                {"id": 3, "name": "Once", "camera": "", "path": "cameras/once.json", "visible": false, "repeatsequence": false, "origin": log("0 0 0")},
+                {"id": 1, "name": "One", "camera": "", "path": "cameras/one.json", "origin": log("0 0 0")},
+                {"id": 2, "name": "Two", "camera": "", "path": "cameras/two.json", "backgroundplay": false, "visible": false}
+            ]
+        });
+        let mut s = CameraScene::new("cam_shared", &files, doc);
+        assert!(near3(s.view(0.5).eye, [2.5, 0.0, 0.0]));
+        // the camera that was off is at the same frame when it comes on
+        s.run("thisScene.getLayer('Two').visible = true");
+        assert!(near3(s.view(0.5).eye, [50.0, 0.0, 0.0]));
+        s.run("globalThis.__one = thisScene.getLayer('One').getPath(0); globalThis.__two = thisScene.getLayer('Two').getPath(0)");
+        assert!(js::<bool>(&s.rt, "__one.clockSource === 'global' && __one.fps === 10 && __one.frameCount === 20 && Math.abs(__one.getFrame() - 10) < 1e-4 && __one.getFrame() === __two.getFrame()"));
+        // seeking and pausing one of them does it for both, and the rate of a path is not the clock's
+        s.run("__one.setFrame(4); __two.rate = 50; __one.pause()");
+        assert!(near3(s.view(0.5).eye, [20.0, 0.0, 0.0]));
+        assert!(js::<bool>(&s.rt, "!__two.isPlaying()"));
+        s.log();
+        s.run("__two.play()");
+        assert!(near3(s.view(0.7).eye, [55.0, 0.0, 0.0]));
+        assert_eq!(s.log(), "one@10", "the camera behind hears its own marker");
+        s.run("thisScene.getLayer('One').restartSequence()");
+        assert!(js::<bool>(&s.rt, "Math.abs(__two.getFrame() - 11) < 1e-4"), "shared clocks keep their time");
+
+        // a path on a global animation the scene lacks is there, but never plays
+        assert!(js::<bool>(&s.rt, "(() => { const c = thisScene.getLayer('One'); return c.getPathCount() === 2 && c.getPath('gone') !== null && !c.playPath('gone') && !c.queuePath('gone'); })()"));
+
+        // a shared animation that ends ends the path on it
+        s.run("thisScene.getLayer('One').visible = false; thisScene.getLayer('Two').visible = false; thisScene.getLayer('Once').visible = true; shared.log = []");
+        s.step(5.0);
+        assert!(js::<bool>(&s.rt, "(() => { const p = thisScene.getLayer('Once').getCurrentPath(); return p.getFrame() === 0 && !p.isPlaying(); })()"), "it starts paused");
+        s.run("thisScene.getLayer('Once').getCurrentPath().play(); shared.log = []");
+        s.step(1.5);
+        assert!(s.log().ends_with("once@10"));
+        assert!(near3(s.view(1.0).eye, [10.0, 0.0, 0.0]));
+        assert_eq!(s.log(), "completed:once allscompleted:undefined");
+        assert!(js::<bool>(&s.rt, "thisScene.getLayer('Once').isSequenceFinished() && thisScene.getLayer('Once').visible"));
+        // and playing it again starts over
+        s.run("thisScene.getLayer('Once').playPath('once')");
+        assert!(near3(s.view(0.5).eye, [2.5, 0.0, 0.0]));
+    }
+
+    #[test]
+    fn scripts_move_and_turn_camera_layers_and_their_parents_at_once() {
+        let files = [("p.json", serde_json::json!({"paths": [{"id": "a", "options": {"fps": 10, "length": 20}, "eye": {"c0": camera_keys(0.0, 10.0)}}]}))];
+        let host = serde_json::json!({"value": true, "script": "export function update(v) { return v; }"});
+        let doc = serde_json::json!({"general": {}, "objects": [
+            {"id": 1, "name": "Host", "visible": host},
+            {"id": 2, "name": "Arm", "origin": "0 0 0"},
+            {"id": 3, "name": "Free", "camera": "", "parent": 2, "origin": "1 2 3", "fov": 40},
+            {"id": 4, "name": "OnPath", "camera": "", "parent": 2, "path": "cameras/p.json", "origin": "0 2 3", "visible": false}
+        ]});
+        let mut s = CameraScene::new("cam_move", &files, doc);
+        let c = s.view(0.1);
+        assert_eq!((c.eye, c.center, c.up), ([1.0, 2.0, 3.0], [1.0, 2.0, -2.0], [0.0, 1.0, 0.0]));
+        s.run("const c = thisScene.getLayer('Free'); c.origin = new Vec3(4, 5, 6); c.angles = new Vec3(0, 90, 0); c.fov = 70");
+        let f = s.step(0.1).unwrap();
+        assert_eq!(f.fov, Some(70.0));
+        assert!(near3(f.camera.unwrap().eye, [4.0, 5.0, 6.0]) && near3(f.camera.unwrap().center, [-1.0, 5.0, 6.0]), "{f:?}");
+        // the parent carries the camera along, and turns its view
+        s.run("const a = thisScene.getLayer('Arm'); a.origin = new Vec3(100, 0, 0); a.angles = new Vec3(0, 0, 90)");
+        let c = s.view(0.1);
+        assert!(near3(c.eye, [95.0, 4.0, 6.0]) && near3(c.up, [-1.0, 0.0, 0.0]), "{c:?}");
+        // a path moves only the axes it has keys for; the others stay with the layer
+        s.run("thisScene.getLayer('OnPath').visible = true; thisScene.getLayer('Arm').angles = new Vec3(0, 0, 0); thisScene.getLayer('OnPath').origin = new Vec3(0, 7, 3)");
+        let c = s.view(1.0);
+        assert!(near3(c.eye, [105.0, 7.0, 3.0]), "{c:?}");
+        // without a usable place the scene's own camera stays
+        s.run("thisScene.getLayer('OnPath').visible = false; thisScene.getLayer('Arm').scale = new Vec3(0, 0, 0)");
+        assert_eq!(s.step(0.1).unwrap().camera, None);
+    }
+
+    #[test]
+    fn timelines_move_scripted_cameras_and_their_parents_at_once() {
+        let anim = |v: serde_json::Value, axis: &str, to: f32| {
+            let mut a = serde_json::json!({"options": {"fps": 10, "length": 20, "mode": "single"}, "c0": [], "c1": [], "c2": []});
+            a[axis] = camera_keys(0.0, to);
+            serde_json::json!({"value": v, "animation": a})
+        };
+        let zero = || serde_json::json!("0 0 0");
+        let doc = serde_json::json!({"general": {"orthogonalprojection": {"width": 1920, "height": 1080}}, "objects": [
+            {"id": 1, "name": "Host", "visible": {"value": true, "script": "export function update(v) { return v; }"}},
+            {"id": 2, "name": "Arm", "origin": anim(zero(), "c0", 100.0)},
+            {"id": 3, "name": "Cam", "camera": "", "parent": 2, "origin": anim(zero(), "c1", 10.0), "angles": anim(zero(), "c2", std::f32::consts::PI), "zoom": anim(serde_json::json!(1), "c0", 4.0)}
+        ]});
+        let mut s = CameraScene::new("cam_timeline", &[], doc);
+        let mut player = Player::new(&s.sc.timelines, &s.sc.all_layers).unwrap();
+        for (dt, [x, y, turn, zoom]) in [(1.0, [50.0, 5.0, 0.5, 2.0]), (1.0, [100.0, 10.0, 1.0, 4.0])] {
+            let vals = player.advance(dt);
+            let mut patch = player.patch(&vals);
+            s.rt.sync_timelines(&player, &vals, &mut patch);
+            let f = s.step(dt).unwrap();
+            let (c, (sin, cos)) = (f.camera.unwrap(), (turn * std::f32::consts::PI).sin_cos());
+            assert!(near3(c.eye, [x, y, 0.0]) && near3(c.up, [-sin, cos, 0.0]), "{c:?}");
+            assert!((f.zoom.unwrap() - zoom).abs() < 1e-3, "{f:?}");
+        }
+        // a script's bound value reaches the lens too, within its limits
+        s.run("const c = thisScene.getLayer('Cam'); c.zoom = 2.5; c.fov = 1000; c.zoom = -1; c.zoom = 'x'");
+        assert!(js::<bool>(&s.rt, "thisScene.getLayer('Cam').fov === 179"));
+        assert_eq!(s.step(0.0).unwrap().zoom, Some(2.5));
+    }
+
+    #[test]
+    fn scripts_bound_to_fov_and_zoom_set_the_lens() {
+        let doc = serde_json::json!({"general": {}, "objects": [{"id": 1, "name": "Cam", "camera": "", "fov": {"value": 40, "script": "export function update(v) { return v + 1; }"}, "zoom": {"value": 2, "script": "export function update(v) { return v * 2; }"}}]});
+        let mut s = CameraScene::new("cam_lens", &[], doc);
+        assert_eq!(s.step(0.1).unwrap().fov, Some(42.0), "once at load and once for the frame");
+        assert!(js::<bool>(&s.rt, "thisScene.getLayer('Cam').zoom === 8"));
     }
 }
