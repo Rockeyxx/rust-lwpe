@@ -93,6 +93,147 @@ const MAX_TWEENS: usize = 1024;
 const MAX_TWEEN_LISTENERS: usize = 256;
 /// Material values scripts add by name, over all effects and passes.
 const MAX_SCRIPT_FX: usize = 4096;
+/// Maximum layers created via `thisScene.duplicateLayer` in one scene session.
+const MAX_DUPLICATED_LAYERS: usize = 256;
+/// Maximum particles emitted per `emitParticles(count)` call or accumulated per layer in one tick.
+const MAX_PARTICLE_EMIT: u32 = 10_000;
+/// Maximum queued `IEffect.executeMaterialFunction` calls per tick.
+const MAX_MAT_FN_CALLS: usize = 64;
+
+/// A layer created by `thisScene.duplicateLayer(layer)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DuplicatedLayer {
+    pub source_id: i64,
+    pub id: i64,
+    pub parent: Option<i64>,
+}
+
+/// Fog settings on `thisScene` (`ISceneProperties`) after a script changed any fog parameter.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SceneFogPatch {
+    pub distance_enabled: bool,
+    pub distance_color: [f32; 3],
+    pub distance_start: f32,
+    pub distance_end: f32,
+    pub distance_start_density: f32,
+    pub distance_end_density: f32,
+    pub height_enabled: bool,
+    pub height_color: [f32; 3],
+    pub height_start: f32,
+    pub height_end: f32,
+    pub height_start_density: f32,
+    pub height_end_density: f32,
+}
+
+/// Live light layer properties after a script mutated an `ILightLayer`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LightPatch {
+    pub id: i64,
+    pub light: String,
+    pub visible: bool,
+    pub color: [f32; 3],
+    pub origin: [f32; 3],
+    /// Euler angles in radians, matching `LayerPatch.angles` and `scene::Xform.angles`.
+    pub angles: [f32; 3],
+    pub intensity: f32,
+    pub radius: f32,
+    pub exponent: f32,
+    pub innercone: f32,
+    pub outercone: f32,
+    pub lightsourcesize: f32,
+    pub controlpoint: [f32; 3],
+    pub cascades: [f32; 3],
+    pub density: f32,
+    pub volumetricsscattering: f32,
+    pub volumetricsexponent: f32,
+    pub distance: f32,
+    pub castvolumetrics: bool,
+}
+
+/// Script update to a particle system's `controlpoint0..7` or `controlpointangle0..7`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ParticleCpPatch {
+    pub id: i64,
+    pub index: usize,
+    pub pos: Option<[f32; 3]>,
+    pub angle: Option<[f32; 3]>,
+}
+
+/// Material render-state properties changed on an `IMaterial` (`getMaterial()` / `thisObject`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MaterialStatePatch {
+    pub obj_id: i64,
+    pub fx_idx: usize,
+    pub pass_idx: usize,
+    pub blending: String,
+    pub colorwrite: bool,
+    pub depthtest: bool,
+    pub depthwrite: bool,
+    pub cullmode: String,
+}
+
+/// A custom effect render function call from `IEffect.executeMaterialFunction(functionName)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MaterialFnCall {
+    pub obj_id: i64,
+    pub fx_idx: usize,
+    pub function_name: String,
+}
+
+/// Extended text rendering/style properties changed on an `ITextLayer`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextStylePatch {
+    pub id: i64,
+    pub depthtest: bool,
+    pub font: String,
+    pub backgroundbrightness: f32,
+    pub spacing: [f32; 2],
+    pub msdf: bool,
+    pub outline: bool,
+    pub blur: bool,
+    pub dropshadow: bool,
+    pub outlinethickness: f32,
+    pub outlinecolor: [f32; 3],
+    pub blursize: f32,
+    pub dropshadowsize: f32,
+    pub dropshadowopacity: f32,
+    pub dropshadowcolor: [f32; 3],
+    pub dropshadowoffset: [f32; 2],
+}
+
+/// Sprite layer properties changed on an `ISpriteLayer`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpritePatch {
+    pub id: i64,
+    pub size: f32,
+    pub pivot: [f32; 2],
+    pub brightness: f32,
+    pub orientation: i32,
+    pub axis: [f32; 3],
+    pub rotation: f32,
+    pub occlusiontestscale: f32,
+}
+
+/// Playback/seek command sent to an `IVideoTexture`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum VideoCmd {
+    Play,
+    Pause,
+    Stop,
+    Seek(f32),
+    Rate(f32),
+    Loop(bool),
+}
+
+/// State-machine target request sent via `IAnimationLayer.requestTarget(target, options)`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AnimTargetRequest {
+    pub obj_id: i64,
+    pub anim_idx: usize,
+    pub target: String,
+    pub policy: String,
+    pub blend: Option<f32>,
+}
 
 /// Geometry a script made with `thisScene.createModelData`: whole triangles of finite floats.
 #[derive(Clone, Debug, PartialEq)]
@@ -145,6 +286,40 @@ pub struct ScriptPatch {
     pub sound_props: Vec<SoundPatch>,
     /// Image layers with a new `alignment`.
     pub alignments: Vec<(i64, String)>,
+    /// Layers created by `thisScene.duplicateLayer`.
+    pub duplicated_layers: Vec<DuplicatedLayer>,
+    /// `thisScene.clearenabled` when changed by a script.
+    pub scene_clear_enabled: Option<bool>,
+    /// `(windenabled, winddirection, windstrength)` when changed by a script.
+    pub scene_wind: Option<(bool, [f32; 3], f32)>,
+    /// `(gravitydirection, gravitystrength)` when changed by a script.
+    pub scene_gravity: Option<([f32; 3], f32)>,
+    /// Scene fog parameters when changed by a script.
+    pub scene_fog: Option<SceneFogPatch>,
+    /// `thisScene.transparentsorting` when changed by a script.
+    pub scene_transparent_sorting: Option<bool>,
+    /// Light layers mutated by scripts.
+    pub lights: Vec<LightPatch>,
+    /// Particle control point position/angle overrides from `IParticleSystemInstance`.
+    pub particle_cps: Vec<ParticleCpPatch>,
+    /// Burst particle emission requests `(layer_id, count)` from `IParticleSystem.emitParticles`.
+    pub particle_emits: Vec<(i64, u32)>,
+    /// Render-state changes on `IMaterial` objects.
+    pub material_states: Vec<MaterialStatePatch>,
+    /// `IEffect.executeMaterialFunction` invocations.
+    pub material_fn_calls: Vec<MaterialFnCall>,
+    /// Spatial sound updates `(id, attenuation, mindistance)` from `ISoundLayer`.
+    pub sound_spatial: Vec<(i64, f32, f32)>,
+    /// Extended text style updates from `ITextLayer`.
+    pub text_styles: Vec<TextStylePatch>,
+    /// Sprite layer property updates from `ISpriteLayer`.
+    pub sprites: Vec<SpritePatch>,
+    /// Layers whose `disablepropagation` changed.
+    pub disable_propagation: Vec<(i64, bool)>,
+    /// Video texture commands `(layer_id, cmd)` from `IVideoTexture`.
+    pub video_cmds: Vec<(i64, VideoCmd)>,
+    /// State-machine animation target requests from `IAnimationLayer.requestTarget`.
+    pub anim_target_requests: Vec<AnimTargetRequest>,
 }
 
 pub struct ScriptRuntime {
@@ -327,17 +502,60 @@ globalThis.__scriptFxSlot = function(objId, fxIdx, passIdx, name, val) {
   }
   return __fxSlot(objId, fxIdx, passIdx, name, val);
 };
+// IMaterial render-state validators and tracking (blending, colorwrite, depthtest, depthwrite, cullmode).
+globalThis.__matPropSpec = {
+  blending: (v, old) => typeof v !== 'string' ? old : (['normal', 'translucent', 'additive', 'alphatocoverage', 'screen', 'multiply', 'subtractive', 'exclusion', 'lighten', 'darken', 'modulate2x', 'negativetint', 'inversemultiply', 'modulatedadditive'].includes(v) ? v : 'normal'),
+  colorwrite: (v, old) => typeof v !== 'string' ? old : (v === 'disabled' || v === 'enabled' ? v : 'disabled'),
+  depthtest: (v, old) => typeof v !== 'string' ? old : (v === 'disabled' || v === 'enabled' ? v : 'disabled'),
+  depthwrite: (v, old) => typeof v !== 'string' ? old : (v === 'disabled' || v === 'enabled' ? v : 'disabled'),
+  cullmode: (v, old) => typeof v !== 'string' ? old : (v === 'normal' || v === 'nocull' ? v : 'normal')
+};
+globalThis.__matStates = Object.create(null);
+globalThis.__matStateDirty = new Set();
+globalThis.__fxFnCalls = [];
+globalThis.__getMatState = function(objId, fxIdx, passIdx, init) {
+  const k = objId + ':' + fxIdx + ':' + passIdx;
+  if (!globalThis.__matStates[k]) {
+    const s = init || {};
+    globalThis.__matStates[k] = {
+      objId, fxIdx, passIdx,
+      blending: globalThis.__matPropSpec.blending(s.blending, 'translucent'),
+      colorwrite: globalThis.__matPropSpec.colorwrite(s.colorwrite, 'enabled'),
+      depthtest: globalThis.__matPropSpec.depthtest(s.depthtest, 'disabled'),
+      depthwrite: globalThis.__matPropSpec.depthwrite(s.depthwrite, 'disabled'),
+      cullmode: globalThis.__matPropSpec.cullmode(s.cullmode, 'nocull')
+    };
+  }
+  return globalThis.__matStates[k];
+};
+globalThis.__takeMatStates = function() {
+  if (globalThis.__matStateDirty.size === 0) return null;
+  const out = [...globalThis.__matStateDirty].map(m => [m.objId, m.fxIdx, m.passIdx, m.blending, m.colorwrite, m.depthtest, m.depthwrite, m.cullmode]);
+  globalThis.__matStateDirty.clear();
+  return JSON.stringify(out);
+};
 // IMaterial or IParticleSystemInstance: those values as properties. `bound` is the property getAnimation() means without a name.
-globalThis.__fxObject = function(objId, fxIdx, passIdx, vals, bound) {
+globalThis.__fxObject = function(objId, fxIdx, passIdx, vals, bound, matState) {
   for (const n in vals) __fxSlot(objId, fxIdx, passIdx, n, vals[n]);
+  const isMat = fxIdx !== -2;
+  const ms = isMat ? globalThis.__getMatState(objId, fxIdx, passIdx, matState) : null;
   const own = { getAnimation(n) { return globalThis.__tlFind(n === undefined ? bound : n, objId, fxIdx, passIdx); } };
   return globalThis.__markValid(new Proxy(own, {
     get(t, n) {
       if (n in t || typeof n !== 'string') return t[n];
+      if (isMat && Object.prototype.hasOwnProperty.call(globalThis.__matPropSpec, n)) return ms[n];
       const s = __fxSlots[__fxKey(objId, fxIdx, passIdx, n)];
       return s && s.val;
     },
     set(t, n, v) {
+      if (isMat && typeof n === 'string' && Object.prototype.hasOwnProperty.call(globalThis.__matPropSpec, n)) {
+        const next = globalThis.__matPropSpec[n](v, ms[n]);
+        if (next !== ms[n]) {
+          ms[n] = next;
+          globalThis.__matStateDirty.add(ms);
+        }
+        return true;
+      }
       if (v === undefined || v === null) return true;
       const s = __scriptFxSlot(objId, fxIdx, passIdx, String(n), typeof v === 'object' ? new Vec3(0, 0, 0) : 0);
       if (s) __writeFx(s, v);
@@ -369,17 +587,22 @@ function __constantValue(v) {
   return c.every(Number.isFinite) ? new T(...c) : undefined;
 }
 function __components(v, T) { return ['x', 'y', 'z', 'w'].slice(0, T === Vec2 ? 2 : T === Vec3 ? 3 : 4).map(k => v[k]); }
-// The passes of each effect of an object as { path, vals() } of their material, or null for a copy; only when a script calls getMaterial.
+// The passes of each effect of an object as { path, vals(), state } of their material, or null for a copy; only when a script calls getMaterial.
 globalThis.__fxMaterials = {};
 globalThis.__fxMaterial = function(objId, fxIdx, which) {
   const all = globalThis.__fxMaterials[objId]?.[fxIdx] || [];
   const i = typeof which === 'string' ? all.findLastIndex(m => m && m.path.toLowerCase() === which.toLowerCase()) : which;
   const m = Number.isInteger(i) ? all[i] : null;
-  return m ? m.object || (m.object = globalThis.__fxObject(objId, fxIdx, i, m.vals())) : null;
+  return m ? m.object || (m.object = globalThis.__fxObject(objId, fxIdx, i, m.vals(), undefined, m.state)) : null;
 };
 globalThis.__fxVis = (objId, fxIdx, v, name) => globalThis.__fxvByKey[objId + ':' + fxIdx] || (globalThis.__fxvByKey[objId + ':' + fxIdx] = globalThis.__fxvList[globalThis.__fxvList.push(globalThis.__markValid({ objId, fxIdx, name, _v: v, dirty: false,
   get visible() { return this._v; }, set visible(x) { if (typeof x === 'boolean' && x !== this._v) { this._v = x; this.dirty = true; } },
   setMaterialProperty(name, v) { globalThis.__setMaterialProperty(this, name, v); },
+  executeMaterialFunction(fnName) {
+    if (typeof fnName !== 'string' || fnName.length === 0 || fnName.length > 128) return;
+    if (globalThis.__fxFnCalls.length >= globalThis.__limits.matFnCalls) return;
+    globalThis.__fxFnCalls.push([this.objId, this.fxIdx, fnName]);
+  },
   getMaterialCount() { return globalThis.__fxPasses[objId]?.[fxIdx] | 0; },
   getMaterial(which) { return globalThis.__fxMaterial(objId, fxIdx, which); },
   setShaderConstantValue() {}, getShaderConstantValue() { return 0; } })) - 1]);
@@ -482,6 +705,80 @@ globalThis.thisScene = {
     globalThis.__gone.add(l);
     globalThis.__doomed.push(l);
     return true;
+  },
+  duplicateLayer(which) {
+    if (globalThis.__globalScope) throw new Error('duplicateLayer cannot be called from global scope.');
+    const root = globalThis.__findLayer(which);
+    if (!root) return null;
+    // Collect root and live descendant subtree with cycle protection.
+    const nodes = [];
+    const seen = new Set();
+    const queue = [root];
+    while (queue.length > 0) {
+      const cur = queue.shift();
+      if (!cur || seen.has(cur) || !__alive(cur)) continue;
+      seen.add(cur);
+      nodes.push(cur);
+      for (const child of globalThis.__order) {
+        if (child.__parent === cur.id && __alive(child) && !seen.has(child)) queue.push(child);
+      }
+    }
+    if (globalThis.__dupCount + nodes.length > globalThis.__limits.duplicates) return null;
+    const idMap = new Map();
+    const created = [];
+    for (const src of nodes) {
+      let id = globalThis.__nextSynthId--;
+      while (id in globalThis.__layers) id = globalThis.__nextSynthId--;
+      idMap.set(src.id, id);
+      const newParent = src === root ? src.__parent : (idMap.has(src.__parent) ? idMap.get(src.__parent) : null);
+      const c = __toVec3(src.color, new Vec3(1, 1, 1));
+      const o = __toVec3(src.origin, new Vec3(0, 0, 0));
+      const s = __toVec3(src.scale, new Vec3(1, 1, 1));
+      const a = __toVec3(src.angles, new Vec3(0, 0, 0));
+      const sz = src.size && typeof src.size === 'object' ? [Number(src.size.x) || 0, Number(src.size.y) || 0] : [0, 0];
+      const pd = src.parallaxDepth ? [src.parallaxDepth.x, src.parallaxDepth.y] : [0, 0];
+      const dup = globalThis.__makeLayer(
+        id, src.name, !!src.visible, typeof src.alpha === 'number' ? src.alpha : 1,
+        [c.x, c.y, c.z], [o.x, o.y, o.z], [s.x, s.y, s.z], [a.x, a.y, a.z],
+        sz, typeof src.text === 'string' ? src.text : '', !!src.solid, pd, newParent
+      );
+      dup.__pathfollow = !!src.__pathfollow;
+      dup.__pathprogress = Number.isFinite(src.__pathprogress) ? src.__pathprogress : 0;
+      dup.__pathalign = !!src.__pathalign;
+      dup.__sortorder = Number.isFinite(src.__sortorder) ? src.__sortorder : 0;
+      dup.__disablepropagation = !!src.__disablepropagation;
+      dup.__attachments = Array.isArray(src.__attachments)
+        ? src.__attachments.map(at => ({ name: at.name, origin: at.origin.slice(), angles: at.angles.slice() }))
+        : [];
+      if (src.__props) {
+        const cloned = {};
+        for (const [k, v] of Object.entries(src.__props.vals)) cloned[k] = Array.isArray(v) ? v.slice() : v;
+        globalThis.__giveProps(id, src.__props.kind, cloned);
+      }
+      if (typeof src.volume === 'number') {
+        dup.volume = src.volume;
+        dup.__playing = false;
+      }
+      if (src.__isParticle && src.instance) {
+        const pvals = {};
+        for (const k of ['alpha', 'size', 'count', 'speed', 'lifetime', 'rate', 'brightness', 'colorn']) {
+          const v = src.instance[k];
+          if (v !== undefined) pvals[k] = v instanceof Vec3 ? new Vec3(v.x, v.y, v.z) : v;
+        }
+        for (let i = 0; i < 8; i++) {
+          for (const k of ['controlpoint' + i, 'controlpointangle' + i]) {
+            const v = src.instance[k];
+            if (v instanceof Vec3) pvals[k] = new Vec3(v.x, v.y, v.z);
+          }
+        }
+        globalThis.__setupParticle(id, pvals);
+      }
+      globalThis.__watchId(id);
+      globalThis.__dupCount += 1;
+      globalThis.__dupLayers.push([src.id, id, newParent]);
+      created.push(dup);
+    }
+    return created[0] || null;
   },
   // As wallpaper64.exe: the layer comes out first, then goes in at the index as a 32-bit integer; one past the end, or a
   // negative one, means the end.
@@ -650,6 +947,9 @@ globalThis.__replaceData = function(m, arg) {
   if (m.first) m.first = verts;
   else m.next = verts;
 };
+globalThis.__nextSynthId = -2;
+globalThis.__dupCount = 0;
+globalThis.__dupLayers = [];
 globalThis.__createModelLayer = function(m, cfg, where, self) {
   const order = globalThis.__order;
   if (m.freed || !globalThis.__loading || globalThis.__modelLayers.size >= globalThis.__limits.layers) return null;
@@ -661,8 +961,8 @@ globalThis.__createModelLayer = function(m, cfg, where, self) {
   } else if (typeof where === 'number' && where >= 0 && where < at) {
     at = Math.floor(where);
   }
-  let id = -2; // -1 stands for a scene object without an id
-  while (id in globalThis.__layers) id -= 1;
+  let id = globalThis.__nextSynthId--; // -1 stands for a scene object without an id
+  while (id in globalThis.__layers) id = globalThis.__nextSynthId--;
   const v3 = (v, def) => { const r = __toVec3(v, new Vec3(def, def, def)); return [r.x, r.y, r.z]; };
   const l = globalThis.__makeLayer(id, typeof cfg.name === 'string' ? cfg.name : '', cfg.visible === undefined || __toBool(cfg.visible),
     typeof cfg.alpha === 'number' ? cfg.alpha : 1, v3(cfg.color, 1), v3(cfg.origin, 0), v3(cfg.scale, 1), v3(cfg.angles, 0), [0, 0], '', true, [1, 1]);
@@ -712,6 +1012,47 @@ if (typeof globalThis.CameraEvent === 'undefined') {
 }
 if (typeof globalThis.ICamera === 'undefined') {
   globalThis.ICamera = Object.freeze({ QUEUE_RANDOM: 'random', QUEUE_SEQUENTIAL: 'sequential' });
+}
+if (typeof IMaterial === 'undefined') {
+  globalThis.IMaterial = Object.freeze({
+    BLEND_NORMAL: 'normal', BLEND_TRANSLUCENT: 'translucent', BLEND_ADDITIVE: 'additive',
+    BLEND_ALPHA_TO_COVERAGE: 'alphatocoverage', BLEND_SCREEN: 'screen', BLEND_MULTIPLY: 'multiply',
+    BLEND_SUBTRACTIVE: 'subtractive', BLEND_EXCLUSION: 'exclusion', BLEND_LIGHTEN: 'lighten',
+    BLEND_DARKEN: 'darken', BLEND_MODULATE_2X: 'modulate2x', BLEND_NEGATIVE_TINT: 'negativetint',
+    BLEND_INVERSE_MULTIPLY: 'inversemultiply', BLEND_MODULATED_ADDITIVE: 'modulatedadditive',
+    COLOR_WRITE_DISABLED: 'disabled', COLOR_WRITE_ENABLED: 'enabled',
+    DEPTH_TEST_DISABLED: 'disabled', DEPTH_TEST_ENABLED: 'enabled',
+    DEPTH_WRITE_DISABLED: 'disabled', DEPTH_WRITE_ENABLED: 'enabled',
+    CULL_NORMAL: 'normal', CULL_NO_CULL: 'nocull'
+  });
+}
+if (typeof IAnimationLayer === 'undefined') {
+  globalThis.IAnimationLayer = Object.freeze({ REQUEST_POLICY_QUEUE: 'queue', REQUEST_POLICY_FORCE: 'force' });
+}
+if (typeof ISoundLayer === 'undefined') {
+  globalThis.ISoundLayer = Object.freeze({ PLAYBACK_LOOP: 'loop', PLAYBACK_RANDOM: 'random', PLAYBACK_SINGLE: 'single' });
+}
+if (typeof ITextLayer === 'undefined') {
+  globalThis.ITextLayer = Object.freeze({
+    DEPTH_TEST_DISABLED: 'disabled', DEPTH_TEST_ENABLED: 'enabled',
+    HORIZONTAL_ALIGN_LEFT: 'left', HORIZONTAL_ALIGN_CENTER: 'center', HORIZONTAL_ALIGN_RIGHT: 'right',
+    VERTICAL_ALIGN_CENTER: 'center', VERTICAL_ALIGN_TOP: 'top', VERTICAL_ALIGN_BOTTOM: 'bottom',
+    ANCHOR_NONE: 'none', ANCHOR_CENTER: 'center', ANCHOR_TOP: 'top', ANCHOR_TOP_RIGHT: 'topright',
+    ANCHOR_RIGHT: 'right', ANCHOR_BOTTOM_RIGHT: 'bottomright', ANCHOR_BOTTOM: 'bottom',
+    ANCHOR_BOTTOM_LEFT: 'bottomleft', ANCHOR_LEFT: 'left', ANCHOR_TOP_LEFT: 'topleft'
+  });
+}
+if (typeof IImageLayer === 'undefined') {
+  globalThis.IImageLayer = Object.freeze({
+    ALIGN_CENTER: 'center', ALIGN_TOP: 'top', ALIGN_TOP_RIGHT: 'topright', ALIGN_RIGHT: 'right',
+    ALIGN_BOTTOM_RIGHT: 'bottomright', ALIGN_BOTTOM: 'bottom', ALIGN_BOTTOM_LEFT: 'bottomleft',
+    ALIGN_LEFT: 'left', ALIGN_TOP_LEFT: 'topleft'
+  });
+}
+if (typeof ILightLayer === 'undefined') {
+  globalThis.ILightLayer = Object.freeze({
+    TYPE_POINT: 'lpoint', TYPE_SPOT: 'lspot', TYPE_TUBE: 'ltube', TYPE_DIRECTIONAL: 'ldirectional'
+  });
 }
 globalThis.__camStates = new Map();
 globalThis.__camActive = null;
@@ -1252,6 +1593,123 @@ Object.defineProperty(globalThis.thisScene, 'fov', {
   },
   enumerable: true, configurable: true
 });
+// Extended ISceneProperties (clear, fog, transparent sorting, gravity, wind) with validation and dirty tracking.
+globalThis.__sceneProps = {
+  clearenabled: true,
+  fogdistance: false,
+  fogdistancecolor: [0.5, 0.5, 0.5],
+  fogdistancestart: 0,
+  fogdistanceend: 100,
+  fogdistancestartdensity: 0,
+  fogdistanceenddensity: 1,
+  fogheight: false,
+  fogheightcolor: [0.5, 0.5, 0.5],
+  fogheightstart: 0,
+  fogheightend: 100,
+  fogheightstartdensity: 0,
+  fogheightenddensity: 1,
+  transparentsorting: false,
+  gravitydirection: [0, -1, 0],
+  gravitystrength: 1,
+  windenabled: false,
+  winddirection: [0.707, 0.707, 0],
+  windstrength: 1,
+  dirty: { clear: false, fog: false, sort: false, gravity: false, wind: false }
+};
+globalThis.__initSceneProps = function(cfg) {
+  const s = globalThis.__sceneProps;
+  const v3 = (x, d) => Array.isArray(x) && x.length === 3 && x.every(n => typeof n === 'number' && Number.isFinite(n)) ? x.map(Math.fround) : d;
+  const fn = (x, d) => typeof x === 'number' && Number.isFinite(x) ? Math.fround(x) : d;
+  s.clearenabled = cfg.clearenabled !== undefined ? !!cfg.clearenabled : true;
+  s.fogdistance = !!cfg.fogdistance;
+  s.fogdistancecolor = v3(cfg.fogdistancecolor, [0.5, 0.5, 0.5]);
+  s.fogdistancestart = fn(cfg.fogdistancestart, 0);
+  s.fogdistanceend = fn(cfg.fogdistanceend, 100);
+  s.fogdistancestartdensity = fn(cfg.fogdistancestartdensity, 0);
+  s.fogdistanceenddensity = fn(cfg.fogdistanceenddensity, 1);
+  s.fogheight = !!cfg.fogheight;
+  s.fogheightcolor = v3(cfg.fogheightcolor, [0.5, 0.5, 0.5]);
+  s.fogheightstart = fn(cfg.fogheightstart, 0);
+  s.fogheightend = fn(cfg.fogheightend, 100);
+  s.fogheightstartdensity = fn(cfg.fogheightstartdensity, 0);
+  s.fogheightenddensity = fn(cfg.fogheightenddensity, 1);
+  s.transparentsorting = !!cfg.transparentsorting;
+  s.gravitydirection = v3(cfg.gravitydirection, [0, -1, 0]);
+  s.gravitystrength = fn(cfg.gravitystrength, 1);
+  s.windenabled = !!cfg.windenabled;
+  s.winddirection = v3(cfg.winddirection, [0.707, 0.707, 0]);
+  s.windstrength = fn(cfg.windstrength, 1);
+  s.dirty = { clear: false, fog: false, sort: false, gravity: false, wind: false };
+};
+globalThis.__takeSceneProps = function() {
+  const s = globalThis.__sceneProps, d = s.dirty;
+  if (!d.clear && !d.fog && !d.sort && !d.gravity && !d.wind) return null;
+  const out = {};
+  if (d.clear) { out.clearenabled = s.clearenabled; d.clear = false; }
+  if (d.sort) { out.transparentsorting = s.transparentsorting; d.sort = false; }
+  if (d.wind) { out.wind = [s.windenabled, s.winddirection, s.windstrength]; d.wind = false; }
+  if (d.gravity) { out.gravity = [s.gravitydirection, s.gravitystrength]; d.gravity = false; }
+  if (d.fog) {
+    out.fog = [
+      s.fogdistance, s.fogdistancecolor, s.fogdistancestart, s.fogdistanceend, s.fogdistancestartdensity, s.fogdistanceenddensity,
+      s.fogheight, s.fogheightcolor, s.fogheightstart, s.fogheightend, s.fogheightstartdensity, s.fogheightenddensity
+    ];
+    d.fog = false;
+  }
+  return JSON.stringify(out);
+};
+for (const [k, kind, group] of [
+  ['clearenabled', 'bool', 'clear'],
+  ['fogdistance', 'ro_bool', null],
+  ['fogdistancecolor', 'vec3', 'fog'],
+  ['fogdistancestart', 'num', 'fog'],
+  ['fogdistanceend', 'num', 'fog'],
+  ['fogdistancestartdensity', 'num', 'fog'],
+  ['fogdistanceenddensity', 'num', 'fog'],
+  ['fogheight', 'ro_bool', null],
+  ['fogheightcolor', 'vec3', 'fog'],
+  ['fogheightstart', 'num', 'fog'],
+  ['fogheightend', 'num', 'fog'],
+  ['fogheightstartdensity', 'num', 'fog'],
+  ['fogheightenddensity', 'num', 'fog'],
+  ['transparentsorting', 'bool', 'sort'],
+  ['gravitydirection', 'vec3', 'gravity'],
+  ['gravitystrength', 'num', 'gravity'],
+  ['windenabled', 'bool', 'wind'],
+  ['winddirection', 'vec3', 'wind'],
+  ['windstrength', 'num', 'wind']
+]) {
+  if (kind === 'ro_bool') {
+    Object.defineProperty(globalThis.thisScene, k, {
+      get() { return globalThis.__sceneProps[k]; },
+      enumerable: true, configurable: true
+    });
+  } else {
+    Object.defineProperty(globalThis.thisScene, k, {
+      get() {
+        const v = globalThis.__sceneProps[k];
+        return kind === 'vec3' ? new Vec3(v[0], v[1], v[2]) : v;
+      },
+      set(v) {
+        const s = globalThis.__sceneProps, old = s[k];
+        let next = old;
+        if (kind === 'bool') next = __toBool(v);
+        else if (kind === 'num') next = __numProp(v, old);
+        else if (kind === 'vec3') {
+          const p = __toVec3(v, null);
+          if (p) {
+            const c = [Math.fround(p.x), Math.fround(p.y), Math.fround(p.z)];
+            if (c.every(Number.isFinite)) next = c;
+          }
+        }
+        if (String(next) === String(old)) return;
+        s[k] = next;
+        s.dirty[group] = true;
+      },
+      enumerable: true, configurable: true
+    });
+  }
+}
 globalThis.__markValid(globalThis.thisScene);
 globalThis.createScriptProperties = function() {
   const vars = {};
@@ -1281,6 +1739,7 @@ globalThis.createScriptProperties = function() {
 // a script writes, and the value before, to the value kept. As in wallpaper64.exe, numbers are 32-bit, a name that is not one of the
 // property's means the first of them, vectors are handed out as copies, and writing the same value again changes nothing.
 function __numProp(v, old) { const n = typeof v === 'number' ? Math.fround(v) : NaN; return Number.isFinite(n) ? n : old; }
+function __strProp(maxLen) { return (v, old) => typeof v === 'string' && v.length <= maxLen ? v : (old ?? ''); }
 function __nameProp(...names) { return (v, old) => typeof v !== 'string' ? old : names.includes(v) ? v : names[0]; }
 function __vecProp(size) {
   return (v, old) => {
@@ -1293,12 +1752,88 @@ globalThis.__layerProps = {
     pointsize: __numProp, padding: __vecProp(2), horizontalalign: __nameProp('left', 'center', 'right'), verticalalign: __nameProp('center', 'top', 'bottom'),
     anchor: __nameProp('none', 'center', 'top', 'topright', 'right', 'bottomright', 'bottom', 'bottomleft', 'left', 'topleft'),
     limitwidth: __toBool, maxwidth: __numProp, limitrows: __toBool, maxrows: (v, old) => Math.trunc(__numProp(v, old)), limituseellipsis: __toBool,
-    blockalign: __toBool, opaquebackground: __toBool, backgroundcolor: __vecProp(3)
+    blockalign: __toBool, opaquebackground: __toBool, backgroundcolor: __vecProp(3),
+    depthtest: __nameProp('disabled', 'enabled'), font: __strProp(260), backgroundbrightness: __numProp, spacing: __vecProp(2),
+    msdf: __toBool, outline: __toBool, blur: __toBool, dropshadow: __toBool,
+    outlinethickness: __numProp, outlinecolor: __vecProp(3), blursize: __numProp,
+    dropshadowsize: __numProp, dropshadowopacity: __numProp, dropshadowcolor: __vecProp(3), dropshadowoffset: __vecProp(2)
   },
-  sound: { playbackmode: __nameProp('loop', 'random', 'single'), mintime: __numProp, maxtime: __numProp },
-  image: { alignment: __nameProp('center', 'top', 'topright', 'right', 'bottomright', 'bottom', 'bottomleft', 'left', 'topleft') }
+  sound: {
+    playbackmode: __nameProp('loop', 'random', 'single'), mintime: __numProp, maxtime: __numProp,
+    attenuation: __numProp, mindistance: __numProp
+  },
+  image: { alignment: __nameProp('center', 'top', 'topright', 'right', 'bottomright', 'bottom', 'bottomleft', 'left', 'topleft') },
+  light: {
+    light: __nameProp('lpoint', 'point', 'lspot', 'ltube', 'ldirectional'),
+    intensity: __numProp, radius: __numProp, exponent: __numProp, innercone: __numProp, outercone: __numProp,
+    density: __numProp, volumetricsscattering: __numProp, volumetricsexponent: __numProp, distance: __numProp,
+    cascadedistance0: __numProp, cascadedistance1: __numProp, cascadedistance2: __numProp,
+    lightsourcesize: __numProp, controlpoint: __vecProp(3), castvolumetrics: __toBool
+  },
+  sprite: {
+    size: __numProp, pivot: __vecProp(2), brightness: __numProp,
+    orientation: (v, old) => Math.trunc(__numProp(v, old)),
+    axis: __vecProp(3), rotation: __numProp, occlusiontestscale: __numProp
+  }
 };
 globalThis.__changedProps = new Set();
+globalThis.__lightIds = [];
+globalThis.__lightDirty = new Set();
+globalThis.__registerLight = function(l) {
+  if (!l || l.__isLight) return;
+  l.__isLight = true;
+  const c = __toVec3(l.color, new Vec3(1, 1, 1));
+  const o = __toVec3(l.origin, new Vec3(0, 0, 0));
+  const a = __toVec3(l.angles, new Vec3(0, 0, 0));
+  l.__lightSnap = [!!l.visible, c.x, c.y, c.z, o.x, o.y, o.z, a.x, a.y, a.z];
+  globalThis.__lightIds.push(l.id);
+};
+globalThis.__takeLights = function() {
+  if (globalThis.__lightIds.length === 0) return null;
+  const out = [];
+  for (const id of globalThis.__lightIds) {
+    const l = globalThis.__layers[id];
+    if (!l || !l.__props || l.__props.kind !== 'light') continue;
+    const c = __toVec3(l.color, new Vec3(1, 1, 1));
+    const o = __toVec3(l.origin, new Vec3(0, 0, 0));
+    const a = __toVec3(l.angles, new Vec3(0, 0, 0));
+    const snap = [!!l.visible, c.x, c.y, c.z, o.x, o.y, o.z, a.x, a.y, a.z];
+    const prev = l.__lightSnap || [];
+    let changed = globalThis.__lightDirty.has(id);
+    if (!changed) {
+      for (let i = 0; i < snap.length; i++) {
+        if (snap[i] !== prev[i]) { changed = true; break; }
+      }
+    }
+    if (changed) {
+      l.__lightSnap = snap;
+      globalThis.__lightDirty.delete(id);
+      const pv = l.__props.vals;
+      out.push({
+        id,
+        light: pv.light,
+        visible: snap[0],
+        color: [snap[1], snap[2], snap[3]],
+        origin: [snap[4], snap[5], snap[6]],
+        angles: [snap[7], snap[8], snap[9]],
+        intensity: pv.intensity,
+        radius: pv.radius,
+        exponent: pv.exponent,
+        innercone: pv.innercone,
+        outercone: pv.outercone,
+        lightsourcesize: pv.lightsourcesize,
+        controlpoint: pv.controlpoint,
+        cascades: [pv.cascadedistance0, pv.cascadedistance1, pv.cascadedistance2],
+        density: pv.density,
+        volumetricsscattering: pv.volumetricsscattering,
+        volumetricsexponent: pv.volumetricsexponent,
+        distance: pv.distance,
+        castvolumetrics: pv.castvolumetrics
+      });
+    }
+  }
+  return out.length > 0 ? JSON.stringify(out) : null;
+};
 // One prototype per kind, so that a layer only holds its values.
 globalThis.__layerProtos = {};
 for (const kind in __layerProps) {
@@ -1311,7 +1846,9 @@ for (const kind in __layerProps) {
         v = keep(v, old);
         if (String(v) === String(old)) return;
         p.vals[name] = v;
-        globalThis.__changedProps.add(p);
+        p.dirty.add(name);
+        if (p.kind === 'light') globalThis.__lightDirty.add(p.id);
+        else globalThis.__changedProps.add(p);
       },
       enumerable: true, configurable: true
     });
@@ -1320,16 +1857,277 @@ for (const kind in __layerProps) {
 globalThis.__giveProps = function(id, kind, vals) {
   const l = globalThis.__layers[id];
   if (!l || l.__props) return; // objects of a scene can share an id
-  for (const n in vals) if (typeof vals[n] === 'string') vals[n] = __layerProps[kind][n](vals[n]);
-  Object.defineProperty(l, '__props', { value: { id, kind, vals } });
+  for (const n in vals) if (typeof vals[n] === 'string' && __layerProps[kind][n]) vals[n] = __layerProps[kind][n](vals[n]);
+  if (kind === 'sprite') delete l.size;
+  Object.defineProperty(l, '__props', { value: { id, kind, vals, dirty: new Set() } });
   Object.setPrototypeOf(l, __layerProtos[kind]);
+  if (kind === 'light') globalThis.__registerLight(l);
 };
 globalThis.__takeProps = function() {
   if (globalThis.__changedProps.size === 0) return null;
-  const out = [...globalThis.__changedProps].map(p => [p.id, p.kind, p.vals]);
+  const out = [...globalThis.__changedProps].map(p => {
+    const d = [...p.dirty];
+    p.dirty.clear();
+    return [p.id, p.kind, p.vals, d];
+  });
   globalThis.__changedProps.clear();
   return JSON.stringify(out);
 };
+globalThis.__particleEmits = [];
+globalThis.__setupParticle = function(id, vals) {
+  const l = globalThis.__layers[id];
+  if (!l) return;
+  l.__isParticle = true;
+  if (l.__playing === undefined) l.__playing = true;
+  const inst = globalThis.__fxObject(id, -2, 0, vals);
+  Object.defineProperty(l, 'instance', { value: inst, writable: false, enumerable: true, configurable: true });
+  l.emitParticles = function(count) {
+    const raw = count === undefined ? 1 : Number(count);
+    if (!Number.isFinite(raw) || raw <= 0) return;
+    const n = Math.min(globalThis.__limits.particleEmit, Math.trunc(raw));
+    if (n > 0) globalThis.__particleEmits.push([l.id, n]);
+  };
+};
+globalThis.__videos = [];
+globalThis.__videoCmds = [];
+globalThis.__setupVideoTexture = function(id, duration) {
+  const l = globalThis.__layers[id];
+  if (!l) return;
+  const dur = Number.isFinite(duration) && duration >= 0 ? duration : 0;
+  if (l.__vtState) {
+    l.__vtState.duration = dur;
+    return;
+  }
+  const st = { id, duration: dur, rate: 1, loop: true, playing: true, time: 0, endedCbs: [] };
+  const vt = {
+    get duration() { return st.duration; },
+    get rate() { return st.rate; },
+    set rate(v) {
+      const n = Number(v);
+      if (!Number.isFinite(n) || n < 0) return;
+      if (n !== st.rate) { st.rate = n; globalThis.__videoCmds.push([id, 4, n]); }
+    },
+    get loop() { return st.loop; },
+    set loop(v) {
+      const b = !!v;
+      if (b !== st.loop) { st.loop = b; globalThis.__videoCmds.push([id, 5, b ? 1 : 0]); }
+    },
+    play() {
+      if (!st.playing && st.duration > 0 && st.time >= st.duration) st.time = 0;
+      st.playing = true;
+      globalThis.__videoCmds.push([id, 0, 0]);
+    },
+    pause() { st.playing = false; globalThis.__videoCmds.push([id, 1, 0]); },
+    stop() { st.playing = false; st.time = 0; globalThis.__videoCmds.push([id, 2, 0]); },
+    isPlaying() { return st.playing; },
+    getCurrentTime() { return st.time; },
+    setCurrentTime(t) {
+      const n = Number(t);
+      if (!Number.isFinite(n)) return;
+      st.time = st.duration > 0 ? Math.max(0, Math.min(st.duration, n)) : Math.max(0, n);
+      globalThis.__videoCmds.push([id, 3, st.time]);
+    },
+    addEndedCallback(cb) {
+      if (typeof cb === 'function' && st.endedCbs.length < 64) st.endedCbs.push(cb);
+    }
+  };
+  st.obj = globalThis.__markValid(vt);
+  l.__vt = st.obj;
+  l.__vtState = st;
+  globalThis.__videos.push(st);
+};
+globalThis.__stepVideos = function(dt) {
+  if (!(dt > 0)) return;
+  for (const st of globalThis.__videos) {
+    if (!st.playing || !(st.duration > 0) || !(st.rate > 0)) continue;
+    st.time += dt * st.rate;
+    if (st.time >= st.duration) {
+      if (st.loop) {
+        st.time = st.time % st.duration;
+      } else {
+        st.time = st.duration;
+        st.playing = false;
+      }
+      for (const cb of st.endedCbs.slice()) { try { cb(); } catch(_) {} }
+    }
+  }
+};
+globalThis.__syncVideo = function(id, time, ended) {
+  const l = globalThis.__layers[id];
+  if (!l || !l.__vtState) return;
+  const st = l.__vtState;
+  if (Number.isFinite(time)) st.time = st.duration > 0 ? Math.max(0, Math.min(st.duration, time)) : Math.max(0, time);
+  if (ended) {
+    if (!st.loop) st.playing = false;
+    for (const cb of st.endedCbs.slice()) { try { cb(); } catch(_) {} }
+  }
+};
+globalThis.__fireStateLifecycle = function(layer, statemachine, state, lifecycle) {
+  if (!layer) return;
+  const ev = Object.assign(new AnimationEvent(), { name: String(state || ''), lifecycle, statemachine: String(statemachine || ''), state: String(state || '') });
+  for (const s of globalThis.__scripts) {
+    if (s.layer === layer && s.mod._animationEvent) {
+      try {
+        const r = s.mod._animationEvent(ev, __readSlot(s));
+        if (r !== undefined && r !== null) __writeSlot(s, r);
+      } catch(_) {}
+    }
+  }
+};
+globalThis.__animTargetReqs = [];
+globalThis.__setupAnimLayers = function(id, rawLayers) {
+  const l = globalThis.__layers[id];
+  if (!l || !Array.isArray(rawLayers)) return;
+  l.__animLayers = rawLayers.map((raw, idx) => {
+    const smName = typeof raw.statemachine === 'string' ? raw.statemachine : '';
+    const targets = Array.isArray(raw.targets) ? raw.targets.filter(x => typeof x === 'string') : [];
+    const params = Object.create(null);
+    const paramDefaults = Object.create(null);
+    if (raw.blendparameters && typeof raw.blendparameters === 'object') {
+      for (const [k, v] of Object.entries(raw.blendparameters)) {
+        const n = Number(v);
+        if (Number.isFinite(n)) { params[k] = n; paramDefaults[k] = n; }
+      }
+    }
+    const st = {
+      idx,
+      name: String(raw.name || ''),
+      fps: Number.isFinite(raw.fps) && raw.fps > 0 ? raw.fps : 30,
+      frameCount: Number.isFinite(raw.frameCount) && raw.frameCount >= 0 ? raw.frameCount : 0,
+      duration: Number.isFinite(raw.duration) && raw.duration >= 0 ? raw.duration : 0,
+      rate: Number.isFinite(raw.rate) ? raw.rate : 1,
+      blend: Number.isFinite(raw.blend) ? raw.blend : 1,
+      visible: raw.visible !== false,
+      additive: !!raw.additive,
+      blendin: !!raw.blendin,
+      blendout: !!raw.blendout,
+      blendtime: Number.isFinite(raw.blendtime) && raw.blendtime >= 0 ? raw.blendtime : 0,
+      playing: raw.visible !== false,
+      frame: 0,
+      statemachine: smName,
+      targets,
+      state: typeof raw.state === 'string' ? raw.state : (targets[0] || ''),
+      target: typeof raw.state === 'string' ? raw.state : (targets[0] || ''),
+      endedCbs: []
+    };
+    const al = {
+      get fps() { return st.fps; },
+      get frameCount() { return st.frameCount; },
+      get duration() { return st.duration; },
+      get name() { return st.name; }, set name(v) { st.name = String(v); },
+      get rate() { return st.rate; }, set rate(v) { const n = Number(v); if (Number.isFinite(n)) st.rate = n; },
+      get blend() { return st.blend; }, set blend(v) { const n = Number(v); if (Number.isFinite(n)) st.blend = n; },
+      get visible() { return st.visible; }, set visible(v) { st.visible = !!v; },
+      get additive() { return st.additive; }, set additive(v) { st.additive = !!v; },
+      get blendin() { return st.blendin; }, set blendin(v) { st.blendin = !!v; },
+      get blendout() { return st.blendout; }, set blendout(v) { st.blendout = !!v; },
+      get blendtime() { return st.blendtime; }, set blendtime(v) { const n = Number(v); if (Number.isFinite(n) && n >= 0) st.blendtime = n; },
+      play() { st.playing = true; },
+      pause() { st.playing = false; },
+      stop() { st.playing = false; st.frame = 0; },
+      isPlaying() { return st.playing; },
+      getFrame() { return st.frame; },
+      setFrame(f) { const n = Number(f); if (Number.isFinite(n)) st.frame = Math.max(0, Math.min(st.frameCount, n)); },
+      getAnimation(n) { return globalThis.__tlFind(n, id, -1, -1); },
+      setBlendParameter(p, v) {
+        if (typeof p !== 'string' || !Object.prototype.hasOwnProperty.call(params, p)) return false;
+        const n = Number(v);
+        if (!Number.isFinite(n)) return false;
+        params[p] = n;
+        return true;
+      },
+      getBlendParameter(p) {
+        if (typeof p !== 'string' || !Object.prototype.hasOwnProperty.call(params, p)) throw new Error('Blend parameter unavailable.');
+        return params[p];
+      },
+      resetBlendParameter(p) {
+        if (typeof p !== 'string' || !Object.prototype.hasOwnProperty.call(paramDefaults, p)) return false;
+        params[p] = paramDefaults[p];
+        return true;
+      },
+      resetBlendParameters() {
+        if (!st.statemachine && Object.keys(paramDefaults).length === 0) return false;
+        for (const k in paramDefaults) params[k] = paramDefaults[k];
+        return true;
+      },
+      requestTarget(target, options) {
+        if (!st.statemachine || typeof target !== 'string' || !st.targets.includes(target)) return false;
+        let policy = 'queue', blend = null;
+        if (options !== undefined) {
+          if (options === null || typeof options !== 'object') return false;
+          if (options.policy !== undefined) {
+            if (options.policy !== 'queue' && options.policy !== 'force') return false;
+            policy = options.policy;
+          }
+          if (options.blend !== undefined) {
+            if (typeof options.blend !== 'number' || !Number.isFinite(options.blend) || options.blend < 0) return false;
+            blend = Math.fround(options.blend);
+          }
+        }
+        const prev = st.state;
+        st.target = target;
+        if (prev !== target) {
+          st.state = target;
+          if (prev) globalThis.__fireStateLifecycle(l, st.statemachine, prev, AnimationEvent.LIFECYCLE_EXIT);
+          globalThis.__fireStateLifecycle(l, st.statemachine, target, AnimationEvent.LIFECYCLE_ENTER);
+        }
+        if (globalThis.__animTargetReqs.length < 64) globalThis.__animTargetReqs.push([id, st.idx, target, policy, blend]);
+        return true;
+      },
+      getTarget() { return st.statemachine ? st.target : ''; },
+      getState() { return st.statemachine ? st.state : ''; },
+      getAvailableTargetRequests(target) {
+        if (!st.statemachine) return [];
+        if (target !== undefined && (typeof target !== 'string' || !st.targets.includes(target))) return [];
+        return st.targets.slice();
+      },
+      addEndedCallback(cb) { if (typeof cb === 'function' && st.endedCbs.length < 64) st.endedCbs.push(cb); }
+    };
+    return globalThis.__markValid(al);
+  });
+};
+globalThis.__propDisableDirty = new Map();
+globalThis.__setupLayerExtras = function(id, cfg) {
+  const l = globalThis.__layers[id];
+  if (!l || !cfg) return;
+  if (cfg.pathfollow !== undefined) l.__pathfollow = !!cfg.pathfollow;
+  if (typeof cfg.pathprogress === 'number' && Number.isFinite(cfg.pathprogress)) l.__pathprogress = Math.fround(cfg.pathprogress);
+  if (cfg.pathalign !== undefined) l.__pathalign = !!cfg.pathalign;
+  if (typeof cfg.sortorder === 'number' && Number.isFinite(cfg.sortorder)) l.__sortorder = Math.fround(cfg.sortorder);
+  if (cfg.disablepropagation !== undefined) l.__disablepropagation = !!cfg.disablepropagation;
+  if (Array.isArray(cfg.attachments)) l.__attachments = cfg.attachments;
+};
+function __findAttachment(l, which) {
+  const list = l.__attachments;
+  if (!Array.isArray(list) || list.length === 0) return null;
+  if (typeof which === 'string') return list.find(a => a && a.name === which) || null;
+  if (typeof which === 'number' && Number.isInteger(which) && which >= 0 && which < list.length) return list[which];
+  return null;
+}
+function __mat4ExtractAngles(m) {
+  let sx = Math.hypot(m[0], m[1], m[2]);
+  const sy = Math.hypot(m[4], m[5], m[6]);
+  const sz = Math.hypot(m[8], m[9], m[10]);
+  const det3 = m[0] * (m[5] * m[10] - m[9] * m[6]) - m[4] * (m[1] * m[10] - m[9] * m[2]) + m[8] * (m[1] * m[6] - m[5] * m[2]);
+  if (det3 < 0) sx = -sx;
+  const r0 = sx !== 0 ? [m[0] / sx, m[1] / sx, m[2] / sx] : [1, 0, 0];
+  const r1 = sy !== 0 ? [m[4] / sy, m[5] / sy, m[6] / sy] : [0, 1, 0];
+  const r2 = sz !== 0 ? [m[8] / sz, m[9] / sz, m[10] / sz] : [0, 0, 1];
+  const r = [...r0, ...r1, ...r2];
+  const z = Math.atan2(r[1], r[0]);
+  const y = Math.atan2(-r[2], Math.hypot(r[5], r[8]));
+  const x = Math.atan2(Math.sin(z) * r[6] - Math.cos(z) * r[7], Math.cos(z) * r[4] - Math.sin(z) * r[3]);
+  const deg = 180 / Math.PI;
+  return [x, y, z].every(Number.isFinite) ? new Vec3(x * deg, y * deg, z * deg) : new Vec3(0, 0, 0);
+}
+function __applySortOrder() {
+  const order = globalThis.__order;
+  const before = order.slice();
+  order.sort((a, b) => (a.__sortorder || 0) - (b.__sortorder || 0));
+  for (let i = 0; i < order.length; i++) {
+    if (order[i] !== before[i]) { globalThis.__orderDirty = true; break; }
+  }
+}
 globalThis.__solidDirty = false;
 globalThis.__notSolid = () => __scripts.filter(s => s.layer.solid === false && Object.values(s.mod._on).some(Boolean)).map(s => s.layer.id);
 globalThis.__makeLayer = function(id, name, visible, alpha, c, o, s, a, sz, text, solid, pd, parent = null) {
@@ -1345,6 +2143,62 @@ globalThis.__makeLayer = function(id, name, visible, alpha, c, o, s, a, sz, text
     __texFrame: -1,
     __texDur: [],
     __parent: parent,
+    __pathfollow: false,
+    __pathprogress: 0,
+    __pathalign: false,
+    __sortorder: 0,
+    __disablepropagation: false,
+    __attachments: [],
+    __animLayers: [],
+    get pathfollow() { return l.__pathfollow; },
+    set pathfollow(v) { l.__pathfollow = __toBool(v); },
+    get pathprogress() { return l.__pathprogress; },
+    set pathprogress(v) { l.__pathprogress = __numProp(v, l.__pathprogress); },
+    get pathalign() { return l.__pathalign; },
+    set pathalign(v) { l.__pathalign = __toBool(v); },
+    get sortorder() { return l.__sortorder; },
+    set sortorder(v) {
+      const next = __numProp(v, l.__sortorder);
+      if (next !== l.__sortorder) {
+        l.__sortorder = next;
+        __applySortOrder();
+      }
+    },
+    get disablepropagation() { return l.__disablepropagation; },
+    set disablepropagation(v) {
+      const b = __toBool(v);
+      if (b !== l.__disablepropagation) {
+        l.__disablepropagation = b;
+        globalThis.__propDisableDirty.set(l.id, b);
+      }
+    },
+    getAttachmentIndex(attName) {
+      if (typeof attName !== 'string' || !Array.isArray(l.__attachments)) return -1;
+      return l.__attachments.findIndex(a => a && a.name === attName);
+    },
+    getAttachmentMatrix(att) {
+      const wm = globalThis.__worldMatrix(l);
+      const a = __findAttachment(l, att);
+      if (!a) return wm;
+      const rad = Math.PI / 180;
+      const ang = a.angles || [0, 0, 0], org = a.origin || [0, 0, 0];
+      const r = __rotation(ang[0] * rad, ang[1] * rad, ang[2] * rad);
+      const am = [r[0], r[1], r[2], 0, r[3], r[4], r[5], 0, r[6], r[7], r[8], 0, org[0], org[1], org[2], 1];
+      const w = wm.m;
+      const res = new Array(16);
+      for (let i = 0; i < 16; i++) {
+        const c = i - i % 4, k = i % 4;
+        res[i] = w[k] * am[c] + w[4 + k] * am[c + 1] + w[8 + k] * am[c + 2] + w[12 + k] * am[c + 3];
+      }
+      return new Mat4(res);
+    },
+    getAttachmentOrigin(att) {
+      const m = l.getAttachmentMatrix(att).m;
+      return new Vec3(m[12], m[13], m[14]);
+    },
+    getAttachmentAngles(att) {
+      return __mat4ExtractAngles(l.getAttachmentMatrix(att).m);
+    },
     getParent() {
       const p = l.__parent === null ? null : __alive(globalThis.__layers[l.__parent]);
       return p ? globalThis.__watchOnWrite(p) : null;
@@ -1366,11 +2220,18 @@ globalThis.__makeLayer = function(id, name, visible, alpha, c, o, s, a, sz, text
     getEffect(n) {
       if (typeof n === 'number') return globalThis.__fxAt(l.id, n);
       const e = globalThis.__fxByName[l.id]?.[n];
-      return e ? globalThis.__fxVis(l.id, e[0], e[1], n) : { visible: true, setMaterialProperty(){}, getMaterialCount(){ return 0; }, getMaterial(){ return null; }, setShaderConstantValue(){}, getShaderConstantValue(){ return 0; } };
+      return e ? globalThis.__fxVis(l.id, e[0], e[1], n) : { visible: true, setMaterialProperty(){}, executeMaterialFunction(){}, getMaterialCount(){ return 0; }, getMaterial(){ return null; }, setShaderConstantValue(){}, getShaderConstantValue(){ return 0; } };
     },
     getEffectCount() { return globalThis.__fxInfo[l.id]?.length ?? 0; },
     getTextureAnimation() {
       return l.__ta || (l.__ta = globalThis.__texAnim(l));
+    },
+    getVideoTexture() { return l.__vt || null; },
+    getAnimationLayerCount() { return l.__animLayers.length; },
+    getAnimationLayer(which) {
+      if (typeof which === 'number') return Number.isInteger(which) && which >= 0 && which < l.__animLayers.length ? l.__animLayers[which] : null;
+      if (typeof which === 'string') return l.__animLayers.find(a => a.name === which) || null;
+      return null;
     },
     getAnimation(n) { return globalThis.__tlFind(n, l.id, -1, -1); },
     play() { l.__playing = true; globalThis.__soundCmds.push([l.id, 0, typeof l.volume === 'number' ? l.volume : -1]); },
@@ -1604,8 +2465,15 @@ function __readSlot(s) {
   return undefined;
 }
 function __writeFx(fx, v) {
-  if (fx.isVec || (typeof v === 'object')) fx.val = __toVec3(v, fx.val);
-  else { const n = Number(v); if (Number.isFinite(n)) fx.val = n; }
+  if (fx.isVec || (typeof v === 'object')) {
+    const next = __toVec3(v, null);
+    if (!next) return;
+    fx.val = next;
+  } else {
+    const n = Number(v);
+    if (!Number.isFinite(n)) return;
+    fx.val = n;
+  }
   fx.dirty = true;
 }
 function __writeSlot(s, v) {
@@ -1813,10 +2681,14 @@ globalThis.__resize = function(w, h, changed) {
 globalThis.input = { cursorWorldPosition: new Vec3(0, 0, 0), cursorScreenPosition: new Vec2(0, 0), cursorLeftDown: false };
 globalThis.__cursor = function(wx, wy, sx, sy, down, evs) {
   globalThis.input = { cursorWorldPosition: new Vec3(wx, wy, 0), cursorScreenPosition: new Vec2(sx, sy), cursorLeftDown: down };
-  for (const [name, id, lx, ly] of evs) {
+  for (const [name, id, lx, ly, hitBox] of evs) {
     for (const s of globalThis.__scripts) {
       const f = s.layer.id === id && s.mod._on[name];
-      if (f) { try { f({ worldPosition: new Vec3(wx, wy, 0), localPosition: new Vec3(lx, ly, 0) }); } catch(_) {} }
+      if (f) {
+        const ev = { worldPosition: new Vec3(wx, wy, 0), localPosition: new Vec3(lx, ly, 0) };
+        if (typeof hitBox === 'string' && hitBox.length > 0) ev.hitBox = hitBox;
+        try { f(ev); } catch(_) {}
+      }
     }
   }
 };
@@ -1844,6 +2716,7 @@ globalThis.__tickAll = function(time, dt, loading) {
   }
   globalThis.__timers = keep;
   for (const ta of globalThis.__texOwn) ta._tick(dt);
+  globalThis.__stepVideos(dt);
   globalThis.__updating = true;
   try {
     for (const s of globalThis.__scripts) {
@@ -1951,6 +2824,35 @@ class AnimationEvent {
 }
 Object.freeze(AnimationEvent);
 globalThis.ICamera = Object.freeze({ QUEUE_RANDOM: 'random', QUEUE_SEQUENTIAL: 'sequential' });
+globalThis.IMaterial = Object.freeze({
+  BLEND_NORMAL: 'normal', BLEND_TRANSLUCENT: 'translucent', BLEND_ADDITIVE: 'additive',
+  BLEND_ALPHA_TO_COVERAGE: 'alphatocoverage', BLEND_SCREEN: 'screen', BLEND_MULTIPLY: 'multiply',
+  BLEND_SUBTRACTIVE: 'subtractive', BLEND_EXCLUSION: 'exclusion', BLEND_LIGHTEN: 'lighten',
+  BLEND_DARKEN: 'darken', BLEND_MODULATE_2X: 'modulate2x', BLEND_NEGATIVE_TINT: 'negativetint',
+  BLEND_INVERSE_MULTIPLY: 'inversemultiply', BLEND_MODULATED_ADDITIVE: 'modulatedadditive',
+  COLOR_WRITE_DISABLED: 'disabled', COLOR_WRITE_ENABLED: 'enabled',
+  DEPTH_TEST_DISABLED: 'disabled', DEPTH_TEST_ENABLED: 'enabled',
+  DEPTH_WRITE_DISABLED: 'disabled', DEPTH_WRITE_ENABLED: 'enabled',
+  CULL_NORMAL: 'normal', CULL_NO_CULL: 'nocull'
+});
+globalThis.IAnimationLayer = Object.freeze({ REQUEST_POLICY_QUEUE: 'queue', REQUEST_POLICY_FORCE: 'force' });
+globalThis.ISoundLayer = Object.freeze({ PLAYBACK_LOOP: 'loop', PLAYBACK_RANDOM: 'random', PLAYBACK_SINGLE: 'single' });
+globalThis.ITextLayer = Object.freeze({
+  DEPTH_TEST_DISABLED: 'disabled', DEPTH_TEST_ENABLED: 'enabled',
+  HORIZONTAL_ALIGN_LEFT: 'left', HORIZONTAL_ALIGN_CENTER: 'center', HORIZONTAL_ALIGN_RIGHT: 'right',
+  VERTICAL_ALIGN_CENTER: 'center', VERTICAL_ALIGN_TOP: 'top', VERTICAL_ALIGN_BOTTOM: 'bottom',
+  ANCHOR_NONE: 'none', ANCHOR_CENTER: 'center', ANCHOR_TOP: 'top', ANCHOR_TOP_RIGHT: 'topright',
+  ANCHOR_RIGHT: 'right', ANCHOR_BOTTOM_RIGHT: 'bottomright', ANCHOR_BOTTOM: 'bottom',
+  ANCHOR_BOTTOM_LEFT: 'bottomleft', ANCHOR_LEFT: 'left', ANCHOR_TOP_LEFT: 'topleft'
+});
+globalThis.IImageLayer = Object.freeze({
+  ALIGN_CENTER: 'center', ALIGN_TOP: 'top', ALIGN_TOP_RIGHT: 'topright', ALIGN_RIGHT: 'right',
+  ALIGN_BOTTOM_RIGHT: 'bottomright', ALIGN_BOTTOM: 'bottom', ALIGN_BOTTOM_LEFT: 'bottomleft',
+  ALIGN_LEFT: 'left', ALIGN_TOP_LEFT: 'topleft'
+});
+globalThis.ILightLayer = Object.freeze({
+  TYPE_POINT: 'lpoint', TYPE_SPOT: 'lspot', TYPE_TUBE: 'ltube', TYPE_DIRECTIONAL: 'ldirectional'
+});
 globalThis.IEngineAnimationOptions = Object.freeze({ EASING_LINEAR: 'linear', EASING_EASE_IN: 'easeIn', EASING_EASE_OUT: 'easeOut', EASING_EASE_IN_OUT: 'easeInOut' });
 globalThis.MediaPropertiesEvent = Object.freeze({ CONTENT_TYPE_UNKNOWN: '', CONTENT_TYPE_MUSIC: 'music', CONTENT_TYPE_VIDEO: 'video', CONTENT_TYPE_IMAGE: 'image' });
 globalThis.IScene = Object.freeze({ BEFORE: 'before', AFTER: 'after' });
@@ -2434,34 +3336,124 @@ fn is_material_path(p: &str) -> bool {
         && !p.bytes().any(|b| b < 0x20 || b == 0x7f)
 }
 
-/// The numbers behind the rows limit of the text layers that have it switched off, which `TextSpec` leaves out. One bound to a
-/// wallpaper option has its saved value.
-fn unused_max_rows(assets: &Assets) -> HashMap<i64, f32> {
-    let scene = assets.json(&assets.scene_file).unwrap_or_default();
-    let objects = scene.get("objects").and_then(serde_json::Value::as_array);
-    objects.into_iter().flatten().filter_map(|o| Some((o.get("id")?.as_i64()?, scene::f(Some(o.get("maxrows")?), 1.0)))).collect()
+/// Extended `ISceneProperties` initialized from `scene.json`'s `general` object with WE defaults.
+fn extended_scene_properties(scene_doc: &serde_json::Value) -> serde_json::Value {
+    let g = scene_doc.get("general").unwrap_or(&serde_json::Value::Null);
+    let num = |n: f32| if n.is_finite() { n } else { 0.0 };
+    let f3 = |k: &str, d: [f32; 3]| scene::vec(g.get(k), d).map(num);
+    let f1 = |k: &str, d: f32| num(scene::f(g.get(k), d));
+    serde_json::json!({
+        "clearenabled": scene::b(g.get("clearenabled"), true),
+        "fogdistance": scene::b(g.get("fogdistance"), false),
+        "fogdistancecolor": f3("fogdistancecolor", [0.5, 0.5, 0.5]),
+        "fogdistancestart": f1("fogdistancestart", 0.0),
+        "fogdistanceend": f1("fogdistanceend", 100.0),
+        "fogdistancestartdensity": f1("fogdistancestartdensity", 0.0),
+        "fogdistanceenddensity": f1("fogdistanceenddensity", 1.0),
+        "fogheight": scene::b(g.get("fogheight"), false),
+        "fogheightcolor": f3("fogheightcolor", [0.5, 0.5, 0.5]),
+        "fogheightstart": f1("fogheightstart", 0.0),
+        "fogheightend": f1("fogheightend", 100.0),
+        "fogheightstartdensity": f1("fogheightstartdensity", 0.0),
+        "fogheightenddensity": f1("fogheightenddensity", 1.0),
+        "transparentsorting": scene::b(g.get("transparentsorting"), false),
+        "gravitydirection": f3("gravitydirection", [0.0, -1.0, 0.0]),
+        "gravitystrength": f1("gravitystrength", 1.0),
+        "windenabled": scene::b(g.get("windenabled"), false),
+        "winddirection": f3("winddirection", [0.707, 0.707, 0.0]),
+        "windstrength": f1("windstrength", 1.0),
+    })
 }
 
-/// Gives the layers the properties of their kind (`__layerProps`), with the scene's values.
-fn layer_props(sc: &Scene, assets: &Assets) -> String {
+/// Render-state properties for an `IMaterial` object, initialized from raw pass JSON when available or `scene::Material`.
+fn material_state_json(mat: &scene::Material, assets: Option<&Assets>, subdir: Option<&str>, path: Option<&str>) -> serde_json::Value {
+    let raw_pass = assets
+        .and_then(|a| a.json_in(subdir, path?))
+        .and_then(|j| j.get("passes")?.get(0).cloned());
+    let raw_str = |k: &str| raw_pass.as_ref().and_then(|p| p.get(k)).and_then(serde_json::Value::as_str);
+    let blending = raw_str("blending").unwrap_or(match mat.blend {
+        scene::Blend::Opaque => "normal",
+        scene::Blend::Translucent => "translucent",
+        scene::Blend::Additive => "additive",
+    });
+    let colorwrite = raw_str("colorwrite").unwrap_or("enabled");
+    let depthtest = raw_str("depthtest").unwrap_or(if mat.depth_test { "enabled" } else { "disabled" });
+    let depthwrite = raw_str("depthwrite").unwrap_or(if mat.depth_write { "enabled" } else { "disabled" });
+    let cullmode = raw_str("cullmode").unwrap_or(if mat.cull { "normal" } else { "nocull" });
+    serde_json::json!({
+        "blending": blending,
+        "colorwrite": colorwrite,
+        "depthtest": depthtest,
+        "depthwrite": depthwrite,
+        "cullmode": cullmode,
+    })
+}
+
+/// Look up the `scene::Material` for a script bound to `ScriptTarget::FxConst`.
+fn material_for_fx<'a>(sc: &'a Scene, obj_id: i64, fx_idx: usize, pass_idx: usize) -> Option<&'a scene::Material> {
+    for l in &sc.layers {
+        match l {
+            Layer::Image(img) if img.id == obj_id => {
+                return if fx_idx == scene::MATERIAL_PASS {
+                    Some(&img.material)
+                } else {
+                    img.effects.get(fx_idx).and_then(|e| e.passes.get(pass_idx)).map(|p| &p.material)
+                };
+            }
+            Layer::Text(t) if t.id == obj_id => {
+                return if fx_idx == scene::MATERIAL_PASS {
+                    Some(&t.material)
+                } else {
+                    t.effects.get(fx_idx).and_then(|e| e.passes.get(pass_idx)).map(|p| &p.material)
+                };
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Gives the layers the properties of their kind (`__layerProps`), extras (`ILayerBase`), and animation layers,
+/// using the scene's resolved `scene.json`.
+fn layer_props(sc: &Scene, scene_doc: &serde_json::Value) -> String {
     use serde_json::json;
     let reads = |name: &str| sc.scripts.iter().any(|b| b.source.contains(name));
     let num = |v: f32| if v.is_finite() { v } else { 0.0 };
     let aligns = reads("alignment"); // a scene can have thousands of images
-    let rows = if reads("maxrows") || reads("limitrows") { unused_max_rows(assets) } else { HashMap::new() };
+    let objects = scene_doc.get("objects").and_then(serde_json::Value::as_array);
+    let mut obj_by_id: HashMap<i64, &serde_json::Value> = HashMap::new();
+    for o in objects.into_iter().flatten() {
+        if let Some(id) = o.get("id").and_then(serde_json::Value::as_i64) {
+            obj_by_id.entry(id).or_insert(o);
+        }
+    }
     let mut out = String::new();
     let mut give = |id: i64, kind: &str, vals: serde_json::Value| _ = write!(out, "__giveProps({id}, '{kind}', {vals});");
     for l in &sc.layers {
         match l {
             Layer::Text(t) => {
                 let s = &t.spec;
+                let o = obj_by_id.get(&t.id).copied();
+                let of = |k: &str, d: f32| num(scene::f(o.and_then(|v| v.get(k)), d));
+                let ob = |k: &str, d: bool| scene::b(o.and_then(|v| v.get(k)), d);
+                let ov2 = |k: &str, d: [f32; 2]| scene::vec(o.and_then(|v| v.get(k)), d).map(num);
+                let ov3 = |k: &str, d: [f32; 3]| scene::vec(o.and_then(|v| v.get(k)), d).map(num);
+                let depthtest = o.and_then(|v| v.get("depthtest")).map(scene::val).and_then(serde_json::Value::as_str).unwrap_or("disabled");
+                let raw_max_rows = of("maxrows", 1.0).trunc();
                 give(t.id, "text", json!({
                     "pointsize": num(s.point_size), "padding": s.padding.map(num),
                     "horizontalalign": match s.halign { HAlign::Left => "left", HAlign::Center => "center", HAlign::Right => "right" },
                     "verticalalign": match s.valign { VAlign::Top => "top", VAlign::Center => "center", VAlign::Bottom => "bottom" },
                     "anchor": t.anchor, "limitwidth": s.limit_width, "maxwidth": num(s.max_width), "limitrows": s.max_rows.is_some(),
-                    "maxrows": s.max_rows.map_or_else(|| num(rows.get(&t.id).copied().unwrap_or(1.0)).trunc(), |n| n as f32),
+                    "maxrows": s.max_rows.map_or(raw_max_rows, |n| n as f32),
                     "limituseellipsis": s.ellipsis, "blockalign": s.block_align, "opaquebackground": s.opaque_bg, "backgroundcolor": s.bg_color.map(num),
+                    "depthtest": depthtest, "font": s.font_path, "backgroundbrightness": of("backgroundbrightness", 1.0),
+                    "spacing": ov2("spacing", [0.0; 2]), "msdf": ob("msdf", false),
+                    "outline": ob("outline", false), "blur": ob("blur", false), "dropshadow": ob("dropshadow", false),
+                    "outlinethickness": of("outlinethickness", 1.0), "outlinecolor": ov3("outlinecolor", [0.0; 3]),
+                    "blursize": of("blursize", 0.0), "dropshadowsize": of("dropshadowsize", 0.0),
+                    "dropshadowopacity": of("dropshadowopacity", 1.0), "dropshadowcolor": ov3("dropshadowcolor", [0.0; 3]),
+                    "dropshadowoffset": ov2("dropshadowoffset", [0.0; 2]),
                 }));
             }
             Layer::Image(i) if aligns && i.model.is_none() => give(i.id, "image", json!({ "alignment": i.alignment })),
@@ -2469,7 +3461,128 @@ fn layer_props(sc: &Scene, assets: &Assets) -> String {
         }
     }
     for s in &sc.sounds {
-        give(s.id, "sound", json!({ "playbackmode": s.mode, "mintime": num(s.mintime), "maxtime": num(s.maxtime) }));
+        let o = obj_by_id.get(&s.id).copied();
+        give(s.id, "sound", json!({
+            "playbackmode": s.mode,
+            "mintime": num(s.mintime),
+            "maxtime": num(s.maxtime),
+            "attenuation": num(scene::f(o.and_then(|v| v.get("attenuation")), 0.0)),
+            "mindistance": num(scene::f(o.and_then(|v| v.get("mindistance")), 0.0)),
+        }));
+    }
+    // Initialize ILightLayer, ISpriteLayer, ILayerBase extras, and IAnimationLayer from scene.json objects.
+    let mut seen_ids = HashSet::new();
+    for o in objects.into_iter().flatten() {
+        let id = o.get("id").and_then(serde_json::Value::as_i64).unwrap_or(-1);
+        if !seen_ids.insert(id) {
+            continue;
+        }
+        if let Some(ltype) = o.get("light").map(scene::val).and_then(serde_json::Value::as_str) {
+            let lf = |k: &str, d: f32| num(scene::f(o.get(k), d));
+            give(id, "light", json!({
+                "light": ltype,
+                "intensity": lf("intensity", 1.0),
+                "radius": lf("radius", 1.0),
+                "exponent": lf("exponent", 2.0),
+                "innercone": lf("innercone", 20.0),
+                "outercone": lf("outercone", 30.0),
+                "density": lf("density", 1.0),
+                "volumetricsscattering": lf("volumetricsscattering", 0.5),
+                "volumetricsexponent": lf("volumetricsexponent", 2.0),
+                "distance": lf("distance", 100.0),
+                "cascadedistance0": lf("cascadedistance0", 3.0),
+                "cascadedistance1": lf("cascadedistance1", 10.0),
+                "cascadedistance2": lf("cascadedistance2", 100.0),
+                "lightsourcesize": lf("lightsourcesize", 0.0),
+                "controlpoint": scene::vec(o.get("controlpoint"), [0.0; 3]).map(num),
+                "castvolumetrics": scene::b(o.get("castvolumetrics"), false),
+            }));
+        } else if o.get("sprite").is_some() {
+            let sf = |k: &str, d: f32| num(scene::f(o.get(k), d));
+            give(id, "sprite", json!({
+                "size": sf("size", 100.0),
+                "pivot": scene::vec(o.get("pivot"), [0.5, 0.5]).map(num),
+                "brightness": sf("brightness", 1.0),
+                "orientation": sf("orientation", 0.0).trunc(),
+                "axis": scene::vec(o.get("axis"), [0.0, 1.0, 0.0]).map(num),
+                "rotation": sf("rotation", 0.0),
+                "occlusiontestscale": sf("occlusiontestscale", 1.0),
+            }));
+        }
+        // ILayerBase extras (only emit when any field is present on the object)
+        let has_extras = ["pathfollow", "pathprogress", "pathalign", "sortorder", "disablepropagation", "attachments"]
+            .iter()
+            .any(|k| o.get(*k).is_some());
+        if has_extras {
+            let mut ex = serde_json::Map::new();
+            if o.get("pathfollow").is_some() {
+                ex.insert("pathfollow".into(), scene::b(o.get("pathfollow"), false).into());
+            }
+            if o.get("pathprogress").is_some() {
+                ex.insert("pathprogress".into(), num(scene::f(o.get("pathprogress"), 0.0)).into());
+            }
+            if o.get("pathalign").is_some() {
+                ex.insert("pathalign".into(), scene::b(o.get("pathalign"), false).into());
+            }
+            if o.get("sortorder").is_some() {
+                ex.insert("sortorder".into(), num(scene::f(o.get("sortorder"), 0.0)).into());
+            }
+            if o.get("disablepropagation").is_some() {
+                ex.insert("disablepropagation".into(), scene::b(o.get("disablepropagation"), false).into());
+            }
+            if let Some(atts) = o.get("attachments").and_then(serde_json::Value::as_array) {
+                let parsed: Vec<serde_json::Value> = atts
+                    .iter()
+                    .take(128)
+                    .filter_map(|a| {
+                        let name = a.get("name").and_then(serde_json::Value::as_str)?;
+                        let origin = scene::vec(a.get("origin"), [0.0; 3]).map(num);
+                        let angles = scene::vec(a.get("angles"), [0.0; 3]).map(|r| num(r.to_degrees()));
+                        Some(json!({ "name": name, "origin": origin, "angles": angles }))
+                    })
+                    .collect();
+                ex.insert("attachments".into(), serde_json::Value::Array(parsed));
+            }
+            let _ = write!(out, "__setupLayerExtras({id}, {});", serde_json::Value::Object(ex));
+        }
+        if let Some(als) = o.get("animationlayers").and_then(serde_json::Value::as_array) {
+            let parsed: Vec<serde_json::Value> = als
+                .iter()
+                .take(64)
+                .map(|al| {
+                    let fps = num(scene::f(al.get("fps"), 30.0)).max(1.0);
+                    let fc = num(scene::f(al.get("frameCount").or_else(|| al.get("length")), 0.0)).max(0.0);
+                    let dur = num(scene::f(al.get("duration"), if fc > 0.0 { fc / fps } else { 0.0 })).max(0.0);
+                    let mut entry = json!({
+                        "name": al.get("name").and_then(serde_json::Value::as_str).unwrap_or(""),
+                        "fps": fps,
+                        "frameCount": fc,
+                        "duration": dur,
+                        "rate": num(scene::f(al.get("rate"), 1.0)),
+                        "blend": num(scene::f(al.get("blend"), 1.0)),
+                        "visible": scene::b(al.get("visible"), true),
+                        "additive": scene::b(al.get("additive"), false),
+                        "blendin": scene::b(al.get("blendin"), false),
+                        "blendout": scene::b(al.get("blendout"), false),
+                        "blendtime": num(scene::f(al.get("blendtime"), 0.0)).max(0.0),
+                    });
+                    if let Some(sm) = al.get("statemachine").and_then(serde_json::Value::as_str) {
+                        entry["statemachine"] = sm.into();
+                    }
+                    if let Some(t) = al.get("targets").and_then(serde_json::Value::as_array) {
+                        entry["targets"] = serde_json::Value::Array(t.clone());
+                    }
+                    if let Some(s) = al.get("state").and_then(serde_json::Value::as_str) {
+                        entry["state"] = s.into();
+                    }
+                    if let Some(bp) = al.get("blendparameters").and_then(serde_json::Value::as_object) {
+                        entry["blendparameters"] = serde_json::Value::Object(bp.clone());
+                    }
+                    entry
+                })
+                .collect();
+            let _ = write!(out, "__setupAnimLayers({id}, {});", serde_json::Value::Array(parsed));
+        }
     }
     out
 }
@@ -2478,35 +3591,194 @@ fn layer_props(sc: &Scene, assets: &Assets) -> String {
 /// properties, so nothing about them is certain.
 fn take_layer_props(json: &str, out: &mut ScriptPatch) {
     use serde_json::Value;
-    for (id, kind, v) in serde_json::from_str::<Vec<(i64, String, Value)>>(json).unwrap_or_default() {
-        let bounded = |n: Option<&Value>, lo: f32, hi: f32| n.and_then(Value::as_f64).map_or(lo, |n| (n as f32).clamp(lo, hi));
+    const TEXT_CORE_KEYS: &[&str] = &[
+        "pointsize", "padding", "horizontalalign", "verticalalign", "anchor",
+        "limitwidth", "maxwidth", "limitrows", "maxrows", "limituseellipsis",
+        "blockalign", "opaquebackground", "backgroundcolor",
+    ];
+    const TEXT_STYLE_KEYS: &[&str] = &[
+        "depthtest", "font", "backgroundbrightness", "spacing", "msdf",
+        "outline", "blur", "dropshadow", "outlinethickness", "outlinecolor",
+        "blursize", "dropshadowsize", "dropshadowopacity", "dropshadowcolor", "dropshadowoffset",
+    ];
+    const SOUND_CORE_KEYS: &[&str] = &["playbackmode", "mintime", "maxtime"];
+    const SOUND_SPATIAL_KEYS: &[&str] = &["attenuation", "mindistance"];
+    for (id, kind, v, dirty) in serde_json::from_str::<Vec<(i64, String, Value, Vec<String>)>>(json).unwrap_or_default() {
+        let bounded = |n: Option<&Value>, lo: f32, hi: f32| n.and_then(Value::as_f64).map_or(lo, |n| if n.is_finite() { (n as f32).clamp(lo, hi) } else { lo });
         let num = |k: &str, lo: f32, hi: f32| bounded(v.get(k), lo, hi);
         let on = |k: &str| v.get(k).and_then(Value::as_bool).unwrap_or(false);
         let name = |k: &str, def: &str| v.get(k).and_then(Value::as_str).unwrap_or(def).to_string();
-        let part = |k: &str, i: usize, hi: f32| bounded(v.get(k).and_then(|a| a.get(i)), 0.0, hi);
+        let part = |k: &str, i: usize, lo: f32, hi: f32| bounded(v.get(k).and_then(|a| a.get(i)), lo, hi);
+        let any_dirty = |keys: &[&str]| dirty.iter().any(|k| keys.contains(&k.as_str()));
         match kind.as_str() {
-            "text" => out.texts.push(TextPatch {
+            "text" => {
+                if any_dirty(TEXT_CORE_KEYS) {
+                    out.texts.push(TextPatch {
+                        id,
+                        anchor: name("anchor", "none"),
+                        // `text::rasterize` draws no text larger than 512 pixels and no picture over 4096
+                        spec: TextSpec {
+                            font_path: String::new(),
+                            point_size: num("pointsize", 0.0, 512.0),
+                            halign: match name("horizontalalign", "").as_str() { "left" => HAlign::Left, "right" => HAlign::Right, _ => HAlign::Center },
+                            valign: match name("verticalalign", "").as_str() { "top" => VAlign::Top, "bottom" => VAlign::Bottom, _ => VAlign::Center },
+                            padding: [0, 1].map(|i| part("padding", i, 0.0, 4096.0)),
+                            limit_width: on("limitwidth"),
+                            max_width: num("maxwidth", 0.0, 65536.0),
+                            max_rows: on("limitrows").then(|| num("maxrows", 1.0, 65536.0) as usize),
+                            ellipsis: on("limituseellipsis"),
+                            opaque_bg: on("opaquebackground"),
+                            bg_color: [0, 1, 2].map(|i| part("backgroundcolor", i, 0.0, 1.0)),
+                            block_align: on("blockalign"),
+                        },
+                    });
+                }
+                if any_dirty(TEXT_STYLE_KEYS) {
+                    out.text_styles.push(TextStylePatch {
+                        id,
+                        depthtest: name("depthtest", "disabled") == "enabled",
+                        font: name("font", ""),
+                        backgroundbrightness: num("backgroundbrightness", 0.0, 100.0),
+                        spacing: [0, 1].map(|i| part("spacing", i, -4096.0, 4096.0)),
+                        msdf: on("msdf"),
+                        outline: on("outline"),
+                        blur: on("blur"),
+                        dropshadow: on("dropshadow"),
+                        outlinethickness: num("outlinethickness", 0.0, 256.0),
+                        outlinecolor: [0, 1, 2].map(|i| part("outlinecolor", i, 0.0, 1.0)),
+                        blursize: num("blursize", 0.0, 256.0),
+                        dropshadowsize: num("dropshadowsize", 0.0, 256.0),
+                        dropshadowopacity: num("dropshadowopacity", 0.0, 1.0),
+                        dropshadowcolor: [0, 1, 2].map(|i| part("dropshadowcolor", i, 0.0, 1.0)),
+                        dropshadowoffset: [0, 1].map(|i| part("dropshadowoffset", i, -4096.0, 4096.0)),
+                    });
+                }
+            }
+            "sound" => {
+                if any_dirty(SOUND_CORE_KEYS) {
+                    out.sound_props.push(SoundPatch {
+                        id,
+                        mode: name("playbackmode", "loop"),
+                        mintime: num("mintime", 0.0, 86400.0),
+                        maxtime: num("maxtime", 0.0, 86400.0),
+                    });
+                }
+                if any_dirty(SOUND_SPATIAL_KEYS) {
+                    out.sound_spatial.push((id, num("attenuation", 0.0, 1e6), num("mindistance", 0.0, 1e6)));
+                }
+            }
+            "sprite" => out.sprites.push(SpritePatch {
                 id,
-                anchor: name("anchor", "none"),
-                // `text::rasterize` draws no text larger than 512 pixels and no picture over 4096
-                spec: TextSpec {
-                    font_path: String::new(),
-                    point_size: num("pointsize", 0.0, 512.0),
-                    halign: match name("horizontalalign", "").as_str() { "left" => HAlign::Left, "right" => HAlign::Right, _ => HAlign::Center },
-                    valign: match name("verticalalign", "").as_str() { "top" => VAlign::Top, "bottom" => VAlign::Bottom, _ => VAlign::Center },
-                    padding: [0, 1].map(|i| part("padding", i, 4096.0)),
-                    limit_width: on("limitwidth"),
-                    max_width: num("maxwidth", 0.0, 65536.0),
-                    max_rows: on("limitrows").then(|| num("maxrows", 1.0, 65536.0) as usize),
-                    ellipsis: on("limituseellipsis"),
-                    opaque_bg: on("opaquebackground"),
-                    bg_color: [0, 1, 2].map(|i| part("backgroundcolor", i, 1.0)),
-                    block_align: on("blockalign"),
-                },
+                size: num("size", 0.0, 1e6),
+                pivot: [0, 1].map(|i| part("pivot", i, -100.0, 100.0)),
+                brightness: num("brightness", 0.0, 1e4),
+                orientation: num("orientation", 0.0, 2.0) as i32,
+                axis: [0, 1, 2].map(|i| part("axis", i, -1e6, 1e6)),
+                rotation: num("rotation", -1e6, 1e6),
+                occlusiontestscale: num("occlusiontestscale", 0.0, 1e4),
             }),
-            "sound" => out.sound_props.push(SoundPatch { id, mode: name("playbackmode", "loop"), mintime: num("mintime", 0.0, 86400.0), maxtime: num("maxtime", 0.0, 86400.0) }),
             _ => out.alignments.push((id, name("alignment", "center"))),
         }
+    }
+}
+
+/// Moves mutated `ISceneProperties` (`__takeSceneProps`) into `out`.
+fn take_scene_props(json: &str, out: &mut ScriptPatch) {
+    use serde_json::Value;
+    let Ok(v) = serde_json::from_str::<Value>(json) else { return };
+    let f1 = |x: Option<&Value>, d: f32| x.and_then(Value::as_f64).map(|n| n as f32).filter(|n| n.is_finite()).unwrap_or(d);
+    let v3 = |x: Option<&Value>, d: [f32; 3]| [0, 1, 2].map(|i| f1(x.and_then(|a| a.get(i)), d[i]));
+    if let Some(b) = v.get("clearenabled").and_then(Value::as_bool) {
+        out.scene_clear_enabled = Some(b);
+    }
+    if let Some(b) = v.get("transparentsorting").and_then(Value::as_bool) {
+        out.scene_transparent_sorting = Some(b);
+    }
+    if let Some(arr) = v.get("wind").and_then(Value::as_array) {
+        let enabled = arr.first().and_then(Value::as_bool).unwrap_or(false);
+        let dir = v3(arr.get(1), [0.707, 0.707, 0.0]);
+        let strength = f1(arr.get(2), 1.0).clamp(0.0, 1e6);
+        out.scene_wind = Some((enabled, dir, strength));
+    }
+    if let Some(arr) = v.get("gravity").and_then(Value::as_array) {
+        let dir = v3(arr.get(0), [0.0, -1.0, 0.0]);
+        let strength = f1(arr.get(1), 1.0).clamp(0.0, 1e6);
+        out.scene_gravity = Some((dir, strength));
+    }
+    if let Some(arr) = v.get("fog").and_then(Value::as_array) {
+        out.scene_fog = Some(SceneFogPatch {
+            distance_enabled: arr.first().and_then(Value::as_bool).unwrap_or(false),
+            distance_color: v3(arr.get(1), [0.5; 3]).map(|c| c.clamp(0.0, 100.0)),
+            distance_start: f1(arr.get(2), 0.0).clamp(-1e7, 1e7),
+            distance_end: f1(arr.get(3), 100.0).clamp(-1e7, 1e7),
+            distance_start_density: f1(arr.get(4), 0.0).clamp(0.0, 100.0),
+            distance_end_density: f1(arr.get(5), 1.0).clamp(0.0, 100.0),
+            height_enabled: arr.get(6).and_then(Value::as_bool).unwrap_or(false),
+            height_color: v3(arr.get(7), [0.5; 3]).map(|c| c.clamp(0.0, 100.0)),
+            height_start: f1(arr.get(8), 0.0).clamp(-1e7, 1e7),
+            height_end: f1(arr.get(9), 100.0).clamp(-1e7, 1e7),
+            height_start_density: f1(arr.get(10), 0.0).clamp(0.0, 100.0),
+            height_end_density: f1(arr.get(11), 1.0).clamp(0.0, 100.0),
+        });
+    }
+}
+
+/// Moves mutated `ILightLayer` states (`__takeLights`) into `out`.
+fn take_lights(json: &str, out: &mut ScriptPatch) {
+    use serde_json::Value;
+    let Ok(arr) = serde_json::from_str::<Vec<Value>>(json) else { return };
+    for v in arr {
+        let Some(id) = v.get("id").and_then(Value::as_i64) else { continue };
+        let f1 = |k: &str, lo: f32, hi: f32, d: f32| {
+            v.get(k).and_then(Value::as_f64).map(|n| n as f32).filter(|n| n.is_finite()).unwrap_or(d).clamp(lo, hi)
+        };
+        let v3 = |k: &str, d: [f32; 3]| {
+            [0, 1, 2].map(|i| v.get(k).and_then(|a| a.get(i)).and_then(Value::as_f64).map(|n| n as f32).filter(|n| n.is_finite()).unwrap_or(d[i]))
+        };
+        let mut cascades = v3("cascades", [3.0, 10.0, 100.0]).map(|c| c.clamp(1e-3, 1e7));
+        cascades[1] = cascades[1].max(cascades[0]);
+        cascades[2] = cascades[2].max(cascades[1]);
+        let innercone = f1("innercone", 0.0, 180.0, 20.0);
+        let outercone = f1("outercone", 0.0, 180.0, 30.0);
+        out.lights.push(LightPatch {
+            id,
+            light: v.get("light").and_then(Value::as_str).unwrap_or("lpoint").to_string(),
+            visible: v.get("visible").and_then(Value::as_bool).unwrap_or(true),
+            color: v3("color", [1.0; 3]).map(|c| c.clamp(0.0, 1e4)),
+            origin: v3("origin", [0.0; 3]),
+            angles: v3("angles", [0.0; 3]).map(f32::to_radians),
+            intensity: f1("intensity", 0.0, 1e6, 1.0),
+            radius: f1("radius", 0.0, 1e7, 1.0),
+            exponent: f1("exponent", 0.0, 1e4, 2.0),
+            innercone,
+            outercone,
+            lightsourcesize: f1("lightsourcesize", 0.0, 1e6, 0.0),
+            controlpoint: v3("controlpoint", [0.0; 3]),
+            cascades,
+            density: f1("density", 0.0, 1e4, 1.0),
+            volumetricsscattering: f1("volumetricsscattering", 0.0, 1e4, 0.5),
+            volumetricsexponent: f1("volumetricsexponent", 0.0, 1e4, 2.0),
+            distance: f1("distance", 0.0, 1e7, 100.0),
+            castvolumetrics: v.get("castvolumetrics").and_then(Value::as_bool).unwrap_or(false),
+        });
+    }
+}
+
+/// Moves mutated `IMaterial` render states (`__takeMatStates`) into `out`.
+fn take_mat_states(json: &str, out: &mut ScriptPatch) {
+    for (obj_id, fx_idx, pass_idx, blending, colorwrite, depthtest, depthwrite, cullmode) in
+        serde_json::from_str::<Vec<(i64, i64, usize, String, String, String, String, String)>>(json).unwrap_or_default()
+    {
+        out.material_states.push(MaterialStatePatch {
+            obj_id,
+            fx_idx: fx_idx as usize,
+            pass_idx,
+            blending,
+            colorwrite: colorwrite == "enabled",
+            depthtest: depthtest == "enabled",
+            depthwrite: depthwrite == "enabled",
+            cullmode,
+        });
     }
 }
 
@@ -2537,11 +3809,23 @@ fn take_models(ctx: &Ctx, loading: bool, out: &mut ScriptPatch) -> rquickjs::Res
 /// The values a script can read on an effect pass, a model's own material or a particle instance, as a JS object.
 fn fx_values(sc: &Scene, obj_id: i64, fx_idx: usize, pass_idx: usize) -> String {
     let mut vals: Vec<(&str, &serde_json::Value)> = vec![];
-    let mut defaults = "";
+    let mut defaults = String::new();
     for l in &sc.layers {
         match l {
             Layer::Particles(p) if p.id == obj_id && fx_idx == scene::INSTANCE_PASS => {
-                defaults = "alpha: 1, size: 1, count: 1, speed: 1, lifetime: 1, rate: 1, brightness: 1, colorn: new Vec3(1, 1, 1),";
+                defaults.push_str("alpha: 1, size: 1, count: 1, speed: 1, lifetime: 1, rate: 1, brightness: 1, colorn: new Vec3(1, 1, 1),");
+                let mut cps = [[0.0f32; 3]; 8];
+                for c in p.system.get("controlpoint").and_then(serde_json::Value::as_array).into_iter().flatten() {
+                    let cid = scene::f(c.get("id"), -1.0) as i32;
+                    if (0..8).contains(&cid) {
+                        let off = scene::vec(c.get("offset"), [0.0; 3]);
+                        let flags = scene::f(c.get("flags"), 0.0) as u32;
+                        cps[cid as usize] = if flags & 1 != 0 { [0.0; 3] } else { off.map(|v| if v.is_finite() { v } else { 0.0 }) };
+                    }
+                }
+                for (ci, [x, y, z]) in cps.iter().enumerate() {
+                    let _ = write!(defaults, "controlpoint{ci}: new Vec3({x}, {y}, {z}), controlpointangle{ci}: new Vec3(0, 0, 0),");
+                }
                 vals.extend(p.over.as_object().into_iter().flatten().filter(|(k, _)| *k != "id").map(|(k, v)| (k.as_str(), scene::val(v))));
             }
             Layer::Image(Image { id, effects, material, .. }) if *id == obj_id => {
@@ -2564,9 +3848,10 @@ fn fx_values(sc: &Scene, obj_id: i64, fx_idx: usize, pass_idx: usize) -> String 
             continue;
         }
         let _ = match v.as_f64() {
-            Some(n) => write!(out, "{}: {n},", serde_json::Value::from(k)),
+            Some(n) if n.is_finite() => write!(out, "{}: {n},", serde_json::Value::from(k)),
+            Some(_) => write!(out, "{}: 0,", serde_json::Value::from(k)),
             None => {
-                let [x, y, z] = scene::vec(Some(v), [0.0; 3]);
+                let [x, y, z] = scene::vec(Some(v), [0.0; 3]).map(|c| if c.is_finite() { c } else { 0.0 });
                 write!(out, "{}: new Vec3({x}, {y}, {z}),", serde_json::Value::from(k))
             }
         };
@@ -2608,7 +3893,7 @@ impl ScriptRuntime {
             eval_str(PRELUDE_JS, "prelude")?;
             eval_str(
                 &format!(
-                    "globalThis.__limits = Object.freeze({{ models: {MAX_MODELS}, layers: {MAX_MODEL_LAYERS}, floats: {}, tweens: {MAX_TWEENS}, listeners: {MAX_TWEEN_LISTENERS}, fx: {MAX_SCRIPT_FX} }});",
+                    "globalThis.__limits = Object.freeze({{ models: {MAX_MODELS}, layers: {MAX_MODEL_LAYERS}, floats: {}, tweens: {MAX_TWEENS}, listeners: {MAX_TWEEN_LISTENERS}, fx: {MAX_SCRIPT_FX}, duplicates: {MAX_DUPLICATED_LAYERS}, particleEmit: {MAX_PARTICLE_EMIT}, matFnCalls: {MAX_MAT_FN_CALLS} }});",
                     MAX_MODEL_VERTS * MODEL_VERTEX_FLOATS
                 ),
                 "limits",
@@ -2616,6 +3901,8 @@ impl ScriptRuntime {
             eval_str(&mod_math, "WEMath")?;
             eval_str(&mod_color, "WEColor")?;
             eval_str(&mod_vec, "WEVector")?;
+            let mut scene_doc = assets.json(&assets.scene_file).unwrap_or_default();
+            scene::apply_user_props(&mut scene_doc, &sc.user_props);
             let uprops_json = serde_json::to_string(&sc.user_props).unwrap_or_else(|_| "{}".into());
             let fx_layers = || {
                 sc.layers.iter().filter_map(|l| match l {
@@ -2639,9 +3926,17 @@ impl ScriptRuntime {
                     let mut all = String::new();
                     for (k, e) in fx.iter().enumerate() {
                         all.push('[');
+                        let subdir = (!e.effect_dir.is_empty()).then_some(e.effect_dir.as_str());
                         for (i, path) in material_paths(assets, e).into_iter().enumerate() {
                             let _ = match path {
-                                Some(p) => write!(all, "{{ path: {}, vals: () => ({}) }},", serde_json::Value::from(p), fx_values(sc, id, k, i)),
+                                Some(p) => {
+                                    let st = e
+                                        .passes
+                                        .get(i)
+                                        .map(|ep| material_state_json(&ep.material, Some(assets), subdir, Some(&p)))
+                                        .unwrap_or_else(|| serde_json::json!({}));
+                                    write!(all, "{{ path: {}, vals: () => ({}), state: {st} }},", serde_json::Value::from(p), fx_values(sc, id, k, i))
+                                }
                                 None => write!(all, "null,"),
                             };
                         }
@@ -2658,8 +3953,8 @@ impl ScriptRuntime {
             let (zoom, fov) = (if sc.zoom.is_finite() { sc.zoom } else { 1.0 }, if sc.fov.is_finite() { sc.fov } else { 50.0 });
             eval_str(
                 &format!(
-                    "engine.userProperties = Object.assign(Object.create(null), {uprops_json}); engine.canvasSize = new Vec2({}, {}); engine.screenResolution = new Vec2({}, {}); __camInit({}, {}, {}, {}, {}); for (const [k, v] of Object.entries({})) thisScene[k] = Array.isArray(v) ? new Vec3(v[0], v[1], v[2]) : v; globalThis.__language = '{}';",
-                    canvas[0], canvas[1], sc.width, sc.height, v3(cam.eye), v3(cam.center), v3(cam.up), zoom, fov, scene_properties(sc), system_language()
+                    "engine.userProperties = Object.assign(Object.create(null), {uprops_json}); engine.canvasSize = new Vec2({}, {}); engine.screenResolution = new Vec2({}, {}); __camInit({}, {}, {}, {}, {}); __initSceneProps({}); for (const [k, v] of Object.entries({})) thisScene[k] = Array.isArray(v) ? new Vec3(v[0], v[1], v[2]) : v; globalThis.__language = '{}';",
+                    canvas[0], canvas[1], sc.width, sc.height, v3(cam.eye), v3(cam.center), v3(cam.up), zoom, fov, extended_scene_properties(&scene_doc), scene_properties(sc), system_language()
                 ),
                 "scene init",
             )?;
@@ -2755,7 +4050,7 @@ impl ScriptRuntime {
             for cid in &cam_watch {
                 let _ = eval_str(&format!("globalThis.__watchId({cid});"), "camera timeline watch");
             }
-            eval_str(&layer_props(sc, assets), "layer properties")?;
+            eval_str(&layer_props(sc, &scene_doc), "layer properties")?;
 
             if sc.scripts.iter().any(|b| b.source.contains("getAnimation")) && !sc.timelines.is_empty() {
                 let owner = timeline::owners(&sc.timelines);
@@ -2772,11 +4067,21 @@ impl ScriptRuntime {
                     .collect();
                 eval_str(&format!("globalThis.__tl = {};", serde_json::Value::from(reg)), "timelines")?;
             }
-            if sc.scripts.iter().any(|b| b.source.contains(".instance")) {
-                for l in &sc.layers {
-                    let Layer::Particles(p) = l else { continue };
-                    let vals = fx_values(sc, p.id, scene::INSTANCE_PASS, 0);
-                    eval_str(&format!("__layers[{0}].instance = __fxObject({0}, {1}, 0, {vals});", p.id, scene::INSTANCE_PASS as i64), "particle instance")?;
+            for l in &sc.layers {
+                match l {
+                    Layer::Particles(p) => {
+                        let vals = fx_values(sc, p.id, scene::INSTANCE_PASS, 0);
+                        eval_str(&format!("__setupParticle({0}, {vals});", p.id), "particle instance")?;
+                    }
+                    Layer::Image(img) => {
+                        if let Some(tex) = img.material.textures.first() {
+                            let low = tex.to_ascii_lowercase();
+                            if low.ends_with(".mp4") || low.ends_with(".webm") || low.ends_with(".mov") || low.ends_with(".mkv") {
+                                eval_str(&format!("__setupVideoTexture({}, 0);", img.id), "video texture")?;
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
             let mut watched: HashSet<i64> = cam_watch.into_iter().collect();
@@ -2858,7 +4163,14 @@ impl ScriptRuntime {
                 let this_obj = match (&b.target, timeline::addr(&b.target)) {
                     (ScriptTarget::FxConst { obj_id, fx_idx, pass_idx, name }, _) if b.source.contains("thisObject") => {
                         let vals = fx_values(sc, *obj_id, *fx_idx, *pass_idx);
-                        format!("__fxObject({obj_id}, {}, {pass_idx}, {vals}, {})", *fx_idx as i64, serde_json::Value::from(name.as_str()))
+                        let st = if *fx_idx == scene::INSTANCE_PASS {
+                            "null".to_string()
+                        } else {
+                            material_for_fx(sc, *obj_id, *fx_idx, *pass_idx)
+                                .map(|m| material_state_json(m, None, None, None).to_string())
+                                .unwrap_or_else(|| "null".to_string())
+                        };
+                        format!("__fxObject({obj_id}, {}, {pass_idx}, {vals}, {}, {st})", *fx_idx as i64, serde_json::Value::from(name.as_str()))
                     }
                     (_, Some((obj, fx, prop))) if b.source.contains("getAnimation") => {
                         let (f, p) = fx.map_or((-1, -1), |(f, p)| (f as i64, p as i64));
@@ -2973,8 +4285,46 @@ impl ScriptRuntime {
     }
 
     pub fn cursor(&mut self, world: [f32; 2], screen: [f32; 2], down: bool, events: &[(&str, i64, [f32; 2])]) {
-        let evs: Vec<String> = events.iter().map(|(n, id, l)| format!("['{n}', {id}, {}, {}]", l[0], l[1])).collect();
+        let with_hb: Vec<(&str, i64, [f32; 2], Option<&str>)> = events.iter().map(|&(n, id, l)| (n, id, l, None)).collect();
+        self.cursor_with_hitbox(world, screen, down, &with_hb);
+    }
+
+    /// Deliver cursor state and events with optional `CursorEvent.hitBox` bone/index string.
+    pub fn cursor_with_hitbox(&mut self, world: [f32; 2], screen: [f32; 2], down: bool, events: &[(&str, i64, [f32; 2], Option<&str>)]) {
+        let evs: Vec<String> = events
+            .iter()
+            .map(|(n, id, l, hb)| match hb {
+                Some(h) => format!("['{n}', {id}, {}, {}, {}]", l[0], l[1], serde_json::Value::from(*h)),
+                None => format!("['{n}', {id}, {}, {}]", l[0], l[1]),
+            })
+            .collect();
         let code = format!("__cursor({}, {}, {}, {}, {down}, [{}]);", world[0], world[1], screen[0], screen[1], evs.join(","));
+        let _ = self.ctx.with(|ctx| ctx.eval::<Value, _>(code).map(|_| ()));
+    }
+
+    /// Register video textures `(layer_id, duration_seconds)` for `IImageLayer.getVideoTexture()` / `IVideoTexture`.
+    pub fn set_video_textures(&mut self, videos: &[(i64, f32)]) {
+        let code: String = videos
+            .iter()
+            .map(|(id, dur)| format!("__setupVideoTexture({id}, {});", if dur.is_finite() && *dur >= 0.0 { *dur } else { 0.0 }))
+            .collect();
+        let _ = self.ctx.with(|ctx| ctx.eval::<Value, _>(code).map(|_| ()));
+    }
+
+    /// Sync current playback time and end-of-stream notification for a video texture layer.
+    pub fn sync_video_time(&mut self, id: i64, time: f32, ended: bool) {
+        let t = if time.is_finite() && time >= 0.0 { time } else { 0.0 };
+        let _ = self.ctx.with(|ctx| ctx.eval::<Value, _>(format!("__syncVideo({id}, {t}, {ended});")).map(|_| ()));
+    }
+
+    /// Fire a state-machine `AnimationEvent` lifecycle (`enter`/`exit`) on `layer_id`.
+    pub fn fire_animation_lifecycle(&mut self, layer_id: i64, statemachine: &str, state: &str, enter: bool) {
+        let lc = if enter { "enter" } else { "exit" };
+        let code = format!(
+            "if (__layers[{layer_id}]) __fireStateLifecycle(__layers[{layer_id}], {}, {}, '{lc}');",
+            serde_json::Value::from(statemachine),
+            serde_json::Value::from(state)
+        );
         let _ = self.ctx.with(|ctx| ctx.eval::<Value, _>(code).map(|_| ()));
     }
 
@@ -3087,6 +4437,71 @@ impl ScriptRuntime {
             if let Ok(Some(json)) = ctx.eval::<Option<String>, _>("__takeProps()") {
                 take_layer_props(&json, &mut out);
             }
+            if let Ok(Some(json)) = ctx.eval::<Option<String>, _>("__takeSceneProps()") {
+                take_scene_props(&json, &mut out);
+            }
+            if let Ok(Some(json)) = ctx.eval::<Option<String>, _>("__takeLights()") {
+                take_lights(&json, &mut out);
+            }
+            if let Ok(Some(json)) = ctx.eval::<Option<String>, _>("__takeMatStates()") {
+                take_mat_states(&json, &mut out);
+            }
+            if let Ok(Some(json)) = ctx.eval::<Option<String>, _>("__fxFnCalls.length ? JSON.stringify(__fxFnCalls.splice(0)) : null") {
+                for (obj_id, fx_idx, function_name) in serde_json::from_str::<Vec<(i64, usize, String)>>(&json).unwrap_or_default().into_iter().take(MAX_MAT_FN_CALLS) {
+                    out.material_fn_calls.push(MaterialFnCall { obj_id, fx_idx, function_name });
+                }
+            }
+            if let Ok(Some(json)) = ctx.eval::<Option<String>, _>("__dupLayers.length ? JSON.stringify(__dupLayers.splice(0)) : null") {
+                for (source_id, id, parent) in serde_json::from_str::<Vec<(i64, i64, Option<i64>)>>(&json).unwrap_or_default().into_iter().take(MAX_DUPLICATED_LAYERS) {
+                    out.duplicated_layers.push(DuplicatedLayer { source_id, id, parent });
+                }
+            }
+            if let Ok(Some(json)) = ctx.eval::<Option<String>, _>("__particleEmits.length ? JSON.stringify(__particleEmits.splice(0)) : null") {
+                let mut per_layer: HashMap<i64, u32> = HashMap::new();
+                let mut order: Vec<i64> = Vec::new();
+                for (id, count) in serde_json::from_str::<Vec<(i64, u32)>>(&json).unwrap_or_default() {
+                    if count == 0 {
+                        continue;
+                    }
+                    let entry = per_layer.entry(id).or_insert_with(|| {
+                        order.push(id);
+                        0
+                    });
+                    *entry = entry.saturating_add(count).min(MAX_PARTICLE_EMIT);
+                }
+                for id in order {
+                    if let Some(&count) = per_layer.get(&id) && count > 0 {
+                        out.particle_emits.push((id, count));
+                    }
+                }
+            }
+            if let Ok(Some(json)) = ctx.eval::<Option<String>, _>("__propDisableDirty.size ? JSON.stringify((() => { const r = [...__propDisableDirty.entries()]; __propDisableDirty.clear(); return r; })()) : null") {
+                out.disable_propagation = serde_json::from_str::<Vec<(i64, bool)>>(&json).unwrap_or_default();
+            }
+            if let Ok(Some(json)) = ctx.eval::<Option<String>, _>("__videoCmds.length ? JSON.stringify(__videoCmds.splice(0)) : null") {
+                for (id, op, val) in serde_json::from_str::<Vec<(i64, u8, f64)>>(&json).unwrap_or_default() {
+                    let cmd = match op {
+                        0 => VideoCmd::Play,
+                        1 => VideoCmd::Pause,
+                        2 => VideoCmd::Stop,
+                        3 => VideoCmd::Seek(if val.is_finite() { (val as f32).max(0.0) } else { 0.0 }),
+                        4 => VideoCmd::Rate(if val.is_finite() { (val as f32).clamp(0.0, 100.0) } else { 1.0 }),
+                        _ => VideoCmd::Loop(val != 0.0),
+                    };
+                    out.video_cmds.push((id, cmd));
+                }
+            }
+            if let Ok(Some(json)) = ctx.eval::<Option<String>, _>("__animTargetReqs.length ? JSON.stringify(__animTargetReqs.splice(0)) : null") {
+                for (obj_id, anim_idx, target, policy, blend) in serde_json::from_str::<Vec<(i64, usize, String, String, Option<f32>)>>(&json).unwrap_or_default() {
+                    out.anim_target_requests.push(AnimTargetRequest {
+                        obj_id,
+                        anim_idx,
+                        target,
+                        policy,
+                        blend: blend.filter(|b| b.is_finite() && *b >= 0.0),
+                    });
+                }
+            }
 
             out.order = ctx.eval("__orderDirty ? (__orderDirty = false, __order.map(l => l.id)) : null").unwrap_or_default();
 
@@ -3190,11 +4605,36 @@ impl ScriptRuntime {
                             vals[0] = prop_f32(&fx, "val", 0.0);
                             1
                         };
+                        let obj_id = fx.get::<_, i64>("objId").unwrap_or(-1);
+                        let fx_idx = fx.get::<_, i64>("fxIdx").unwrap_or(0) as usize;
+                        let pass_idx = fx.get::<_, usize>("passIdx").unwrap_or(0);
+                        let name = prop_str(&fx, "name").unwrap_or_default();
+                        if fx_idx == scene::INSTANCE_PASS {
+                            let low = name.to_ascii_lowercase();
+                            if let Some(idx) = low.strip_prefix("controlpointangle").and_then(|s| s.parse::<usize>().ok()).filter(|&i| i < 8) {
+                                let angle = [vals[0], vals[1], vals[2]];
+                                if let Some(existing) = out.particle_cps.iter_mut().find(|c| c.id == obj_id && c.index == idx) {
+                                    existing.angle = Some(angle);
+                                } else {
+                                    out.particle_cps.push(ParticleCpPatch { id: obj_id, index: idx, pos: None, angle: Some(angle) });
+                                }
+                                continue;
+                            }
+                            if let Some(idx) = low.strip_prefix("controlpoint").and_then(|s| s.parse::<usize>().ok()).filter(|&i| i < 8) {
+                                let pos = [vals[0], vals[1], vals[2]];
+                                if let Some(existing) = out.particle_cps.iter_mut().find(|c| c.id == obj_id && c.index == idx) {
+                                    existing.pos = Some(pos);
+                                } else {
+                                    out.particle_cps.push(ParticleCpPatch { id: obj_id, index: idx, pos: Some(pos), angle: None });
+                                }
+                                continue;
+                            }
+                        }
                         out.fx.push(FxPatch {
-                            obj_id: fx.get::<_, i64>("objId").unwrap_or(-1),
-                            fx_idx: fx.get::<_, i64>("fxIdx").unwrap_or(0) as usize,
-                            pass_idx: fx.get::<_, usize>("passIdx").unwrap_or(0),
-                            name: prop_str(&fx, "name").unwrap_or_default(),
+                            obj_id,
+                            fx_idx,
+                            pass_idx,
+                            name,
                             vals,
                             len,
                         });
@@ -5994,5 +7434,350 @@ export function cameraEvent(e, v) { (shared.log ??= []).push(e.type.replace('pat
         let mut s = CameraScene::new("cam_lens", &[], doc);
         assert_eq!(s.step(0.1).unwrap().fov, Some(42.0), "once at load and once for the frame");
         assert!(js::<bool>(&s.rt, "thisScene.getLayer('Cam').zoom === 8"));
+    }
+
+    #[test]
+    fn duplicate_layer_clones_hierarchy_and_respects_cap() {
+        let (sc, a) = fixture("dup_layer", serde_json::json!([
+            {"id": 10, "name": "root", "origin": "1 2 3", "alpha": 0.75, "text": {"value": "hello"}},
+            {"id": 11, "name": "child", "parent": 10, "origin": "4 5 6", "text": {"value": "world"}}
+        ]));
+        let mut rt = ScriptRuntime::new(&sc, &a).unwrap();
+        let _ = std::fs::remove_dir_all(&a.dir);
+        assert!(js::<bool>(&rt, "thisScene.duplicateLayer('missing') === null && thisScene.duplicateLayer(null) === null"));
+        assert!(js::<bool>(&rt, "(() => { globalThis.__globalScope = true; try { thisScene.duplicateLayer('root'); return false; } catch (e) { return e.message.includes('global scope'); } finally { globalThis.__globalScope = false; } })()"));
+
+        assert!(js::<bool>(&rt, "(() => {
+            const orig = thisScene.getLayer('root');
+            orig.origin = new Vec3(9, 8, 7);
+            const dup = thisScene.duplicateLayer(orig);
+            if (!dup || dup === orig || dup.id >= 0) return false;
+            const kids = dup.getChildren();
+            if (kids.length !== 1 || kids[0].id >= 0 || kids[0].getParent() !== dup) return false;
+            shared.dupId = dup.id;
+            shared.dupChildId = kids[0].id;
+            return engine.isObjectValid(dup) && dup.origin.x === 9 && dup.alpha === 0.75 && dup.text === 'hello' && kids[0].text === 'world' && thisScene.getLayerCount() === 4;
+        })()"));
+        let p = rt.tick(0.0, 0.016);
+        let dup_id = js::<i64>(&rt, "shared.dupId");
+        let child_id = js::<i64>(&rt, "shared.dupChildId");
+        assert_eq!(p.duplicated_layers, vec![
+            DuplicatedLayer { source_id: 10, id: dup_id, parent: None },
+            DuplicatedLayer { source_id: 11, id: child_id, parent: Some(dup_id) },
+        ]);
+
+        // Cap enforcement: MAX_DUPLICATED_LAYERS total duplicated nodes
+        let ok_count = js::<usize>(&rt, &format!("(() => {{ let n = 0; for (let i = 0; i < {MAX_DUPLICATED_LAYERS} + 20; i++) {{ if (thisScene.duplicateLayer('child') !== null) n++; }} return n; }})()"));
+        assert_eq!(ok_count, MAX_DUPLICATED_LAYERS - 2);
+        assert!(js::<bool>(&rt, "thisScene.duplicateLayer('child') === null"));
+    }
+
+    #[test]
+    fn extended_scene_properties_fog_gravity_wind_clear_and_sorting() {
+        let general = serde_json::json!({
+            "clearenabled": false,
+            "fogdistance": true,
+            "fogdistancecolor": "0.1 0.2 0.3",
+            "fogdistancestart": 10.0,
+            "fogdistanceend": 250.0,
+            "fogdistancestartdensity": 0.1,
+            "fogdistanceenddensity": 0.9,
+            "fogheight": true,
+            "fogheightcolor": "0.4 0.5 0.6",
+            "fogheightstart": -5.0,
+            "fogheightend": 50.0,
+            "fogheightstartdensity": 0.2,
+            "fogheightenddensity": 0.8,
+            "transparentsorting": true,
+            "gravitydirection": "0 -2 0",
+            "gravitystrength": 9.8,
+            "windenabled": true,
+            "winddirection": "1 0 0",
+            "windstrength": 2.5
+        });
+        let mut rt = general_scene("ext_scene_props", general, scene::PostProcessing::Enabled);
+        for check in [
+            "thisScene.clearenabled === false",
+            "thisScene.fogdistance === true && thisScene.fogheight === true",
+            "thisScene.fogdistancecolor instanceof Vec3 && Math.abs(thisScene.fogdistancecolor.x - 0.1) < 1e-4 && Math.abs(thisScene.fogdistancecolor.z - 0.3) < 1e-4",
+            "thisScene.fogdistancestart === 10 && thisScene.fogdistanceend === 250 && Math.abs(thisScene.fogdistancestartdensity - 0.1) < 1e-4 && Math.abs(thisScene.fogdistanceenddensity - 0.9) < 1e-4",
+            "thisScene.fogheightcolor instanceof Vec3 && Math.abs(thisScene.fogheightcolor.y - 0.5) < 1e-4 && thisScene.fogheightstart === -5 && thisScene.fogheightend === 50",
+            "Math.abs(thisScene.fogheightstartdensity - 0.2) < 1e-4 && Math.abs(thisScene.fogheightenddensity - 0.8) < 1e-4",
+            "thisScene.transparentsorting === true",
+            "thisScene.gravitydirection instanceof Vec3 && thisScene.gravitydirection.y === -2 && Math.abs(thisScene.gravitystrength - 9.8) < 1e-4",
+            "thisScene.windenabled === true && thisScene.winddirection instanceof Vec3 && thisScene.winddirection.x === 1 && thisScene.windstrength === 2.5",
+            "(() => { 'use strict'; try { thisScene.fogdistance = false; return false; } catch (_) { return thisScene.fogdistance === true; } })()",
+            "(() => { 'use strict'; try { thisScene.fogheight = false; return false; } catch (_) { return thisScene.fogheight === true; } })()",
+        ] {
+            assert!(js::<bool>(&rt, check), "{check}");
+        }
+        // No patches before writes
+        let idle = rt.tick(0.0, 0.016);
+        assert_eq!(idle.scene_clear_enabled, None);
+        assert_eq!(idle.scene_wind, None);
+        assert_eq!(idle.scene_gravity, None);
+        assert_eq!(idle.scene_fog, None);
+        assert_eq!(idle.scene_transparent_sorting, None);
+
+        // Mutate properties and reject NaN/invalid inputs
+        js::<bool>(&rt, "thisScene.clearenabled = true; thisScene.transparentsorting = false; thisScene.windenabled = false; thisScene.winddirection = new Vec3(0, 1, 0); thisScene.windstrength = 4; thisScene.windstrength = NaN; thisScene.gravitydirection = new Vec3(0, -1, 0); thisScene.gravitystrength = 3; thisScene.fogdistanceend = 500; thisScene.fogheightcolor = new Vec3(1, 0, 0); true");
+        let p = rt.tick(0.1, 0.016);
+        assert_eq!(p.scene_clear_enabled, Some(true));
+        assert_eq!(p.scene_transparent_sorting, Some(false));
+        assert_eq!(p.scene_wind, Some((false, [0.0, 1.0, 0.0], 4.0)));
+        assert_eq!(p.scene_gravity, Some(([0.0, -1.0, 0.0], 3.0)));
+        let fog = p.scene_fog.expect("fog patch");
+        assert!(fog.distance_enabled && fog.height_enabled);
+        assert_eq!(fog.distance_end, 500.0);
+        assert_eq!(fog.height_color, [1.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn light_layers_initialize_all_properties_and_emit_light_patches() {
+        let (sc, a) = fixture("light_layer", serde_json::json!([
+            {
+                "id": 20, "name": "Sun", "light": "lspot", "visible": true,
+                "color": "0.8 0.6 0.4", "origin": "1 2 3", "angles": "0 0 0",
+                "intensity": 4.5, "radius": 120.0, "exponent": 3.0,
+                "innercone": 15.0, "outercone": 45.0, "density": 2.5,
+                "volumetricsscattering": 0.75, "volumetricsexponent": 4.0, "distance": 250.0,
+                "cascadedistance0": 5.0, "cascadedistance1": 25.0, "cascadedistance2": 150.0,
+                "lightsourcesize": 0.5, "controlpoint": "2 3 4", "castvolumetrics": true
+            }
+        ]));
+        let mut rt = ScriptRuntime::new(&sc, &a).unwrap();
+        let _ = std::fs::remove_dir_all(&a.dir);
+        assert!(js::<bool>(&rt, "ILightLayer.TYPE_POINT === 'lpoint' && ILightLayer.TYPE_SPOT === 'lspot' && ILightLayer.TYPE_TUBE === 'ltube' && ILightLayer.TYPE_DIRECTIONAL === 'ldirectional'"));
+        assert!(js::<bool>(&rt, "(() => {
+            const L = thisScene.getLayer('Sun');
+            return L.light === 'lspot' && L.intensity === 4.5 && L.radius === 120 && L.exponent === 3
+                && L.innercone === 15 && L.outercone === 45 && L.density === 2.5
+                && Math.abs(L.volumetricsscattering - 0.75) < 1e-4 && L.volumetricsexponent === 4 && L.distance === 250
+                && L.cascadedistance0 === 5 && L.cascadedistance1 === 25 && L.cascadedistance2 === 150
+                && L.lightsourcesize === 0.5 && L.controlpoint instanceof Vec3 && L.controlpoint.x === 2 && L.controlpoint.z === 4
+                && L.castvolumetrics === true;
+        })()"));
+        assert!(rt.tick(0.0, 0.016).lights.is_empty(), "untouched light emits no patch");
+
+        // Mutate light properties & transform -> emits LightPatch with angles in radians
+        js::<bool>(&rt, "const L = thisScene.getLayer('Sun'); L.intensity = 8; L.radius = 200; L.innercone = 10; L.outercone = 60; L.color = new Vec3(1, 0.5, 0); L.origin = new Vec3(10, 20, 30); L.angles = new Vec3(0, 90, 0); L.castvolumetrics = false; L.intensity = NaN; true");
+        let p = rt.tick(0.1, 0.016);
+        assert_eq!(p.lights.len(), 1);
+        let lp = &p.lights[0];
+        assert_eq!(lp.id, 20);
+        assert_eq!((lp.intensity, lp.radius, lp.innercone, lp.outercone, lp.castvolumetrics), (8.0, 200.0, 10.0, 60.0, false));
+        assert_eq!((lp.color, lp.origin), ([1.0, 0.5, 0.0], [10.0, 20.0, 30.0]));
+        assert!((lp.angles[1] - std::f32::consts::FRAC_PI_2).abs() < 1e-4);
+        assert!(rt.tick(0.2, 0.016).lights.is_empty());
+    }
+
+    #[test]
+    fn particle_control_points_and_emit_particles_patch() {
+        let (sc, a) = fixture_with("particle_cp_emit", &[
+            ("particles/p.json", r#"{"maxcount": 100, "controlpoint": [{"id": 0, "flags": 0, "offset": "5 6 7"}]}"#),
+        ], serde_json::json!([
+            {"id": 30, "name": "sparks", "particle": "particles/p.json", "instanceoverride": {"controlpoint1": "10 20 30", "controlpointangle1": "0.1 0.2 0.3"}}
+        ]));
+        let mut rt = ScriptRuntime::new(&sc, &a).unwrap();
+        let _ = std::fs::remove_dir_all(&a.dir);
+        assert!(js::<bool>(&rt, "(() => {
+            const p = thisScene.getLayer('sparks');
+            const i = p.instance;
+            return i.controlpoint0 instanceof Vec3 && i.controlpoint0.x === 5 && i.controlpoint0.z === 7
+                && i.controlpoint1.x === 10 && i.controlpoint1.y === 20 && i.controlpoint1.z === 30
+                && Math.abs(i.controlpointangle1.x - 0.1) < 1e-4 && i.controlpoint7.x === 0 && i.controlpointangle7.z === 0;
+        })()"));
+        js::<bool>(&rt, "const p = thisScene.getLayer('sparks'); p.instance.controlpoint0 = new Vec3(1, 2, 3); p.instance.controlpointangle0 = new Vec3(0, 0, 1.5); p.instance.controlpoint2 = { x: NaN, y: 0, z: 0 }; p.emitParticles(); p.emitParticles(25); p.emitParticles(-5); p.emitParticles(NaN); true");
+        let p = rt.tick(0.1, 0.016);
+        assert_eq!(p.particle_cps, vec![ParticleCpPatch { id: 30, index: 0, pos: Some([1.0, 2.0, 3.0]), angle: Some([0.0, 0.0, 1.5]) }]);
+        assert_eq!(p.particle_emits, vec![(30, 26)]);
+        assert!(p.fx.is_empty(), "control points route to particle_cps rather than fx");
+
+        // Cap check on emitParticles
+        js::<bool>(&rt, "thisScene.getLayer('sparks').emitParticles(999999); true");
+        assert_eq!(rt.tick(0.2, 0.016).particle_emits, vec![(30, MAX_PARTICLE_EMIT)]);
+    }
+
+    #[test]
+    fn material_render_states_and_execute_material_function() {
+        let (sc, a) = fixture_with("mat_states_fn", &[
+            ("effects/fluid/effect.json", r#"{"passes": [{"material": "materials/fluid.json"}]}"#),
+            ("materials/fluid.json", r#"{"passes": [{"shader": "t", "blending": "screen", "colorwrite": "disabled", "depthtest": "enabled", "depthwrite": "enabled", "cullmode": "normal", "constantshadervalues": {"speed": 2}}]}"#),
+            ("models/i.json", r#"{"material": "materials/fluid.json"}"#),
+        ], serde_json::json!([
+            {"id": 40, "name": "img", "image": "models/i.json", "size": "8 8",
+                "alpha": {"value": 1, "script": "export function init(v) { shared.fx = thisLayer.getEffect('fluid'); shared.m = shared.fx.getMaterial(0); return v; }"},
+                "effects": [{"file": "effects/fluid/effect.json", "name": "fluid"}]}
+        ]));
+        let mut rt = ScriptRuntime::new(&sc, &a).unwrap();
+        let _ = std::fs::remove_dir_all(&a.dir);
+        assert!(js::<bool>(&rt, "IMaterial.BLEND_ADDITIVE === 'additive' && IMaterial.COLOR_WRITE_DISABLED === 'disabled' && IMaterial.DEPTH_TEST_ENABLED === 'enabled' && IMaterial.DEPTH_WRITE_DISABLED === 'disabled' && IMaterial.CULL_NO_CULL === 'nocull'"));
+        assert!(js::<bool>(&rt, "shared.m.blending === 'screen' && shared.m.colorwrite === 'disabled' && shared.m.depthtest === 'enabled' && shared.m.depthwrite === 'enabled' && shared.m.cullmode === 'normal'"));
+        js::<bool>(&rt, "shared.m.blending = IMaterial.BLEND_ADDITIVE; shared.m.colorwrite = IMaterial.COLOR_WRITE_ENABLED; shared.m.depthtest = IMaterial.DEPTH_TEST_DISABLED; shared.m.depthwrite = IMaterial.DEPTH_WRITE_DISABLED; shared.m.cullmode = IMaterial.CULL_NO_CULL; shared.m.blending = 123; shared.fx.executeMaterialFunction('clearVelocity'); shared.fx.executeMaterialFunction(''); shared.fx.executeMaterialFunction(42); true");
+        let p = rt.tick(0.1, 0.016);
+        assert!(p.fx.is_empty(), "IMaterial state writes must not leak into fx constants");
+        assert_eq!(p.material_states, vec![MaterialStatePatch {
+            obj_id: 40, fx_idx: 0, pass_idx: 0,
+            blending: "additive".into(), colorwrite: true, depthtest: false, depthwrite: false, cullmode: "nocull".into(),
+        }]);
+        assert_eq!(p.material_fn_calls, vec![MaterialFnCall { obj_id: 40, fx_idx: 0, function_name: "clearVelocity".into() }]);
+    }
+
+    #[test]
+    fn sound_layer_spatial_properties_attenuation_and_mindistance() {
+        let (sc, a) = fixture("sound_spatial", serde_json::json!([
+            {"id": 50, "name": "sfx", "sound": ["sounds/a.mp3"], "attenuation": 0.25, "mindistance": 150.0}
+        ]));
+        let mut rt = ScriptRuntime::new(&sc, &a).unwrap();
+        let _ = std::fs::remove_dir_all(&a.dir);
+        assert!(js::<bool>(&rt, "ISoundLayer.PLAYBACK_LOOP === 'loop' && ISoundLayer.PLAYBACK_RANDOM === 'random' && ISoundLayer.PLAYBACK_SINGLE === 'single'"));
+        assert!(js::<bool>(&rt, "const s = thisScene.getLayer('sfx'); s.attenuation === 0.25 && s.mindistance === 150"));
+        js::<bool>(&rt, "const s = thisScene.getLayer('sfx'); s.attenuation = 0.75; s.mindistance = 300; s.attenuation = NaN; true");
+        let p = rt.tick(0.1, 0.016);
+        assert!(p.sound_props.is_empty(), "spatial changes do not emit core SoundPatch");
+        assert_eq!(p.sound_spatial, vec![(50, 0.75, 300.0)]);
+    }
+
+    #[test]
+    fn text_layer_extended_style_properties() {
+        let (sc, a) = fixture("text_style", serde_json::json!([
+            {
+                "id": 60, "name": "title", "text": {"value": "Hi"},
+                "font": "fonts/custom.ttf", "depthtest": "enabled", "backgroundbrightness": 1.5,
+                "spacing": "2 4", "msdf": true, "outline": true, "blur": true, "dropshadow": true,
+                "outlinethickness": 3.0, "outlinecolor": "1 0 0", "blursize": 2.5,
+                "dropshadowsize": 4.0, "dropshadowopacity": 0.75, "dropshadowcolor": "0 0 1", "dropshadowoffset": "5 -3"
+            }
+        ]));
+        let mut rt = ScriptRuntime::new(&sc, &a).unwrap();
+        let _ = std::fs::remove_dir_all(&a.dir);
+        assert!(js::<bool>(&rt, "ITextLayer.DEPTH_TEST_ENABLED === 'enabled' && ITextLayer.HORIZONTAL_ALIGN_LEFT === 'left' && ITextLayer.ANCHOR_TOP_LEFT === 'topleft'"));
+        assert!(js::<bool>(&rt, "(() => {
+            const t = thisScene.getLayer('title');
+            return t.depthtest === 'enabled' && t.font === 'fonts/custom.ttf' && t.backgroundbrightness === 1.5
+                && t.spacing instanceof Vec2 && t.spacing.x === 2 && t.spacing.y === 4
+                && t.msdf === true && t.outline === true && t.blur === true && t.dropshadow === true
+                && t.outlinethickness === 3 && t.outlinecolor instanceof Vec3 && t.outlinecolor.x === 1
+                && t.blursize === 2.5 && t.dropshadowsize === 4 && t.dropshadowopacity === 0.75
+                && t.dropshadowcolor instanceof Vec3 && t.dropshadowcolor.z === 1
+                && t.dropshadowoffset instanceof Vec2 && t.dropshadowoffset.x === 5 && t.dropshadowoffset.y === -3;
+        })()"));
+        js::<bool>(&rt, "const t = thisScene.getLayer('title'); t.outline = false; t.outlinethickness = 6; t.outlinecolor = new Vec3(0, 1, 0); t.dropshadowoffset = new Vec2(1, 2); t.font = 'fonts/new.ttf'; true");
+        let p = rt.tick(0.1, 0.016);
+        assert!(p.texts.is_empty(), "style-only edits do not trigger layout TextPatch");
+        assert_eq!(p.text_styles.len(), 1);
+        let ts = &p.text_styles[0];
+        assert_eq!((ts.id, ts.outline, ts.outlinethickness, ts.outlinecolor, ts.dropshadowoffset, ts.font.as_str()), (60, false, 6.0, [0.0, 1.0, 0.0], [1.0, 2.0], "fonts/new.ttf"));
+    }
+
+    #[test]
+    fn layer_base_attachments_path_sortorder_and_disablepropagation() {
+        let (sc, a) = fixture("layer_base_ext", serde_json::json!([
+            {
+                "id": 70, "name": "a", "origin": "10 20 30", "angles": "0 0 1.5707964", "scale": "2 2 2",
+                "pathfollow": true, "pathprogress": 0.25, "pathalign": true, "sortorder": 0, "disablepropagation": false,
+                "attachments": [{"name": "tip", "origin": "5 0 0", "angles": "0 0 0"}],
+                "text": {"value": "a"}
+            },
+            {"id": 71, "name": "b", "sortorder": 0, "text": {"value": "b"}},
+            {"id": 72, "name": "c", "sortorder": 0, "text": {"value": "c"}}
+        ]));
+        let mut rt = ScriptRuntime::new(&sc, &a).unwrap();
+        let _ = std::fs::remove_dir_all(&a.dir);
+        assert!(js::<bool>(&rt, "(() => {
+            const a = thisScene.getLayer('a');
+            const tipOrigin = a.getAttachmentOrigin('tip');
+            const missOrigin = a.getAttachmentOrigin('missing');
+            const missAngles = a.getAttachmentAngles('missing');
+            return a.getAttachmentIndex('tip') === 0 && a.getAttachmentIndex('missing') === -1
+                && a.getAttachmentMatrix('tip') instanceof Mat4
+                && Math.abs(tipOrigin.x - 10) < 1e-3 && Math.abs(tipOrigin.y - 30) < 1e-3 && Math.abs(tipOrigin.z - 30) < 1e-3
+                && Math.abs(missOrigin.x - 10) < 1e-3 && Math.abs(missOrigin.y - 20) < 1e-3
+                && Math.abs(missAngles.z - 90) < 1e-2
+                && a.pathfollow === true && a.pathprogress === 0.25 && a.pathalign === true && a.disablepropagation === false;
+        })()"));
+        js::<bool>(&rt, "const a = thisScene.getLayer('a'); a.sortorder = 10; a.pathprogress = 0.75; a.pathfollow = false; a.disablepropagation = true; true");
+        let p = rt.tick(0.1, 0.016);
+        assert_eq!(p.order, Some(vec![71, 72, 70]), "sortorder syncs layer draw order");
+        assert_eq!(p.disable_propagation, vec![(70, true)]);
+        assert_eq!(js::<i32>(&rt, "thisScene.getLayerIndex('a')"), 2);
+    }
+
+    #[test]
+    fn sprite_layer_properties_and_patch() {
+        let (sc, a) = fixture("sprite_layer", serde_json::json!([
+            {
+                "id": 80, "name": "glow", "sprite": "materials/glow.json",
+                "size": 64.0, "pivot": "0.25 0.75", "brightness": 2.0,
+                "orientation": 1, "axis": "0 0 1", "rotation": 45.0, "occlusiontestscale": 1.5
+            }
+        ]));
+        let mut rt = ScriptRuntime::new(&sc, &a).unwrap();
+        let _ = std::fs::remove_dir_all(&a.dir);
+        assert!(js::<bool>(&rt, "(() => {
+            const sp = thisScene.getLayer('glow');
+            return sp.size === 64 && sp.pivot instanceof Vec2 && sp.pivot.x === 0.25 && sp.pivot.y === 0.75
+                && sp.brightness === 2 && sp.orientation === 1 && sp.axis instanceof Vec3 && sp.axis.z === 1
+                && sp.rotation === 45 && sp.occlusiontestscale === 1.5;
+        })()"));
+        js::<bool>(&rt, "const sp = thisScene.getLayer('glow'); sp.pivot = new Vec2(0.5, 0.5); sp.brightness = 3.5; sp.orientation = 2; sp.occlusiontestscale = 0.5; true");
+        let p = rt.tick(0.1, 0.016);
+        assert_eq!(p.sprites, vec![SpritePatch {
+            id: 80, size: 64.0, pivot: [0.5, 0.5], brightness: 3.5, orientation: 2, axis: [0.0, 0.0, 1.0], rotation: 45.0, occlusiontestscale: 0.5,
+        }]);
+    }
+
+    #[test]
+    fn bonus_cursor_hitbox_animation_lifecycle_policy_and_video_texture() {
+        let (sc, a) = fixture("bonus_apis", serde_json::json!([
+            {
+                "id": 90, "name": "hero",
+                "text": {"value": "x", "script": "
+                    export function cursorDown(e) { shared.hb = e.hitBox; }
+                    export function animationEvent(e, v) { (shared.animLog ??= []).push([e.name, e.lifecycle, e.statemachine, 'frame' in e].join(':')); return v; }
+                "},
+                "animationlayers": [{
+                    "name": "locomotion", "fps": 30, "frameCount": 60,
+                    "statemachine": "MainSM", "state": "idle", "targets": ["idle", "run"]
+                }]
+            }
+        ]));
+        let mut rt = ScriptRuntime::new(&sc, &a).unwrap();
+        let _ = std::fs::remove_dir_all(&a.dir);
+
+        // CursorEvent.hitBox
+        rt.cursor_with_hitbox([1.0, 2.0], [10.0, 20.0], true, &[("cursorDown", 90, [0.5, 0.5], Some("head_bone"))]);
+        assert_eq!(js::<String>(&rt, "shared.hb"), "head_bone");
+
+        // IAnimationTargetRequestOptions.policy & AnimationEvent.lifecycle/statemachine
+        assert!(js::<bool>(&rt, "IAnimationLayer.REQUEST_POLICY_QUEUE === 'queue' && IAnimationLayer.REQUEST_POLICY_FORCE === 'force'"));
+        assert!(js::<bool>(&rt, "(() => {
+            const al = thisScene.getLayer('hero').getAnimationLayer('locomotion');
+            if (!al) return false;
+            const bad = al.requestTarget('run', { policy: 'invalid' });
+            const ok = al.requestTarget('run', { policy: IAnimationLayer.REQUEST_POLICY_FORCE, blend: 0.25 });
+            return bad === false && ok === true && al.getState() === 'run' && al.getTarget() === 'run';
+        })()"));
+        assert_eq!(js::<String>(&rt, "shared.animLog.join('|')"), "idle:exit:MainSM:false|run:enter:MainSM:false");
+        let p = rt.tick(0.0, 0.016);
+        assert_eq!(p.anim_target_requests, vec![AnimTargetRequest {
+            obj_id: 90, anim_idx: 0, target: "run".into(), policy: "force".into(), blend: Some(0.25),
+        }]);
+
+        // IVideoTexture: getCurrentTime, setCurrentTime, addEndedCallback
+        rt.set_video_textures(&[(90, 2.0)]);
+        assert!(js::<bool>(&rt, "(() => {
+            const vt = thisScene.getLayer('hero').getVideoTexture();
+            shared.ended = 0;
+            vt.addEndedCallback(() => { shared.ended += 1; });
+            vt.loop = false;
+            vt.setCurrentTime(1.5);
+            return vt.duration === 2 && Math.abs(vt.getCurrentTime() - 1.5) < 1e-4 && vt.isPlaying();
+        })()"));
+        let p2 = rt.tick(0.6, 0.6);
+        assert!(p2.video_cmds.contains(&(90, VideoCmd::Loop(false))));
+        assert!(p2.video_cmds.contains(&(90, VideoCmd::Seek(1.5))));
+        assert_eq!(js::<i32>(&rt, "shared.ended"), 1);
+        assert!(js::<bool>(&rt, "!thisScene.getLayer('hero').getVideoTexture().isPlaying() && thisScene.getLayer('hero').getVideoTexture().getCurrentTime() === 2"));
     }
 }
