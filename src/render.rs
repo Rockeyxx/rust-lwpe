@@ -6,7 +6,7 @@ use crate::mdl;
 use crate::media::{self, MediaEvent, MediaInfo};
 use crate::particles::{self, Inst, ParticleEvent, Sim};
 use crate::scene::{self, Assets, Blend, Bloom, HdrBloom, Layer, Light, LightKind, Material, ModelMesh, ParticleChild, ParticleChildKind, Scene, ShadowQuality, Xform};
-use crate::script::{LightPatch, MODEL_VERTEX_FLOATS, ModelLayer, ScriptPatch, ScriptRuntime, SoundCmd, SoundPatch, VideoCmd};
+use crate::script::{AnimPatch, LightPatch, MODEL_VERTEX_FLOATS, ModelLayer, ScriptPatch, ScriptRuntime, SoundCmd, SoundPatch, VideoCmd};
 use crate::shader::{self, CompiledShader, ShadowMaps, UboField, UniformTy};
 use crate::tex::{self, Format, TextureResolution};
 use crate::text;
@@ -2226,6 +2226,9 @@ impl Renderer {
                             v.elapsed = pos;
                             v.source = src;
                             v.cached = true;
+                            if (v.paused || v.rate <= 0.0) && !v.needs_frame {
+                                v.st.player.drawn.store(0, Ordering::Relaxed);
+                            }
                             eprintln!("rust-lwpe: video texture now plays from {}", cache.display());
                         }
                         Err(e) => eprintln!("rust-lwpe: cached video texture: {e}"),
@@ -2262,6 +2265,9 @@ impl Renderer {
             let fresh = unsafe { upload_frame(d, cb, &mut v.st) };
             if fresh {
                 v.needs_frame = false;
+                if v.paused || v.rate <= 0.0 {
+                    v.st.player.drawn.store(0, Ordering::Relaxed);
+                }
             }
             if !fresh && v.ready {
                 continue;
@@ -3448,10 +3454,8 @@ impl Renderer {
 
     fn hit_box(&self, di: usize) -> Option<(Mat4, [f32; 2], bool)> {
         match &self.draws[di] {
-            Draw::ImageLayer { world_visible: true, perspective, passes, .. } => {
-                passes.first().map(|p| (self.par_shift(di) * p.model * self.anchor_shift(di), p.size, *perspective))
-            }
-            _ => None,
+            Draw::ImageLayer { perspective, passes, .. } => passes.first().map(|p| (self.par_shift(di) * p.model * self.anchor_shift(di), p.size, *perspective)),
+            Draw::Particles { .. } => None,
         }
     }
 
@@ -3607,19 +3611,6 @@ impl Renderer {
                 self.disable_propagation.remove(&id);
             }
         }
-        for lp in &patch.lights {
-            let (parent, orig_scale) = self.meta_state.get(&lp.id).map_or((None, [1.0; 3]), |m| (m.0, m.2.scale));
-            let local_xf = Xform { origin: lp.origin, scale: orig_scale, angle: lp.angles[2], angles: lp.angles };
-            if let Some(meta) = self.meta_state.get_mut(&lp.id) {
-                meta.1 = lp.visible;
-                meta.2 = local_xf;
-            }
-            let (wvis, wxf) = self.resolve_meta(parent, lp.visible, local_xf);
-            if let Some(l) = self.lights.iter_mut().find(|l| l.id == lp.id) {
-                apply_light_patch(l, lp, wvis, wxf, self.ortho);
-                lights_dirty = true;
-            }
-        }
         for cp in &patch.particle_cps {
             for &di in self.draws_by_id.get(&cp.id).into_iter().flatten() {
                 if let Draw::Particles { state, .. } = &mut self.draws[di] {
@@ -3667,7 +3658,7 @@ impl Renderer {
                             v.seek = pos;
                             v.elapsed = pos;
                             v.ended_fired = false;
-                            v.needs_frame = true;
+                            v.needs_frame = v.rate > 0.0;
                             reopen.insert(vi, pos);
                         }
                         VideoCmd::Rate(r) => {
@@ -3696,6 +3687,8 @@ impl Renderer {
                         v.st.last_seq = 0;
                         if v.needs_frame {
                             v.st.player.drawn.store(video::now_ms(), Ordering::Relaxed);
+                        } else if v.paused || v.rate <= 0.0 {
+                            v.st.player.drawn.store(0, Ordering::Relaxed);
                         }
                     }
                 }
@@ -3844,6 +3837,20 @@ impl Renderer {
             rt.set_text_sizes(&text_sizes);
         }
 
+        for lp in &patch.lights {
+            let (parent, orig_scale) = self.meta_state.get(&lp.id).map_or((None, [1.0; 3]), |m| (m.0, m.2.scale));
+            let local_xf = Xform { origin: lp.origin, scale: orig_scale, angle: lp.angles[2], angles: lp.angles };
+            if let Some(meta) = self.meta_state.get_mut(&lp.id) {
+                meta.1 = lp.visible;
+                meta.2 = local_xf;
+            }
+            let (wvis, wxf) = self.resolve_meta(parent, lp.visible, local_xf);
+            if let Some(l) = self.lights.iter_mut().find(|l| l.id == lp.id) {
+                apply_light_patch(l, lp, wvis, wxf, self.ortho);
+                lights_dirty = true;
+            }
+        }
+
         if lights_dirty && !self.ubo_ptr.is_null() {
             let u = shader::light_uniforms(&self.lights, &self.shadow_maps);
             for dr in &self.draws {
@@ -3953,22 +3960,7 @@ impl Renderer {
                         for p in passes.iter_mut() {
                             if let Some(rig) = &mut p.rig {
                                 if let Some(al) = rig.layers.get_mut(ap.anim_idx) {
-                                    if let Some(r) = ap.rate { al.rate = r; }
-                                    if let Some(b) = ap.blend { al.blend = b; }
-                                    if let Some(v) = ap.visible { al.visible = v; }
-                                    if let Some(a) = ap.additive { al.additive = a; }
-                                    if ap.playing.is_some() || ap.reset {
-                                        if !al.clock_active {
-                                            al.elapsed = self.last_time * al.rate;
-                                            al.clock_active = true;
-                                        }
-                                        if ap.reset {
-                                            al.elapsed = 0.0;
-                                            al.paused = true;
-                                        } else if let Some(playing) = ap.playing {
-                                            al.paused = !playing;
-                                        }
-                                    }
+                                    apply_anim_patch(al, ap, self.last_time);
                                 }
                             }
                         }
@@ -4769,8 +4761,13 @@ impl Renderer {
                         if persp { layer_local_persp(ndc, persp_vp * m, s) } else { layer_local(world, m, s) }
                     })
                 };
+                let is_visible = |id: i64| {
+                    self.draws_by_id
+                        .get(&id)
+                        .is_some_and(|idxs| idxs.iter().any(|&di| matches!(self.draws[di], Draw::ImageLayer { world_visible: true, .. })))
+                };
                 let hits: Vec<i64> = match self.pointer {
-                    Some(_) => filter_cursor_hits(&self.draw_id, &self.disable_propagation, |id| rt.takes_cursor(id), |id| local(id, None).is_some()),
+                    Some(_) => filter_cursor_hits(&self.draw_id, &self.disable_propagation, |id| rt.takes_cursor(id), |id| local(id, None).is_some(), is_visible),
                     None => vec![],
                 };
                 let evs: Vec<_> = cursor_events(&mut cursor, &hits, self.pointer_down, pointer != pointer_last)
@@ -5457,12 +5454,43 @@ fn apply_light_patch(l: &mut Light, lp: &LightPatch, wvis: bool, wxf: Xform, ort
     l.cascades = lp.cascades;
 }
 
-/// Collect cursor-hit layer IDs top-to-bottom, stopping propagation behind any hit layer with `disablepropagation`.
+/// Apply an `AnimPatch` (`rate`/`blend`/`visible`/`additive`/`play`/`pause`/`stop`) to a puppet/model `AnimLayer`.
+fn apply_anim_patch(al: &mut mdl::AnimLayer, ap: &AnimPatch, scene_time: f32) {
+    if let Some(r) = ap.rate {
+        al.rate = r;
+    }
+    if let Some(b) = ap.blend {
+        al.blend = b;
+    }
+    if let Some(v) = ap.visible {
+        al.visible = v;
+    }
+    if let Some(a) = ap.additive {
+        al.additive = a;
+    }
+    if ap.playing.is_some() || ap.reset {
+        if !al.clock_active {
+            al.elapsed = scene_time * al.rate;
+            al.clock_active = true;
+        }
+        if ap.reset {
+            al.elapsed = 0.0;
+        }
+        if let Some(playing) = ap.playing {
+            al.paused = !playing;
+        } else if ap.reset {
+            al.paused = true;
+        }
+    }
+}
+
+/// Collect cursor-hit layer IDs top-to-bottom, stopping propagation behind any visible hit layer with `disablepropagation`.
 fn filter_cursor_hits(
     draw_ids: &[i64],
     disable_prop: &HashSet<i64>,
     mut takes: impl FnMut(i64) -> bool,
     mut hits_box: impl FnMut(i64) -> bool,
+    mut is_visible: impl FnMut(i64) -> bool,
 ) -> Vec<i64> {
     let mut hits = Vec::new();
     for &id in draw_ids.iter().rev() {
@@ -5472,7 +5500,7 @@ fn filter_cursor_hits(
         if takes(id) && !hits.contains(&id) {
             hits.push(id);
         }
-        if disable_prop.contains(&id) {
+        if disable_prop.contains(&id) && is_visible(id) {
             break;
         }
     }
@@ -8379,14 +8407,34 @@ mod tests {
     fn filter_cursor_hits_stops_behind_disable_propagation() {
         let mut block = std::collections::HashSet::new();
         block.insert(2);
-        // Draw order bottom-to-top: 1, 2 (blocks), 3
-        let hits = super::filter_cursor_hits(&[1, 2, 3], &block, |_| true, |id| id != 3);
-        assert_eq!(hits, vec![2], "layer 2 absorbs cursor and hides layer 1 behind it");
-        // Even if layer 2 has no cursor listener itself, disablepropagation still shields layer 1 behind it.
-        let shielded = super::filter_cursor_hits(&[1, 2], &block, |id| id == 1, |_| true);
+        // Draw order bottom-to-top: 1, 2 (blocks when visible), 3
+        let hits = super::filter_cursor_hits(&[1, 2, 3], &block, |_| true, |id| id != 3, |_| true);
+        assert_eq!(hits, vec![2], "visible layer 2 absorbs cursor and hides layer 1 behind it");
+        // Even if visible layer 2 has no cursor listener itself, disablepropagation shields layer 1 behind it.
+        let shielded = super::filter_cursor_hits(&[1, 2], &block, |id| id == 1, |_| true, |_| true);
         assert!(shielded.is_empty());
+        // A hidden layer with disablepropagation still receives its own cursor hits (like 2955378002)
+        // but does NOT block layers behind it.
+        let hidden_block = super::filter_cursor_hits(&[1, 2], &block, |_| true, |_| true, |id| id != 2);
+        assert_eq!(hidden_block, vec![2, 1]);
         // If layer 2 does not cover the cursor, layer 1 still gets the hit.
-        let miss = super::filter_cursor_hits(&[1, 2], &block, |_| true, |id| id == 1);
+        let miss = super::filter_cursor_hits(&[1, 2], &block, |_| true, |id| id == 1, |_| true);
         assert_eq!(miss, vec![1]);
+    }
+
+    #[test]
+    fn apply_anim_patch_supports_pause_stop_and_same_tick_restart() {
+        let mut al = crate::mdl::AnimLayer { anim_id: 1, blend: 1.0, rate: 2.0, additive: false, visible: true, paused: false, elapsed: 0.0, clock_active: false };
+        let base = |playing, reset| crate::script::AnimPatch { obj_id: 1, anim_idx: 0, rate: None, blend: None, visible: None, additive: None, playing, reset };
+        // Pause freezes at scene_time * rate
+        super::apply_anim_patch(&mut al, &base(Some(false), false), 3.0);
+        assert_eq!((al.clock_active, al.paused, al.elapsed), (true, true, 6.0));
+        // Same-tick stop() + play() resets elapsed to 0 and keeps playing (paused = false)
+        super::apply_anim_patch(&mut al, &base(Some(true), true), 5.0);
+        assert_eq!((al.clock_active, al.paused, al.elapsed), (true, false, 0.0));
+        // Standalone stop() resets elapsed to 0 and pauses
+        al.elapsed = 4.0;
+        super::apply_anim_patch(&mut al, &base(Some(false), true), 7.0);
+        assert_eq!((al.paused, al.elapsed), (true, 0.0));
     }
 }

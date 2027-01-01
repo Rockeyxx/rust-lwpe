@@ -7970,6 +7970,10 @@ export function cameraEvent(e, v) { (shared.log ??= []).push(e.type.replace('pat
         assert!(js::<bool>(&rt, "thisScene.getLayer('hero').getAnimationLayer(0).stop(); true"));
         let p_stop = rt.tick(0.9, 0.016);
         assert_eq!((p_stop.anims[0].playing, p_stop.anims[0].reset), (Some(false), true));
+        // Same-tick stop() + play() restart idiom must emit reset=true AND playing=true.
+        assert!(js::<bool>(&rt, "const al = thisScene.getLayer('hero').getAnimationLayer(0); al.stop(); al.play(); al.isPlaying()"));
+        let p_restart = rt.tick(1.0, 0.016);
+        assert_eq!((p_restart.anims[0].playing, p_restart.anims[0].reset), (Some(true), true));
 
         // Renderer-managed video clock does not double-fire ended callbacks across tick() + sync_video_time().
         rt.set_video_textures_managed(&[(90, 2.0)]);
