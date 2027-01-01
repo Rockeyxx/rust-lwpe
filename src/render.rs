@@ -780,8 +780,13 @@ fn particle_cursor_local(
     if vp.determinant().abs() <= 1e-12 {
         return None;
     }
-    let w = vp.inverse().project_point3(Vec3::new(ndc[0], ndc[1], 0.0));
-    let world_pt = Vec3::new(w.x, w.y, 0.0);
+    let world_pt = if is_tipped(&vp) {
+        let [x, y] = unproject_z0(ndc, flat_view(vp))?;
+        Vec3::new(x, y, 0.0)
+    } else {
+        let w = vp.inverse().project_point3(Vec3::new(ndc[0], ndc[1], 0.0));
+        Vec3::new(w.x, w.y, 0.0)
+    };
     let mut to_world = xform_2d_mat(xform.origin, xform.angle, xform.scale);
     if let Some((false, cxf, anchor)) = event_frame {
         let off = [anchor[0] + cxf.origin[0], anchor[1] + cxf.origin[1], anchor[2] + cxf.origin[2]];
@@ -858,6 +863,65 @@ pub fn strip_layout(blits: &[([i32; 4], [i32; 4])]) -> ([u32; 2], Vec<[i32; 2]>)
 fn scene_camera(scene: [f32; 2], zoom: f32, shake: [f32; 2]) -> Mat4 {
     let c = Vec3::new(scene[0] / 2.0, scene[1] / 2.0, 0.0);
     Mat4::from_translation(c) * Mat4::from_scale(Vec3::new(zoom, zoom, 1.0)) * Mat4::from_translation(-c - Vec3::new(shake[0], shake[1], 0.0))
+}
+
+/// The view of a 2D scene whose camera does not look straight down -Z with +Y up: its axes in the scene, and the
+/// camera's z. WE draws 2D scenes through a full look-at too (2.9.74 `0x14017c560`, `0x14017c800`), so the scene turns the
+/// other way than the camera, around the place the camera is at. At `camera.eye` 0 0 that is the lower left corner.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ViewTurn {
+    right: Vec3,
+    up: Vec3,
+    back: Vec3,
+    z: f32,
+}
+
+impl ViewTurn {
+    /// None for a straight view, which needs no turn.
+    fn of(cam: &scene::Camera) -> Option<ViewTurn> {
+        let f = (Vec3::from(cam.center) - Vec3::from(cam.eye)).normalize();
+        let right = f.cross(Vec3::from(cam.up)).normalize();
+        let up = right.cross(f);
+        // by direction, since normalizing can leave a length just off 1
+        let straight = right.x > 0.0 && up.y > 0.0 && [right.y, right.z, up.x, up.z] == [0.0; 4];
+        (!straight).then_some(ViewTurn { right, up, back: -f, z: cam.eye[2] })
+    }
+
+    /// Scene space to view space, for a camera at `at`. Depth stays measured from z = 0, as in a straight view.
+    fn matrix(&self, at: [f32; 2]) -> Mat4 {
+        let (r, u, b, eye) = (self.right, self.up, self.back, Vec3::new(at[0], at[1], self.z));
+        Mat4::from_cols(
+            Vec4::new(r.x, u.x, b.x, 0.0),
+            Vec4::new(r.y, u.y, b.y, 0.0),
+            Vec4::new(r.z, u.z, b.z, 0.0),
+            Vec4::new(-eye.dot(r), -eye.dot(u), 0.0, 1.0),
+        )
+    }
+}
+
+/// `scene_camera` for a camera at `at` that may be turned.
+fn turned_scene_camera(scene: [f32; 2], zoom: f32, turn: Option<&ViewTurn>, at: [f32; 2]) -> Mat4 {
+    match turn {
+        Some(t) => scene_camera(scene, zoom, [0.0; 2]) * t.matrix(at),
+        None => scene_camera(scene, zoom, at),
+    }
+}
+
+/// What goes between `model_view_proj_3d` and the scene when the 2D camera at `at` is turned: that matrix moves the
+/// scene by `-at` itself, which here happens in view space (WE 2.9.23 `0x140176a70`).
+fn turned_persp(turn: &ViewTurn, at: [f32; 2]) -> Mat4 {
+    Mat4::from_translation(Vec3::new(at[0], at[1], 0.0)) * turn.matrix(at)
+}
+
+/// Whether the 2D view `vp` tips the scene plane, so that x and y reach into clip depth.
+fn is_tipped(vp: &Mat4) -> bool {
+    let depth = vp.row(2);
+    depth.x != 0.0 || depth.y != 0.0
+}
+
+/// `vp` for layers without depth, which the near and far planes must not cut when the view is tipped.
+fn flat_view(vp: Mat4) -> Mat4 {
+    if is_tipped(&vp) { Mat4::from_scale(Vec3::new(1.0, 1.0, 0.0)) * vp } else { vp }
 }
 
 /// WE's camera shake for orthographic scenes (wallpaper64.exe 0x140199580): the camera offset in scene pixels.
@@ -1127,6 +1191,8 @@ pub struct Renderer {
     fade_alpha: f32,
     /// Where a camera path or camera layer moved the camera of a 2D scene, in scene pixels.
     pan: [f32; 2],
+    /// How it turned the view.
+    turn: Option<ViewTurn>,
     camera_layer_frame: Option<crate::camera_path::CameraFrame>,
     parallax_cam: [f32; 2],
     depth: HashMap<i64, [f32; 2]>,
@@ -1378,6 +1444,7 @@ impl Renderer {
                 fade_color: crate::camera_path::fade_color(crate::camera_path::DEFAULT_FADE_TINT),
                 fade_alpha: 0.0,
                 pan: [0.0; 2],
+                turn: None,
                 camera_layer_frame: None,
                 parallax_cam: [960.0, 540.0],
                 depth: HashMap::new(),
@@ -1682,6 +1749,7 @@ impl Renderer {
         self.fade_color = crate::camera_path::fade_color(sc.scheme_color);
         self.fade_alpha = 0.0;
         self.pan = [0.0; 2];
+        self.turn = None;
         self.camera_layer_frame = None;
         if sc.camera_fade && self.camera_rig.is_some() {
             let set = unsafe { d.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(self.pool).set_layouts(&[self.fx_set_layout]))?[0] };
@@ -3180,6 +3248,7 @@ impl Renderer {
         self.fade_set = vk::DescriptorSet::null();
         self.fade_alpha = 0.0;
         self.pan = [0.0; 2];
+        self.turn = None;
         self.camera_layer_frame = None;
         self.sound_cmds.clear();
         self.sound_props.clear();
@@ -3203,8 +3272,11 @@ impl Renderer {
             }
             None => {
                 let (cam, eye) = model_view_proj_3d(self.scene_size, out_sz, self.persp_fov, self.zoom, shake);
-                let vp = place_n * cam;
-                PerspView { vp, face: vp, eye, right: Vec3::X, up: Vec3::Y }
+                let face = place_n * cam;
+                match &self.turn {
+                    Some(t) => PerspView { vp: face * turned_persp(t, [shake[0], shake[1]]), face, eye, right: t.right, up: t.up },
+                    None => PerspView { vp: face, face, eye, right: Vec3::X, up: Vec3::Y },
+                }
             }
         }
     }
@@ -3293,6 +3365,7 @@ impl Renderer {
         } else {
             self.zoom = frame.zoom.unwrap_or(self.scene_zoom);
             self.pan = frame.camera.map_or([0.0; 2], |c| [c.eye[0], c.eye[1]]);
+            self.turn = frame.camera.as_ref().and_then(ViewTurn::of);
         }
         self.fade_alpha = frame.fade_alpha;
     }
@@ -3306,7 +3379,7 @@ impl Renderer {
         let tod = Some(crate::playlist::today() as f32);
         if self.scripts.is_none() {
             if let Some(rig) = self.camera_rig.as_mut() {
-                rig.sync_visibility(&self.meta_state);
+                rig.sync_layers(&self.meta_state);
                 let frame = if advance { rig.step_with_tod(dt, tod) } else { rig.sample_current() };
                 self.apply_camera_frame(frame);
             }
@@ -3320,6 +3393,7 @@ impl Renderer {
             self.zoom = self.scene_zoom;
             self.fade_alpha = 0.0;
             self.pan = [0.0; 2];
+            self.turn = None;
         }
     }
 
@@ -3370,6 +3444,11 @@ impl Renderer {
             }
         }
         self.camera_layer_frame = patch.camera_layer;
+        if let Some(rig) = self.camera_rig.as_mut() {
+            for c in &patch.cameras {
+                rig.set_lens(c.id, c.fov, c.zoom);
+            }
+        }
         let mut dirty_ids: Vec<i64> = Vec::with_capacity(patch.layers.len() + patch.parents.len());
         let mut lights_dirty = false;
         if let Some(order) = &patch.order {
@@ -4479,7 +4558,7 @@ impl Renderer {
         let strip = self.strip(gpu, full, rect);
         self.update_video_texs(gpu, cb);
         let d = &gpu.device;
-        let view_proj = place_n * cover(self.scene_size, out_sz) * scene_camera(self.scene_size, self.zoom, shake_xy);
+        let view_proj = place_n * cover(self.scene_size, out_sz) * turned_scene_camera(self.scene_size, self.zoom, self.turn.as_ref(), shake_xy);
         self.last_view = Some(LastView { rect, out_sz, place_n, view_proj, persp_shake });
         let (scene_img, scene_view) = self.scene_fb.as_ref().map_or((swap_image, swap_view), |t| (t.image, t.view));
         let (draw_img, draw_view) = self.msaa_color_fb.as_ref().filter(|_| msaa_active).map_or((scene_img, scene_view), |t| (t.image, t.view));
@@ -5438,12 +5517,12 @@ fn particle_lighting_view(
             (ortho_depth() * vp * model, model)
         } else {
             let flat_model = Mat4::from_translation(Vec3::from(x.origin)) * Mat4::from_rotation_z(x.angle) * Mat4::from_scale(Vec3::from(x.scale));
-            (vp * Mat4::from_scale(Vec3::new(1.0, 1.0, 0.0)) * flat_model, flat_model)
+            (flat_view(vp) * Mat4::from_scale(Vec3::new(1.0, 1.0, 0.0)) * flat_model, flat_model)
         };
         ParticleView {
             mvp,
             model: lit_model,
-            face_vp: vp,
+            face_vp: if is_tipped(&vp) { persp.face } else { vp },
             face_model: lit_model,
             eye: ortho_eye,
             orient_right: Vec3::X,
@@ -5460,7 +5539,7 @@ fn particle_mvp(scene: [f32; 2], out: [f32; 2], n: Mat4, view_proj: Mat4, fov: f
         n * persp_mvp_shaken(scene, out, fov, persp_shake, x)
     } else {
         let model = Mat4::from_translation(Vec3::from(x.origin)) * Mat4::from_rotation_z(x.angle) * Mat4::from_scale(Vec3::from(x.scale));
-        view_proj * Mat4::from_scale(Vec3::new(1.0, 1.0, 0.0)) * model
+        flat_view(view_proj) * Mat4::from_scale(Vec3::new(1.0, 1.0, 0.0)) * model
     }
 }
 
@@ -5552,13 +5631,14 @@ struct PerspView {
 /// What a layer's pass draws through: world to clip space, the matrix its front face comes from, and the shader's eye.
 /// `vp` is the 2D camera with the layer's parallax `par` already in it.
 fn layer_view(perspective: bool, is_model: bool, vp: Mat4, par: Mat4, persp: &PerspView, ortho_eye: Vec3) -> (Mat4, Mat4, Vec3) {
+    let tipped = is_tipped(&vp);
     match (perspective, is_model) {
         (true, _) => (persp.vp * par, persp.face, persp.eye),
         (false, true) => {
             let vp = ortho_depth() * vp;
-            (vp, vp, ortho_eye)
+            (vp, if tipped { persp.face } else { vp }, ortho_eye)
         }
-        (false, false) => (vp, vp, persp.eye),
+        (false, false) => (flat_view(vp), if tipped { persp.face } else { vp }, persp.eye),
     }
 }
 
@@ -6250,7 +6330,7 @@ fn check_mip_sizes(fmt: vk::Format, mips: &[tex::Mip]) -> R<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{light_cookie, bone_slots, clear_stray_bones, ortho_depth, ortho_eye, layer_view, pass_transform, PerspView, caster_push, skinned_caster_push, submesh_material, scene_model_budget, ModelBudget, tex_frame, BoneSlots, CasterPush, SkinnedCasterPush, SHADOW_IMAGE_FRAG, SHADOW_IMAGE_VERT, SHADOW_SKINNED_VERT, SKINNED_ATTRIBUTES, custom_view_proj_3d, proj_3d, event_to_parent, image_model, is_morph_slot, keep_full_texture_path, layer_brightness, layer_color, layer_local_persp, layer_writes, normal_matrix, particle_cursor_local, particle_is_lit, particle_lighting_view, particle_lit_combos, particle_mvp, particle_shader_name, pass0_blend, passthrough_blend, persp_front_face, persp_mvp_shaken, resolve_shape_quad_points, scene_auto_projection, shadow_atlas_size, shadow_scissor, shadow_views, ShadowView, shape_quad_verts, texture_uv_and_res, write_particle_static_uniforms, Align, FX_SLOTS, bloom_sizes, hdr_bloom_sizes, hdr_passes, hdr_threshold, front_face, model_view_proj, model_view_proj_3d, scene_camera, shake_offset, shake_offset_3d, anchor_offset, scene_insets, EffectFailed, PosTex, Scaling, image_rect, cover, edge_blits, strip_layout, frame_uv, is_render_target, mip_count, scene_scratch, PassDst, TexRef, rgba_mips, screen_footprint, Cursor, cursor_events, cursor_world, layer_local, parallax_offset, parallax_step, persp_mvp, place, pointer_uv, refit, retry_without_failing_effects, write_field_slice};
+    use super::{light_cookie, bone_slots, clear_stray_bones, ortho_depth, ortho_eye, layer_view, pass_transform, flat_view, is_tipped, turned_persp, turned_scene_camera, PerspView, ViewTurn, caster_push, skinned_caster_push, submesh_material, scene_model_budget, ModelBudget, tex_frame, BoneSlots, CasterPush, SkinnedCasterPush, SHADOW_IMAGE_FRAG, SHADOW_IMAGE_VERT, SHADOW_SKINNED_VERT, SKINNED_ATTRIBUTES, custom_view_proj_3d, proj_3d, event_to_parent, image_model, is_morph_slot, keep_full_texture_path, layer_brightness, layer_color, layer_local_persp, layer_writes, normal_matrix, particle_cursor_local, particle_is_lit, particle_lighting_view, particle_lit_combos, particle_mvp, particle_shader_name, pass0_blend, passthrough_blend, persp_front_face, persp_mvp_shaken, resolve_shape_quad_points, scene_auto_projection, shadow_atlas_size, shadow_scissor, shadow_views, ShadowView, shape_quad_verts, texture_uv_and_res, write_particle_static_uniforms, Align, FX_SLOTS, bloom_sizes, hdr_bloom_sizes, hdr_passes, hdr_threshold, front_face, model_view_proj, model_view_proj_3d, scene_camera, shake_offset, shake_offset_3d, anchor_offset, scene_insets, EffectFailed, PosTex, Scaling, image_rect, cover, edge_blits, strip_layout, frame_uv, is_render_target, mip_count, scene_scratch, PassDst, TexRef, rgba_mips, screen_footprint, Cursor, cursor_events, cursor_world, layer_local, parallax_offset, parallax_step, persp_mvp, place, pointer_uv, refit, retry_without_failing_effects, write_field_slice};
     use crate::particles;
     use crate::scene::{self, Assets, Blend, HdrBloom, Light, LightKind};
     use std::collections::BTreeMap;
@@ -6292,6 +6372,89 @@ mod tests {
         assert_eq!(p(500.0, 250.0), [480.0, 260.0]);
         assert_eq!(p(600.0, 250.0), [680.0, 260.0]);
         assert_eq!(scene_camera([1000.0, 500.0], 1.0, [0.0; 2]), Mat4::IDENTITY);
+    }
+
+    /// A camera at `eye` rolled by `degrees` counter-clockwise, seen from the front.
+    fn rolled(eye: [f32; 3], degrees: f32) -> scene::Camera {
+        let (s, c) = degrees.to_radians().sin_cos();
+        scene::Camera::new(eye, [eye[0], eye[1], eye[2] - 5.0], [-s, c, 0.0]).unwrap()
+    }
+
+    #[test]
+    fn a_straight_2d_camera_keeps_the_matrices_it_had() {
+        let scene = [1920.0, 1080.0];
+        for z in [0.0, 5.0, 49.0, -3.7] {
+            let cam = scene::Camera::new([300.0, -20.0, z], [300.0, -20.0, z - 49.0], [0.0, 3.0, 0.0]).unwrap();
+            assert_eq!(ViewTurn::of(&cam), None, "{z}");
+        }
+        for (zoom, at) in [(1.0, [0.0; 2]), (1.25, [300.0, -20.0])] {
+            let m = turned_scene_camera(scene, zoom, None, at);
+            assert_eq!(m, scene_camera(scene, zoom, at));
+            let vp = cover(scene, [1280.0, 720.0]) * m;
+            assert!(!is_tipped(&vp));
+            assert_eq!(flat_view(vp), vp);
+        }
+    }
+
+    #[test]
+    fn a_rolled_2d_camera_turns_the_scene_the_other_way_around_its_own_place() {
+        let scene = [1000.0, 500.0];
+        let at = |m: Mat4, p: [f32; 2]| m.transform_point3(Vec3::new(p[0], p[1], 7.0));
+        // at 0 0 the lower left corner stays, and a quarter turn to the left shows what is above the corner to its right
+        let t = ViewTurn::of(&rolled([0.0, 0.0, 5.0], 90.0)).unwrap();
+        let m = turned_scene_camera(scene, 1.0, Some(&t), [0.0; 2]);
+        for (p, want) in [([0.0, 0.0], [0.0, 0.0]), ([0.0, 100.0], [100.0, 0.0]), ([100.0, 0.0], [0.0, -100.0])] {
+            let q = at(m, p);
+            assert!((q.x - want[0]).abs() < 1e-3 && (q.y - want[1]).abs() < 1e-3 && q.z == 7.0, "{p:?}: {q}");
+        }
+        // a moved camera turns around where it is, which the view shows in that same corner; the zoom is around the middle
+        let t = ViewTurn::of(&rolled([200.0, 100.0, 5.0], 30.0)).unwrap();
+        let m = turned_scene_camera(scene, 2.0, Some(&t), [200.0, 100.0]);
+        let q = at(m, [200.0, 100.0]);
+        assert!((q.x - -500.0).abs() < 1e-2 && (q.y - -250.0).abs() < 1e-2, "{q}");
+        let (s, c) = 30f32.to_radians().sin_cos();
+        let q = at(m, [210.0, 100.0]) - q;
+        assert!((q.x - 20.0 * c).abs() < 1e-2 && (q.y - -20.0 * s).abs() < 1e-2, "{q}");
+        // rolling keeps depth, so layers are neither flattened nor cut
+        let vp = cover(scene, scene) * m;
+        assert!(!is_tipped(&vp));
+        assert_eq!(flat_view(vp), vp);
+        assert_eq!(front_face(vp), front_face(cover(scene, scene)));
+    }
+
+    #[test]
+    fn perspective_objects_follow_a_turned_2d_camera() {
+        let (scene, out, zoom, at) = ([1920.0, 1080.0], [1280.0, 720.0], 1.3, [40.0, -25.0]);
+        for cam in [rolled([40.0, -25.0, 5.0], 33.0), scene::Camera::new([40.0, -25.0, 5.0], [41.0, -24.5, 0.0], [0.2, 1.0, 0.0]).unwrap()] {
+            let t = ViewTurn::of(&cam).unwrap();
+            let flat = cover(scene, out) * turned_scene_camera(scene, zoom, Some(&t), at);
+            let persp = model_view_proj_3d(scene, out, 50.0, zoom, [at[0], at[1], 0.0]).0 * turned_persp(&t, at);
+            // a point of the plane through z = 0 of the view, which both show in the same place
+            for p in [[960.0, 540.0], [100.0, 900.0]] {
+                let on_plane = t.matrix(at).inverse().transform_point3(Vec3::new(p[0], p[1], 0.0));
+                let (a, b) = (flat.project_point3(on_plane), persp.project_point3(on_plane));
+                assert!((a.x - b.x).abs() < 1e-3 && (a.y - b.y).abs() < 1e-3, "{a} {b}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_tipped_2d_view_flattens_layers_without_depth() {
+        let scene = [1920.0, 1080.0];
+        // the camera moved 300 to the side while its target stayed
+        let cam = scene::Camera::new([300.0, 0.0, 300.0], [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+        let t = ViewTurn::of(&cam).unwrap();
+        let vp = cover(scene, scene) * turned_scene_camera(scene, 1.0, Some(&t), [300.0, 0.0]);
+        assert!(is_tipped(&vp));
+        let p = Vec3::new(1200.0, 300.0, 0.0);
+        let (raw, flat) = (vp.project_point3(p), flat_view(vp).project_point3(p));
+        assert!((raw.x, raw.y) == (flat.x, flat.y) && raw.z.abs() > 1.0 && flat.z == 0.0, "{raw} {flat}");
+        // front faces still come from a matrix that can be inverted
+        let (persp, eye) = model_view_proj(scene, scene, 50.0, 1.0, [300.0, 0.0]);
+        let view = PerspView { vp: persp, face: persp, eye, right: t.right, up: t.up };
+        for is_model in [false, true] {
+            assert_eq!(layer_view(false, is_model, vp, Mat4::IDENTITY, &view, eye).1, persp);
+        }
     }
 
     #[test]

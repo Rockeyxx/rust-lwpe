@@ -532,9 +532,8 @@ pub struct Camera {
 }
 
 impl Camera {
-    /// Fallback camera for non-ortho scenes whose `camera` is missing or invalid; WE 2.9.23 still
-    /// frames objects at the origin centered rather than on a 2D canvas (exact default eye.z unmeasured).
-    pub const DEFAULT_3D: Camera = Camera { eye: [0.0, 0.0, 5.0], center: [0.0, 0.0, 0.0], up: [0.0, 1.0, 0.0] };
+    /// The camera WE gives a scene before it reads `camera` (wallpaper64.exe 2.9.74 `0x140179f66..0x14017a008`).
+    pub const DEFAULT_3D: Camera = Camera { eye: [2.0, 2.0, 2.0], center: [0.0, 0.0, 0.0], up: [0.0, 1.0, 0.0] };
 
     /// None when a value is not finite, the eye sits on the center, or up is parallel to the view direction.
     pub fn new(eye: [f32; 3], center: [f32; 3], up: [f32; 3]) -> Option<Camera> {
@@ -552,26 +551,44 @@ impl Camera {
     }
 
     /// The view of a camera layer: from its origin along its own -Z, +Y up.
-    fn of_layer(x: &Xform) -> Option<Camera> {
+    pub fn of_layer(x: &Xform) -> Option<Camera> {
         let (at, rot) = (glam::Vec3::from(x.origin), x.rotation());
         // 5 units ahead, where WE puts the target of a path without a `center` track
         let center = at - rot.transform_vector3(glam::Vec3::Z) * 5.0;
         Camera::new(x.origin, center.to_array(), rot.transform_vector3(glam::Vec3::Y).to_array())
     }
 
+    /// This camera carried along by a parent whose world matrix is `parent`. It looks where the parent turns it, and
+    /// scale moves it without bending its axes (WE 2.9.74 `0x140252430`).
+    pub fn in_parent(&self, parent: &glam::Mat4) -> Option<Camera> {
+        use glam::Vec3;
+        let eye = Vec3::from(self.eye);
+        let ahead = (Vec3::from(self.center) - eye).normalize_or_zero();
+        let up = ahead.cross(Vec3::from(self.up)).normalize_or_zero().cross(ahead);
+        let turned = |v: Vec3| parent.transform_vector3(v).normalize_or_zero();
+        let eye = parent.transform_point3(eye);
+        Camera::new(eye.to_array(), (eye + turned(ahead) * 5.0).to_array(), turned(up).to_array())
+    }
+
+    /// Scene.json's `camera`. Each of `eye`, `center` and `up` replaces only its own default, and only as a string, in
+    /// which a missing number is 0 (wallpaper64.exe 2.9.74 `0x14017a7bb..0x14017aa76`). None when no view can be built from them.
     fn parse(v: Option<&Value>) -> Option<Camera> {
-        let v = v?;
-        let get = |k: &str| vec(v.get(k), [f32::NAN; 3]);
-        Camera::new(get("eye"), get("center"), get("up"))
+        let get = |k: &str, default: [f32; 3]| match v.and_then(|v| v.get(k)).map(val) {
+            Some(s @ Value::String(_)) => vec(Some(s), [0.0; 3]),
+            _ => default,
+        };
+        let d = Camera::DEFAULT_3D;
+        Camera::new(get("eye", d.eye), get("center", d.center), get("up", d.up))
     }
 }
 
-/// `general.nearz` and `general.farz` of a 3D scene. Missing or broken values take the 0.01 and 10000
-/// WE's editor saves in every installed scene.json; far stays above near and both stay finite in f32 math.
+/// `general.nearz` and `general.farz` of a 3D scene. Missing or broken values take WE's defaults, 0.1 and 10000
+/// (wallpaper64.exe 2.9.74 `0x140179f66..0x14017a008`); far stays above near and both stay finite in f32 math.
 fn clip_planes(g: &Value) -> (f32, f32) {
     const MAX_FAR: f32 = 1.0e7;
-    let near = f(g.get("nearz"), 0.01);
-    let near = if near.is_finite() && near > 0.0 { near.clamp(1.0e-4, MAX_FAR / 2.0) } else { 0.01 };
+    const NEAR: f32 = 0.1;
+    let near = f(g.get("nearz"), NEAR);
+    let near = if near.is_finite() && near > 0.0 { near.clamp(1.0e-4, MAX_FAR / 2.0) } else { NEAR };
     let far = f(g.get("farz"), 10000.0);
     let far = if far.is_finite() && far > near { far.min(MAX_FAR) } else { (near * 2.0).max(10000.0).min(MAX_FAR) };
     (near, far)
@@ -674,6 +691,9 @@ pub enum ScriptTarget {
     Origin(i64),
     Scale(i64),
     Angles(i64),
+    /// `fov` and `zoom` of a camera layer.
+    Fov(i64),
+    Zoom(i64),
     Text(i64),
     FxConst { obj_id: i64, fx_idx: usize, pass_idx: usize, name: String },
     FxVisible { obj_id: i64, fx_idx: usize },
@@ -750,7 +770,8 @@ pub struct CameraLayer {
     pub zoom: f32,
     pub config: crate::camera_path::CameraQueueConfig,
     pub paths: Vec<crate::camera_path::CameraPath>,
-    pub transform: Option<Camera>,
+    /// Where the layer sits in its parent; the camera looks along its own -Z.
+    pub xform: Xform,
 }
 
 /// True for relative asset paths inside the wallpaper or WE assets folder (no traversal, absolute or control chars).
@@ -764,19 +785,21 @@ pub fn is_safe_asset_path(p: &str) -> bool {
 
 const MAX_SCENE_CAMERA_PATHS: usize = 256;
 const MAX_SCENE_CAMERA_KEYFRAMES: usize = 65_536;
+const MAX_SCENE_CAMERA_EVENTS: usize = 4096;
 
 struct CameraPathBudget {
     /// Parsed files, as one list may name a file many times.
     cache: HashMap<String, Vec<crate::camera_path::CameraPath>>,
-    /// Raw JSON for camera-layer `path` files (each layer still bakes its own default pose).
-    layer_json: HashMap<String, Option<Value>>,
+    /// The same for the files camera layers name in `path`, which have another form.
+    layer_cache: HashMap<String, Vec<crate::camera_path::CameraPath>>,
     paths: usize,
     keyframes: usize,
+    events: usize,
 }
 
 impl CameraPathBudget {
     fn new() -> Self {
-        Self { cache: HashMap::new(), layer_json: HashMap::new(), paths: 0, keyframes: 0 }
+        Self { cache: HashMap::new(), layer_cache: HashMap::new(), paths: 0, keyframes: 0, events: 0 }
     }
 
     fn take(&mut self, parsed: &[crate::camera_path::CameraPath], out: &mut Vec<crate::camera_path::CameraPath>) {
@@ -784,12 +807,13 @@ impl CameraPathBudget {
             if out.len() >= crate::camera_path::MAX_PATHS || self.paths >= MAX_SCENE_CAMERA_PATHS {
                 break;
             }
-            let kf = p.transforms().len();
-            if self.keyframes.saturating_add(kf) > MAX_SCENE_CAMERA_KEYFRAMES {
+            let (kf, ev) = (p.transforms().len(), p.events().len());
+            if self.keyframes.saturating_add(kf) > MAX_SCENE_CAMERA_KEYFRAMES || self.events.saturating_add(ev) > MAX_SCENE_CAMERA_EVENTS {
                 break;
             }
             self.paths += 1;
             self.keyframes += kf;
+            self.events += ev;
             out.push(p.clone());
         }
     }
@@ -845,6 +869,8 @@ pub struct Scene {
     pub scheme_color: [f32; 3],
     /// Camera layers (`"camera"` objects in `scene.json`), in scene order.
     pub cameras: Vec<CameraLayer>,
+    /// The top-level `globalanimations`: clocks that camera paths with `scope: "global"` share.
+    pub global_animations: Vec<crate::camera_path::GlobalAnimation>,
     /// The 3D camera's clip planes, `general.nearz` and `general.farz`.
     pub nearz: f32,
     pub farz: f32,
@@ -1242,8 +1268,9 @@ pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>, level: Po
     let fov = f(g.get("fov"), 50.0);
     let persp_fov = f(g.get("perspectiveoverridefov"), if is_ortho { 95.0 } else { fov });
     let clear = if b(g.get("clearenabled"), true) { vec(g.get("clearcolor"), [0.0; 3]) } else { [0.0; 3] };
-    // a non-ortho scene is always 3D; live WE 2.9.23 still frames objects centered when `camera` is null
-    let camera = Camera::parse(j.get("camera")).or_else(|| (!is_ortho).then_some(Camera::DEFAULT_3D));
+    // a scene without `orthogonalprojection` is always 3D
+    let camera = if is_ortho { j.get("camera").filter(|c| c.is_object()).and_then(|c| Camera::parse(Some(c))) } else { Camera::parse(j.get("camera")).or(Some(Camera::DEFAULT_3D)) };
+    let global_animations = crate::camera_path::parse_global_animations(j.get("globalanimations"));
     let mut cam_budget = CameraPathBudget::new();
     let camera_paths = load_camera_paths(a, j.get("camera").and_then(|c| c.get("paths")), &mut cam_budget);
     // WE 2.8.42 scene constructor (`0x140179f40`) initializes general.camerafade (bit 2 of +0xe8) to true.
@@ -1590,18 +1617,20 @@ pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>, level: Po
                     disable_after_completion: b(field("disableaftercompletion"), false),
                     background_play: b(field("backgroundplay"), true),
                 };
-                let transform = Camera::of_layer(&world_xf);
-                let mut paths = vec![];
-                if let (Some(pose), Some(path)) = (&transform, o.get("path").and_then(Value::as_str).filter(|p| is_safe_asset_path(p))) {
-                    if !cam_budget.layer_json.contains_key(path) {
-                        cam_budget.layer_json.insert(path.to_string(), a.json(path));
-                    }
-                    if let Some(j) = cam_budget.layer_json[path].as_ref() {
-                        let parsed = crate::camera_path::parse_layer_path_file(j, pose);
-                        cam_budget.take(&parsed, &mut paths);
-                    }
+                for (target, key, base) in [(ScriptTarget::Fov(id), "fov", cam_fov), (ScriptTarget::Zoom(id), "zoom", cam_zoom)] {
+                    collect_script(&mut scripts, target.clone(), field(key), ScriptVal::Num(base));
+                    timelines.extend(Track::parse(target, field(key), &[base]));
                 }
-                cameras.push(CameraLayer { id, parent, visible: vis, fov: cam_fov, zoom: cam_zoom, config, paths, transform });
+                let mut paths = vec![];
+                if let Some(path) = o.get("path").and_then(Value::as_str).filter(|p| is_safe_asset_path(p)) {
+                    if !cam_budget.layer_cache.contains_key(path) {
+                        let parsed = a.json(path).map_or_else(Vec::new, |j| crate::camera_path::parse_layer_path_file(&j, &global_animations));
+                        cam_budget.layer_cache.insert(path.to_string(), parsed);
+                    }
+                    let parsed = cam_budget.layer_cache[path].clone();
+                    cam_budget.take(&parsed, &mut paths);
+                }
+                cameras.push(CameraLayer { id, parent, visible: vis, fov: cam_fov, zoom: cam_zoom, config, paths, xform: local_xf });
             }
         } else if !["image", "model", "particle", "shape"].iter().any(|k| o.get(*k).is_some()) {
             // a transform layer draws nothing, but its scripts run and move the layers parented to it
@@ -1612,7 +1641,7 @@ pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>, level: Po
     limit_shadows(&mut lights, casters);
     let (ambient, skylight) = (vec(g.get("ambientcolor"), [0.3; 3]), vec(g.get("skylightcolor"), [0.3; 3]));
     let (nearz, farz) = clip_planes(&g);
-    Ok(Scene { width, height, fov, persp_fov, ortho: is_ortho, clear, layers, all_layers, scripts, timelines, user_props, skipped, sounds, parallax: parallax(&g), lights, ambient, skylight, bloom: bloom(&g, level), camera_shake: camera_shake(&g), zoom: ortho_zoom(&g), camera, camera_paths, camera_fade, scheme_color, cameras, nearz, farz })
+    Ok(Scene { width, height, fov, persp_fov, ortho: is_ortho, clear, layers, all_layers, scripts, timelines, user_props, skipped, sounds, parallax: parallax(&g), lights, ambient, skylight, bloom: bloom(&g, level), camera_shake: camera_shake(&g), zoom: ortho_zoom(&g), camera, camera_paths, camera_fade, scheme_color, cameras, global_animations, nearz, farz })
 }
 
 #[cfg(test)]
@@ -1916,9 +1945,17 @@ mod tests {
         assert_eq!(cam(json!({"center": "0 0 -1", "eye": "0 0 0", "up": "0 1 0"})), Some(Camera { eye: [0.0; 3], center: [0.0, 0.0, -1.0], up: [0.0, 1.0, 0.0] }));
         // user-property wrapped values resolve like every other scene value
         assert_eq!(cam(json!({"center": {"value": "1 2 3"}, "eye": "1 2 4", "up": "0 1 0"})).map(|c| c.center), Some([1.0, 2.0, 3.0]));
-        assert_eq!(Camera::parse(None), None);
-        assert_eq!(cam(json!({"center": "0 0 -1", "eye": "0 0 0"})), None, "missing up");
-        assert_eq!(cam(json!({"center": "0 0", "eye": "0 0 0", "up": "0 1 0"})), None, "short vector");
+        // each part that is missing or not a string keeps its own default
+        let d = Camera::DEFAULT_3D;
+        assert_eq!((d.eye, d.center, d.up), ([2.0; 3], [0.0; 3], [0.0, 1.0, 0.0]));
+        for v in [json!(null), json!({}), json!([]), json!({"eye": null, "center": 3, "up": [1, 0, 0]})] {
+            assert_eq!(cam(v.clone()), Some(d), "{v}");
+        }
+        assert_eq!(Camera::parse(None), Some(d));
+        assert_eq!(cam(json!({"eye": "0 0 9"})), Some(Camera { eye: [0.0, 0.0, 9.0], ..d }));
+        assert_eq!(cam(json!({"center": "1 0 0"})), Some(Camera { center: [1.0, 0.0, 0.0], ..d }));
+        assert_eq!(cam(json!({"up": "1 0 0"})), Some(Camera { up: [1.0, 0.0, 0.0], ..d }));
+        assert_eq!(cam(json!({"center": "0 1", "eye": "3", "up": "0 1 0"})), Some(Camera { eye: [3.0, 0.0, 0.0], center: [0.0, 1.0, 0.0], ..d }), "missing numbers are 0");
         assert_eq!(cam(json!({"center": "0 0 NaN", "eye": "0 0 0", "up": "0 1 0"})), None);
         assert_eq!(cam(json!({"center": "0 0 -1", "eye": "0 0 inf", "up": "0 1 0"})), None);
         assert_eq!(cam(json!({"center": "1 2 3", "eye": "1 2 3", "up": "0 1 0"})), None, "eye on the center");
@@ -1933,9 +1970,9 @@ mod tests {
     fn clip_planes_read_nearz_farz_and_keep_far_beyond_near() {
         let (n, fr) = clip_planes(&json!({"nearz": 0.050000001, "farz": 5000.0}));
         assert!((n - 0.05).abs() < 1e-7 && fr == 5000.0, "{n} {fr}");
-        assert_eq!(clip_planes(&Value::Null), (0.01, 10000.0));
-        assert_eq!(clip_planes(&json!({"nearz": "nan", "farz": "inf"})), (0.01, 10000.0));
-        assert_eq!(clip_planes(&json!({"nearz": 0.0, "farz": -3.0})), (0.01, 10000.0));
+        assert_eq!(clip_planes(&Value::Null), (0.1, 10000.0));
+        assert_eq!(clip_planes(&json!({"nearz": "nan", "farz": "inf"})), (0.1, 10000.0));
+        assert_eq!(clip_planes(&json!({"nearz": 0.0, "farz": -3.0})), (0.1, 10000.0));
         assert_eq!(clip_planes(&json!({"nearz": 1e-9})).0, 1e-4);
         assert_eq!(clip_planes(&json!({"nearz": 5.0, "farz": 5.0})), (5.0, 10000.0));
         assert_eq!(clip_planes(&json!({"nearz": 20000.0, "farz": 100.0})), (20000.0, 40000.0));
@@ -1980,9 +2017,10 @@ mod tests {
         assert_eq!(persp, [("sky", true, true), ("icon", true, false), ("post", false, false), ("nick", true, false)]);
 
         // a perspective scene with null or unusable camera falls back to DEFAULT_3D and stays 3D
-        for cam_json in [r#"null"#, r#"{"center":"0 0 0","eye":"0 0 0","up":"0 1 0"}"#] {
-            w("scene.json", &format!(r#"{{"camera":{cam_json},"general":{{"fov":50}},"objects":{objects}}}"#));
+        for cam_json in [r#"null"#, r#"{}"#, r#"{"center":"0 0 0","eye":"0 0 0","up":"0 1 0"}"#] {
+            w("scene.json", &format!(r#"{{"camera":{cam_json},"general":{{}},"objects":{objects}}}"#));
             let sc = load(&Assets::open(&dir, None).unwrap()).unwrap();
+            assert_eq!((sc.fov, sc.nearz, sc.farz, sc.zoom), (50.0, 0.1, 10000.0, 1.0));
             assert!(!sc.ortho && sc.camera == Some(Camera::DEFAULT_3D));
             assert!(sc.skipped.is_empty());
             assert!(sc.layers.iter().any(|l| match l {
@@ -2714,12 +2752,61 @@ mod tests {
             ]}).to_string(),
         ).unwrap();
         let sc = load(&Assets::open(&dir, None).unwrap()).unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
-        let pose = sc.cameras[0].transform.unwrap();
-        assert_eq!(pose.eye, [1.0, 2.0, 5.0], "parent included");
-        assert!((pose.center[0] + 4.0).abs() < 1e-4 && (pose.center[2] - 5.0).abs() < 1e-4, "turned left by 90 degrees: {:?}", pose.center);
+        let world = |i: usize| crate::camera_path::CameraRig::new(&Scene { cameras: vec![sc.cameras[i].clone()], ..load(&Assets::open(&dir, None).unwrap()).unwrap() }).unwrap().sample_current().camera.unwrap();
+        // the path moves the layer inside its parent, and the axes without keys are the layer's own
+        let pose = Camera::of_layer(&sc.cameras[0].xform).unwrap();
+        assert_eq!(pose.eye, [1.0, 2.0, 3.0]);
         assert_eq!(sc.cameras[0].paths.len(), 1);
-        assert_eq!(sc.cameras[0].paths[0].sample(0.5).eye, [40.0, 2.0, 5.0]);
-        assert_eq!(sc.cameras[1].paths[0].sample(0.5).eye, [40.0, 10.0, 11.0], "cached path JSON keeps each layer's own pose");
+        assert_eq!(sc.cameras[0].paths[0].sample_from(0.5, &pose).eye, [40.0, 2.0, 3.0]);
+        let c = world(0);
+        assert_eq!(c.eye, [40.0, 2.0, 5.0], "parent included");
+        assert_eq!(world(1).eye, [40.0, 10.0, 11.0], "one file gives each layer its own pose");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_camera_turned_by_its_parent_looks_where_the_parent_turns_it() {
+        use glam::{Mat4, Vec3};
+        let near = |a: [f32; 3], b: [f32; 3]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-3);
+        let cam = Camera { eye: [1.0, 2.0, 3.0], center: [1.0, 2.0, 0.0], up: [0.0, 1.0, 0.0] };
+        let moved = cam.in_parent(&Mat4::from_translation(Vec3::new(10.0, 0.0, -1.0))).unwrap();
+        assert_eq!((moved.eye, moved.center, moved.up), ([11.0, 2.0, 2.0], [11.0, 2.0, -3.0], [0.0, 1.0, 0.0]), "5 units ahead");
+        let quarter = cam.in_parent(&Mat4::from_rotation_y(std::f32::consts::FRAC_PI_2)).unwrap();
+        assert!(near(quarter.eye, [3.0, 2.0, -1.0]) && near(quarter.center, [-2.0, 2.0, -1.0]), "{quarter:?}");
+        let rolled = cam.in_parent(&Mat4::from_rotation_z(std::f32::consts::FRAC_PI_2)).unwrap();
+        assert!(near(rolled.eye, [-2.0, 1.0, 3.0]) && near(rolled.up, [-1.0, 0.0, 0.0]), "{rolled:?}");
+        let scaled = cam.in_parent(&Mat4::from_scale(Vec3::new(2.0, 3.0, 4.0))).unwrap();
+        assert!(near(scaled.eye, [2.0, 6.0, 12.0]) && near(scaled.center, [2.0, 6.0, 7.0]), "{scaled:?}");
+        for broken in [Mat4::from_scale(Vec3::ZERO), Mat4::from_translation(Vec3::new(f32::INFINITY, 0.0, 0.0))] {
+            assert_eq!(cam.in_parent(&broken), None);
+        }
+    }
+
+    #[test]
+    fn camera_layers_take_global_animations_and_scripts_and_timelines_on_every_value() {
+        let dir = std::env::temp_dir().join(format!("rust_lwpe_cam_global_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("cameras")).unwrap();
+        let path = |global: i64| json!({"id": global, "options": {"scope": "global", "globalanimation": global}, "events": [{"name": "a", "frame": 1}]});
+        std::fs::write(dir.join("cameras/p.json"), json!({"paths": [path(7), path(8)]}).to_string()).unwrap();
+        std::fs::write(dir.join("project.json"), json!({"type": "scene", "file": "scene.json"}).to_string()).unwrap();
+        let keys = json!({"options": {"fps": 10, "length": 10}, "c0": [{"frame": 0, "value": 1}, {"frame": 10, "value": 2}]});
+        let script = "export function update(v) { return v; }";
+        std::fs::write(
+            dir.join("scene.json"),
+            json!({"globalanimations": [{"id": 7, "options": {"fps": 20, "length": 40}}], "objects": [
+                {"id": 1, "name": "Cam", "camera": "", "path": "cameras/p.json", "origin": {"value": "0 0 0", "animation": keys}, "fov": {"value": 40, "animation": keys}, "zoom": {"value": 2, "animation": keys}},
+                {"id": 2, "name": "Cam2", "camera": "", "fov": {"value": 70, "script": script}, "zoom": {"value": 3, "script": script}}
+            ]}).to_string(),
+        ).unwrap();
+        let sc = load(&Assets::open(&dir, None).unwrap()).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(sc.global_animations.iter().map(|g| g.id).collect::<Vec<_>>(), [7]);
+        let p = &sc.cameras[0].paths;
+        assert_eq!((p[0].fps(), p[0].duration(), p[0].playable(), p[0].events().len()), (20.0, 2.0, true, 1));
+        assert!(!p[1].playable(), "the scene has no global animation 8");
+        assert_eq!(sc.timelines.iter().map(|t| t.target.clone()).collect::<Vec<_>>(), [ScriptTarget::Origin(1), ScriptTarget::Fov(1), ScriptTarget::Zoom(1)]);
+        assert_eq!(sc.scripts.iter().map(|s| s.target.clone()).collect::<Vec<_>>(), [ScriptTarget::Fov(2), ScriptTarget::Zoom(2)]);
+        assert_eq!((sc.cameras[1].fov, sc.cameras[1].zoom), (70.0, 3.0));
     }
 }
