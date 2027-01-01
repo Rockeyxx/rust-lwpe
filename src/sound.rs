@@ -1,3 +1,4 @@
+use crate::ctl::{Action, AppCondition, ApplicationRule, playback_rule};
 use crate::scene::{Assets, Sound};
 use crate::script::SoundPatch;
 use std::collections::{HashMap, HashSet};
@@ -187,6 +188,7 @@ impl Player {
 pub struct Listener {
     loud: Arc<AtomicU8>,
     apps: Arc<Mutex<Vec<String>>>,
+    rules: Arc<Mutex<Vec<ApplicationRule>>>,
     sample_loudness: Arc<AtomicBool>,
     sample_gen: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
@@ -199,6 +201,7 @@ impl Listener {
         Listener {
             loud: Arc::default(),
             apps: Arc::default(),
+            rules: Arc::default(),
             sample_loudness: Arc::new(AtomicBool::new(true)),
             sample_gen: Arc::default(),
             stop: Arc::default(),
@@ -206,11 +209,12 @@ impl Listener {
         }
     }
 
-    pub fn start_with(sample_loudness: bool) -> Listener {
+    pub fn start_with(sample_loudness: bool, rules: &[ApplicationRule]) -> Listener {
         let mut listener = Listener::idle();
+        listener.set_rules(rules);
         listener.sample_loudness.store(sample_loudness, Ordering::Relaxed);
         let (l, st, ap) = (Arc::clone(&listener.loud), Arc::clone(&listener.stop), Arc::clone(&listener.apps));
-        let (sample, sgen) = (Arc::clone(&listener.sample_loudness), Arc::clone(&listener.sample_gen));
+        let (sample, sgen, rules) = (Arc::clone(&listener.sample_loudness), Arc::clone(&listener.sample_gen), Arc::clone(&listener.rules));
         listener.thread = Some(thread::spawn(move || {
             let mut last_loud: Option<Instant> = None;
             let mut seen_apps = HashMap::new();
@@ -222,7 +226,8 @@ impl Listener {
                 }
                 let epoch = sgen.load(Ordering::Acquire);
                 let on = sample.load(Ordering::Relaxed);
-                let code = poll_loud(on, &mut last_loud, || others_loud(&json, || sample.load(Ordering::Relaxed) && sgen.load(Ordering::Acquire) == epoch));
+                let rules = rules.lock().map(|r| r.clone()).unwrap_or_default();
+                let code = poll_loud(on, &mut last_loud, || others_loud(&json, &rules, || sample.load(Ordering::Relaxed) && sgen.load(Ordering::Acquire) == epoch));
                 if sgen.load(Ordering::Acquire) == epoch {
                     if sample.load(Ordering::Relaxed) {
                         l.store(code, Ordering::Relaxed);
@@ -237,6 +242,15 @@ impl Listener {
             }
         }));
         listener
+    }
+
+    /// The application rules whose `"audio"` `"play"` apps [`Listener::loud`] does not listen to.
+    pub fn set_rules(&self, rules: &[ApplicationRule]) {
+        if let Ok(mut r) = self.rules.lock()
+            && *r != rules
+        {
+            *r = rules.to_vec();
+        }
     }
 
     /// Loudness sampling, on by default, records every other stream for 300 ms per poll. Turn it
@@ -255,7 +269,8 @@ impl Listener {
         }
     }
 
-    /// `None` before the first poll. `Some(true)` when another app was heard in the last 5 seconds.
+    /// `None` before the first poll. `Some(true)` when another app was heard in the last 5 seconds,
+    /// apart from the apps an `"audio"` rule lets `"play"`.
     /// A poll with sampling off gives `Some(false)`.
     pub fn loud(&self) -> Option<bool> {
         match self.loud.load(Ordering::Relaxed) {
@@ -265,7 +280,7 @@ impl Listener {
     }
 
     /// The [`parse_playing_audio_apps`] names of the last 2-second poll and of earlier polls less
-    /// than 5 seconds old, sorted, without blocking on `pactl`. Empty before the first poll.
+    /// than 3 seconds old, sorted, without blocking on `pactl`. Empty before the first poll.
     pub fn playing_apps(&self) -> Vec<String> {
         self.apps.lock().map(|a| a.clone()).unwrap_or_default()
     }
@@ -283,7 +298,8 @@ impl Drop for Listener {
 const MAX_SINK_INPUTS_BYTES: usize = 2 * 1024 * 1024;
 const MAX_AUDIO_APP_LEN: usize = 256;
 const MAX_AUDIO_APPS: usize = 256;
-const APP_AUDIO_HOLD: Duration = Duration::from_secs(5);
+/// Wallpaper Engine keeps a `playingaudio` rule on for 3 s (2.9.23 `0x1401501ab`).
+const APP_AUDIO_HOLD: Duration = Duration::from_secs(3);
 const AUDIO_APP_KEYS: [&str; 3] = ["application.name", "application.process.binary", "application.id"];
 
 fn read_capped(r: impl Read, cap: usize) -> Option<String> {
@@ -359,14 +375,17 @@ fn poll_loud(sample: bool, last_loud: &mut Option<Instant>, hear: impl FnOnce() 
     1 + last_loud.is_some_and(|t| t.elapsed() < Duration::from_secs(5)) as u8
 }
 
-fn others_loud(json: &str, still_on: impl Fn() -> bool) -> bool {
-    other_streams(json).into_iter().take_while(|_| still_on()).any(|i| is_loud(&sample(i)))
+fn others_loud(json: &str, rules: &[ApplicationRule], still_on: impl Fn() -> bool) -> bool {
+    other_streams(json, rules).into_iter().take_while(|_| still_on()).any(|i| is_loud(&sample(i)))
 }
 
-fn other_streams(json: &str) -> Vec<u64> {
+/// The streams the global `audio` rule listens to: every other app's, without those an `"audio"` rule lets
+/// `"play"` (Wallpaper Engine 2.9.23 `0x140150040`).
+fn other_streams(json: &str, rules: &[ApplicationRule]) -> Vec<u64> {
     let Ok(serde_json::Value::Array(v)) = serde_json::from_str(json) else { return Vec::new() };
     v.iter()
         .filter(|s| s["corked"] == false && s["properties"]["application.name"] != "rust-lwpe")
+        .filter(|s| !AUDIO_APP_KEYS.iter().filter_map(|k| s["properties"][*k].as_str()).any(|app| playback_rule(rules, AppCondition::Audio, app.trim()) == Some(Action::Run)))
         .filter_map(|s| s["index"].as_u64())
         .collect()
 }
@@ -663,8 +682,8 @@ mod tests {
         let j = r#"[{"index":473,"corked":false,"properties":{"application.name":"WEBRTC VoiceEngine"}},
             {"index":618,"corked":false,"properties":{"application.name":"rust-lwpe"}},
             {"index":700,"corked":true,"properties":{"application.name":"Firefox"}}]"#;
-        assert_eq!(other_streams(j), vec![473]);
-        assert!(other_streams("not json").is_empty());
+        assert_eq!(other_streams(j, &[]), vec![473]);
+        assert!(other_streams("not json", &[]).is_empty());
     }
 
     #[test]
@@ -683,6 +702,21 @@ mod tests {
         for bad in ["", "not json", "{}", "null", r#"[{"corked":false"#] {
             assert!(parse_playing_audio_apps(bad).is_empty(), "{bad}");
         }
+    }
+
+    #[test]
+    fn an_audio_play_rule_keeps_that_app_out_of_the_global_audio_rule() {
+        let j = r#"[
+            {"index":1,"corked":false,"properties":{"application.name":"Spotify","application.process.binary":"spotify-bin"}},
+            {"index":2,"corked":false,"properties":{"application.name":"Chromium","application.process.binary":"discord"}},
+            {"index":3,"corked":false,"properties":{"application.name":"mpv"}}
+        ]"#;
+        let rule = |app: &str, condition, action| ApplicationRule { app: app.into(), condition, action: crate::ctl::RuleAction::Playback(action) };
+        let (audio, play) = (AppCondition::Audio, Action::Run);
+        assert_eq!(other_streams(j, &[rule("spotify", audio, play)]), [2, 3]);
+        assert_eq!(other_streams(j, &[rule("discord", audio, play)]), [1, 3], "matched by its binary");
+        assert_eq!(other_streams(j, &[rule("spotify", audio, Action::Mute), rule("spotify", audio, play)]), [1, 2, 3], "the first rule wins");
+        assert_eq!(other_streams(j, &[rule("spotify", AppCondition::Running, play)]), [1, 2, 3], "only audio rules count");
     }
 
     #[test]

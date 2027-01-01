@@ -2,7 +2,7 @@
 
 This list compares rust-lwpe with Wallpaper Engine 2.8.42 (its settings, its SceneScript API and the scenes in one Workshop library). It was last counted after v1.17.0.
 
-After v1.17.0: 58 features, 48 done, 4 partly done and 6 missing, so 86% is done and 14% is still to do. Most of the remaining gaps are optional 3D rendering effects and desktop tray/hotkey extras.
+On `main` after v1.17.0: 58 features, 47 done, 5 partly done and 6 missing, so 85% is done and 15% is still to do. Most of the remaining gaps are optional 3D rendering effects and desktop tray/hotkey extras.
 
 Each feature counts as 1 when it is done, as 0.5 when only part of it is done, and as 0 when it is missing. Not counted: Windows-only settings, the editor, browsing the Workshop (Steam does that), application wallpapers, Take screenshot and the wallpaper and lock screen image.
 
@@ -27,12 +27,12 @@ Each feature counts as 1 when it is done, as 0.5 when only part of it is done, a
 | Lights on image layers | done | |
 | PBR mask maps (metallic, roughness, reflection, emissive) | done | |
 | 3D models | done | static, animated (skinned), orthographic, and multi-mesh `.mdl` models (all 26 WE vertex attributes across `MDLV0004`–`MDLV0026`) with per-submesh materials and skinned 3D shadow casting; renders material slot 0 and runs material scripts on the primary material only |
-| Shadows | done | spot, point (6-face 2×3 atlas), and directional (3-cascade texel-snapped) shadows for static and skinned 3D models and skinned puppet image-layer casters (alpha-tested at 0.5 for puppets, depth-only for 3D models, matching Wallpaper Engine 2.9.23; plain image quads do not cast shadows in Wallpaper Engine) |
+| Shadows | done | spot, point (6-face 2×3 atlas), and directional (3-cascade texel-snapped) shadows for static and skinned 3D models and skinned puppet image-layer casters (alpha-tested at 0.5 for puppets, depth-only for 3D models; plain image quads do not cast shadows in Wallpaper Engine). Shadows of skinned 3D models have not been compared with Wallpaper Engine yet |
 | Light cookies | done | one spot light per scene projects its texture, the limit in Wallpaper Engine's editor; `cookie/flashlight1` stands in for a missing one |
 | Lit particles | done | `genericparticle` and `genericropeparticle` receive scene lights (`LIGHTING`, `AMBIENTLIGHTING`, `DOUBLESIDEDLIGHTING`, `NORMALMAP`, shadows on slot 4, light cookies on slot 5, and refraction); soft-blending depth fade is not built |
 | Perspective image layers | done | |
 | Light-shaft layers (`shape` layers) | done | |
-| Camera paths and camera fade | done | legacy `camera.paths`, `ICamera` layers (`queuemode`, `repeatsequence`, `disableaftercompletion`, `backgroundplay`, `local`/`global`/`timeofday` clocks), `general.camerafade` (`0.5 s` linear `0.7 * schemecolor` overlay), and `ICamera`/`ICameraPath`/`cameraEvent` SceneScript API |
+| Camera paths and camera fade | partly | paths on a shared animation clock (`globalanimations`), events placed on a path, moving a camera layer by script or timeline, and turning the view of a 2D scene. Built: `camera.paths`, camera layers with keyframe curves (`path` file, loop, mirror, single and time-of-day), queue options, `general.camerafade`, and the `ICamera`/`ICameraPath`/`cameraEvent` SceneScript API |
 | Soft shadows (PCSS) | missing | |
 | Ambient occlusion (SSAO) | missing | |
 | Volumetric lighting | missing | |
@@ -56,10 +56,10 @@ Each feature counts as 1 when it is done, as 0.5 when only part of it is done, a
 | Feature | Status | Not done yet |
 |---|---|---|
 | Library with previews and search | done | |
-| Playlists | done | |
+| Playlists | done | one known difference: when no entry belongs to the current half of a Day and night playlist, all entries play, while Wallpaper Engine shows no wallpaper |
 | Playback rules (focused, maximized, fullscreen, audio, battery) | done | |
 | Display asleep rule | done | |
-| Application rules | done | `play`/`mute`/`pause`/`stop`/`loadwallpaper`/`loadplaylist`/`loadprofile` matching window `app_id` (`running`, `focused`, `maximized`, `fullscreen`, including unfocused `maximized`/`fullscreen` while keeping global rules focus-gated), uncorked unmuted `pactl` stream names (`audio`, works without a window, 5 s hold, skips `parec` when global audio is `play`; `play` does not exempt from the global `audio` rule), and non-window processes via Linux `/proc` (`running`, polled every 2 s only when configured, excluding kernel threads, zombies, and `rust-lwpe`'s own process tree) |
+| Application rules | done | `play`/`mute`/`pause`/`stop`/`loadwallpaper`/`loadplaylist`/`loadprofile` matching window `app_id` (`running`, `focused`, `maximized`, `fullscreen`, including unfocused `maximized`/`fullscreen` while keeping global rules focus-gated), uncorked unmuted `pactl` stream names (`audio`, works without a window, 3 s hold, skips `parec` when global audio is `play`; `play` exempts that app from the global `audio` rule), and non-window processes via Linux `/proc` (`running`, polled every 2 s only when configured, excluding kernel threads, zombies, and `rust-lwpe`'s own process tree) |
 | Multiple monitors (own wallpaper, duplicate, extend) | done | |
 | Monitor splits | partly | equal `cols×rows` grid splits (1..=4 per axis), including single-cell, duplicated, and rectangular same-monitor extended web wallpapers alongside scenes and videos (each mirror shows the full page at its own size); no arbitrary split lines, non-rectangular spans, or cross-monitor extended web spans |
 | More display actions (mute one display, copy, swap, flip a clone) | done | |

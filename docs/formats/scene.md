@@ -55,6 +55,17 @@ Confirmed in `wallpaper64.exe` (`0x14019075e`, `0x14025fac0`, `0x14025ff50`, `0x
 - No base image pass (`texture 0` unused): only the effect passes compile, with `DIRECTDRAW = 1` forced into every pass's combos (presets omit it). Any intermediate FBOs use `[scene.width / 2, scene.height / 2]`, and the final pass draws to the scene with `additive` blending (`SRC_ALPHA` + `ONE`, overriding the material's `normal` blend).
 - Vertex positions and UVs come from shader/material/override `point0`–`point3` (`pos = [(p.x - 0.5) * size.x, (0.5 - p.y) * size.y, 0]`, `uv = p`, triangulated `[0, 1, 2, 0, 2, 3]`), falling back to a unit quad if any corner is missing.
 
+### Camera layers (`"camera"`)
+
+Read from `wallpaper64.exe` 2.9.23 (`0x14024fff0` parser, `0x140251b50` sampler, `0x140170f20` and `0x14017b7e0` view); not compared on screen with an authored file, since no installed scene has a camera layer:
+
+- The layer key `path` names a JSON file with a `paths` list. Each entry has `id`, `name`, `visible`, `options`, `events` and the curves `eye`, `center` and `up` (`{"c0": [], "c1": [], "c2": []}`, one list per axis) plus `zoom` and `fov` (one list each). Keys have the same form as property animations.
+- `options` has `fps`, `length` (frames), `mode` (`loop`, `mirror`, `single`, `timeofday`), `wraploop` and `rate`. Only a `single` path ends, so only then does the next path follow. `scope: "global"` with `globalanimation` shares a clock from the `globalanimations` list in `scene.json`.
+- Curves are read at whole frames and blended linearly between two frames. An axis without keys keeps the value of the layer itself: its origin, a target 5 units ahead along its own -Z, and its own +Y.
+- With a current path, the path zoom (1 without a track) and fov (50 without a track) replace those of the layer. In a 2D scene the zoom multiplies `general.zoom`, and the camera position pans the view.
+- The camera fade belongs to the scene paths only (`camera.paths`, files with `duration` and `transforms`). Camera layers never fade.
+- A 2D scene without `camera.paths` ignores `camera.eye` (`0x140179db6`).
+
 ### Text layers
 
 Confirmed in `wallpaper64.exe` (`0x1401ad400`, `0x1401ad670`, `0x1401b0462`, `0x140484cc0`, `0x140484c40`):

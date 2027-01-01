@@ -551,6 +551,14 @@ impl Camera {
         ((c[0] * c[0] + c[1] * c[1] + c[2] * c[2]).sqrt() > 1e-4).then_some(Camera { eye, center, up })
     }
 
+    /// The view of a camera layer: from its origin along its own -Z, +Y up.
+    fn of_layer(x: &Xform) -> Option<Camera> {
+        let (at, rot) = (glam::Vec3::from(x.origin), x.rotation());
+        // 5 units ahead, where WE puts the target of a path without a `center` track
+        let center = at - rot.transform_vector3(glam::Vec3::Z) * 5.0;
+        Camera::new(x.origin, center.to_array(), rot.transform_vector3(glam::Vec3::Y).to_array())
+    }
+
     fn parse(v: Option<&Value>) -> Option<Camera> {
         let v = v?;
         let get = |k: &str| vec(v.get(k), [f32::NAN; 3]);
@@ -755,10 +763,11 @@ pub fn is_safe_asset_path(p: &str) -> bool {
 }
 
 const MAX_SCENE_CAMERA_PATHS: usize = 256;
-const MAX_SCENE_CAMERA_KEYFRAMES: usize = 16_384;
+const MAX_SCENE_CAMERA_KEYFRAMES: usize = 65_536;
 
 struct CameraPathBudget {
-    cache: HashMap<(String, bool), Vec<crate::camera_path::CameraPath>>,
+    /// Parsed files, as one list may name a file many times.
+    cache: HashMap<String, Vec<crate::camera_path::CameraPath>>,
     paths: usize,
     keyframes: usize,
 }
@@ -784,42 +793,16 @@ impl CameraPathBudget {
     }
 }
 
-fn load_camera_paths(a: &Assets, v: Option<&Value>, keep_hidden: bool, budget: &mut CameraPathBudget) -> Vec<crate::camera_path::CameraPath> {
-    let Some(arr) = v.and_then(Value::as_array) else { return vec![] };
+/// The scene's own paths: `camera.paths` lists files of keyframes.
+fn load_camera_paths(a: &Assets, v: Option<&Value>, budget: &mut CameraPathBudget) -> Vec<crate::camera_path::CameraPath> {
     let mut out = vec![];
-    for item in arr.iter().take(crate::camera_path::MAX_PATHS) {
-        if out.len() >= crate::camera_path::MAX_PATHS || budget.paths >= MAX_SCENE_CAMERA_PATHS {
-            break;
+    for path in v.and_then(Value::as_array).into_iter().flatten().take(crate::camera_path::MAX_PATHS).filter_map(Value::as_str).filter(|p| is_safe_asset_path(p)) {
+        if !budget.cache.contains_key(path) {
+            let parsed = a.json(path).map_or_else(Vec::new, |j| crate::camera_path::parse_path_file(&j));
+            budget.cache.insert(path.to_string(), parsed);
         }
-        if let Some(path) = item.as_str() {
-            if !is_safe_asset_path(path) {
-                continue;
-            }
-            let key = (path.to_string(), keep_hidden);
-            if !budget.cache.contains_key(&key) {
-                let parsed = a.json(path).map_or_else(Vec::new, |j| {
-                    if keep_hidden {
-                        crate::camera_path::parse_camera_paths(&j)
-                    } else {
-                        crate::camera_path::parse_path_file(&j)
-                    }
-                });
-                budget.cache.insert(key.clone(), parsed);
-            }
-            if let Some(parsed) = budget.cache.get(&key).cloned() {
-                budget.take(&parsed, &mut out);
-            }
-        } else if keep_hidden && item.is_object() {
-            let parsed = crate::camera_path::parse_camera_paths(&Value::Array(vec![item.clone()]));
-            budget.take(&parsed, &mut out);
-        }
-    }
-    if keep_hidden {
-        for (i, p) in out.iter_mut().enumerate() {
-            if p.id().is_empty() {
-                p.set_id(i.to_string());
-            }
-        }
+        let parsed = budget.cache[path].clone();
+        budget.take(&parsed, &mut out);
     }
     out
 }
@@ -1260,7 +1243,7 @@ pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>, level: Po
     // a non-ortho scene is always 3D; live WE 2.9.23 still frames objects centered when `camera` is null
     let camera = Camera::parse(j.get("camera")).or_else(|| (!is_ortho).then_some(Camera::DEFAULT_3D));
     let mut cam_budget = CameraPathBudget::new();
-    let camera_paths = load_camera_paths(a, j.get("camera").and_then(|c| c.get("paths")), false, &mut cam_budget);
+    let camera_paths = load_camera_paths(a, j.get("camera").and_then(|c| c.get("paths")), &mut cam_budget);
     // WE 2.8.42 scene constructor (`0x140179f40`) initializes general.camerafade (bit 2 of +0xe8) to true.
     let camera_fade = b(g.get("camerafade"), true);
     let scheme_color = {
@@ -1605,11 +1588,11 @@ pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>, level: Po
                     disable_after_completion: b(field("disableaftercompletion"), false),
                     background_play: b(field("backgroundplay"), true),
                 };
-                let mut paths = load_camera_paths(a, o.get("paths"), true, &mut cam_budget);
-                if paths.is_empty() {
-                    paths = load_camera_paths(a, file_json.as_ref().and_then(|j| j.get("paths")), true, &mut cam_budget);
+                let transform = Camera::of_layer(&world_xf);
+                let mut paths = vec![];
+                if let (Some(pose), Some(j)) = (&transform, o.get("path").and_then(Value::as_str).filter(|p| is_safe_asset_path(p)).and_then(|p| a.json(p))) {
+                    cam_budget.take(&crate::camera_path::parse_layer_path_file(&j, pose), &mut paths);
                 }
-                let transform = Camera::parse(Some(o)).or_else(|| file_json.as_ref().and_then(|j| Camera::parse(Some(j))));
                 cameras.push(CameraLayer { id, parent, visible: vis, fov: cam_fov, zoom: cam_zoom, config, paths, transform });
             }
         } else if !["image", "model", "particle", "shape"].iter().any(|k| o.get(*k).is_some()) {
@@ -2667,8 +2650,8 @@ mod tests {
         std::fs::write(
             dir.join("cameras/main.json"),
             json!({"paths": [
-                {"id": "a", "name": "Intro", "duration": 4, "transforms": [{"timestamp": 0, "eye": "0 0 5", "center": "0 0 0", "up": "0 1 0"}]},
-                {"id": "b", "name": "Hidden", "visible": false, "duration": 2, "transforms": [{"timestamp": 0, "eye": "1 0 5", "center": "0 0 0", "up": "0 1 0"}]}
+                {"id": "a", "name": "Intro", "options": {"fps": 30, "length": 120}},
+                {"name": "Hidden", "visible": false, "options": {"fps": 30, "length": 60}}
             ]}).to_string(),
         ).unwrap();
         std::fs::write(dir.join("project.json"), json!({"type": "scene", "file": "scene.json"}).to_string()).unwrap();
@@ -2678,7 +2661,7 @@ mod tests {
                 "general": {"fov": 55},
                 "objects": [
                     {
-                        "id": 10, "name": "MainCam", "camera": "cameras/main.json", "visible": true,
+                        "id": 10, "name": "MainCam", "camera": "", "path": "cameras/main.json", "visible": true,
                         "fov": 62, "zoom": 1.5, "queuemode": "random", "repeatsequence": false,
                         "disableaftercompletion": true, "backgroundplay": false,
                         "origin": {"value": "0 0 0", "script": "export function cameraEvent(e, v) { return v; }"}
@@ -2700,10 +2683,33 @@ mod tests {
         assert!(!sc.cameras[0].config.repeat_sequence);
         assert!(sc.cameras[0].config.disable_after_completion);
         assert!(!sc.cameras[0].config.background_play);
-        assert_eq!(sc.cameras[0].paths.len(), 2);
+        assert_eq!(sc.cameras[0].paths.iter().map(|p| (p.id(), p.visible())).collect::<Vec<_>>(), [("a", true), ("1", false)], "a path without an id is named by its index");
         assert_eq!(sc.cameras[1].id, 11);
         assert!(!sc.cameras[1].visible);
-        assert_eq!(sc.cameras[1].paths.len(), 1);
+        assert!(sc.cameras[1].paths.is_empty(), "WE reads a layer path only from the file in `path`");
         assert!(sc.scripts.iter().any(|s| s.target == ScriptTarget::Origin(10)));
+    }
+
+    #[test]
+    fn a_camera_layer_loads_its_path_file_and_looks_where_the_layer_points() {
+        let dir = std::env::temp_dir().join(format!("rust_lwpe_cam_path_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("cameras")).unwrap();
+        std::fs::write(dir.join("cameras/p.json"), json!({"paths": [{"id": 1, "options": {"fps": 30, "length": 30, "mode": "loop"}, "eye": {"c0": [{"frame": 0, "value": 40}]}}]}).to_string()).unwrap();
+        std::fs::write(dir.join("project.json"), json!({"type": "scene", "file": "scene.json"}).to_string()).unwrap();
+        std::fs::write(
+            dir.join("scene.json"),
+            json!({"general": {}, "objects": [
+                {"id": 1, "name": "Rig", "origin": "0 0 2"},
+                {"id": 2, "name": "Cam", "parent": 1, "camera": "", "path": "cameras/p.json", "origin": "1 2 3", "angles": format!("0 {} 0", std::f32::consts::FRAC_PI_2)}
+            ]}).to_string(),
+        ).unwrap();
+        let sc = load(&Assets::open(&dir, None).unwrap()).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let pose = sc.cameras[0].transform.unwrap();
+        assert_eq!(pose.eye, [1.0, 2.0, 5.0], "parent included");
+        assert!((pose.center[0] + 4.0).abs() < 1e-4 && (pose.center[2] - 5.0).abs() < 1e-4, "turned left by 90 degrees: {:?}", pose.center);
+        assert_eq!(sc.cameras[0].paths.len(), 1);
+        assert_eq!(sc.cameras[0].paths[0].sample(0.5).eye, [40.0, 2.0, 5.0]);
     }
 }
