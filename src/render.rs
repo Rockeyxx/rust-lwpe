@@ -8335,7 +8335,7 @@ mod tests {
             penumbra: 1.0,
             cascades: [3.0, 10.0, 100.0],
         };
-        let mut lp = crate::script::LightPatch {
+        let lp = crate::script::LightPatch {
             id: 10,
             light: "lpoint".into(),
             visible: true,
