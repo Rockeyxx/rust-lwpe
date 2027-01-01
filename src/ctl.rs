@@ -191,8 +191,69 @@ fn try_save_state(eng: &Engine) -> Result<(), String> {
 }
 
 fn save_state(eng: &Engine) {
+    record_recent(&recent_file(), &screens_file(), &eng.saved);
     save_screens(&screens_file(), &eng.saved);
     save_screens(&playlists_file(), &eng.playlists);
+}
+
+/// Most wallpapers kept in recent.json.
+pub const MAX_RECENT: usize = 10;
+/// Largest recent.json read.
+const MAX_RECENT_BYTES: usize = 4096;
+
+/// The last wallpapers shown, newest first, beside screens.json.
+fn recent_file() -> PathBuf {
+    state_file().with_file_name("recent.json")
+}
+
+/// Whether `play <id>` can bring the wallpaper back: [`resolve`] takes Workshop ids by number only,
+/// and a wallpaper played from another folder is saved under its folder name.
+fn valid_recent_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 20 && id.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// The first [`MAX_RECENT`] different valid ids.
+fn recent_list<'a>(ids: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for id in ids {
+        if out.len() == MAX_RECENT {
+            break;
+        }
+        if valid_recent_id(id) && !out.iter().any(|o| o == id) {
+            out.push(id.to_string());
+        }
+    }
+    out
+}
+
+fn load_recent_from(file: &Path) -> Vec<String> {
+    let saved = crate::profile::read_bounded(file, MAX_RECENT_BYTES).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+    recent_list(saved.as_ref().and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str))
+}
+
+pub fn load_recent() -> Vec<String> {
+    load_recent_from(&recent_file())
+}
+
+/// Put the wallpapers that `next` changes in the saved `screens` file at the top of `recent`, each
+/// followed by the one it replaces.
+fn record_recent(recent: &Path, screens: &Path, next: &HashMap<String, String>) {
+    let before: HashMap<String, String> = std::fs::read(screens).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let mut changed: Vec<&String> = next.keys().filter(|k| before.get(*k) != next.get(*k)).collect();
+    if changed.is_empty() {
+        return;
+    }
+    changed.sort();
+    let old = load_recent_from(recent);
+    let shown = changed.iter().filter_map(|k| next.get(*k)).chain(changed.iter().filter_map(|k| before.get(*k)));
+    let list = recent_list(shown.chain(&old).map(String::as_str));
+    if list != old {
+        let _ = crate::profile::write_bytes_atomic(recent, &serde_json::to_vec(&list).unwrap_or_default(), "recent");
+    }
+}
+
+pub fn clear_recent() {
+    let _ = std::fs::remove_file(recent_file());
 }
 
 /// Monitor key -> wallpaper id. Without screens.json, the old `current` wallpaper becomes the first screen's.
@@ -360,6 +421,7 @@ pub struct Settings {
     pub media_blocklist: Vec<String>,
     pub audio_input: AudioInputSettings,
     pub pause_vram: bool,
+    pub show_tray_icon: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -432,7 +494,7 @@ fn parse_action(v: Option<&Value>) -> Option<Action> {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { fix_for_kde: false, override_wallpaper: true, fps: 30.0, output: None, discrete_gpu: false, wallpaper_engine: None, muted: true, audio_output_device: None, rules: Rules::default(), application_rules: Vec::new(), displays: Value::Null, playback_each: true, post_processing: PostProcessing::default(), resolution: TextureResolution::default(), msaa: Msaa::default(), process_priority: ProcessPriority::default(), media_blocklist: Vec::new(), audio_input: AudioInputSettings::default(), pause_vram: false }
+        Self { fix_for_kde: false, override_wallpaper: true, fps: 30.0, output: None, discrete_gpu: false, wallpaper_engine: None, muted: true, audio_output_device: None, rules: Rules::default(), application_rules: Vec::new(), displays: Value::Null, playback_each: true, post_processing: PostProcessing::default(), resolution: TextureResolution::default(), msaa: Msaa::default(), process_priority: ProcessPriority::default(), media_blocklist: Vec::new(), audio_input: AudioInputSettings::default(), pause_vram: false, show_tray_icon: true }
     }
 }
 
@@ -925,6 +987,7 @@ pub fn load_settings_from(path: &Path) -> Settings {
         media_blocklist: parse_media_blocklist(v.get("media_blocklist")),
         audio_input: AudioInputSettings::parse(v.get("audioinputdevice"), v.get("audioinputvolume"), v.get("audioinputthreshold")),
         pause_vram: v.get("pause_vram").and_then(Value::as_bool).unwrap_or(false),
+        show_tray_icon: v.get("show_tray_icon").and_then(Value::as_bool).unwrap_or(true),
         application_rules: parse_application_rules(v.get("application_rules")),
         rules: {
             let flag = |k: &str| v.get(k).and_then(Value::as_bool).unwrap_or(true);
@@ -1365,6 +1428,9 @@ pub fn daemon(output: Option<&str>, fps: f32, layer: LayerLevel, sound: &Setting
     let listener = UnixListener::bind(&path)?;
     refresh_autostart(&autostart_file(), &launcher());
     listener.set_nonblocking(true)?;
+    // Started before the priority drops: the desktop app opened from the tray must not inherit it.
+    // The thread sleeps until `changed`, so it does not run while the engine sets the environment.
+    let tray = crate::tray::start(sound.show_tray_icon, path.clone());
     sound.process_priority.apply();
     let assets = assets();
     let mut eng = Engine::new(output, layer, &sound.displays, sound.playback_each)?;
@@ -1384,19 +1450,34 @@ pub fn daemon(output: Option<&str>, fps: f32, layer: LayerLevel, sound: &Setting
     eng.playlists = std::fs::read(playlists_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
     eng.restore_all(assets.as_deref());
     catch_term();
+    let tray_state = |eng: &Engine| (eng.all_paused(), eng.is_muted(), eng.first().0, eng.saved.clone());
+    let mut in_tray = tray_state(&eng);
+    tray.changed();
     let mut quit = false;
     while !quit && !TERM.load(Ordering::Relaxed) {
         let sleep = eng.tick(fps)?;
+        let mut acted = false;
         if std::mem::take(&mut eng.changed) {
             save_state(&eng);
+            acted = true;
         }
         while let Ok((s, _)) = listener.accept() {
+            acted = true;
             let reply = handle(&mut eng, s.try_clone()?, assets.as_deref(), output, fps, layer, &mut quit);
             let mut s = s;
             let _ = writeln!(s, "{reply}");
         }
+        if acted {
+            let now = tray_state(&eng);
+            if now != in_tray {
+                in_tray = now;
+                tray.changed();
+            }
+        }
         std::thread::sleep(sleep);
     }
+    // Before the socket goes: once it is gone, a new daemon may start and needs this one's lock.
+    drop(tray);
     let _ = std::fs::remove_file(&path);
     Ok(())
 }
@@ -2664,6 +2745,74 @@ mod tests {
             std::fs::write(&p, raw).unwrap();
             assert_eq!(load_settings_from(&p).pause_vram, want, "{raw}");
         }
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn show_tray_icon_defaults_true_and_parses_booleans() {
+        assert!(Settings::default().show_tray_icon);
+        let p = std::env::temp_dir().join(format!("rust_lwpe_settings_show_tray_icon_{}.json", std::process::id()));
+        for (raw, want) in [
+            (r#"{}"#, true),
+            (r#"{"show_tray_icon":false}"#, false),
+            (r#"{"show_tray_icon":true}"#, true),
+            (r#"{"show_tray_icon":"false"}"#, true),
+            (r#"{"show_tray_icon":0}"#, true),
+        ] {
+            std::fs::write(&p, raw).unwrap();
+            assert_eq!(load_settings_from(&p).show_tray_icon, want, "{raw}");
+        }
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn recent_wallpapers_are_the_changed_ones_newest_first() {
+        let d = std::env::temp_dir().join(format!("rust_lwpe_recent_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let (recent, screens) = (d.join("recent.json"), d.join("screens.json"));
+        let show = |pairs: &[(&str, &str)]| {
+            let next: HashMap<String, String> = pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            record_recent(&recent, &screens, &next);
+            save_screens(&screens, &next);
+            load_recent_from(&recent)
+        };
+        assert!(load_recent_from(&recent).is_empty());
+        assert_eq!(show(&[("A", "1")]), ["1"]);
+        assert_eq!(show(&[("A", "1"), ("B", "2")]), ["2", "1"]);
+        // Nothing changed: the order stays.
+        assert_eq!(show(&[("A", "1"), ("B", "2")]), ["2", "1"]);
+        assert_eq!(show(&[("A", "3"), ("B", "2")]), ["3", "1", "2"]);
+        // Shown again: moved, not repeated.
+        assert_eq!(show(&[("A", "2"), ("B", "2")]), ["2", "3", "1"]);
+        // A wallpaper from outside the Workshop folder has no id to play it by.
+        assert_eq!(show(&[("A", "my folder"), ("B", "2")]), ["2", "3", "1"]);
+        // Stopping a screen adds nothing.
+        assert_eq!(show(&[("B", "2")]), ["2", "3", "1"]);
+        // After Clear list, the next change still leads back to the wallpaper it replaced.
+        std::fs::remove_file(&recent).unwrap();
+        assert_eq!(show(&[("B", "4")]), ["4", "2"]);
+        for id in 5..30 {
+            show(&[("B", id.to_string().as_str())]);
+        }
+        assert_eq!(load_recent_from(&recent), ["29", "28", "27", "26", "25", "24", "23", "22", "21", "20"]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn recent_file_is_read_as_untrusted_input() {
+        let p = std::env::temp_dir().join(format!("rust_lwpe_recent_bad_{}.json", std::process::id()));
+        for (raw, want) in [
+            ("", vec![]),
+            ("{}", vec![]),
+            ("[1, null, [\"2\"]]", vec![]),
+            (r#"["7", "7", "", "../8", "9\nquit", "-1", "a", "123456789012345678901", "10"]"#, vec!["7", "10"]),
+            (r#"["1","2","3","4","5","6","7","8","9","10","11"]"#, vec!["1", "2", "3", "4", "5", "6", "7", "8", "9", "10"]),
+        ] {
+            std::fs::write(&p, raw).unwrap();
+            assert_eq!(load_recent_from(&p), want, "{raw}");
+        }
+        std::fs::write(&p, format!("[\"1\"{}]", " ".repeat(MAX_RECENT_BYTES))).unwrap();
+        assert!(load_recent_from(&p).is_empty());
         let _ = std::fs::remove_file(&p);
     }
 

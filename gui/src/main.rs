@@ -2001,6 +2001,10 @@ impl App {
                 info_tip(ui, "Writes an autostart desktop entry (~/.config/autostart/rust-lwpe.desktop) so the wallpaper daemon starts when you log in.");
             });
             ui.horizontal(|ui| {
+                ui.checkbox(&mut self.settings.show_tray_icon, "Show tray icon");
+                info_tip(ui, "Shows an icon with a menu in the system tray while the wallpaper runs. Needs a bar or desktop that supports StatusNotifierItem icons. Saving a change restarts the wallpaper if it is running.");
+            });
+            ui.horizontal(|ui| {
                 ui.checkbox(&mut self.settings.override_wallpaper, "Override desktop wallpaper");
                 info_tip(ui, "Draws above the desktop's own wallpaper (Omarchy, swaybg, hyprpaper), which can otherwise cover it after login.");
             });
@@ -2959,13 +2963,24 @@ impl eframe::App for App {
     }
 }
 
+/// `--settings` opens the app on its Settings, as the tray menu does.
+fn opens_settings(mut args: impl Iterator<Item = String>) -> bool {
+    args.any(|a| a == "--settings")
+}
+
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_inner_size([1060.0, 680.0]).with_app_id("rust-lwpe-gui").with_title("rust-lwpe"),
         vsync: false,
         ..Default::default()
     };
-    eframe::run_native("rust-lwpe", options, Box::new(|cc| Ok(Box::new(App::new(&cc.egui_ctx)))))
+    eframe::run_native("rust-lwpe", options, Box::new(|cc| {
+        let mut app = App::new(&cc.egui_ctx);
+        if opens_settings(std::env::args().skip(1)) {
+            app.toggle_settings(&cc.egui_ctx, true);
+        }
+        Ok(Box::new(app))
+    }))
 }
 
 #[cfg(test)]
@@ -2996,6 +3011,14 @@ esac
         std::fs::write(&cli, FAKE).unwrap();
         std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
         (dir, cli)
+    }
+
+    #[test]
+    fn settings_argument_opens_settings() {
+        let opens = |args: &[&str]| opens_settings(args.iter().map(|a| a.to_string()));
+        assert!(opens(&["--settings"]));
+        assert!(!opens(&[]));
+        assert!(!opens(&["settings"]));
     }
 
     #[test]
