@@ -38,6 +38,8 @@ pub struct AnimPatch {
     pub anim_idx: usize,
     pub rate: Option<f32>,
     pub blend: Option<f32>,
+    pub visible: Option<bool>,
+    pub additive: Option<bool>,
 }
 
 /// A new `fov` or `zoom` of a camera layer.
@@ -1996,6 +1998,7 @@ globalThis.__fireStateLifecycle = function(layer, statemachine, state, lifecycle
   }
 };
 globalThis.__animTargetReqs = [];
+globalThis.__animLayerDirty = new Map();
 globalThis.__setupAnimLayers = function(id, rawLayers) {
   const l = globalThis.__layers[id];
   if (!l || !Array.isArray(rawLayers)) return;
@@ -2032,21 +2035,26 @@ globalThis.__setupAnimLayers = function(id, rawLayers) {
       reqDepth: 0,
       endedCbs: []
     };
+    const markAnim = () => {
+      if (globalThis.__animLayerDirty.size < 256 || globalThis.__animLayerDirty.has(id + ':' + idx)) {
+        globalThis.__animLayerDirty.set(id + ':' + idx, [id, idx, st.playing ? st.rate : 0, st.blend, st.visible, st.additive]);
+      }
+    };
     const al = {
       get fps() { return st.fps; },
       get frameCount() { return st.frameCount; },
       get duration() { return st.duration; },
       get name() { return st.name; }, set name(v) { st.name = String(v); },
-      get rate() { return st.rate; }, set rate(v) { const n = Number(v); if (Number.isFinite(n)) st.rate = n; },
-      get blend() { return st.blend; }, set blend(v) { const n = Number(v); if (Number.isFinite(n)) st.blend = n; },
-      get visible() { return st.visible; }, set visible(v) { st.visible = !!v; },
-      get additive() { return st.additive; }, set additive(v) { st.additive = !!v; },
+      get rate() { return st.rate; }, set rate(v) { const n = Number(v); if (Number.isFinite(n) && n !== st.rate) { st.rate = n; markAnim(); } },
+      get blend() { return st.blend; }, set blend(v) { const n = Number(v); if (Number.isFinite(n) && n !== st.blend) { st.blend = n; markAnim(); } },
+      get visible() { return st.visible; }, set visible(v) { const b = !!v; if (b !== st.visible) { st.visible = b; markAnim(); } },
+      get additive() { return st.additive; }, set additive(v) { const b = !!v; if (b !== st.additive) { st.additive = b; markAnim(); } },
       get blendin() { return st.blendin; }, set blendin(v) { st.blendin = !!v; },
       get blendout() { return st.blendout; }, set blendout(v) { st.blendout = !!v; },
       get blendtime() { return st.blendtime; }, set blendtime(v) { const n = Number(v); if (Number.isFinite(n) && n >= 0) st.blendtime = n; },
-      play() { st.playing = true; },
-      pause() { st.playing = false; },
-      stop() { st.playing = false; st.frame = 0; },
+      play() { if (!st.playing) { st.playing = true; markAnim(); } },
+      pause() { if (st.playing) { st.playing = false; markAnim(); } },
+      stop() { st.playing = false; st.frame = 0; markAnim(); },
       isPlaying() { return st.playing; },
       getFrame() { return st.frame; },
       setFrame(f) { const n = Number(f); if (Number.isFinite(n)) st.frame = Math.max(0, Math.min(st.frameCount, n)); },
@@ -2136,7 +2144,10 @@ globalThis.__setupLayerExtras = function(id, cfg) {
     l.__sortorder = Math.fround(cfg.sortorder);
     if (l.__sortorder !== 0) __applySortOrder();
   }
-  if (cfg.disablepropagation !== undefined) l.__disablepropagation = !!cfg.disablepropagation;
+  if (cfg.disablepropagation !== undefined) {
+    l.__disablepropagation = !!cfg.disablepropagation;
+    if (l.__disablepropagation) globalThis.__propDisableDirty.set(l.id, true);
+  }
   if (Array.isArray(cfg.attachments)) l.__attachments = cfg.attachments;
 };
 function __findAttachment(l, which) {
@@ -4413,6 +4424,7 @@ impl ScriptRuntime {
     }
 
     /// Fire a state-machine `AnimationEvent` lifecycle (`enter`/`exit`) on `layer_id`.
+    #[allow(dead_code)]
     pub fn fire_animation_lifecycle(&mut self, layer_id: i64, statemachine: &str, state: &str, enter: bool) {
         let lc = if enter { "enter" } else { "exit" };
         let code = format!(
@@ -4761,8 +4773,24 @@ impl ScriptRuntime {
                             anim_idx: an.get::<_, usize>("animIdx").unwrap_or(0),
                             rate: num("rate"),
                             blend: num("blend"),
+                            visible: None,
+                            additive: None,
                         });
                     }
+                }
+            }
+            if let Ok(Some(json)) = ctx.eval::<Option<String>, _>("__animLayerDirty.size ? JSON.stringify((() => { const r = [...__animLayerDirty.values()]; __animLayerDirty.clear(); return r; })()) : null") {
+                for (obj_id, anim_idx, rate, blend, visible, additive) in
+                    serde_json::from_str::<Vec<(i64, usize, f64, f64, bool, bool)>>(&json).unwrap_or_default().into_iter().take(256)
+                {
+                    out.anims.push(AnimPatch {
+                        obj_id,
+                        anim_idx,
+                        rate: rate.is_finite().then_some((rate as f32).clamp(-100.0, 100.0)),
+                        blend: blend.is_finite().then_some((blend as f32).clamp(0.0, 10.0)),
+                        visible: Some(visible),
+                        additive: Some(additive),
+                    });
                 }
             }
 
@@ -7879,5 +7907,18 @@ export function cameraEvent(e, v) { (shared.log ??= []).push(e.type.replace('pat
         assert!(p2.video_cmds.contains(&(90, VideoCmd::Seek(1.5))));
         assert_eq!(js::<i32>(&rt, "shared.ended"), 1);
         assert!(js::<bool>(&rt, "!thisScene.getLayer('hero').getVideoTexture().isPlaying() && thisScene.getLayer('hero').getVideoTexture().getCurrentTime() === 2"));
+
+        // IAnimationLayer rate/blend/visible/additive/pause/play emit AnimPatch for the renderer.
+        assert!(js::<bool>(&rt, "(() => {
+            const al = thisScene.getLayer('hero').getAnimationLayer(0);
+            al.rate = 2.5; al.blend = 0.5; al.visible = false; al.additive = true; al.pause();
+            return !al.isPlaying() && al.rate === 2.5 && al.blend === 0.5;
+        })()"));
+        let p_anim = rt.tick(0.7, 0.016);
+        assert_eq!(p_anim.anims.len(), 1);
+        assert_eq!((p_anim.anims[0].obj_id, p_anim.anims[0].anim_idx, p_anim.anims[0].rate, p_anim.anims[0].blend, p_anim.anims[0].visible, p_anim.anims[0].additive), (90, 0, Some(0.0), Some(0.5), Some(false), Some(true)));
+        assert!(js::<bool>(&rt, "thisScene.getLayer('hero').getAnimationLayer(0).play(); true"));
+        let p_play = rt.tick(0.8, 0.016);
+        assert_eq!(p_play.anims[0].rate, Some(2.5));
     }
 }

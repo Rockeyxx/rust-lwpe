@@ -589,6 +589,7 @@ impl Sim {
     }
 
     /// Read a control point's current `(position, angle_radians)` by index (`0..8`).
+    #[cfg(test)]
     pub fn control_point(&self, index: usize) -> Option<([f32; 3], [f32; 3])> {
         self.cps.get(index).map(|cp| (cp.pos, cp.angle))
     }

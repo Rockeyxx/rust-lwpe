@@ -6,7 +6,7 @@ use crate::mdl;
 use crate::media::{self, MediaEvent, MediaInfo};
 use crate::particles::{self, Inst, ParticleEvent, Sim};
 use crate::scene::{self, Assets, Blend, Bloom, HdrBloom, Layer, Light, LightKind, Material, ModelMesh, ParticleChild, ParticleChildKind, Scene, ShadowQuality, Xform};
-use crate::script::{MODEL_VERTEX_FLOATS, ModelLayer, ScriptPatch, ScriptRuntime, SoundCmd, SoundPatch};
+use crate::script::{LightPatch, MODEL_VERTEX_FLOATS, ModelLayer, ScriptPatch, ScriptRuntime, SoundCmd, SoundPatch, VideoCmd};
 use crate::shader::{self, CompiledShader, ShadowMaps, UboField, UniformTy};
 use crate::tex::{self, Format, TextureResolution};
 use crate::text;
@@ -17,7 +17,7 @@ use ash::vk;
 use glam::{Mat3, Mat4, Vec3, Vec4};
 use serde_json::Value;
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Child;
 use std::sync::mpsc::Receiver;
@@ -165,6 +165,31 @@ impl ParticleState {
             }
         }
     }
+
+    fn set_script_control_point(&mut self, index: usize, pos: Option<[f32; 3]>, angle: Option<[f32; 3]>) {
+        match self {
+            ParticleState::Single(sim) => sim.set_script_control_point(index, pos, angle),
+            ParticleState::Event(ev) => {
+                for ch in &mut ev.active {
+                    ch.sim.set_script_control_point(index, pos, angle);
+                }
+                for s in &mut ev.pool {
+                    s.set_script_control_point(index, pos, angle);
+                }
+            }
+        }
+    }
+
+    fn emit_burst(&mut self, count: u32) {
+        match self {
+            ParticleState::Single(sim) => sim.emit_burst(count),
+            ParticleState::Event(ev) => {
+                for ch in &mut ev.active {
+                    ch.sim.emit_burst(count);
+                }
+            }
+        }
+    }
 }
 
 #[repr(C)]
@@ -283,11 +308,19 @@ struct VideoState {
 struct VideoTex {
     st: VideoState,
     tex: usize,
+    layer_id: Option<i64>,
+    source: String,
+    cached: bool,
     ready: bool,
+    paused: bool,
+    looping: bool,
+    rate: f32,
     size: [u32; 2],
     fps: f32,
     duration: f32,
     seek: f32,
+    elapsed: f32,
+    ended_fired: bool,
     convert: Option<(Child, PathBuf)>,
 }
 
@@ -395,7 +428,22 @@ struct TextRender {
     anchor: String,
 }
 
-const LIGHT_COLOR_UNIFORMS: [&str; 4] = ["g_LPoint_Color", "g_LSpot_Color", "g_LTube_Color", "g_LDirectional_Color"];
+const LIGHT_UNIFORMS: [&str; 14] = [
+    "g_LPoint_Color",
+    "g_LPoint_Origin",
+    "g_LSpot_Color",
+    "g_LSpot_Origin",
+    "g_LSpot_Direction",
+    "g_LSpot_Exponent",
+    "g_LTube_Color",
+    "g_LTube_OriginA",
+    "g_LTube_OriginB",
+    "g_LDirectional_Color",
+    "g_LDirectional_Direction",
+    "g_LFeature_ShadowParams",
+    "g_LFeature_ShadowPointProjection",
+    "g_LFeature_ShadowPointParams",
+];
 
 struct ShaderPass {
     pipeline: vk::Pipeline,
@@ -409,7 +457,7 @@ struct ShaderPass {
     depth_cull: Option<(bool, bool, bool)>,
     fx_id: Option<(usize, usize)>,
     fx_fields: Vec<(String, UboField)>,
-    light_fields: [Option<UboField>; 4],
+    light_fields: [Option<UboField>; 14],
     /// True for submesh 0, submeshes sharing submesh 0's material, and script models so `MATERIAL_PASS` patches target only them.
     primary_material: bool,
     model: Mat4,
@@ -491,7 +539,7 @@ struct LitParticlePass {
     f_shadow_proj: Option<UboField>,
     f_time: Option<UboField>,
     f_screen: Option<UboField>,
-    light_fields: [Option<UboField>; 4],
+    light_fields: [Option<UboField>; 14],
     is_sprite: bool,
 }
 
@@ -1142,6 +1190,8 @@ pub struct Renderer {
     needs_full_fb: bool,
     needs_depth: bool,
     clear: [f32; 3],
+    clear_enabled: bool,
+    scene_fb_layout: vk::ImageLayout,
     scene_size: [f32; 2],
     fov: f32,
     persp_fov: f32,
@@ -1206,6 +1256,7 @@ pub struct Renderer {
     draw_root: Vec<i64>,
     draw_id: Vec<i64>,
     cursor: Cursor,
+    disable_propagation: HashSet<i64>,
     scripts: Option<ScriptRuntime>,
     timelines: Option<Player>,
     audio: Option<AudioMonitor>,
@@ -1403,6 +1454,8 @@ impl Renderer {
                 needs_full_fb: false,
                 needs_depth: false,
                 clear: [0.0; 3],
+                clear_enabled: true,
+                scene_fb_layout: vk::ImageLayout::UNDEFINED,
                 scene_size: [1920.0, 1080.0],
                 fov: 50.0,
                 persp_fov: 50.0,
@@ -1461,6 +1514,7 @@ impl Renderer {
                 draw_root: vec![],
                 draw_id: vec![],
                 cursor: Cursor::default(),
+                disable_propagation: HashSet::new(),
                 scripts: None,
                 timelines: None,
                 audio: None,
@@ -1946,6 +2000,10 @@ impl Renderer {
                     _ => None,
                 })).collect();
                 rt.set_text_sizes(&sizes);
+                let vts: Vec<(i64, f32)> = self.video_texs.iter().filter_map(|v| Some((v.layer_id?, v.duration))).collect();
+                if !vts.is_empty() {
+                    rt.set_video_textures(&vts);
+                }
             }
         }
         let uses_audio = self.draws.iter().any(|d| matches!(d, Draw::ImageLayer { passes, .. } if passes.iter().any(|p| p.dyn_f.has_audio())))
@@ -2098,9 +2156,11 @@ impl Renderer {
         let small = sw as f32 <= self.video_out[0] && sh as f32 <= self.video_out[1];
         let cache = if small { None } else { video::cache_path(&assets.dir, path, size, mtime) };
         let cached = cache.as_ref().filter(|c| c.is_file()).map(|c| c.display().to_string());
-        let args = video::texture_args(cached.as_deref().unwrap_or(&input), size, fps, 0.0, cached.is_some());
+        let is_cached = cached.is_some();
+        let source = cached.unwrap_or_else(|| input.clone());
+        let args = video::texture_args(&source, size, fps, 0.0, is_cached);
         let player = VideoPlayer::open_texture(&args, size, fps)?;
-        let convert = cache.filter(|_| cached.is_none()).and_then(|c| {
+        let convert = cache.filter(|_| !is_cached).and_then(|c| {
             std::fs::create_dir_all(c.parent()?).ok()?;
             let mut cmd = std::process::Command::new("nice");
             cmd.args(["-n", "19", "ffmpeg"]).args(video::convert_args(&input, size, &part_path(&c)));
@@ -2123,11 +2183,12 @@ impl Renderer {
             sampler: (t.flags & tex::FLAG_NO_INTERP != 0) as usize | ((t.flags & tex::FLAG_CLAMP != 0) as usize) << 1,
         };
         self.animated = true;
-        Ok((g, VideoTex { st, tex: 0, ready: false, size, fps, duration, seek: 0.0, convert }))
+        Ok((g, VideoTex { st, tex: 0, layer_id: None, source, cached: is_cached, ready: false, paused: false, looping: true, rate: 1.0, size, fps, duration, seek: 0.0, elapsed: 0.0, ended_fired: false, convert }))
     }
 
-    fn update_video_texs(&mut self, gpu: &Gpu, cb: vk::CommandBuffer) {
+    fn update_video_texs(&mut self, gpu: &Gpu, cb: vk::CommandBuffer, dt: f32) {
         let d = &gpu.device;
+        let mut syncs: Vec<(i64, f32, bool)> = Vec::new();
         for v in &mut self.video_texs {
             if let Some((c, cache)) = &mut v.convert
                 && let Ok(Some(status)) = c.try_wait()
@@ -2135,12 +2196,16 @@ impl Renderer {
                 let part = part_path(cache);
                 if status.success() && std::fs::rename(&part, &*cache).is_ok() {
                     let pos = (v.seek + v.st.last_seq as f32 / v.fps) % v.duration.max(0.001);
-                    let args = video::texture_args(&cache.display().to_string(), v.size, v.fps, pos, true);
+                    let src = cache.display().to_string();
+                    let args = video::texture_args(&src, v.size, v.fps, pos, true);
                     match VideoPlayer::open_texture(&args, v.size, v.fps) {
                         Ok(p) => {
                             v.st.player = p;
                             v.st.last_seq = 0;
                             v.seek = pos;
+                            v.elapsed = pos;
+                            v.source = src;
+                            v.cached = true;
                             eprintln!("rust-lwpe: video texture now plays from {}", cache.display());
                         }
                         Err(e) => eprintln!("rust-lwpe: cached video texture: {e}"),
@@ -2149,6 +2214,29 @@ impl Renderer {
                     let _ = std::fs::remove_file(&part);
                 }
                 v.convert = None;
+            }
+            if !v.paused && dt > 0.0 && v.duration > 0.0 && v.rate > 0.0 {
+                v.elapsed += dt * v.rate;
+                let mut ended = false;
+                if v.elapsed >= v.duration {
+                    ended = true;
+                    if v.looping {
+                        v.elapsed %= v.duration;
+                    } else {
+                        v.elapsed = v.duration;
+                        v.paused = true;
+                    }
+                }
+                if let Some(id) = v.layer_id {
+                    let fire_end = ended && (v.looping || !v.ended_fired);
+                    if ended && !v.looping {
+                        v.ended_fired = true;
+                    }
+                    syncs.push((id, v.elapsed, fire_end));
+                }
+            }
+            if v.paused && v.ready {
+                continue;
             }
             let fresh = unsafe { upload_frame(d, cb, &mut v.st) };
             if !fresh && v.ready {
@@ -2177,6 +2265,11 @@ impl Renderer {
                 d.cmd_draw(cb, 6, 1, 0, 0);
                 d.cmd_end_rendering(cb);
                 gvk::barrier(d, cb, tgt.image, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, 1);
+            }
+        }
+        if let Some(rt) = self.scripts.as_mut() {
+            for (id, pos, ended) in syncs {
+                rt.sync_video_time(id, pos, ended);
             }
         }
     }
@@ -2393,6 +2486,9 @@ impl Renderer {
 
         if let Some(t0) = tex0 {
             self.animated |= self.texs[t0].frames.len() > 1;
+            if let Some(vt) = self.video_texs.iter_mut().find(|v| v.tex == t0 && v.layer_id.is_none()) {
+                vt.layer_id = Some(img.id);
+            }
         }
         let t0_size = tex0.map(|i| self.texs[i].size).unwrap_or([100.0, 100.0]);
         let mut size = if img.size[0] > 0.0 && img.size[1] > 0.0 { img.size } else { t0_size };
@@ -2884,7 +2980,7 @@ impl Renderer {
             let tex0_anim = matches!(slots[0], Some(TexRef::Asset(ti)) if self.texs[ti].frames.len() > 1);
             let (pass_model, pass_size) = pass_transform(is_mesh, rig.is_some(), x, (model, [w, h]));
 
-            let light_fields = LIGHT_COLOR_UNIFORMS.map(find_f);
+            let light_fields = LIGHT_UNIFORMS.map(find_f);
             compiled_passes.push(ShaderPass {
                 pipeline: pipe,
                 dst: std::mem::replace(&mut dst, PassDst::Scene), // moved into Pass
@@ -3277,6 +3373,9 @@ impl Renderer {
         self.meta_state.clear();
         self.draws_by_id.clear();
         self.lights.clear();
+        self.clear_enabled = true;
+        self.scene_fb_layout = vk::ImageLayout::UNDEFINED;
+        self.disable_propagation.clear();
         self.last_time = 0.0;
         self.notes.clear();
     }
@@ -3470,6 +3569,81 @@ impl Renderer {
         }
         let mut dirty_ids: Vec<i64> = Vec::with_capacity(patch.layers.len() + patch.parents.len());
         let mut lights_dirty = false;
+        if let Some(c) = patch.scene_clear_enabled {
+            self.clear_enabled = c;
+        }
+        for &(id, block) in &patch.disable_propagation {
+            if block {
+                self.disable_propagation.insert(id);
+            } else {
+                self.disable_propagation.remove(&id);
+            }
+        }
+        for lp in &patch.lights {
+            if let Some(l) = self.lights.iter_mut().find(|l| l.id == lp.id) {
+                apply_light_patch(l, lp);
+                lights_dirty = true;
+            }
+        }
+        for cp in &patch.particle_cps {
+            for &di in self.draws_by_id.get(&cp.id).into_iter().flatten() {
+                if let Draw::Particles { state, .. } = &mut self.draws[di] {
+                    state.set_script_control_point(cp.index, cp.pos, cp.angle);
+                }
+            }
+        }
+        for &(id, count) in &patch.particle_emits {
+            for &di in self.draws_by_id.get(&id).into_iter().flatten() {
+                if let Draw::Particles { state, .. } = &mut self.draws[di] {
+                    state.emit_burst(count);
+                }
+            }
+        }
+        for &(id, cmd) in &patch.video_cmds {
+            for v in self.video_texs.iter_mut().filter(|v| v.layer_id == Some(id)) {
+                match cmd {
+                    VideoCmd::Play => {
+                        v.paused = false;
+                        v.ended_fired = false;
+                    }
+                    VideoCmd::Pause => {
+                        v.paused = true;
+                    }
+                    VideoCmd::Stop => {
+                        v.paused = true;
+                        v.seek = 0.0;
+                        v.elapsed = 0.0;
+                        v.ended_fired = false;
+                        if !v.source.is_empty() {
+                            let args = video::texture_args(&v.source, v.size, v.fps, 0.0, v.cached);
+                            if let Ok(p) = VideoPlayer::open_texture(&args, v.size, v.fps) {
+                                v.st.player = p;
+                                v.st.last_seq = 0;
+                            }
+                        }
+                    }
+                    VideoCmd::Seek(t) => {
+                        let pos = if v.duration > 0.0 { t.clamp(0.0, v.duration) } else { t.max(0.0) };
+                        v.seek = pos;
+                        v.elapsed = pos;
+                        v.ended_fired = false;
+                        if !v.source.is_empty() {
+                            let args = video::texture_args(&v.source, v.size, v.fps, pos, v.cached);
+                            if let Ok(p) = VideoPlayer::open_texture(&args, v.size, v.fps) {
+                                v.st.player = p;
+                                v.st.last_seq = 0;
+                            }
+                        }
+                    }
+                    VideoCmd::Rate(r) => {
+                        v.rate = r.clamp(0.0, 100.0);
+                    }
+                    VideoCmd::Loop(l) => {
+                        v.looping = l;
+                    }
+                }
+            }
+        }
         if let Some(order) = &patch.order {
             let mut rank = vec![usize::MAX; self.draws.len()];
             for (r, id) in order.iter().enumerate() {
@@ -3539,8 +3713,10 @@ impl Renderer {
                     angles: lp.angles,
                 };
             }
-            if let Some(l) = self.lights.iter_mut().find(|l| l.id == lp.id) {
-                let nc = lp.color.map(|c| c * l.intensity);
+            if !patch.lights.iter().any(|x| x.id == lp.id)
+                && let Some(l) = self.lights.iter_mut().find(|l| l.id == lp.id)
+            {
+                let nc = if lp.visible { lp.color.map(|c| c * l.intensity) } else { [0.0; 3] };
                 if nc != l.color {
                     l.color = nc;
                     lights_dirty = true;
@@ -3622,7 +3798,7 @@ impl Renderer {
                             }
                             let dst_slice = unsafe { std::slice::from_raw_parts_mut(self.ubo_ptr.add(p.ubo_off), p.ubo_init.len()) };
                             for (name, vals) in &u {
-                                if let Some(fld) = LIGHT_COLOR_UNIFORMS.iter().position(|n| n == name).and_then(|i| p.light_fields[i].as_ref()) {
+                                if let Some(fld) = LIGHT_UNIFORMS.iter().position(|n| n == name).and_then(|i| p.light_fields[i].as_ref()) {
                                     write_field_slice(dst_slice, fld, vals);
                                 }
                             }
@@ -3634,7 +3810,7 @@ impl Renderer {
                         }
                         let dst_slice = unsafe { std::slice::from_raw_parts_mut(self.ubo_ptr.add(lp.ubo_off), lp.ubo_size) };
                         for (name, vals) in &u {
-                            if let Some(fld) = LIGHT_COLOR_UNIFORMS.iter().position(|n| n == name).and_then(|i| lp.light_fields[i].as_ref()) {
+                            if let Some(fld) = LIGHT_UNIFORMS.iter().position(|n| n == name).and_then(|i| lp.light_fields[i].as_ref()) {
                                 write_field_slice(dst_slice, fld, vals);
                             }
                         }
@@ -3722,6 +3898,8 @@ impl Renderer {
                                 if let Some(al) = rig.layers.get_mut(ap.anim_idx) {
                                     if let Some(r) = ap.rate { al.rate = r; }
                                     if let Some(b) = ap.blend { al.blend = b; }
+                                    if let Some(v) = ap.visible { al.visible = v; }
+                                    if let Some(a) = ap.additive { al.additive = a; }
                                 }
                             }
                         }
@@ -3759,12 +3937,13 @@ impl Renderer {
             destroy_tex(gpu, t);
         }
         self.target_extent = Default::default();
+        self.scene_fb_layout = vk::ImageLayout::UNDEFINED;
     }
 
     fn ensure_targets(&mut self, gpu: &Gpu, full: vk::Extent2D, extent: vk::Extent2D) -> R<()> {
         let msaa = self.msaa_samples != vk::SampleCountFlags::TYPE_1;
         // Bloom reads the scene from the screen image; only a driver that can't sample it costs a full-size copy.
-        let scene_fb = self.needs_full_fb || self.post() || (self.bloom.is_some() && !gpu.swap_sampled);
+        let scene_fb = !self.clear_enabled || self.needs_full_fb || self.post() || (self.bloom.is_some() && !gpu.swap_sampled);
         if self.target_extent == (full, extent)
             && (!self.needs_full_fb || self.full_fb.is_some())
             && (!self.needs_depth || self.depth_fb.is_some())
@@ -4009,7 +4188,7 @@ impl Renderer {
                                     f_shadow_proj: find_f("g_LFeature_ShadowProjection"),
                                     f_time: find_f("g_Time"),
                                     f_screen: find_f("g_Screen"),
-                                    light_fields: LIGHT_COLOR_UNIFORMS.map(find_f),
+                                    light_fields: LIGHT_UNIFORMS.map(find_f),
                                     is_sprite: matches!(template.renderer, particles::Renderer::Sprite),
                                 }))
                             }
@@ -4520,11 +4699,10 @@ impl Renderer {
                         if persp { layer_local_persp(ndc, persp_vp * m, s) } else { layer_local(world, m, s) }
                     })
                 };
-                let mut hits: Vec<i64> = match self.pointer {
-                    Some(_) => self.draw_id.iter().rev().copied().filter(|&id| rt.takes_cursor(id) && local(id, None).is_some()).collect(),
+                let hits: Vec<i64> = match self.pointer {
+                    Some(_) => filter_cursor_hits(&self.draw_id, &self.disable_propagation, |id| rt.takes_cursor(id), |id| local(id, None).is_some()),
                     None => vec![],
                 };
-                hits.dedup();
                 let evs: Vec<_> = cursor_events(&mut cursor, &hits, self.pointer_down, pointer != pointer_last)
                     .into_iter()
                     .map(|(n, id)| (n, id, local(id, Some([f32::MAX; 2])).unwrap_or_default()))
@@ -4548,7 +4726,7 @@ impl Renderer {
             // script values land after the timeline's, so they win
             tl_patch.layers.extend(patch.layers);
             tl_patch.fx.extend(patch.fx);
-            tl_patch.anims = patch.anims;
+            tl_patch.anims.extend(patch.anims);
             tl_patch.sounds = patch.sounds;
             tl_patch.sound_props = patch.sound_props;
             tl_patch.texts = patch.texts;
@@ -4559,6 +4737,12 @@ impl Renderer {
             tl_patch.model_verts = patch.model_verts;
             tl_patch.order = patch.order;
             tl_patch.freed_models = patch.freed_models;
+            tl_patch.scene_clear_enabled = patch.scene_clear_enabled;
+            tl_patch.lights = patch.lights;
+            tl_patch.particle_cps = patch.particle_cps;
+            tl_patch.particle_emits = patch.particle_emits;
+            tl_patch.disable_propagation = patch.disable_propagation;
+            tl_patch.video_cmds = patch.video_cmds;
             self.scripts = Some(rt);
         }
         if self.scripts.is_some() || self.timelines.is_some() {
@@ -4577,7 +4761,7 @@ impl Renderer {
             return gvk::barrier(&gpu.device, cb, swap_image, vk::ImageLayout::UNDEFINED, to, 1);
         }
         let strip = self.strip(gpu, full, rect);
-        self.update_video_texs(gpu, cb);
+        self.update_video_texs(gpu, cb, dt);
         let d = &gpu.device;
         let view_proj = place_n * cover(self.scene_size, out_sz) * turned_scene_camera(self.scene_size, self.zoom, self.turn.as_ref(), shake_xy);
         self.last_view = Some(LastView { rect, out_sz, place_n, view_proj, persp_shake });
@@ -4586,8 +4770,13 @@ impl Renderer {
         let res_dim = |w: u32, h: u32| ((if w == 0 { extent.width } else { w }).max(1), (if h == 0 { extent.height } else { h }).max(1));
 
         unsafe {
-            gvk::barrier(d, cb, draw_img, vk::ImageLayout::UNDEFINED, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, 1);
-            let mut scene_cleared = false;
+            let preserve_scene = !self.clear_enabled
+                && self.scene_fb.is_some()
+                && !msaa_active
+                && self.scene_fb_layout != vk::ImageLayout::UNDEFINED;
+            let init_layout = if preserve_scene { self.scene_fb_layout } else { vk::ImageLayout::UNDEFINED };
+            gvk::barrier(d, cb, draw_img, init_layout, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, 1);
+            let mut scene_cleared = preserve_scene;
             let mut in_scene_rp = false;
             let mut depth_cleared = false;
             let mut msaa_dirty = msaa_active;
@@ -5144,6 +5333,7 @@ impl Renderer {
                 d.cmd_draw(cb, 6, 1, 0, 0);
                 self.draw_fade(d, cb, rect);
                 d.cmd_end_rendering(cb);
+                self.scene_fb_layout = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
                 present(d, cb, swap_image, [vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, to], full, rect, strip);
             } else {
                 if self.fade_set != vk::DescriptorSet::null() && self.fade_alpha > 0.0 {
@@ -5159,6 +5349,7 @@ impl Renderer {
                     let sub = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
                     let region = [vk::ImageCopy::default().src_subresource(sub).dst_subresource(sub).extent(vk::Extent3D { width: full.width, height: full.height, depth: 1 })];
                     d.cmd_copy_image(cb, scene_img, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, swap_image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &region);
+                    self.scene_fb_layout = vk::ImageLayout::TRANSFER_SRC_OPTIMAL;
                     present(d, cb, swap_image, [vk::ImageLayout::TRANSFER_DST_OPTIMAL, to], full, rect, strip);
                 } else {
                     present(d, cb, swap_image, [vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, to], full, rect, strip);
@@ -5166,6 +5357,47 @@ impl Renderer {
             }
         }
     }
+}
+
+/// Apply a scripted `ILightLayer` mutation (`LightPatch`) to a live `scene::Light`.
+fn apply_light_patch(l: &mut Light, lp: &LightPatch) {
+    let xf = Xform { origin: lp.origin, scale: [1.0; 3], angle: lp.angles[2], angles: lp.angles };
+    let m = xf.matrix();
+    l.intensity = lp.intensity;
+    l.color = if lp.visible { lp.color.map(|c| c * lp.intensity) } else { [0.0; 3] };
+    l.radius = lp.radius;
+    l.exponent = lp.exponent;
+    l.cones = [lp.innercone, lp.outercone];
+    l.origin = lp.origin;
+    l.axis = m.x_axis.truncate().into();
+    l.up = m.y_axis.truncate().into();
+    l.end = m.transform_point3(Vec3::from(lp.controlpoint)).into();
+    if l.kind == LightKind::Point {
+        l.near = lp.lightsourcesize.clamp(0.05, 1e6);
+    }
+    l.cascades = lp.cascades;
+}
+
+/// Collect cursor-hit layer IDs top-to-bottom, stopping propagation behind any hit layer with `disablepropagation`.
+fn filter_cursor_hits(
+    draw_ids: &[i64],
+    disable_prop: &HashSet<i64>,
+    mut takes: impl FnMut(i64) -> bool,
+    mut hits_box: impl FnMut(i64) -> bool,
+) -> Vec<i64> {
+    let mut hits = Vec::new();
+    for &id in draw_ids.iter().rev() {
+        if !hits_box(id) {
+            continue;
+        }
+        if takes(id) && !hits.contains(&id) {
+            hits.push(id);
+        }
+        if disable_prop.contains(&id) {
+            break;
+        }
+    }
+    hits
 }
 
 /// Push constants for the translucent fullscreen camera-fade overlay (`video.frag` mode 2 with `dummy` white texture).
@@ -8002,5 +8234,72 @@ mod tests {
         assert_eq!(p.extra, [0.0, 2.0]);
         assert!((p.color[0] - 0.7).abs() < 1e-5 && (p.color[1] - 0.35).abs() < 1e-5 && (p.color[2] - 0.175).abs() < 1e-5 && (p.color[3] - 0.5).abs() < 1e-5);
         assert_eq!(super::fade_overlay_push(tint, 2.0).unwrap().color[3], 1.0);
+    }
+
+    #[test]
+    fn apply_light_patch_updates_color_orientation_and_hides_when_invisible() {
+        let mut l = Light {
+            id: 10,
+            kind: LightKind::Point,
+            color: [1.0, 1.0, 1.0],
+            intensity: 1.0,
+            radius: 100.0,
+            exponent: 2.0,
+            cones: [20.0, 30.0],
+            origin: [0.0; 3],
+            axis: [1.0, 0.0, 0.0],
+            up: [0.0, 1.0, 0.0],
+            end: [0.0; 3],
+            shadow: true,
+            cookie: None,
+            near: 0.05,
+            penumbra: 1.0,
+            cascades: [3.0, 10.0, 100.0],
+        };
+        let mut lp = crate::script::LightPatch {
+            id: 10,
+            light: "lpoint".into(),
+            visible: true,
+            color: [0.5, 1.0, 0.25],
+            origin: [1.0, 2.0, 3.0],
+            angles: [0.0, 0.0, std::f32::consts::FRAC_PI_2],
+            intensity: 4.0,
+            radius: 250.0,
+            exponent: 3.0,
+            innercone: 15.0,
+            outercone: 40.0,
+            lightsourcesize: 1.5,
+            controlpoint: [5.0, 0.0, 0.0],
+            cascades: [5.0, 20.0, 200.0],
+            density: 1.0,
+            volumetricsscattering: 0.5,
+            volumetricsexponent: 2.0,
+            distance: 100.0,
+            castvolumetrics: false,
+        };
+        super::apply_light_patch(&mut l, &lp);
+        assert_eq!(l.color, [2.0, 4.0, 1.0]);
+        assert_eq!((l.intensity, l.radius, l.exponent, l.cones, l.origin, l.near, l.cascades), (4.0, 250.0, 3.0, [15.0, 40.0], [1.0, 2.0, 3.0], 1.5, [5.0, 20.0, 200.0]));
+        assert!(l.axis[0].abs() < 1e-5 && (l.axis[1] - 1.0).abs() < 1e-5);
+        assert!((l.end[0] - 1.0).abs() < 1e-4 && (l.end[1] - 7.0).abs() < 1e-4);
+
+        lp.visible = false;
+        super::apply_light_patch(&mut l, &lp);
+        assert_eq!(l.color, [0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn filter_cursor_hits_stops_behind_disable_propagation() {
+        let mut block = std::collections::HashSet::new();
+        block.insert(2);
+        // Draw order bottom-to-top: 1, 2 (blocks), 3
+        let hits = super::filter_cursor_hits(&[1, 2, 3], &block, |_| true, |id| id != 3);
+        assert_eq!(hits, vec![2], "layer 2 absorbs cursor and hides layer 1 behind it");
+        // Even if layer 2 has no cursor listener itself, disablepropagation still shields layer 1 behind it.
+        let shielded = super::filter_cursor_hits(&[1, 2], &block, |id| id == 1, |_| true);
+        assert!(shielded.is_empty());
+        // If layer 2 does not cover the cursor, layer 1 still gets the hit.
+        let miss = super::filter_cursor_hits(&[1, 2], &block, |_| true, |id| id == 1);
+        assert_eq!(miss, vec![1]);
     }
 }

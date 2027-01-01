@@ -2,7 +2,7 @@
 
 This list compares rust-lwpe with Wallpaper Engine 2.8.42 (its settings, its SceneScript API and the scenes in one Workshop library). It was last counted after v1.17.0.
 
-On `main` after Batch 19 (Soft shadows): 58 features, 51 done, 3 partly done and 4 missing, so 91% is done and 9% is still to do. Most of the remaining gaps are optional 3D rendering effects.
+On `main` after Batch 19: 58 features, 51 done, 3 partly done and 4 missing, so 91% is done and 9% is still to do. Most of the remaining gaps are optional 3D rendering effects.
 
 Each feature counts as 1 when it is done, as 0.5 when only part of it is done, and as 0 when it is missing. Not counted: Windows-only settings, the editor, browsing the Workshop (Steam does that), application wallpapers, Take screenshot and the wallpaper and lock screen image.
 
@@ -20,7 +20,7 @@ Each feature counts as 1 when it is done, as 0.5 when only part of it is done, a
 | Video in scenes | done | |
 | Mouse input and camera parallax | done | |
 | User options of a wallpaper | done | |
-| SceneScript | partly | 466 of the 626 API members exist (by name; includes `createModelData`, `applyData`, `replaceData`, `destroyModelData`, `registerAsset`, `createLayer` model layers, `destroyLayer`, `sortLayer`, `getEffectCount`/`getEffect(index)`, `IComponent.destroy`, `IComponent.animationEvent` for camera path markers, `setParent`, `getMaterial`, `getMaterialCount`, `engine.animate`, `ICamera`/`ICameraPath`/`CameraEvent`/`cameraEvent`/`getActiveCamera`/`setActiveCamera`, layer lookup/transform/look-at helpers, `setMaterialProperty`, `resizeScreen` including 2D scenes, `mediaStatusChanged`, complete `MediaPropertiesEvent` `11/11` and `MediaThumbnailEvent` `6/6`, text layout such as `pointsize`, `anchor`, `maxwidth` and `backgroundcolor`, sound `playbackmode`/`mintime`/`maxtime`, image `alignment`, and mid-line `export`/`import`; some interfaces still lack runtime objects) |
+| SceneScript | partly | 579 of the 626 API members exist (by name; live renderer-wired additions include `ILightLayer` light and shadow uniforms, `IParticleSystemInstance` `controlpoint0..7` and `controlpointangle0..7`, `IParticleSystem.emitParticles`, `IVideoTexture` playback/seek/ended callbacks, `IAnimationLayer` `rate`/`blend`/`visible`/`additive`/`play`/`pause`/`stop`, `ILayerBase` `sortorder`/`disablepropagation`/`getAttachment*`, `thisScene.clearenabled`, and `CursorEvent.hitBox`, alongside earlier model/camera/media/text/sound/timeline/tween APIs; `duplicateLayer` GPU cloning, scene fog/wind/gravity, `IMaterial` live render-state mutation, `executeMaterialFunction`, spatial sound, extended text style shaders, sprites, `pathfollow`, and state-machine `requestTarget` transitions stay JS-state/patch-only until their renderer subsystems exist; skeletal bone/blendshape and `editorDraw` APIs are not built) |
 | Keyframe animation (timelines) | done | |
 | Bloom (standard, and HDR at Post-processing Ultra) | done | |
 | Camera shake and zoom | done | custom 3D `scene.json` cameras (`eye`/`center`/`up`, `nearz`/`farz`), WE's angled default 3D camera when `camera` is `null` (`[2, 2, 2]` looking at `[0, 0, 0]`, `nearz = 0.1`), and WE 3D shake math (`0x140199580`) match WE 2.9.23 on textured 3D scenes |
@@ -65,7 +65,7 @@ Each feature counts as 1 when it is done, as 0.5 when only part of it is done, a
 | More display actions (mute one display, copy, swap, flip a clone) | done | |
 | Profiles | done | |
 | Local presets | done | |
-| Hotkeys | partly | compositor key bindings via CLI (`play`, `playlist`, `profile`, `stop`, `pause`, `mute`, `recording`, `next`); no built-in global grab |
+| Hotkeys | partly | compositor key bindings via CLI (`play`, `playlist`, `profile`, `stop`, `pause`, `mute`, `recording`, `next`) plus built-in **Settings > Hotkeys** using `org.freedesktop.portal.GlobalShortcuts` (verified against a mock portal; end-to-end activation on a live desktop compositor is not verified yet, and Hyprland requires binding `global, rust-lwpe:<id>` in config) |
 | Tray menu | done | `StatusNotifierItem` and `com.canonical.dbusmenu` inside `rust-lwpe daemon` (`Change Wallpaper`, `Settings`, `Pause`/`Unpause`, `Mute`/`Unmute`, `Next Wallpaper`, `Recent Wallpapers` with `Clear list`, `Saved Playlists`, `Saved Profiles`, `Quit`), toggled by `show_tray_icon` in Settings |
 | Start at login | done | |
 | FPS limit | done | |
