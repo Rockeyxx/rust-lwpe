@@ -2,7 +2,7 @@
 
 This list compares rust-lwpe with Wallpaper Engine 2.8.42 (its settings, its SceneScript API and the scenes in one Workshop library). It was last counted after v1.17.0.
 
-On `main` after v1.17.0: 58 features, 47 done, 5 partly done and 6 missing, so 85% is done and 15% is still to do. Most of the remaining gaps are optional 3D rendering effects and desktop tray/hotkey extras.
+On `main` after Batch 18: 58 features, 50 done, 3 partly done and 5 missing, so 89% is done and 11% is still to do. Most of the remaining gaps are optional 3D rendering effects.
 
 Each feature counts as 1 when it is done, as 0.5 when only part of it is done, and as 0 when it is missing. Not counted: Windows-only settings, the editor, browsing the Workshop (Steam does that), application wallpapers, Take screenshot and the wallpaper and lock screen image.
 
@@ -20,10 +20,10 @@ Each feature counts as 1 when it is done, as 0.5 when only part of it is done, a
 | Video in scenes | done | |
 | Mouse input and camera parallax | done | |
 | User options of a wallpaper | done | |
-| SceneScript | partly | 465 of the 626 API members exist (by name; includes `createModelData`, `applyData`, `replaceData`, `destroyModelData`, `registerAsset`, `createLayer` model layers, `destroyLayer`, `sortLayer`, `getEffectCount`/`getEffect(index)`, `IComponent.destroy`, `setParent`, `getMaterial`, `getMaterialCount`, `engine.animate`, `ICamera`/`ICameraPath`/`CameraEvent`/`cameraEvent`/`getActiveCamera`/`setActiveCamera`, layer lookup/transform/look-at helpers, `setMaterialProperty`, `resizeScreen` including 2D scenes, `mediaStatusChanged`, complete `MediaPropertiesEvent` `11/11` and `MediaThumbnailEvent` `6/6`, text layout such as `pointsize`, `anchor`, `maxwidth` and `backgroundcolor`, sound `playbackmode`/`mintime`/`maxtime`, image `alignment`, and mid-line `export`/`import`; some interfaces still lack runtime objects) |
+| SceneScript | partly | 466 of the 626 API members exist (by name; includes `createModelData`, `applyData`, `replaceData`, `destroyModelData`, `registerAsset`, `createLayer` model layers, `destroyLayer`, `sortLayer`, `getEffectCount`/`getEffect(index)`, `IComponent.destroy`, `IComponent.animationEvent` for camera path markers, `setParent`, `getMaterial`, `getMaterialCount`, `engine.animate`, `ICamera`/`ICameraPath`/`CameraEvent`/`cameraEvent`/`getActiveCamera`/`setActiveCamera`, layer lookup/transform/look-at helpers, `setMaterialProperty`, `resizeScreen` including 2D scenes, `mediaStatusChanged`, complete `MediaPropertiesEvent` `11/11` and `MediaThumbnailEvent` `6/6`, text layout such as `pointsize`, `anchor`, `maxwidth` and `backgroundcolor`, sound `playbackmode`/`mintime`/`maxtime`, image `alignment`, and mid-line `export`/`import`; some interfaces still lack runtime objects) |
 | Keyframe animation (timelines) | done | |
 | Bloom (standard, and HDR at Post-processing Ultra) | done | |
-| Camera shake and zoom | partly | custom 3D `scene.json` cameras (`eye`/`center`/`up`, `nearz`/`farz`) and WE 3D shake math (`0x140199580`) match WE 2.9.23 on textured 3D scenes; non-ortho scenes with `camera: null` still use the default straight-on view rather than WE's angled default camera |
+| Camera shake and zoom | done | custom 3D `scene.json` cameras (`eye`/`center`/`up`, `nearz`/`farz`), WE's angled default 3D camera when `camera` is `null` (`[2, 2, 2]` looking at `[0, 0, 0]`, `nearz = 0.1`), and WE 3D shake math (`0x140199580`) match WE 2.9.23 on textured 3D scenes |
 | Lights on image layers | done | |
 | PBR mask maps (metallic, roughness, reflection, emissive) | done | |
 | 3D models | done | static, animated (skinned), orthographic, and multi-mesh `.mdl` models (all 26 WE vertex attributes across `MDLV0004`–`MDLV0026`) with per-submesh materials and skinned 3D shadow casting; renders material slot 0 and runs material scripts on the primary material only |
@@ -32,7 +32,7 @@ Each feature counts as 1 when it is done, as 0.5 when only part of it is done, a
 | Lit particles | done | `genericparticle` and `genericropeparticle` receive scene lights (`LIGHTING`, `AMBIENTLIGHTING`, `DOUBLESIDEDLIGHTING`, `NORMALMAP`, shadows on slot 4, light cookies on slot 5, and refraction); soft-blending depth fade is not built |
 | Perspective image layers | done | |
 | Light-shaft layers (`shape` layers) | done | |
-| Camera paths and camera fade | partly | paths on a shared animation clock (`globalanimations`), events placed on a path, moving a camera layer by script or timeline, and turning the view of a 2D scene. Built: `camera.paths`, camera layers with keyframe curves (`path` file, loop, mirror, single and time-of-day), queue options, `general.camerafade`, and the `ICamera`/`ICameraPath`/`cameraEvent` SceneScript API |
+| Camera paths and camera fade | done | `camera.paths`, `general.camerafade`, camera layers with `path` files (`loop`, `mirror`, `single`, `timeofday`), `globalanimations` shared clocks, path `events` firing `animationEvent`, camera-layer animation by script or timeline, turning a 2D view, queue options, and the `ICamera`/`ICameraPath`/`cameraEvent` SceneScript API (`random` path start option is not built) |
 | Soft shadows (PCSS) | missing | |
 | Ambient occlusion (SSAO) | missing | |
 | Volumetric lighting | missing | |
@@ -56,7 +56,7 @@ Each feature counts as 1 when it is done, as 0.5 when only part of it is done, a
 | Feature | Status | Not done yet |
 |---|---|---|
 | Library with previews and search | done | |
-| Playlists | done | one known difference: when no entry belongs to the current half of a Day and night playlist, all entries play, while Wallpaper Engine shows no wallpaper |
+| Playlists | done | |
 | Playback rules (focused, maximized, fullscreen, audio, battery) | done | |
 | Display asleep rule | done | |
 | Application rules | done | `play`/`mute`/`pause`/`stop`/`loadwallpaper`/`loadplaylist`/`loadprofile` matching window `app_id` (`running`, `focused`, `maximized`, `fullscreen`, including unfocused `maximized`/`fullscreen` while keeping global rules focus-gated), uncorked unmuted `pactl` stream names (`audio`, works without a window, 3 s hold, skips `parec` when global audio is `play`; `play` exempts that app from the global `audio` rule), and non-window processes via Linux `/proc` (`running`, polled every 2 s only when configured, excluding kernel threads, zombies, and `rust-lwpe`'s own process tree) |
@@ -66,7 +66,7 @@ Each feature counts as 1 when it is done, as 0.5 when only part of it is done, a
 | Profiles | done | |
 | Local presets | done | |
 | Hotkeys | partly | compositor key bindings via CLI (`play`, `playlist`, `profile`, `stop`, `pause`, `mute`, `recording`, `next`); no built-in global grab |
-| Tray menu | missing | |
+| Tray menu | done | `StatusNotifierItem` and `com.canonical.dbusmenu` inside `rust-lwpe daemon` (`Change Wallpaper`, `Settings`, `Pause`/`Unpause`, `Mute`/`Unmute`, `Next Wallpaper`, `Recent Wallpapers` with `Clear list`, `Saved Playlists`, `Saved Profiles`, `Quit`), toggled by `show_tray_icon` in Settings |
 | Start at login | done | |
 | FPS limit | done | |
 | Now playing (media integration) | done | |

@@ -1264,7 +1264,10 @@ fn status_lines(v: &Value) -> Vec<String> {
                 Some(p) => format!("playing {id} from playlist {p}"),
                 None => format!("playing {id}"),
             },
-            _ => "idle".into(),
+            (_, None) => match s["playlist"].as_str() {
+                Some(p) => format!("idle (playlist {p})"),
+                None => "idle".into(),
+            },
         };
         let mut flags = Vec::new();
         if s["paused"] == true {
@@ -1710,12 +1713,14 @@ mod tests {
             {"name": "eDP-1", "key": "Acme A", "anchor": "eDP-1", "playing": "42"},
             {"name": "DP-1", "key": "Acme B", "anchor": "eDP-1", "playing": "42"},
             {"name": "DP-2", "key": "Acme C", "anchor": "DP-2", "playing": null},
+            {"name": "DP-3", "key": "Acme D", "anchor": "DP-3", "playing": null, "playlist": "NightOnly"},
         ]});
         assert_eq!(status_lines(&v), [
             "playing 42 on default screen (background)  rss 1 kB  private_dirty 2 kB",
             "  eDP-1 (Acme A): playing 42",
             "  DP-1 (Acme B): shows eDP-1",
             "  DP-2 (Acme C): idle",
+            "  DP-3 (Acme D): idle (playlist NightOnly)",
         ]);
     }
 

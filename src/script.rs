@@ -750,8 +750,10 @@ function __viewInWorld(l, v) {
   const ahead = unit(v.center.map((c, i) => c - v.eye[i])), right = ahead && unit(__cross(ahead, v.up));
   const f = right && turned(ahead), up = right && turned(__cross(right, ahead));
   if (!f || !up) return null;
-  const eye = [0, 1, 2].map(i => m[i] * v.eye[0] + m[4 + i] * v.eye[1] + m[8 + i] * v.eye[2] + m[12 + i]);
-  return { eye, center: eye.map((c, i) => c + 5 * f[i]), up };
+  const pt = a => [0, 1, 2].map(i => m[i] * a[0] + m[4 + i] * a[1] + m[8 + i] * a[2] + m[12 + i]);
+  const eye = pt(v.eye), center = pt(v.center);
+  if (!unit(center.map((c, i) => c - eye[i]))) return null;
+  return { eye, center, up };
 }
 // The path at `t` seconds. Axes it has no keys for come from `pose`.
 function __sampleCamPath(p, t, pose) {

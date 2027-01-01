@@ -941,11 +941,6 @@ impl CameraRig {
         })
     }
 
-    #[cfg(test)]
-    pub fn step_legacy(&mut self, dt: f32) -> Option<CameraFrame> {
-        self.step_legacy_with_tod(dt, None)
-    }
-
     pub fn step_legacy_with_tod(&mut self, dt: f32, time_of_day: Option<f32>) -> Option<CameraFrame> {
         let p = self.legacy.as_mut()?;
         p.advance_with(dt, true, time_of_day, &[]);

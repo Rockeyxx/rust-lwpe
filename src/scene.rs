@@ -558,16 +558,18 @@ impl Camera {
         Camera::new(x.origin, center.to_array(), rot.transform_vector3(glam::Vec3::Y).to_array())
     }
 
-    /// This camera carried along by a parent whose world matrix is `parent`. It looks where the parent turns it, and
-    /// scale moves it without bending its axes (WE 2.9.74 `0x140252430`).
+    /// This camera carried along by a parent whose world matrix is `parent`. Transforms both `eye` and
+    /// `center` through `parent` so authored target distances are preserved, and orthogonalizes `up`
+    /// without bending the camera axes (WE 2.9.74 `0x140252430`).
     pub fn in_parent(&self, parent: &glam::Mat4) -> Option<Camera> {
         use glam::Vec3;
-        let eye = Vec3::from(self.eye);
-        let ahead = (Vec3::from(self.center) - eye).normalize_or_zero();
+        let eye_local = Vec3::from(self.eye);
+        let ahead = (Vec3::from(self.center) - eye_local).normalize_or_zero();
         let up = ahead.cross(Vec3::from(self.up)).normalize_or_zero().cross(ahead);
         let turned = |v: Vec3| parent.transform_vector3(v).normalize_or_zero();
-        let eye = parent.transform_point3(eye);
-        Camera::new(eye.to_array(), (eye + turned(ahead) * 5.0).to_array(), turned(up).to_array())
+        let eye = parent.transform_point3(eye_local);
+        let center = parent.transform_point3(Vec3::from(self.center));
+        Camera::new(eye.to_array(), center.to_array(), turned(up).to_array())
     }
 
     /// Scene.json's `camera`. Each of `eye`, `center` and `up` replaces only its own default, and only as a string, in
@@ -590,7 +592,7 @@ fn clip_planes(g: &Value) -> (f32, f32) {
     let near = f(g.get("nearz"), NEAR);
     let near = if near.is_finite() && near > 0.0 { near.clamp(1.0e-4, MAX_FAR / 2.0) } else { NEAR };
     let far = f(g.get("farz"), 10000.0);
-    let far = if far.is_finite() && far > near { far.min(MAX_FAR) } else { (near * 2.0).max(10000.0).min(MAX_FAR) };
+    let far = if far.is_finite() && far > near { far.min(MAX_FAR) } else { (near * 2.0).clamp(10000.0, MAX_FAR) };
     (near, far)
 }
 
@@ -2770,13 +2772,13 @@ mod tests {
         let near = |a: [f32; 3], b: [f32; 3]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-3);
         let cam = Camera { eye: [1.0, 2.0, 3.0], center: [1.0, 2.0, 0.0], up: [0.0, 1.0, 0.0] };
         let moved = cam.in_parent(&Mat4::from_translation(Vec3::new(10.0, 0.0, -1.0))).unwrap();
-        assert_eq!((moved.eye, moved.center, moved.up), ([11.0, 2.0, 2.0], [11.0, 2.0, -3.0], [0.0, 1.0, 0.0]), "5 units ahead");
+        assert_eq!((moved.eye, moved.center, moved.up), ([11.0, 2.0, 2.0], [11.0, 2.0, -1.0], [0.0, 1.0, 0.0]), "preserves authored target distance");
         let quarter = cam.in_parent(&Mat4::from_rotation_y(std::f32::consts::FRAC_PI_2)).unwrap();
-        assert!(near(quarter.eye, [3.0, 2.0, -1.0]) && near(quarter.center, [-2.0, 2.0, -1.0]), "{quarter:?}");
+        assert!(near(quarter.eye, [3.0, 2.0, -1.0]) && near(quarter.center, [0.0, 2.0, -1.0]), "{quarter:?}");
         let rolled = cam.in_parent(&Mat4::from_rotation_z(std::f32::consts::FRAC_PI_2)).unwrap();
         assert!(near(rolled.eye, [-2.0, 1.0, 3.0]) && near(rolled.up, [-1.0, 0.0, 0.0]), "{rolled:?}");
         let scaled = cam.in_parent(&Mat4::from_scale(Vec3::new(2.0, 3.0, 4.0))).unwrap();
-        assert!(near(scaled.eye, [2.0, 6.0, 12.0]) && near(scaled.center, [2.0, 6.0, 7.0]), "{scaled:?}");
+        assert!(near(scaled.eye, [2.0, 6.0, 12.0]) && near(scaled.center, [2.0, 6.0, 0.0]), "{scaled:?}");
         for broken in [Mat4::from_scale(Vec3::ZERO), Mat4::from_translation(Vec3::new(f32::INFINITY, 0.0, 0.0))] {
             assert_eq!(cam.in_parent(&broken), None);
         }
