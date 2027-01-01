@@ -741,6 +741,64 @@ pub fn parse_sound(o: &Value) -> Option<Sound> {
     })
 }
 
+/// A camera layer object (`"camera"` in `scene.json`'s `objects[]`).
+#[derive(Clone, Debug)]
+pub struct CameraLayer {
+    pub id: i64,
+    pub parent: Option<i64>,
+    pub visible: bool,
+    pub fov: f32,
+    pub zoom: f32,
+    pub config: crate::camera_path::CameraQueueConfig,
+    pub paths: Vec<crate::camera_path::CameraPath>,
+    pub transform: Option<Camera>,
+}
+
+/// True for relative asset paths inside the wallpaper or WE assets folder (no traversal, absolute or control chars).
+pub fn is_safe_asset_path(p: &str) -> bool {
+    !p.is_empty()
+        && !p.starts_with('/')
+        && !p.contains("..")
+        && !p.contains('\\')
+        && !p.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
+
+fn load_camera_paths(a: &Assets, v: Option<&Value>, keep_hidden: bool) -> Vec<crate::camera_path::CameraPath> {
+    let Some(arr) = v.and_then(Value::as_array) else { return vec![] };
+    let mut out = vec![];
+    for item in arr.iter().take(crate::camera_path::MAX_PATHS) {
+        if out.len() >= crate::camera_path::MAX_PATHS {
+            break;
+        }
+        if let Some(path) = item.as_str() {
+            if !is_safe_asset_path(path) {
+                continue;
+            }
+            if let Some(j) = a.json(path) {
+                let parsed = if keep_hidden {
+                    crate::camera_path::parse_camera_paths(&j)
+                } else {
+                    crate::camera_path::parse_path_file(&j)
+                };
+                let rem = crate::camera_path::MAX_PATHS.saturating_sub(out.len());
+                out.extend(parsed.into_iter().take(rem));
+            }
+        } else if keep_hidden && item.is_object() {
+            let parsed = crate::camera_path::parse_camera_paths(&Value::Array(vec![item.clone()]));
+            let rem = crate::camera_path::MAX_PATHS.saturating_sub(out.len());
+            out.extend(parsed.into_iter().take(rem));
+        }
+    }
+    if keep_hidden {
+        for (i, p) in out.iter_mut().enumerate() {
+            if p.id().is_empty() {
+                p.set_id(i.to_string());
+            }
+        }
+    }
+    out
+}
+
 pub struct Scene {
     pub width: f32,
     pub height: f32,
@@ -769,6 +827,14 @@ pub struct Scene {
     pub zoom: f32,
     /// scene.json's top-level `camera`; the renderer draws a 3D scene (`!ortho`) through it.
     pub camera: Option<Camera>,
+    /// Paths loaded from top-level `camera.paths`.
+    pub camera_paths: Vec<crate::camera_path::CameraPath>,
+    /// `general.camerafade` (defaults to `true` in WE 2.8.42 `0x140179f40`).
+    pub camera_fade: bool,
+    /// `schemecolor` from project/user properties or `general.schemecolor`, defaulting to `fade.frag`'s tint.
+    pub scheme_color: [f32; 3],
+    /// Camera layers (`"camera"` objects in `scene.json`), in scene order.
+    pub cameras: Vec<CameraLayer>,
     /// The 3D camera's clip planes, `general.nearz` and `general.farz`.
     pub nearz: f32,
     pub farz: f32,
@@ -1051,7 +1117,7 @@ fn referenced_layer_names(v: &Value, out: &mut HashSet<String>) {
     match v {
         Value::Object(m) => {
             if let Some(s) = m.get("script").and_then(Value::as_str) {
-                for pat in ["getLayer(\"", "getLayer('"] {
+                for pat in ["getLayer(\"", "getLayer('", "setActiveCamera(\"", "setActiveCamera('"] {
                     let mut rest = s;
                     while let Some(i) = rest.find(pat) {
                         rest = &rest[i + pat.len()..];
@@ -1168,6 +1234,13 @@ pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>, level: Po
     let clear = if b(g.get("clearenabled"), true) { vec(g.get("clearcolor"), [0.0; 3]) } else { [0.0; 3] };
     // a non-ortho scene is always 3D; live WE 2.9.23 still frames objects centered when `camera` is null
     let camera = Camera::parse(j.get("camera")).or_else(|| (!is_ortho).then_some(Camera::DEFAULT_3D));
+    let camera_paths = load_camera_paths(a, j.get("camera").and_then(|c| c.get("paths")), false);
+    // WE 2.8.42 scene constructor (`0x140179f40`) initializes general.camerafade (bit 2 of +0xe8) to true.
+    let camera_fade = b(g.get("camerafade"), true);
+    let scheme_color = {
+        let raw = vec(user_props.get("schemecolor").or_else(|| g.get("schemecolor")), crate::camera_path::DEFAULT_FADE_TINT);
+        std::array::from_fn(|i| if raw[i].is_finite() { raw[i].clamp(0.0, 1.0) } else { crate::camera_path::DEFAULT_FADE_TINT[i] })
+    };
     let scene_3d = !is_ortho;
     let empty = vec![];
     let objs = j.get("objects").and_then(Value::as_array).unwrap_or(&empty);
@@ -1183,6 +1256,7 @@ pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>, level: Po
     let particles = overrides.get("_particles").and_then(Value::as_bool).unwrap_or(true);
     let mut sounds = vec![];
     let mut lights = vec![];
+    let mut cameras = vec![];
     for o in objs {
         let name = o.get("name").and_then(Value::as_str).unwrap_or("").to_string();
         let id = o.get("id").and_then(Value::as_i64).unwrap_or(-1);
@@ -1209,9 +1283,10 @@ pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>, level: Po
 
         // Keep sound and light objects on existing visibility semantics until their runtimes gate on `visible`.
         let is_sound_or_light = o.get("sound").is_some() || o.get("light").is_some();
+        let is_camera = o.get("camera").is_some();
         let vis_track = if is_sound_or_light { None } else { Track::parse(ScriptTarget::Visible(id), o.get("visible"), &[vis as u8 as f32]) };
         let has_vis_anim = script_of(o.get("visible")).is_some() || vis_track.is_some();
-        if !vis && !has_vis_anim && !referenced.contains(&name) {
+        if !vis && !has_vis_anim && !referenced.contains(&name) && !is_camera {
             continue;
         }
         let world_xf = resolve(objs, o);
@@ -1478,6 +1553,34 @@ pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>, level: Po
                 perspective: b(o.get("perspective"), false),
                 cast_shadow: false,
             }));
+        } else if let Some(cam_val) = o.get("camera") {
+            collect_layer_scripts(&mut scripts, id, o, alpha, color, &local_xf);
+            if cameras.len() < crate::camera_path::MAX_PATHS {
+                let mut file_json = cam_val
+                    .as_str()
+                    .filter(|p| is_safe_asset_path(p))
+                    .and_then(|p| a.json(p));
+                if let Some(ref mut fj) = file_json {
+                    apply_user_props(fj, &user_props);
+                }
+                let field = |k: &str| o.get(k).or_else(|| file_json.as_ref().and_then(|j| j.get(k)));
+                let raw_fov = f(field("fov"), fov);
+                let cam_fov = if raw_fov.is_finite() { raw_fov.clamp(1.0, 179.0) } else { fov.clamp(1.0, 179.0) };
+                let raw_zoom = f(field("zoom"), 1.0);
+                let cam_zoom = if raw_zoom.is_finite() && raw_zoom > 0.0 { raw_zoom } else { 1.0 };
+                let config = crate::camera_path::CameraQueueConfig {
+                    mode: crate::camera_path::QueueMode::parse(field("queuemode").map(val).and_then(Value::as_str)),
+                    repeat_sequence: b(field("repeatsequence"), true),
+                    disable_after_completion: b(field("disableaftercompletion"), false),
+                    background_play: b(field("backgroundplay"), true),
+                };
+                let mut paths = load_camera_paths(a, o.get("paths"), true);
+                if paths.is_empty() {
+                    paths = load_camera_paths(a, file_json.as_ref().and_then(|j| j.get("paths")), true);
+                }
+                let transform = Camera::parse(Some(o)).or_else(|| file_json.as_ref().and_then(|j| Camera::parse(Some(j))));
+                cameras.push(CameraLayer { id, parent, visible: vis, fov: cam_fov, zoom: cam_zoom, config, paths, transform });
+            }
         } else if !["image", "model", "particle", "shape"].iter().any(|k| o.get(*k).is_some()) {
             // a transform layer draws nothing, but its scripts run and move the layers parented to it
             collect_layer_scripts(&mut scripts, id, o, alpha, color, &local_xf);
@@ -1487,7 +1590,7 @@ pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>, level: Po
     limit_shadows(&mut lights, casters);
     let (ambient, skylight) = (vec(g.get("ambientcolor"), [0.3; 3]), vec(g.get("skylightcolor"), [0.3; 3]));
     let (nearz, farz) = clip_planes(&g);
-    Ok(Scene { width, height, fov, persp_fov, ortho: is_ortho, clear, layers, all_layers, scripts, timelines, user_props, skipped, sounds, parallax: parallax(&g), lights, ambient, skylight, bloom: bloom(&g, level), camera_shake: camera_shake(&g), zoom: ortho_zoom(&g), camera, nearz, farz })
+    Ok(Scene { width, height, fov, persp_fov, ortho: is_ortho, clear, layers, all_layers, scripts, timelines, user_props, skipped, sounds, parallax: parallax(&g), lights, ambient, skylight, bloom: bloom(&g, level), camera_shake: camera_shake(&g), zoom: ortho_zoom(&g), camera, camera_paths, camera_fade, scheme_color, cameras, nearz, farz })
 }
 
 #[cfg(test)]
@@ -2473,5 +2576,103 @@ mod tests {
         assert_eq!(sounds[0].id, 1);
         assert!((sounds[0].volume - 0.8).abs() < 1e-6, "got {}", sounds[0].volume);
         assert_eq!(sounds[1].id, 3);
+    }
+
+    #[test]
+    fn scene_loads_camera_paths_camerafade_default_and_schemecolor() {
+        let dir = std::env::temp_dir().join(format!("rust_lwpe_cam_paths_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("scripts")).unwrap();
+        std::fs::write(
+            dir.join("scripts/camera_00.json"),
+            json!({"paths": [
+                {"name": "shot0", "duration": 10, "transforms": [
+                    {"timestamp": 0, "eye": "0 0 5", "center": "0 0 0", "up": "0 1 0"},
+                    {"timestamp": 10, "eye": "2 0 5", "center": "0 0 0", "up": "0 1 0"}
+                ]},
+                {"name": "disabled_shot", "disabled": true, "duration": 5, "transforms": [
+                    {"timestamp": 0, "eye": "0 0 9", "center": "0 0 0", "up": "0 1 0"}
+                ]}
+            ]}).to_string(),
+        ).unwrap();
+        std::fs::write(
+            dir.join("project.json"),
+            json!({"type": "scene", "file": "scene.json", "general": {"properties": {"schemecolor": {"value": "0.2 0.4 0.6"}}}}).to_string(),
+        ).unwrap();
+        std::fs::write(
+            dir.join("scene.json"),
+            json!({
+                "camera": {
+                    "eye": "0 0 5", "center": "0 0 0", "up": "0 1 0",
+                    "paths": ["../escape.json", "/etc/passwd", "scripts\\bad.json", "scripts/camera_00.json"]
+                },
+                "general": {"fov": 50},
+                "objects": []
+            }).to_string(),
+        ).unwrap();
+        let sc = load(&Assets::open(&dir, None).unwrap()).unwrap();
+        assert!(sc.camera_fade, "WE 2.8.42 defaults general.camerafade to true");
+        assert_eq!(sc.camera_paths.len(), 1);
+        assert_eq!(sc.camera_paths[0].name(), "shot0");
+        assert!((sc.scheme_color[0] - 0.2).abs() < 1e-5 && (sc.scheme_color[1] - 0.4).abs() < 1e-5 && (sc.scheme_color[2] - 0.6).abs() < 1e-5);
+
+        // user override of schemecolor and explicit camerafade: false
+        std::fs::write(
+            dir.join("scene.json"),
+            json!({"camera": {"eye": "0 0 5", "center": "0 0 0", "up": "0 1 0"}, "general": {"camerafade": false}, "objects": []}).to_string(),
+        ).unwrap();
+        let ov = HashMap::from([("schemecolor".into(), json!("0.8 0.2 0.1"))]);
+        let sc2 = load_with_props(&Assets::open(&dir, None).unwrap(), &ov, PostProcessing::Enabled).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!sc2.camera_fade);
+        assert!((sc2.scheme_color[0] - 0.8).abs() < 1e-5 && (sc2.scheme_color[1] - 0.2).abs() < 1e-5 && (sc2.scheme_color[2] - 0.1).abs() < 1e-5);
+    }
+
+    #[test]
+    fn scene_loads_camera_layers_including_hidden_ones_and_scripts() {
+        let dir = std::env::temp_dir().join(format!("rust_lwpe_cam_layers_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("cameras")).unwrap();
+        std::fs::write(
+            dir.join("cameras/main.json"),
+            json!({"paths": [
+                {"id": "a", "name": "Intro", "duration": 4, "transforms": [{"timestamp": 0, "eye": "0 0 5", "center": "0 0 0", "up": "0 1 0"}]},
+                {"id": "b", "name": "Hidden", "visible": false, "duration": 2, "transforms": [{"timestamp": 0, "eye": "1 0 5", "center": "0 0 0", "up": "0 1 0"}]}
+            ]}).to_string(),
+        ).unwrap();
+        std::fs::write(dir.join("project.json"), json!({"type": "scene", "file": "scene.json"}).to_string()).unwrap();
+        std::fs::write(
+            dir.join("scene.json"),
+            json!({
+                "general": {"fov": 55},
+                "objects": [
+                    {
+                        "id": 10, "name": "MainCam", "camera": "cameras/main.json", "visible": true,
+                        "fov": 62, "zoom": 1.5, "queuemode": "random", "repeatsequence": false,
+                        "disableaftercompletion": true, "backgroundplay": false,
+                        "origin": {"value": "0 0 0", "script": "export function cameraEvent(e, v) { return v; }"}
+                    },
+                    {
+                        "id": 11, "name": "AltCam", "camera": "", "visible": false,
+                        "paths": [{"id": "alt0", "name": "AltShot", "duration": 3, "transforms": [{"timestamp": 0, "eye": "3 0 5", "center": "0 0 0", "up": "0 1 0"}]}]
+                    }
+                ]
+            }).to_string(),
+        ).unwrap();
+        let sc = load(&Assets::open(&dir, None).unwrap()).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(sc.cameras.len(), 2, "hidden camera layers must still load");
+        assert_eq!(sc.cameras[0].id, 10);
+        assert_eq!(sc.cameras[0].fov, 62.0);
+        assert_eq!(sc.cameras[0].zoom, 1.5);
+        assert_eq!(sc.cameras[0].config.mode, crate::camera_path::QueueMode::Random);
+        assert!(!sc.cameras[0].config.repeat_sequence);
+        assert!(sc.cameras[0].config.disable_after_completion);
+        assert!(!sc.cameras[0].config.background_play);
+        assert_eq!(sc.cameras[0].paths.len(), 2);
+        assert_eq!(sc.cameras[1].id, 11);
+        assert!(!sc.cameras[1].visible);
+        assert_eq!(sc.cameras[1].paths.len(), 1);
+        assert!(sc.scripts.iter().any(|s| s.target == ScriptTarget::Origin(10)));
     }
 }

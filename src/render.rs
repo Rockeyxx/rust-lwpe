@@ -1037,6 +1037,8 @@ pub struct Renderer {
     refract_layout: vk::PipelineLayout,
     refract_pipe: vk::Pipeline,
     video_pipe: vk::Pipeline,
+    fade_pipe: vk::Pipeline,
+    fade_set: vk::DescriptorSet,
     fx_set_layout: vk::DescriptorSetLayout,
     fx_ubo_layout: vk::DescriptorSetLayout,
     fx_layout: vk::PipelineLayout,
@@ -1110,6 +1112,10 @@ pub struct Renderer {
     /// The 3D camera's vertical fov (`thisScene.fov`) and its near and far planes.
     cam_fov: f32,
     clip: [f32; 2],
+    camera_rig: Option<crate::camera_path::CameraRig>,
+    fade_color: [f32; 3],
+    fade_alpha: f32,
+    camera_layer_active: bool,
     parallax_cam: [f32; 2],
     depth: HashMap<i64, [f32; 2]>,
     draw_root: Vec<i64>,
@@ -1248,6 +1254,7 @@ impl Renderer {
             let pipelines = Self::build_quad_pipelines(d, format, layout, VERT, FRAG, false, vk::SampleCountFlags::TYPE_1)?;
             let refract_pipe = Self::build_quad_pipelines(d, format, refract_layout, REFRACT_VERT, REFRACT_FRAG, true, vk::SampleCountFlags::TYPE_1)?[1];
             let video_pipe = Self::build_video_pipeline(d, format, refract_layout, VIDEO_FRAG, Blend::Opaque)?;
+            let fade_pipe = Self::build_video_pipeline(d, format, refract_layout, VIDEO_FRAG, Blend::Translucent)?;
 
             let mut samplers = [vk::Sampler::null(); 4];
             for (i, s) in samplers.iter_mut().enumerate() {
@@ -1280,6 +1287,8 @@ impl Renderer {
                 refract_layout,
                 refract_pipe,
                 video_pipe,
+                fade_pipe,
+                fade_set: vk::DescriptorSet::null(),
                 fx_set_layout,
                 fx_ubo_layout,
                 fx_layout,
@@ -1350,6 +1359,10 @@ impl Renderer {
                 camera: None,
                 cam_fov: 50.0,
                 clip: [0.01, 10000.0],
+                camera_rig: None,
+                fade_color: crate::camera_path::fade_color(crate::camera_path::DEFAULT_FADE_TINT),
+                fade_alpha: 0.0,
+                camera_layer_active: false,
                 parallax_cam: [960.0, 540.0],
                 depth: HashMap::new(),
                 draw_root: vec![],
@@ -1587,10 +1600,10 @@ impl Renderer {
         let tex_est = (sc.layers.len() + model_budget.extra_submeshes + script_layers) * 4 + 32;
         unsafe {
             let sizes = [
-                vk::DescriptorPoolSize { ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER, descriptor_count: (pass_est * FX_SLOTS + tex_est * 4) as u32 },
+                vk::DescriptorPoolSize { ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER, descriptor_count: ((pass_est + 1) * FX_SLOTS + tex_est * 4) as u32 },
                 vk::DescriptorPoolSize { ty: vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC, descriptor_count: 4 },
             ];
-            self.pool = d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets((pass_est + tex_est * 2 + 8) as u32).pool_sizes(&sizes), None)?;
+            self.pool = d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets((pass_est + tex_est * 2 + 10) as u32).pool_sizes(&sizes), None)?;
         }
         self.bloom = sc.bloom;
         self.msaa_samples = gpu.msaa_samples(self.msaa);
@@ -1648,7 +1661,18 @@ impl Renderer {
         // a 2D scene keeps drawing through its 2D camera, even when scene.json also saves a `camera`
         self.camera = if sc.ortho { None } else { sc.camera };
         (self.cam_fov, self.clip) = (sc.fov, [sc.nearz, sc.farz]);
-        self.animated = self.shake.is_some();
+        self.camera_rig = crate::camera_path::CameraRig::new(sc);
+        self.fade_color = crate::camera_path::fade_color(sc.scheme_color);
+        self.fade_alpha = 0.0;
+        self.camera_layer_active = false;
+        if sc.camera_fade && self.camera_rig.is_some() {
+            let set = unsafe { d.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(self.pool).set_layouts(&[self.fx_set_layout]))?[0] };
+            for b in 0..3 {
+                self.write_set(gpu, set, b, self.dummy.view);
+            }
+            self.fade_set = set;
+        }
+        self.animated = self.shake.is_some() || self.camera_rig.as_ref().is_some_and(|r| r.has_animated_paths());
         self.uses_pointer = false;
         self.last_view = None;
         self.needs_full_fb = false;
@@ -1800,6 +1824,15 @@ impl Renderer {
         self.ubo_set = uset;
         if let Some(ref p) = init_patch {
             self.apply_patch(gpu, p);
+        }
+        if self.scripts.is_none() {
+            if let Some(frame) = self.camera_rig.as_ref().map(|r| r.sample_current()) {
+                self.apply_camera_frame(frame);
+            }
+        } else if !self.camera_layer_active
+            && let Some(frame) = self.camera_rig.as_ref().and_then(|r| r.sample_legacy())
+        {
+            self.apply_camera_frame(frame);
         }
         self.rebuild_draw_roots();
         if self.scripts.is_some() {
@@ -3118,6 +3151,10 @@ impl Renderer {
         self.audio_zero_pending = false;
         self.scripts = None;
         self.timelines = None;
+        self.camera_rig = None;
+        self.fade_set = vk::DescriptorSet::null();
+        self.fade_alpha = 0.0;
+        self.camera_layer_active = false;
         self.sound_cmds.clear();
         self.sound_props.clear();
         self.media = None;
@@ -3223,6 +3260,38 @@ impl Renderer {
         }
     }
 
+    fn apply_camera_frame(&mut self, frame: crate::camera_path::CameraFrame) {
+        if self.camera.is_some() {
+            if let Some(c) = frame.camera {
+                self.camera = Some(c);
+            }
+            if let Some(f) = frame.fov {
+                self.cam_fov = f;
+            }
+        } else if let Some(z) = frame.zoom {
+            self.zoom = z;
+        }
+        self.fade_alpha = frame.fade_alpha;
+    }
+
+    unsafe fn draw_fade(&self, d: &ash::Device, cb: vk::CommandBuffer, rect: vk::Rect2D) {
+        if self.fade_set == vk::DescriptorSet::null() {
+            return;
+        }
+        let Some(push) = fade_overlay_push(self.fade_color, self.fade_alpha) else {
+            return;
+        };
+        unsafe {
+            d.cmd_set_viewport(cb, 0, &[viewport(rect)]);
+            d.cmd_set_scissor(cb, 0, &[rect]);
+            d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, self.fade_pipe);
+            d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::GRAPHICS, self.refract_layout, 0, &[self.fade_set], &[]);
+            d.cmd_push_constants(cb, self.refract_layout, vk::ShaderStageFlags::VERTEX, 0, bytes(std::slice::from_ref(&push)));
+            d.cmd_bind_vertex_buffers(cb, 0, &[self.quad_ndc.0], &[0]);
+            d.cmd_draw(cb, 6, 1, 0, 0);
+        }
+    }
+
     fn apply_patch(&mut self, gpu: &Gpu, patch: &ScriptPatch) {
         self.sound_cmds.extend_from_slice(&patch.sounds);
         self.sound_props.extend_from_slice(&patch.sound_props);
@@ -3242,6 +3311,7 @@ impl Renderer {
                 m.destroy(&gpu.device);
             }
         }
+        self.camera_layer_active = patch.camera_layer_active;
         // only a scene drawn in 3D has a camera for scripts to move; a 2D scene keeps its 2D camera
         if self.camera.is_some() {
             if let Some(c) = patch.camera {
@@ -3250,6 +3320,11 @@ impl Renderer {
             if let Some(f) = patch.fov {
                 self.cam_fov = f;
             }
+        } else if let Some(z) = patch.zoom {
+            self.zoom = z;
+        }
+        if patch.camera_layer_active {
+            self.fade_alpha = patch.fade_alpha.unwrap_or(0.0);
         }
         let mut dirty_ids: Vec<i64> = Vec::with_capacity(patch.layers.len() + patch.parents.len());
         let mut lights_dirty = false;
@@ -4302,7 +4377,8 @@ impl Renderer {
             tl_patch.alignments = patch.alignments;
             tl_patch.parents = patch.parents;
             tl_patch.fx_vis = patch.fx_vis;
-            (tl_patch.camera, tl_patch.fov) = (patch.camera, patch.fov);
+            (tl_patch.camera, tl_patch.fov, tl_patch.zoom, tl_patch.fade_alpha, tl_patch.camera_layer_active) =
+                (patch.camera, patch.fov, patch.zoom, patch.fade_alpha, patch.camera_layer_active);
             tl_patch.model_verts = patch.model_verts;
             tl_patch.order = patch.order;
             tl_patch.freed_models = patch.freed_models;
@@ -4310,6 +4386,17 @@ impl Renderer {
         }
         if self.scripts.is_some() || self.timelines.is_some() {
             self.apply_patch(gpu, &tl_patch);
+        }
+        if self.scripts.is_none() {
+            if let Some(frame) = self.camera_rig.as_mut().map(|r| r.step(dt)) {
+                self.apply_camera_frame(frame);
+            }
+        } else if !self.camera_layer_active {
+            if let Some(frame) = self.camera_rig.as_mut().and_then(|r| r.step_legacy(dt)) {
+                self.apply_camera_frame(frame);
+            } else {
+                self.fade_alpha = 0.0;
+            }
         }
         let persp = self.persp_view(out_sz, place_n, flip, px, shake);
         let _ = self.ensure_targets(gpu, full, extent);
@@ -4879,20 +4966,44 @@ impl Renderer {
                 d.cmd_push_constants(cb, self.refract_layout, vk::ShaderStageFlags::VERTEX, 0, bytes(std::slice::from_ref(&push)));
                 d.cmd_bind_vertex_buffers(cb, 0, &[self.quad_ndc.0], &[0]);
                 d.cmd_draw(cb, 6, 1, 0, 0);
+                self.draw_fade(d, cb, rect);
                 d.cmd_end_rendering(cb);
                 present(d, cb, swap_image, [vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, to], full, rect, strip);
-            } else if scene_img != swap_image {
-                gvk::barrier(d, cb, scene_img, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, 1);
-                gvk::barrier(d, cb, swap_image, vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL, 1);
-                let sub = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
-                let region = [vk::ImageCopy::default().src_subresource(sub).dst_subresource(sub).extent(vk::Extent3D { width: full.width, height: full.height, depth: 1 })];
-                d.cmd_copy_image(cb, scene_img, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, swap_image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &region);
-                present(d, cb, swap_image, [vk::ImageLayout::TRANSFER_DST_OPTIMAL, to], full, rect, strip);
             } else {
-                present(d, cb, swap_image, [vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, to], full, rect, strip);
+                if self.fade_set != vk::DescriptorSet::null() && self.fade_alpha > 0.0 {
+                    let att = [vk::RenderingAttachmentInfo::default().image_view(scene_view).image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL).load_op(vk::AttachmentLoadOp::LOAD).store_op(vk::AttachmentStoreOp::STORE)];
+                    let area = vk::Rect2D { offset: vk::Offset2D::default(), extent: full };
+                    d.cmd_begin_rendering(cb, &vk::RenderingInfo::default().render_area(area).layer_count(1).color_attachments(&att));
+                    self.draw_fade(d, cb, rect);
+                    d.cmd_end_rendering(cb);
+                }
+                if scene_img != swap_image {
+                    gvk::barrier(d, cb, scene_img, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, 1);
+                    gvk::barrier(d, cb, swap_image, vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL, 1);
+                    let sub = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
+                    let region = [vk::ImageCopy::default().src_subresource(sub).dst_subresource(sub).extent(vk::Extent3D { width: full.width, height: full.height, depth: 1 })];
+                    d.cmd_copy_image(cb, scene_img, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, swap_image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &region);
+                    present(d, cb, swap_image, [vk::ImageLayout::TRANSFER_DST_OPTIMAL, to], full, rect, strip);
+                } else {
+                    present(d, cb, swap_image, [vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, to], full, rect, strip);
+                }
             }
         }
     }
+}
+
+/// Push constants for the translucent fullscreen camera-fade overlay (`video.frag` mode 2 with `dummy` white texture).
+fn fade_overlay_push(fade_color: [f32; 3], fade_alpha: f32) -> Option<Push> {
+    if !fade_alpha.is_finite() || fade_alpha <= 0.0 {
+        return None;
+    }
+    Some(Push {
+        mvp: Mat4::IDENTITY.to_cols_array(),
+        uv: [0.0; 4],
+        color: [fade_color[0], fade_color[1], fade_color[2], fade_alpha.clamp(0.0, 1.0)],
+        size: [1.0, 1.0],
+        extra: [0.0, 2.0],
+    })
 }
 
 unsafe fn begin_offscreen(d: &ash::Device, cb: vk::CommandBuffer, tgt: &Texture, ext: vk::Extent2D, load: vk::AttachmentLoadOp) {
@@ -7506,5 +7617,18 @@ mod tests {
         assert!(sh_shadow.default_textures.contains(&(4, "_rt_shadowAtlas".into())));
         assert!(sh_shadow.ubo_fields.iter().any(|f| f.name == "g_Texture4Texel"));
         assert!(sh_shadow.ubo_fields.iter().any(|f| f.name == "g_LFeature_ShadowPointProjection"));
+    }
+
+    #[test]
+    fn fade_overlay_push_uses_scaled_schemecolor_and_skips_zero_or_nan_alpha() {
+        let tint = crate::camera_path::fade_color([1.0, 0.5, 0.25]);
+        assert!(super::fade_overlay_push(tint, 0.0).is_none());
+        assert!(super::fade_overlay_push(tint, -0.2).is_none());
+        assert!(super::fade_overlay_push(tint, f32::NAN).is_none());
+        let p = super::fade_overlay_push(tint, 0.5).expect("positive alpha draws fade quad");
+        assert_eq!(p.mvp, Mat4::IDENTITY.to_cols_array());
+        assert_eq!(p.extra, [0.0, 2.0]);
+        assert!((p.color[0] - 0.7).abs() < 1e-5 && (p.color[1] - 0.35).abs() < 1e-5 && (p.color[2] - 0.175).abs() < 1e-5 && (p.color[3] - 0.5).abs() < 1e-5);
+        assert_eq!(super::fade_overlay_push(tint, 2.0).unwrap().color[3], 1.0);
     }
 }
