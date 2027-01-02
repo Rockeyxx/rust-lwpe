@@ -16,6 +16,7 @@ mod screens;
 mod script;
 mod shader;
 mod sound;
+mod split;
 mod tex;
 mod text;
 mod timeline;
@@ -40,7 +41,9 @@ const USAGE: &str = "usage: rust-lwpe <command>
   copy <FROM> <TO>              copy a display's wallpaper and playlist to another display
   swap <A> <B>                  swap two displays' wallpapers and playlists
   flip [on|off|toggle] --output NAME   flip a duplicate (clone) display horizontally (default: toggle)
-  split <CxR|off> --output NAME  split a monitor into an equal grid of regions (1..=4 per axis) or unsplit
+  split <NAME> <CxR|off>        split a monitor into an equal grid of regions (1..=4 per axis) or unsplit
+  split <NAME> <v|h> <POSITION>   split a monitor or a region (DP-1#2) at a vertical or horizontal line (0.05 to 0.95, or 30%)
+  split <NAME> <move POSITION|remove>   move or remove a monitor's first line, or the line beside a region
   next [--output NAME]          play the next wallpaper (in the playlist or library)
   status [--json]               what the daemon is playing, its memory
   quit                          stop the daemon
@@ -215,7 +218,7 @@ fn flip_cmd(args: &[String]) -> Result<String, String> {
 }
 
 fn split_cmd(args: &[String]) -> Result<String, String> {
-    let (mut spec, mut output, mut i) = (None, None, 1);
+    let (mut words, mut output, mut i) = (Vec::new(), None, 1);
     while i < args.len() {
         match args[i].as_str() {
             "--output" => {
@@ -226,23 +229,24 @@ fn split_cmd(args: &[String]) -> Result<String, String> {
                 i += 2;
             }
             "--json" => i += 1,
-            a if spec.is_none() => {
-                spec = Some(a);
+            a => {
+                words.push(a);
                 i += 1;
             }
-            a => return Err(format!("split: unexpected argument {a:?}")),
         }
     }
-    let Some(spec) = spec else {
-        return Err("usage: rust-lwpe split <CxR|off> --output <NAME>".into());
+    // The target is the first word unless `--output` names it.
+    if output.is_none() && words.len() > 1 {
+        output = Some(words.remove(0));
+    }
+    if words.is_empty() {
+        return Err(format!("usage: rust-lwpe split <NAME> <{}>", split::EDIT_USAGE));
+    }
+    let edit = split::Edit::parse(&words)?;
+    let Some(out) = output.filter(|s| !s.chars().any(char::is_whitespace) && split::Target::parse(s).is_some()) else {
+        return Err("split: a screen name is required, such as DP-1, or region DP-1#2".into());
     };
-    let split = screens::Split::parse(spec).ok_or_else(|| {
-        format!("invalid split {spec:?} (expected off or CxR with 1..={} per axis, e.g. 2x1)", screens::MAX_SPLIT_AXIS)
-    })?;
-    let Some(out) = output.filter(|s| !s.is_empty() && !s.chars().any(char::is_whitespace)) else {
-        return Err("split: --output requires a screen name".into());
-    };
-    Ok(format!("split {} {out}", split.format_short()))
+    Ok(format!("split {edit} {out}"))
 }
 
 fn pair_cmd(cmd: &str, args: &[String]) -> Result<String, String> {
@@ -757,6 +761,14 @@ mod tests {
         assert_eq!(split_cmd(&s(&["split", "3×2", "--output", "HDMI-A-1", "--json"])), Ok("split 3x2 HDMI-A-1".into()));
         assert_eq!(split_cmd(&s(&["split", "off", "--output", "DP-1"])), Ok("split off DP-1".into()));
         assert_eq!(split_cmd(&s(&["split", "1x1", "--output", "DP-1"])), Ok("split off DP-1".into()));
+        assert_eq!(split_cmd(&s(&["split", "DP-1", "2x1"])), Ok("split 2x1 DP-1".into()));
+        assert_eq!(split_cmd(&s(&["split", "DP-1", "v", "30%"])), Ok("split v 0.3 DP-1".into()));
+        assert_eq!(split_cmd(&s(&["split", "DP-1#1", "horizontal", "0.65", "--json"])), Ok("split h 0.65 DP-1#1".into()));
+        assert_eq!(split_cmd(&s(&["split", "move", "0.4", "--output", "DP-1/L"])), Ok("split move 0.4 DP-1/L".into()));
+        assert_eq!(split_cmd(&s(&["split", "DP-1#2", "remove"])), Ok("split remove DP-1#2".into()));
+        for bad in [&["split", "DP-1"][..], &["split", "DP-1", "v"], &["split", "DP-1", "v", "0.01"], &["split", "DP-1", "v", "nan"], &["split", "v", "30%"], &["split", "DP-1#0", "remove"], &["split", "DP 1", "remove"]] {
+            assert!(split_cmd(&s(bad)).is_err(), "{bad:?}");
+        }
         assert!(split_cmd(&s(&["split"])).is_err());
         assert!(split_cmd(&s(&["split", "2x1"])).is_err());
         assert!(split_cmd(&s(&["split", "2x1", "--output"])).is_err());

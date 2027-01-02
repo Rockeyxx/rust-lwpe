@@ -5,6 +5,7 @@
 //! and snapshotted per-wallpaper options (`options`).
 
 use crate::model;
+use crate::split::Split;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
@@ -247,10 +248,10 @@ fn validate_displays(v: &Value) -> Result<Map<String, Value>, String> {
             _ => return Err(format!("Invalid profile file: display {key:?} has unknown mode.")),
         };
         if let Some(split_val) = entry_obj.get("split") {
-            let Some((c, r)) = model::parse_split_value(split_val) else {
+            let Some(split) = Split::from_json(split_val) else {
                 return Err(format!("Invalid profile file: display {key:?} has invalid split."));
             };
-            norm["split"] = json!({"cols": c, "rows": r});
+            norm["split"] = split.to_json();
         }
         out.insert(key.clone(), norm);
     }
@@ -274,11 +275,11 @@ pub fn capture_from_status(
             _ => json!({"mode": "own"}),
         };
         displays.insert(s.key.clone(), entry);
-        if let Some((c, r)) = s.split {
-            let phys_key = if s.physical_key.is_empty() { &s.key } else { &s.physical_key };
+        if let Some(split) = &s.split {
+            let phys_key = model::physical_key(s);
             if valid_text(phys_key) {
-                let phys_entry = displays.entry(phys_key.clone()).or_insert_with(|| json!({"mode": "own"}));
-                phys_entry["split"] = json!({"cols": c, "rows": r});
+                let phys_entry = displays.entry(phys_key).or_insert_with(|| json!({"mode": "own"}));
+                phys_entry["split"] = split.to_json();
             }
         }
         if s.anchor == s.name {
@@ -312,8 +313,8 @@ pub fn capture_from_saved(
                 (Some("extend"), Some(of)) if valid_text(of) => json!({"mode": "extend", "of": of}),
                 _ => continue,
             };
-            if let Some((c, r)) = entry.get("split").and_then(model::parse_split_value) {
-                norm["split"] = json!({"cols": c, "rows": r});
+            if let Some(split) = entry.get("split").and_then(Split::from_json) {
+                norm["split"] = split.to_json();
             }
             displays.insert(key.clone(), norm);
         }
@@ -801,7 +802,7 @@ mod tests {
                 key: "Acme UW#1".into(),
                 physical_name: "DP-1".into(),
                 physical_key: "Acme UW".into(),
-                split: Some((2, 1)),
+                split: Split::grid(2, 1),
                 region: Some(1),
                 mode: "own".into(),
                 anchor: "DP-1#1".into(),
@@ -813,7 +814,7 @@ mod tests {
                 key: "Acme UW#2".into(),
                 physical_name: "DP-1".into(),
                 physical_key: "Acme UW".into(),
-                split: Some((2, 1)),
+                split: Split::grid(2, 1),
                 region: Some(2),
                 mode: "own".into(),
                 anchor: "DP-1#2".into(),
@@ -826,6 +827,17 @@ mod tests {
         assert_eq!(ss, BTreeMap::from([("Acme UW#1".into(), "333".into()), ("Acme UW#2".into(), "444".into())]));
         let validated = validate_displays(&Value::Object(ds)).unwrap();
         assert_eq!(validated["Acme UW"]["split"], json!({"cols": 2, "rows": 1}));
+
+        // Split lines, from the daemon and from the saved settings.
+        let lines = json!({"direction": "vertical", "position": 0.3, "first": {"direction": "horizontal", "position": 0.65}});
+        let mut with_lines = split_status.clone();
+        with_lines.iter_mut().for_each(|s| s.split = Split::from_json(&lines));
+        let (ds, ..) = capture_from_status(&with_lines);
+        let entry = json!({"mode": "own", "split": lines});
+        assert_eq!(ds["Acme UW"], entry);
+        assert_eq!(validate_displays(&Value::Object(ds)).unwrap()["Acme UW"], entry);
+        assert_eq!(capture_from_saved(&json!({"Acme UW": entry}), &Value::Null, &Value::Null).0["Acme UW"], entry);
+        assert!(validate_displays(&json!({"Acme UW": {"mode": "own", "split": {"direction": "vertical", "position": 2}}})).is_err());
         assert!(validate_displays(&json!({"Acme UW": {"mode": "own", "split": {"cols": 5, "rows": 1}}})).is_err());
         assert!(validate_displays(&json!({"Acme UW": {"mode": "own", "split": {"cols": 1, "rows": 1}}})).is_err());
     }

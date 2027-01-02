@@ -3,12 +3,17 @@ mod keys;
 mod model;
 mod presets;
 mod profiles;
+/// The daemon's own code for splits, so that the app edits and numbers them the same way.
+#[allow(dead_code)]
+#[path = "../../src/split.rs"]
+mod split;
 
 use eframe::egui;
 use egui::epaint::text::{FontInsert, FontPriority, InsertFontFamily};
 use keys::{Action, BackStep, Shortcut};
 use model::{Item, Kind, Prop, Settings, Status};
 use serde_json::{Map, Value};
+use split::{Direction, Edit, Split, Target};
 use std::collections::{HashMap, HashSet};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -83,8 +88,31 @@ fn flip_args(screen: &str, flip: bool) -> Vec<String> {
     vec!["flip".into(), if flip { "on" } else { "off" }.into(), "--output".into(), screen.into()]
 }
 
-fn split_args(phys_screen: &str, split: Option<(u8, u8)>) -> Vec<String> {
-    vec!["split".into(), model::format_split(split), "--output".into(), phys_screen.into()]
+fn split_args(target: &str, edit: &Edit) -> Vec<String> {
+    let edit = edit.to_string();
+    std::iter::once("split").chain(edit.split(' ')).chain(["--output", target]).map(String::from).collect()
+}
+
+/// A target on monitor `name` as the CLI takes it.
+fn split_target(name: &str, target: &Target) -> String {
+    match target {
+        Target::Monitor => name.into(),
+        Target::Region(i) => format!("{name}#{}", i + 1),
+        Target::Path(sides) => sides.iter().fold(name.into(), |path, &i| format!("{path}/{}", ["L", "R"][i])),
+    }
+}
+
+/// A small drawing of a monitor with its regions' numbers.
+fn split_preview(ui: &mut egui::Ui, split: &Split, monitor: [f64; 2]) {
+    let size = egui::vec2(160.0, (160.0 * monitor[1] / monitor[0]).clamp(40.0, 240.0) as f32);
+    let (area, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let visuals = ui.visuals().noninteractive();
+    for i in 0..split.regions() {
+        let [x, y, w, h] = split.rect(i, [size.x as u32, size.y as u32]).map(|v| v as f32);
+        let rect = egui::Rect::from_min_size(area.min + egui::vec2(x, y), egui::vec2(w, h));
+        ui.painter().rect(rect, 0.0, visuals.weak_bg_fill, egui::Stroke::new(1.0_f32, visuals.fg_stroke.color), egui::StrokeKind::Middle);
+        ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, format!("#{}", i + 1), egui::FontId::proportional(11.0), visuals.fg_stroke.color);
+    }
 }
 
 fn resolve_cli_path(exe: Option<&Path>) -> PathBuf {
@@ -836,6 +864,8 @@ struct App {
     capturing_hotkey: Option<usize>,
     /// The last input was a key, so the focused widget gets a ring; a click hides it.
     by_keys: bool,
+    /// A split line being moved in Settings > Displays, and where to: the daemon is told once it is let go.
+    moving_split: Option<(String, f64)>,
 }
 
 impl App {
@@ -901,6 +931,7 @@ impl App {
             capturing: None,
             capturing_hotkey: None,
             by_keys: false,
+            moving_split: None,
         }
     }
 
@@ -2560,51 +2591,15 @@ impl App {
         let multi = screens.len() >= 2;
         let can_cmd = self.status.running && self.pending.is_none();
         let own_count = screens.iter().filter(|s| s.anchor == s.name).count();
-        let mut physical: Vec<(String, String, model::ScreenStatus)> = Vec::new();
+        let mut physical: Vec<&model::ScreenStatus> = Vec::new();
         for s in &screens {
-            let pk = if s.physical_key.is_empty() { s.key.clone() } else { s.physical_key.clone() };
-            let pn = if s.physical_name.is_empty() { s.name.clone() } else { s.physical_name.clone() };
-            if !physical.iter().any(|(k, _, _)| k == &pk) {
-                physical.push((pk, pn, s.clone()));
+            if !physical.iter().any(|p| model::physical_key(p) == model::physical_key(s)) {
+                physical.push(s);
             }
         }
-        let split_presets: &[(Option<(u8, u8)>, &str)] = &[
-            (None, "Off"),
-            (Some((2, 1)), "2×1"),
-            (Some((3, 1)), "3×1"),
-            (Some((4, 1)), "4×1"),
-            (Some((1, 2)), "1×2"),
-            (Some((2, 2)), "2×2"),
-            (Some((3, 2)), "3×2"),
-        ];
-        let split_ready = !self.status.running || self.pending.is_none();
-        ui.horizontal_wrapped(|ui| {
-            for (pk, pn, sample) in &physical {
-                let cur = model::display_split(&self.settings.displays, sample);
-                let mut next = cur;
-                let selected = match cur {
-                    Some((c, r)) => format!("{c}×{r}"),
-                    None => "Off".into(),
-                };
-                ui.label(format!("Split {pn}:")).on_hover_text(pk);
-                ui.add_enabled_ui(split_ready, |ui| {
-                    egui::ComboBox::from_id_salt(("split", pk))
-                        .selected_text(selected)
-                        .show_ui(ui, |ui| {
-                            for &(val, label) in split_presets {
-                                ui.selectable_value(&mut next, val, label);
-                            }
-                        });
-                });
-                if next != cur {
-                    model::set_display_split(&mut self.settings.displays, pk, next);
-                    if can_cmd {
-                        cmds.push(split_args(pn, next));
-                    }
-                }
-            }
-            info_tip(ui, "Splits a physical monitor into an equal grid of regions (e.g. DP-1#1, DP-1#2). Each region can play its own scene or video wallpaper.");
-        });
+        for s in physical {
+            self.split_ui(ui, s, &mut cmds);
+        }
         egui::Grid::new("displays").num_columns(3).show(ui, |ui| {
             for s in &screens {
                 let (mut mode, mut of) = model::display_mode(&self.settings.displays, s);
@@ -2708,6 +2703,116 @@ impl App {
         });
         if !cmds.is_empty() {
             self.cli_bg(ctx, cmds);
+        }
+    }
+
+    /// How the monitor of `s` is split: grids to choose from, and each split line with its place.
+    fn split_ui(&mut self, ui: &mut egui::Ui, s: &model::ScreenStatus, cmds: &mut Vec<Vec<String>>) {
+        const PRESETS: [(u8, u8, &str); 7] = [(1, 1, "Off"), (2, 1, "2×1"), (3, 1, "3×1"), (4, 1, "4×1"), (1, 2, "1×2"), (2, 2, "2×2"), (3, 2, "3×2")];
+        let (key, name) = (model::physical_key(s), model::physical_name(s));
+        let split = model::display_split(&self.settings.displays, s);
+        let ready = !self.status.running || self.pending.is_none();
+        let mut edit: Option<(Target, Edit)> = None;
+        ui.horizontal_wrapped(|ui| {
+            let l = ui.label(format!("Split {name}:")).on_hover_text(key);
+            ui.add_enabled_ui(ready, |ui| {
+                let selected = match &split {
+                    Split::Grid { cols: 1, rows: 1 } => "Off".into(),
+                    Split::Grid { cols, rows } => format!("{cols}×{rows}"),
+                    Split::Lines(_) => "Custom".into(),
+                };
+                let mut next = split.clone();
+                egui::ComboBox::from_id_salt(("split", key))
+                    .selected_text(selected)
+                    .show_ui(ui, |ui| {
+                        for (cols, rows, label) in PRESETS {
+                            ui.selectable_value(&mut next, Split::Grid { cols, rows }, label);
+                        }
+                    })
+                    .response
+                    .labelled_by(l.id);
+                if next != split {
+                    edit = Some((Target::Monitor, Edit::Set(next)));
+                }
+                ui.menu_button("Add split line", |ui| {
+                    for i in 0..split.regions() {
+                        ui.horizontal(|ui| {
+                            ui.label(if split.is_active() { format!("#{}", i + 1) } else { "Whole screen".into() });
+                            for (direction, label) in [(Direction::Vertical, "Vertical"), (Direction::Horizontal, "Horizontal")] {
+                                let add = (Target::Region(i), Edit::Add(direction, 0.5));
+                                let refused = split.edit(&add.0, &add.1).err();
+                                let button = ui.add_enabled(refused.is_none(), egui::Button::new(label));
+                                if button.on_disabled_hover_text(refused.unwrap_or_default()).clicked() {
+                                    edit = Some(add);
+                                    ui.close_menu();
+                                }
+                            }
+                        });
+                    }
+                });
+                if ui.add_enabled(split.is_active(), egui::Button::new("Remove all splits")).clicked() {
+                    edit = Some((Target::Monitor, Edit::Set(Split::unsplit())));
+                }
+            });
+            info_tip(ui, "Splits a monitor into regions (such as DP-1#1 and DP-1#2) that each play their own wallpaper: an equal grid, or lines anywhere. A vertical line divides the screen or a region into left and right, a horizontal one into top and bottom. A monitor can have up to 16 regions.");
+        });
+        if split.is_active() {
+            ui.horizontal_top(|ui| {
+                let mut shown = split.clone();
+                let lines = model::split_lines(&split);
+                if let Some((target, position)) = &self.moving_split
+                    && let Some(l) = lines.iter().find(|l| split_target(name, &Target::Path(l.path.clone())) == *target)
+                    && let Ok((moved, _)) = split.edit(&Target::Path(l.path.clone()), &Edit::Move(*position))
+                {
+                    shown = moved;
+                }
+                split_preview(ui, &shown, model::monitor_size(s).unwrap_or([16.0, 9.0]));
+                ui.vertical(|ui| {
+                    for line in &lines {
+                        let at = Target::Path(line.path.clone());
+                        let target = split_target(name, &at);
+                        ui.add_enabled_ui(ready, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.add_space(12.0 * line.path.len() as f32);
+                                let what = match line.direction {
+                                    Direction::Vertical => "Vertical",
+                                    Direction::Horizontal => "Horizontal",
+                                };
+                                let l = ui.label(format!("{what}, {} | {}", line.sides[0], line.sides[1])).on_hover_text(&target);
+                                let moving = self.moving_split.as_ref().filter(|m| m.0 == target).map(|m| m.1);
+                                let mut percent = moving.unwrap_or(line.position) * 100.0;
+                                let range = split::MIN_POSITION * 100.0..=split::MAX_POSITION * 100.0;
+                                let field = egui::DragValue::new(&mut percent)
+                                    .speed(0.25)
+                                    .range(range)
+                                    .custom_formatter(|v, _| split::percent(v / 100.0))
+                                    .custom_parser(|t| t.trim().trim_end_matches('%').parse().ok().filter(|v: &f64| v.is_finite()))
+                                    .update_while_editing(false);
+                                let r = ui.add(field).labelled_by(l.id);
+                                if r.changed() {
+                                    self.moving_split = Some((target.clone(), ((percent * 10.0).round() / 1000.0).clamp(split::MIN_POSITION, split::MAX_POSITION)));
+                                }
+                                if !r.dragged()
+                                    && let Some((_, position)) = self.moving_split.take_if(|m| m.0 == target)
+                                    && position != line.position
+                                {
+                                    edit = Some((at.clone(), Edit::Move(position)));
+                                }
+                                if ui.small_button("Remove").on_hover_text("Joins the regions on both sides of this line, and removes the lines inside them").clicked() {
+                                    edit = Some((at, Edit::Remove));
+                                }
+                            });
+                        });
+                    }
+                });
+            });
+        }
+        if let Some((target, edit)) = edit {
+            match model::edit_display_split(&mut self.settings.displays, s, &target, &edit) {
+                Ok(()) if self.status.running && self.pending.is_none() => cmds.push(split_args(&split_target(name, &target), &edit)),
+                Ok(()) => {}
+                Err(e) => self.message = e,
+            }
         }
     }
 
@@ -3738,7 +3843,44 @@ esac
         assert_eq!(swap_args("eDP-1", "DP-1"), ["swap", "eDP-1", "DP-1"]);
         assert_eq!(flip_args("DP-1", true), ["flip", "on", "--output", "DP-1"]);
         assert_eq!(flip_args("DP-1", false), ["flip", "off", "--output", "DP-1"]);
-        assert_eq!(split_args("DP-1", Some((2, 1))), ["split", "2x1", "--output", "DP-1"]);
-        assert_eq!(split_args("DP-1", None), ["split", "off", "--output", "DP-1"]);
+        let args = |target: Target, edit: Edit| split_args(&split_target("DP-1", &target), &edit).join(" ");
+        assert_eq!(args(Target::Monitor, Edit::Set(Split::Grid { cols: 2, rows: 1 })), "split 2x1 --output DP-1");
+        assert_eq!(args(Target::Monitor, Edit::Set(Split::unsplit())), "split off --output DP-1");
+        assert_eq!(args(Target::Region(1), Edit::Add(Direction::Vertical, 0.5)), "split v 0.5 --output DP-1#2");
+        assert_eq!(args(Target::Path(vec![0, 1]), Edit::Move(0.325)), "split move 0.325 --output DP-1/L/R");
+        assert_eq!(args(Target::Path(vec![]), Edit::Remove), "split remove --output DP-1");
+    }
+
+    #[test]
+    fn displays_list_each_split_line_and_change_nothing_by_themselves() {
+        let mut app = App::with_cli(PathBuf::from("/nonexistent/rust-lwpe"));
+        app.settings = Settings::default();
+        let status = r#"{"screens":[{"name":"DP-1#1","key":"Acme UW#1","physical_name":"DP-1","physical_key":"Acme UW","region":1,"mode":"own","anchor":"DP-1#1","size":[576,1080],
+            "split":{"direction":"vertical","position":0.3,"second":{"direction":"horizontal","position":0.625}}}]}"#;
+        app.status = model::parse_status(Some(status));
+        let ctx = egui::Context::default();
+        ctx.memory_mut(|m| m.set_everything_is_visible(true));
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, 1200.0));
+        let show = |app: &mut App| {
+            let mut texts = vec![];
+            for _ in 0..3 {
+                let out = ctx.run(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| app.displays_ui(ui, ctx));
+                });
+                texts = painted_texts(&out.shapes).into_iter().map(|t| t.0).collect();
+            }
+            texts
+        };
+        let texts = show(&mut app);
+        for text in ["Custom", "Vertical, #1 | #2 to #3", "30%", "Horizontal, #2 | #3", "62.5%", "#3", "Add split line", "Remove all splits"] {
+            assert!(texts.iter().any(|t| t == text), "{text}: {texts:?}");
+        }
+        assert!(app.settings.displays.is_null() && app.pending.is_none());
+
+        // A line that was let go is moved in the settings and by the daemon.
+        app.moving_split = Some(("DP-1/R".into(), 0.4));
+        show(&mut app);
+        assert_eq!(app.settings.displays["Acme UW"]["split"]["second"]["position"], 0.4);
+        assert!(app.moving_split.is_none() && app.pending.is_some());
     }
 }

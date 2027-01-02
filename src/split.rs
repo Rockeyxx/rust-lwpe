@@ -1,0 +1,798 @@
+//! How a monitor is split into regions: an equal grid, or lines that each divide a region in two.
+//! The desktop app compiles this file as well, so both number, bound and edit splits the same way.
+
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+pub const MAX_SPLIT_AXIS: u8 = 4;
+/// The most regions one monitor is split into, as in a 4x4 grid.
+pub const MAX_REGIONS: usize = 16;
+/// The most lines around one region.
+pub const MAX_DEPTH: usize = 8;
+pub const MIN_POSITION: f64 = 0.05;
+pub const MAX_POSITION: f64 = 0.95;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Direction {
+    /// A line from top to bottom: its sides are left and right.
+    Vertical,
+    /// A line from left to right: its sides are top and bottom.
+    Horizontal,
+}
+
+impl Direction {
+    fn axis(self) -> usize {
+        match self {
+            Direction::Vertical => 0,
+            Direction::Horizontal => 1,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Direction::Vertical => "vertical",
+            Direction::Horizontal => "horizontal",
+        }
+    }
+}
+
+/// What is on one side of a line: another line, or a region.
+pub type Side = Option<Box<Line>>;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Line {
+    pub direction: Direction,
+    /// Where the line is, as a fraction of the region it divides.
+    pub position: f64,
+    /// Left and right of a vertical line, top and bottom of a horizontal one.
+    pub sides: [Side; 2],
+}
+
+/// Regions are numbered along the lines, first side first; that is row by row for a grid.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Split {
+    Grid { cols: u8, rows: u8 },
+    /// Shared, as the regions are copied for each frame that is put together on a monitor.
+    Lines(Arc<Line>),
+}
+
+impl Default for Split {
+    fn default() -> Self {
+        Self::unsplit()
+    }
+}
+
+impl Split {
+    pub const fn unsplit() -> Self {
+        Split::Grid { cols: 1, rows: 1 }
+    }
+
+    pub fn grid(cols: u8, rows: u8) -> Option<Self> {
+        ((1..=MAX_SPLIT_AXIS).contains(&cols) && (1..=MAX_SPLIT_AXIS).contains(&rows)).then_some(Split::Grid { cols, rows })
+    }
+
+    pub fn is_active(&self) -> bool {
+        *self != Self::unsplit()
+    }
+
+    /// `off` or an equal grid such as `2x1`.
+    pub fn parse(s: &str) -> Option<Self> {
+        let t = s.trim();
+        if t.eq_ignore_ascii_case("off") || t.eq_ignore_ascii_case("none") {
+            return Some(Self::unsplit());
+        }
+        let (c, r) = t.split_once(['x', 'X', '×'])?;
+        Self::grid(c.trim().parse().ok()?, r.trim().parse().ok()?)
+    }
+
+    /// `off`, `2x1`, or the lines with the regions they divide, such as `v30%(#1, h50%(#2, #3))`.
+    pub fn format_short(&self) -> String {
+        fn show(side: &Side, region: &mut usize) -> String {
+            match side {
+                None => {
+                    *region += 1;
+                    format!("#{region}")
+                }
+                Some(l) => {
+                    let [first, second] = [0, 1].map(|i| show(&l.sides[i], region));
+                    format!("{}{}({first}, {second})", &l.direction.name()[..1], percent(l.position))
+                }
+            }
+        }
+        match self {
+            Split::Grid { cols: 1, rows: 1 } => "off".into(),
+            Split::Grid { cols, rows } => format!("{cols}x{rows}"),
+            Split::Lines(_) => show(&self.lines(), &mut 0),
+        }
+    }
+
+    /// Reads a saved split: `{"cols", "rows"}`, or a line `{"direction", "position", "first", "second"}` whose
+    /// sides are lines too, or absent for a region. None for no split and for one that is out of bounds.
+    pub fn from_json(v: &Value) -> Option<Self> {
+        if v.get("direction").is_some() {
+            let root = Some(Box::new(Line::from_json(v, MAX_DEPTH)?));
+            return (count(&root) <= MAX_REGIONS).then(|| Self::from_lines(root));
+        }
+        let axis = |k: &str| v.get(k)?.as_u64().and_then(|n| u8::try_from(n).ok());
+        Self::grid(axis("cols")?, axis("rows")?).filter(Self::is_active)
+    }
+
+    pub fn to_json(&self) -> Value {
+        match self {
+            Split::Grid { cols, rows } => json!({"cols": cols, "rows": rows}),
+            Split::Lines(l) => l.to_json(),
+        }
+    }
+
+    pub fn regions(&self) -> usize {
+        match self {
+            Split::Grid { cols, rows } => usize::from(*cols) * usize::from(*rows),
+            Split::Lines(l) => l.sides.iter().map(count).sum(),
+        }
+    }
+
+    /// The split as lines. None when there are none.
+    pub fn lines(&self) -> Side {
+        fn even(n: u8, direction: Direction, cell: &dyn Fn() -> Side) -> Side {
+            if n <= 1 {
+                return cell();
+            }
+            let first = n / 2;
+            Some(Box::new(Line {
+                direction,
+                position: f64::from(first) / f64::from(n),
+                sides: [even(first, direction, cell), even(n - first, direction, cell)],
+            }))
+        }
+        match self {
+            Split::Grid { cols, rows } => even(*rows, Direction::Horizontal, &|| even(*cols, Direction::Vertical, &|| None)),
+            Split::Lines(l) => Some(Box::new(Line::clone(l))),
+        }
+    }
+
+    /// Lines that form an equal grid become one, which older versions can read as well.
+    fn from_lines(root: Side) -> Self {
+        fn same(a: &Side, b: &Side) -> bool {
+            match (a, b) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.direction == b.direction && (a.position - b.position).abs() < 1e-9 && a.sides.iter().zip(&b.sides).all(|(a, b)| same(a, b)),
+                _ => false,
+            }
+        }
+        let regions = count(&root);
+        let mut grids = (1..=MAX_SPLIT_AXIS).flat_map(|cols| (1..=MAX_SPLIT_AXIS).map(move |rows| Split::Grid { cols, rows }));
+        grids.find(|g| g.regions() == regions && same(&g.lines(), &root)).unwrap_or_else(|| root.map_or_else(Self::unsplit, |l| Split::Lines(Arc::from(l))))
+    }
+
+    /// Region `index`'s exact `[x, y, w, h]` within `extent`. Neighbours share their edges, so regions leave no gap
+    /// and do not overlap, and each is at least a pixel wide and high as long as `extent` has room for that.
+    pub fn rect(&self, mut index: usize, extent: [u32; 2]) -> [u32; 4] {
+        let root: &Line = match self {
+            &Split::Grid { cols, rows } => {
+                let edge = |i: usize, n: u8, size: u32| (i as u64 * u64::from(size) / u64::from(n.max(1))) as u32;
+                let (col, row) = (index % usize::from(cols.max(1)), index / usize::from(cols.max(1)));
+                let ([x0, x1], [y0, y1]) = ([col, col + 1].map(|i| edge(i, cols, extent[0])), [row, row + 1].map(|i| edge(i, rows, extent[1])));
+                return [x0, y0, x1.saturating_sub(x0).max(1), y1.saturating_sub(y0).max(1)];
+            }
+            Split::Lines(l) => l,
+        };
+        // Positions are followed as fractions of the monitor, so that rounding does not add up over the lines.
+        let mut part = [[0.0, 1.0]; 2];
+        let mut pixels = [[0, extent[0]], [0, extent[1]]];
+        let mut line = root;
+        loop {
+            let k = line.direction.axis();
+            let ([from, to], [lo, hi]) = (part[k], pixels[k]);
+            let at = from + (to - from) * line.position;
+            // The margin is for a position such as 2/3, which can come out just below its pixel.
+            let edge = (at * f64::from(extent[k]) + 1e-6) as u32;
+            let [before, after] = [0, 1].map(|i| least(&line.sides[i], k));
+            let edge = if hi - lo >= before + after { edge.clamp(lo + before, hi - after) } else { edge.clamp(lo, hi) };
+            let first = count(&line.sides[0]);
+            let side = usize::from(index >= first);
+            index -= first * side;
+            part[k][1 - side] = at;
+            pixels[k][1 - side] = edge;
+            match &line.sides[side] {
+                Some(next) => line = next,
+                None => break,
+            }
+        }
+        let [[x, w], [y, h]] = [0, 1].map(|k| [pixels[k][0].min(extent[k].saturating_sub(1)), (pixels[k][1] - pixels[k][0]).max(1)]);
+        [x, y, w, h]
+    }
+
+    /// The sides that lead to region `index`, such as `/L/R`.
+    pub fn path(&self, index: usize) -> String {
+        region_path(&self.lines(), index).unwrap_or_default().iter().map(|&i| ["/L", "/R"][i]).collect()
+    }
+
+    /// Apply `edit` at `target`. Also says how the regions' numbers move.
+    pub fn edit(&self, target: &Target, edit: &Edit) -> Result<(Split, Moved), String> {
+        let mut root = self.lines();
+        let mut path = match target {
+            Target::Monitor => Vec::new(),
+            Target::Region(i) => region_path(&root, *i).ok_or_else(|| format!("there is no region #{} (have {})", i + 1, self.regions()))?,
+            Target::Path(p) => p.clone(),
+        };
+        if let Edit::Set(split) = edit {
+            return if *target == Target::Monitor { Ok((split.clone(), Moved::Kept)) } else { Err("a grid or off applies to a whole monitor; use v, h, move or remove on a region".into()) };
+        }
+        let mut side = &mut root;
+        // Regions before the target.
+        let mut first = 0;
+        for &i in &path {
+            let line = side.as_mut().ok_or("there is no line or region there")?;
+            first += if i == 1 { count(&line.sides[0]) } else { 0 };
+            side = &mut line.sides[i];
+        }
+        if let Edit::Add(direction, position) = edit {
+            if side.is_some() {
+                return Err("already split there; add the line to one of its regions instead".into());
+            }
+            if path.len() >= MAX_DEPTH {
+                return Err(format!("a region can have at most {MAX_DEPTH} split lines around it"));
+            }
+            if self.regions() >= MAX_REGIONS {
+                return Err(format!("a monitor can have at most {MAX_REGIONS} regions"));
+            }
+            *side = Some(Box::new(Line { direction: *direction, position: *position, sides: [None, None] }));
+            return Ok((Self::from_lines(root), Moved::Added { region: first }));
+        }
+        if side.is_none() {
+            // A region stands for the line beside it.
+            let i = path.pop().ok_or("it has no split lines")?;
+            side = &mut root;
+            for &i in &path {
+                side = &mut side.as_mut().ok_or("there is no line or region there")?.sides[i];
+            }
+            first -= side.as_ref().filter(|_| i == 1).map_or(0, |l| count(&l.sides[0]));
+        }
+        let moved = match edit {
+            Edit::Move(position) => {
+                side.as_mut().ok_or("there is no line there")?.position = *position;
+                Moved::Kept
+            }
+            _ => Moved::Removed { first, count: count(&side.take()) },
+        };
+        Ok((Self::from_lines(root), moved))
+    }
+}
+
+impl Line {
+    fn from_json(v: &Value, depth: usize) -> Option<Self> {
+        let depth = depth.checked_sub(1)?;
+        let direction = match v.get("direction")?.as_str()? {
+            "vertical" => Direction::Vertical,
+            "horizontal" => Direction::Horizontal,
+            _ => return None,
+        };
+        let position = v.get("position")?.as_f64().filter(|p| *p > 0.0 && *p < 1.0)?.clamp(MIN_POSITION, MAX_POSITION);
+        let side = |k: &str| match v.get(k) {
+            None | Some(Value::Null) => Some(None),
+            Some(v) => Some(Some(Box::new(Self::from_json(v, depth)?))),
+        };
+        Some(Line { direction, position, sides: [side("first")?, side("second")?] })
+    }
+
+    fn to_json(&self) -> Value {
+        let mut v = json!({"direction": self.direction.name(), "position": self.position});
+        for (k, side) in ["first", "second"].into_iter().zip(&self.sides) {
+            if let Some(l) = side {
+                v[k] = l.to_json();
+            }
+        }
+        v
+    }
+}
+
+pub fn count(side: &Side) -> usize {
+    side.as_ref().map_or(1, |l| l.sides.iter().map(count).sum())
+}
+
+/// The fewest pixels along `axis` that give every region of `side` one.
+fn least(side: &Side, axis: usize) -> u32 {
+    side.as_ref().map_or(1, |l| {
+        let [a, b] = [0, 1].map(|i| least(&l.sides[i], axis));
+        if l.direction.axis() == axis { a + b } else { a.max(b) }
+    })
+}
+
+fn region_path(root: &Side, mut index: usize) -> Option<Vec<usize>> {
+    if index >= count(root) {
+        return None;
+    }
+    let (mut path, mut side) = (Vec::new(), root);
+    while let Some(l) = side {
+        let first = count(&l.sides[0]);
+        let i = usize::from(index >= first);
+        index -= first * i;
+        path.push(i);
+        side = &l.sides[i];
+    }
+    Some(path)
+}
+
+/// `30%`, or `33.3%`.
+pub fn percent(position: f64) -> String {
+    let s = format!("{:.1}", position * 100.0);
+    format!("{}%", s.strip_suffix(".0").unwrap_or(&s))
+}
+
+/// What an edit is aimed at on a monitor.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Target {
+    /// The whole monitor.
+    Monitor,
+    Region(usize),
+    /// A line or region by the sides that lead to it: 0 for left or top, 1 for right or bottom.
+    Path(Vec<usize>),
+}
+
+impl Target {
+    /// `DP-1`, region `DP-1#2`, or the sides that lead to a line or region, `DP-1/L/R`, as a monitor name and target.
+    pub fn parse(s: &str) -> Option<(&str, Target)> {
+        let (name, target) = if let Some((name, n)) = s.rsplit_once('#') {
+            (name, Target::Region(n.parse::<usize>().ok()?.checked_sub(1)?))
+        } else if let Some((name, path)) = s.split_once('/') {
+            let sides = path.split('/').map(|p| ["L", "R"].iter().position(|s| s.eq_ignore_ascii_case(p)));
+            (name, Target::Path(sides.collect::<Option<_>>()?))
+        } else {
+            (s, Target::Monitor)
+        };
+        (!name.is_empty()).then_some((name, target))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Edit {
+    /// Replace the whole split with a grid, or with none.
+    Set(Split),
+    /// Divide a region.
+    Add(Direction, f64),
+    /// Move a line, or the one that divides a region from its neighbour.
+    Move(f64),
+    /// Join everything around a line back into one region.
+    Remove,
+}
+
+pub const EDIT_USAGE: &str = "off, CxR, v <position>, h <position>, move <position> or remove";
+
+impl Edit {
+    pub fn parse(words: &[&str]) -> Result<Self, String> {
+        let position = |s: &str| {
+            let p = match s.strip_suffix('%') {
+                Some(n) => n.parse::<f64>().map(|n| n / 100.0),
+                None => s.parse(),
+            };
+            p.ok().filter(|p| (MIN_POSITION..=MAX_POSITION).contains(p)).ok_or_else(|| format!("invalid split position {s:?} (expected {MIN_POSITION} to {MAX_POSITION}, or 5% to 95%)"))
+        };
+        match words {
+            ["v" | "vertical", p] => Ok(Edit::Add(Direction::Vertical, position(p)?)),
+            ["h" | "horizontal", p] => Ok(Edit::Add(Direction::Horizontal, position(p)?)),
+            ["move" | "set", p] => Ok(Edit::Move(position(p)?)),
+            ["remove"] => Ok(Edit::Remove),
+            [spec] => Split::parse(spec).map(Edit::Set).ok_or_else(|| format!("invalid split {spec:?} (expected {EDIT_USAGE}, with 1..={MAX_SPLIT_AXIS} columns and rows, e.g. 2x1)")),
+            _ => Err(format!("invalid split {:?} (expected {EDIT_USAGE})", words.join(" "))),
+        }
+    }
+}
+
+impl std::fmt::Display for Edit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Edit::Set(split) => f.write_str(&split.format_short()),
+            Edit::Add(direction, p) => write!(f, "{} {p}", &direction.name()[..1]),
+            Edit::Move(p) => write!(f, "move {p}"),
+            Edit::Remove => f.write_str("remove"),
+        }
+    }
+}
+
+/// How an edit changed the regions' numbers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Moved {
+    Kept,
+    /// Region `region` was divided: the new one comes right after it.
+    Added { region: usize },
+    /// `count` regions from `first` on became one.
+    Removed { first: usize, count: usize },
+}
+
+/// Moves what is saved for a monitor's regions, under `<monitor key>#<number>`, to their new numbers.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Renumber {
+    keys: Vec<String>,
+    regions: usize,
+    moved: Moved,
+    /// The joined region whose wallpaper and mode stay.
+    keep: usize,
+}
+
+impl Renumber {
+    /// None when nothing moves. `before` is the split that was edited, `key` the monitor's, and `follows` tells
+    /// which key a region duplicates or extends.
+    pub fn new(key: &str, output: &str, before: &Split, moved: Moved, follows: impl Fn(usize) -> Option<String>) -> Option<Self> {
+        let regions = before.regions();
+        let mut new = Renumber { keys: key_forms(key, output), regions, moved, keep: 0 };
+        match moved {
+            Moved::Kept => return None,
+            // Between a whole monitor and its regions, set_split carries the wallpaper over.
+            Moved::Added { .. } if regions == 1 => return None,
+            Moved::Removed { count, .. } if count == regions => return None,
+            Moved::Added { .. } => {}
+            Moved::Removed { first, count } => {
+                let joined = first..first + count;
+                // One that shows another's wallpaper has none of its own to keep.
+                let follows_inside = |i: usize| follows(i).and_then(|of| new.region(&of)).is_some_and(|r| joined.contains(&r));
+                new.keep = joined.clone().find(|&i| !follows_inside(i)).unwrap_or(first);
+            }
+        }
+        Some(new)
+    }
+
+    /// Which region `key` is for, among those before the edit.
+    fn region(&self, key: &str) -> Option<usize> {
+        let (monitor, n) = key.rsplit_once('#')?;
+        let i = n.parse::<usize>().ok()?.checked_sub(1)?;
+        (i < self.regions && self.keys.iter().any(|k| k == monitor)).then_some(i)
+    }
+
+    fn key(&self, index: usize) -> String {
+        format!("{}#{}", self.keys[0], index + 1)
+    }
+
+    /// The new number of region `index`, from 0. None when it was joined into another.
+    pub fn index(&self, index: usize) -> Option<usize> {
+        match self.moved {
+            Moved::Removed { first, count } if (first..first + count).contains(&index) => (index == self.keep).then_some(first),
+            Moved::Removed { first, count } if index > first => Some(index + 1 - count),
+            Moved::Added { region } if index > region => Some(index + 1),
+            _ => Some(index),
+        }
+    }
+
+    /// The new key for a region's `key`; the region it was joined into counts. None for any other key.
+    pub fn rename(&self, key: &str) -> Option<String> {
+        let index = self.index(self.region(key)?);
+        Some(self.key(index.unwrap_or(match self.moved {
+            Moved::Removed { first, .. } => first,
+            _ => 0,
+        })))
+    }
+
+    /// Takes each region's entry out with `remove` and returns them under their new keys.
+    fn take<T>(&self, mut remove: impl FnMut(&str) -> Option<T>) -> Vec<(String, T)> {
+        let mut out: Vec<(String, T)> = Vec::new();
+        for monitor in &self.keys {
+            for i in 0..MAX_REGIONS {
+                let Some(entry) = remove(&format!("{monitor}#{}", i + 1)) else { continue };
+                // Numbers past the last region are left from an older split and would come back as another region's.
+                let Some(key) = self.index(i).filter(|_| i < self.regions).map(|n| self.key(n)) else { continue };
+                if !out.iter().any(|(k, _)| *k == key) {
+                    out.push((key, entry));
+                }
+            }
+        }
+        out
+    }
+
+    /// Moves the regions' entries to their new keys.
+    pub fn entries<T>(&self, map: &mut HashMap<String, T>) {
+        let moved = self.take(|k| map.remove(k));
+        map.extend(moved);
+    }
+
+    /// The same for `displays` in `settings.json`, and for the screens there that follow one of the regions.
+    pub fn displays(&self, displays: &mut Value) {
+        let Some(map) = displays.as_object_mut() else { return };
+        for (key, entry) in self.take(|k| map.remove(k)) {
+            map.insert(key, entry);
+        }
+        for (key, entry) in map.iter_mut().filter_map(|(k, e)| Some((k, e.as_object_mut()?))) {
+            let Some(of) = entry.get("of").and_then(Value::as_str).and_then(|of| self.rename(of)) else { continue };
+            if of == *key {
+                entry.insert("mode".into(), json!("own"));
+                entry.remove("of");
+                entry.remove("flip");
+            } else {
+                entry.insert("of".into(), json!(of));
+            }
+        }
+    }
+}
+
+/// A monitor's key with the other forms it may be saved under, with and without its connector, in lookup order.
+fn key_forms(key: &str, output: &str) -> Vec<String> {
+    let suffix = format!(" ({output})");
+    let plain = key.strip_suffix(suffix.as_str()).unwrap_or(key);
+    let mut forms = vec![key.to_string()];
+    for form in [plain.to_string(), format!("{plain}{suffix}")] {
+        if !forms.contains(&form) {
+            forms.push(form);
+        }
+    }
+    forms
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn line(direction: Direction, position: f64, first: Side, second: Side) -> Side {
+        Some(Box::new(Line { direction, position, sides: [first, second] }))
+    }
+
+    fn v(position: f64, first: Side, second: Side) -> Side {
+        line(Direction::Vertical, position, first, second)
+    }
+
+    fn h(position: f64, first: Side, second: Side) -> Side {
+        line(Direction::Horizontal, position, first, second)
+    }
+
+    fn lines(side: Side) -> Split {
+        Split::Lines(side.unwrap().into())
+    }
+
+    /// `#1` on the left, `#2` over `#3` on the right.
+    fn sample() -> Split {
+        lines(v(0.3, None, h(0.6, None, None)))
+    }
+
+    fn edit(split: &Split, target: &str, words: &str) -> Result<(Split, Moved), String> {
+        let (name, target) = Target::parse(target).unwrap();
+        assert_eq!(name, "DP-1");
+        split.edit(&target, &Edit::parse(&words.split(' ').collect::<Vec<_>>())?)
+    }
+
+    fn assert_tiles(split: &Split, [w, h]: [u32; 2]) {
+        let rects: Vec<[u32; 4]> = (0..split.regions()).map(|i| split.rect(i, [w, h])).collect();
+        for (i, a) in rects.iter().enumerate() {
+            assert!(a[2] >= 1 && a[3] >= 1 && a[0] + a[2] <= w && a[1] + a[3] <= h, "{split:?} {w}x{h} {a:?}");
+            for b in &rects[i + 1..] {
+                assert!(a[0] + a[2] <= b[0] || b[0] + b[2] <= a[0] || a[1] + a[3] <= b[1] || b[1] + b[3] <= a[1], "{split:?} {w}x{h} {a:?} {b:?}");
+            }
+        }
+        assert_eq!(rects.iter().map(|r| u64::from(r[2]) * u64::from(r[3])).sum::<u64>(), u64::from(w) * u64::from(h), "{split:?} {w}x{h}");
+    }
+
+    #[test]
+    fn split_lines_round_trip_through_json() {
+        let saved = json!({"direction": "vertical", "position": 0.3, "second": {"direction": "horizontal", "position": 0.6}});
+        assert_eq!(Split::from_json(&saved), Some(sample()));
+        assert_eq!(sample().to_json(), saved);
+        let text = serde_json::to_string(&saved).unwrap();
+        assert_eq!(Split::from_json(&serde_json::from_str(&text).unwrap()), Some(sample()));
+        let null = json!({"direction": "vertical", "position": 0.3, "first": null, "second": {"direction": "horizontal", "position": 0.6}});
+        assert_eq!(Split::from_json(&null), Some(sample()));
+        // Grids keep the form they always had.
+        let grid = json!({"cols": 3, "rows": 2});
+        assert_eq!(Split::from_json(&grid), Some(Split::Grid { cols: 3, rows: 2 }));
+        assert_eq!(Split::Grid { cols: 3, rows: 2 }.to_json(), grid);
+    }
+
+    #[test]
+    fn split_json_from_strangers_is_bounded() {
+        let at = |p: Value| Split::from_json(&json!({"direction": "vertical", "position": p}));
+        // Too close to an edge is moved off it; not inside the region at all is refused.
+        assert_eq!(at(json!(0.01)), Some(lines(v(MIN_POSITION, None, None))));
+        assert_eq!(at(json!(0.999)), Some(lines(v(MAX_POSITION, None, None))));
+        for bad in [json!(0), json!(1), json!(-0.3), json!(1e300), json!(f64::NAN), json!(f64::INFINITY), json!("0.3"), json!(null)] {
+            assert_eq!(at(bad.clone()), None, "{bad}");
+        }
+        for bad in [
+            json!({"direction": "diagonal", "position": 0.3}),
+            json!({"position": 0.3}),
+            json!({"direction": "vertical"}),
+            json!({"direction": "vertical", "position": 0.3, "first": 3}),
+            json!({"direction": "vertical", "position": 0.3, "first": {"cols": 2, "rows": 1}}),
+            json!({"cols": 5, "rows": 1}),
+            json!({"cols": 1, "rows": 1}),
+            json!("2x1"),
+        ] {
+            assert_eq!(Split::from_json(&bad), None, "{bad}");
+        }
+
+        let deep = |n: usize| (1..n).fold(json!({"direction": "vertical", "position": 0.4}), |inner, _| json!({"direction": "vertical", "position": 0.4, "second": inner}));
+        assert!(Split::from_json(&deep(MAX_DEPTH)).is_some());
+        assert_eq!(Split::from_json(&deep(MAX_DEPTH + 1)), None);
+        assert_eq!(Split::from_json(&deep(100)), None);
+        fn full(depth: usize) -> Value {
+            let mut line = json!({"direction": "horizontal", "position": 0.4});
+            if depth > 1 {
+                line["first"] = full(depth - 1);
+                line["second"] = full(depth - 1);
+            }
+            line
+        }
+        assert_eq!(Split::from_json(&full(4)).map(|s| s.regions()), Some(MAX_REGIONS));
+        let mut over = full(4);
+        over["first"]["first"]["first"]["first"] = full(1);
+        assert_eq!(Split::from_json(&over), None);
+    }
+
+    #[test]
+    fn split_regions_tile_the_monitor_exactly() {
+        let s = sample();
+        assert_eq!(s.regions(), 3);
+        assert_eq!([0, 1, 2].map(|i| s.rect(i, [1920, 1080])), [[0, 0, 576, 1080], [576, 0, 1344, 648], [576, 648, 1344, 432]]);
+        let crooked = lines(v(0.37, h(0.05, None, v(0.71, None, None)), h(0.95, v(0.33, None, None), v(0.05, None, h(0.5, None, None)))));
+        // Sixteen regions in one row, each line close to the left edge.
+        let narrow = Split::from_json(&json!({"direction": "vertical", "position": 0.05})).unwrap();
+        let narrow = (1..MAX_DEPTH).fold(narrow, |s, _| s.edit(&Target::Region(0), &Edit::Add(Direction::Vertical, 0.05)).unwrap().0);
+        for split in [s, crooked, narrow] {
+            for size in [[1920, 1080], [1366, 768], [2561, 1439], [3440, 1440], [101, 53], [9, 9], [16384, 16384]] {
+                assert_tiles(&split, size);
+            }
+            // No room for a pixel each, as before the compositor sends a size: still inside the monitor.
+            for size in [[1, 1], [2, 1], [0, 0]] {
+                for i in 0..split.regions() {
+                    let [x, y, w, h] = split.rect(i, size);
+                    assert!(w >= 1 && h >= 1 && x + w <= size[0].max(1) && y + h <= size[1].max(1), "{split:?} {size:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_grid_as_lines_has_the_same_regions() {
+        for (cols, rows) in (1..=4).flat_map(|c| (1..=4).map(move |r| (c, r))).filter(|&g| g != (1, 1)) {
+            let grid = Split::Grid { cols, rows };
+            let as_lines = Split::Lines(grid.lines().unwrap().into());
+            assert_eq!(as_lines.regions(), grid.regions());
+            for size in [[1920, 1080], [1366, 768], [2561, 1439], [1707, 961], [7, 5]] {
+                for i in 0..grid.regions() {
+                    assert_eq!(as_lines.rect(i, size), grid.rect(i, size), "{cols}x{rows} {size:?} {i}");
+                }
+                assert_tiles(&grid, size);
+            }
+            // Lines that form a grid are saved as one, for versions that know only grids.
+            assert_eq!(Split::from_json(&as_lines.to_json()), Some(grid));
+        }
+    }
+
+    #[test]
+    fn split_lines_are_added_moved_and_removed() {
+        let (one, moved) = edit(&Split::unsplit(), "DP-1", "v 30%").unwrap();
+        assert_eq!((&one, moved), (&lines(v(0.3, None, None)), Moved::Added { region: 0 }));
+        let (two, moved) = edit(&one, "DP-1#2", "h 0.6").unwrap();
+        assert_eq!((&two, moved), (&sample(), Moved::Added { region: 1 }));
+
+        // A monitor means its first line; a region the line beside it; sides name any line.
+        assert_eq!(edit(&two, "DP-1", "move 0.4").unwrap(), (lines(v(0.4, None, h(0.6, None, None))), Moved::Kept));
+        assert_eq!(edit(&two, "DP-1#3", "set 25%").unwrap(), (lines(v(0.3, None, h(0.25, None, None))), Moved::Kept));
+        assert_eq!(edit(&two, "DP-1/R", "move 0.25"), edit(&two, "DP-1#3", "move 0.25"));
+        assert_eq!(edit(&two, "DP-1/r/l", "move 0.25"), edit(&two, "DP-1#3", "move 0.25"));
+
+        assert_eq!(edit(&two, "DP-1#2", "remove").unwrap(), (one.clone(), Moved::Removed { first: 1, count: 2 }));
+        // The line beside #1 has the other line on its far side: both go.
+        assert_eq!(edit(&two, "DP-1#1", "remove").unwrap(), (Split::unsplit(), Moved::Removed { first: 0, count: 3 }));
+        assert_eq!(edit(&two, "DP-1", "off").unwrap(), (Split::unsplit(), Moved::Kept));
+        assert_eq!(edit(&two, "DP-1", "2x2").unwrap().0, Split::Grid { cols: 2, rows: 2 });
+
+        for (split, target, words) in [
+            (&two, "DP-1", "v 0.5"),
+            (&two, "DP-1/R", "v 0.5"),
+            (&two, "DP-1#4", "v 0.5"),
+            (&two, "DP-1/L/L", "v 0.5"),
+            (&two, "DP-1#1", "2x1"),
+            (&two, "DP-1#1", "off"),
+            (&Split::unsplit(), "DP-1", "move 0.5"),
+            (&Split::unsplit(), "DP-1", "remove"),
+        ] {
+            assert!(edit(split, target, words).is_err(), "{target} {words}");
+        }
+    }
+
+    #[test]
+    fn a_grid_cell_can_be_divided_and_joined_again() {
+        let grid = Split::Grid { cols: 2, rows: 2 };
+        let (split, moved) = edit(&grid, "DP-1#2", "h 0.5").unwrap();
+        assert_eq!(moved, Moved::Added { region: 1 });
+        assert_eq!((0..5).map(|i| split.rect(i, [1000, 800])).collect::<Vec<_>>(), [[0, 0, 500, 400], [500, 0, 500, 200], [500, 200, 500, 200], [0, 400, 500, 400], [500, 400, 500, 400]]);
+        assert_eq!(edit(&split, "DP-1#3", "remove").unwrap(), (grid, Moved::Removed { first: 1, count: 2 }));
+    }
+
+    #[test]
+    fn split_edits_stay_within_the_limits() {
+        assert!(edit(&Split::Grid { cols: 4, rows: 4 }, "DP-1#1", "v 0.5").unwrap_err().contains("16"));
+        let mut split = Split::unsplit();
+        for _ in 0..MAX_DEPTH {
+            split = split.edit(&Target::Path(split.path(0).split('/').skip(1).map(|_| 0).collect()), &Edit::Add(Direction::Vertical, 0.4)).unwrap().0;
+        }
+        assert_eq!(split.regions(), MAX_DEPTH + 1);
+        assert!(edit(&split, "DP-1#1", "v 0.5").unwrap_err().contains('8'));
+        assert!(edit(&split, "DP-1#9", "v 0.5").is_ok());
+    }
+
+    #[test]
+    fn split_edits_parse_and_print() {
+        let parse = |s: &str| Edit::parse(&s.split_whitespace().collect::<Vec<_>>());
+        assert_eq!(parse("2x1"), Ok(Edit::Set(Split::Grid { cols: 2, rows: 1 })));
+        assert_eq!(parse("off"), Ok(Edit::Set(Split::unsplit())));
+        assert_eq!(parse("v 0.3"), Ok(Edit::Add(Direction::Vertical, 0.3)));
+        assert_eq!(parse("horizontal 12.5%"), Ok(Edit::Add(Direction::Horizontal, 0.125)));
+        assert_eq!(parse("move 5%"), Ok(Edit::Move(0.05)));
+        assert_eq!(parse("set 95%"), Ok(Edit::Move(0.95)));
+        assert_eq!(parse("remove"), Ok(Edit::Remove));
+        for s in ["3x2", "off", "v 0.3", "h 0.125", "move 0.95", "remove"] {
+            assert_eq!(parse(s).unwrap().to_string(), s);
+        }
+        for bad in ["", "5x1", "v", "v 0.04", "v 0.96", "v 30", "v 96%", "v nan", "v inf", "v x", "v 0.3 0.4", "move", "remove 0.3", "2x1 2x1", "diagonal 0.3"] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(Target::parse("DP-1"), Some(("DP-1", Target::Monitor)));
+        assert_eq!(Target::parse("DP-1#2"), Some(("DP-1", Target::Region(1))));
+        assert_eq!(Target::parse("DP-1/L/R"), Some(("DP-1", Target::Path(vec![0, 1]))));
+        for bad in ["", "#1", "DP-1#0", "DP-1#x", "DP-1/", "DP-1/X", "/L"] {
+            assert_eq!(Target::parse(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn split_prints_its_lines_and_regions() {
+        assert_eq!(sample().format_short(), "v30%(#1, h60%(#2, #3))");
+        assert_eq!(lines(h(1.0 / 3.0, None, None)).format_short(), "h33.3%(#1, #2)");
+        assert_eq!([0, 1, 2].map(|i| sample().path(i)), ["/L", "/R/L", "/R/R"]);
+        assert_eq!(Split::Grid { cols: 2, rows: 2 }.path(1), "/L/R");
+        assert_eq!(Split::unsplit().path(0), "");
+    }
+
+    #[test]
+    fn what_regions_have_saved_moves_with_them() {
+        let none = |_: usize| None;
+        let apply = |r: &Renumber, entries: &[(&str, &str)]| {
+            let mut map: HashMap<String, String> = entries.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            r.entries(&mut map);
+            let mut out: Vec<_> = map.into_iter().map(|(k, v)| format!("{k}={v}")).collect();
+            out.sort();
+            out.join(" ")
+        };
+        let added = Renumber::new("M", "DP-1", &sample(), Moved::Added { region: 0 }, none).unwrap();
+        // The new region #2 starts empty, #4 was left from an older split, and other monitors are not touched.
+        assert_eq!(apply(&added, &[("M", "m"), ("M#1", "a"), ("M#2", "b"), ("M#3", "c"), ("M#4", "old"), ("N#2", "n")]), "M#1=a M#3=b M#4=c M=m N#2=n");
+        // An entry saved under another form of the key moves too, and the current key wins.
+        assert_eq!(apply(&added, &[("M (DP-1)#2", "b"), ("M#3", "c"), ("M (DP-1)#3", "x")]), "M#3=b M#4=c");
+
+        let removed = Renumber::new("M", "DP-1", &Split::Grid { cols: 4, rows: 1 }, Moved::Removed { first: 1, count: 2 }, none).unwrap();
+        assert_eq!(apply(&removed, &[("M#1", "a"), ("M#2", "b"), ("M#3", "c"), ("M#4", "d")]), "M#1=a M#2=b M#3=d");
+        assert_eq!(["M#1", "M#2", "M#3", "M#4", "M", "N#1"].map(|k| removed.rename(k)), [Some("M#1"), Some("M#2"), Some("M#2"), Some("M#3"), None, None].map(|k| k.map(String::from)));
+
+        // #2 shows #3's wallpaper, so that is the one to keep.
+        let follower = Renumber::new("M", "DP-1", &Split::Grid { cols: 4, rows: 1 }, Moved::Removed { first: 1, count: 2 }, |i| (i == 1).then(|| "M#3".into())).unwrap();
+        assert_eq!(apply(&follower, &[("M#2", "b"), ("M#3", "c")]), "M#2=c");
+
+        // Nothing to move: a line that only moved, the first line, and the last one.
+        assert_eq!(Renumber::new("M", "DP-1", &sample(), Moved::Kept, none), None);
+        assert_eq!(Renumber::new("M", "DP-1", &Split::unsplit(), Moved::Added { region: 0 }, none), None);
+        assert_eq!(Renumber::new("M", "DP-1", &sample(), Moved::Removed { first: 0, count: 3 }, none), None);
+    }
+
+    #[test]
+    fn saved_displays_follow_their_regions() {
+        let grid = Split::Grid { cols: 3, rows: 1 };
+        let mut d = json!({
+            "M": {"mode": "own", "split": {"cols": 3, "rows": 1}},
+            "M#1": {"mode": "extend", "of": "M#2"},
+            "M#2": {"mode": "own", "muted": true},
+            "M#3": {"mode": "duplicate", "of": "M#2", "flip": true},
+            "N": {"mode": "duplicate", "of": "M#3"}
+        });
+        Renumber::new("M", "DP-1", &grid, Moved::Added { region: 0 }, |_| None).unwrap().displays(&mut d);
+        assert_eq!(d, json!({
+            "M": {"mode": "own", "split": {"cols": 3, "rows": 1}},
+            "M#1": {"mode": "extend", "of": "M#3"},
+            "M#3": {"mode": "own", "muted": true},
+            "M#4": {"mode": "duplicate", "of": "M#3", "flip": true},
+            "N": {"mode": "duplicate", "of": "M#4"}
+        }));
+
+        // Two screens that followed each other cannot once they are one.
+        let mut d = json!({"M#1": {"mode": "duplicate", "of": "M#2", "flip": true}, "M#2": {"mode": "extend", "of": "M#1"}, "N": {"mode": "extend", "of": "M#2"}});
+        let of = |i: usize| ["M#2", "M#1"].get(i).map(|s| s.to_string());
+        Renumber::new("M", "DP-1", &grid, Moved::Removed { first: 0, count: 2 }, of).unwrap().displays(&mut d);
+        assert_eq!(d, json!({"M#1": {"mode": "own"}, "N": {"mode": "extend", "of": "M#1"}}));
+    }
+}

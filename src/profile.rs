@@ -1,6 +1,7 @@
 //! Saved display and wallpaper profiles under `~/.config/rust-lwpe/profiles/<name>.json`.
 
-use crate::screens::{Mode, Split};
+use crate::screens::Mode;
+use crate::split::Split;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Write};
@@ -111,13 +112,13 @@ pub fn displays_to_json_with_splits(displays: &HashMap<String, Mode>, splits: &H
             Mode::Extend(of) => json!({"mode": "extend", "of": of}),
         };
         if let Some(split) = splits.get(key).filter(|s| s.is_active()) {
-            entry["split"] = json!({"cols": split.cols, "rows": split.rows});
+            entry["split"] = split.to_json();
         }
         map.insert(key.clone(), entry);
     }
     for (key, split) in splits {
         if split.is_active() && !map.contains_key(key) {
-            map.insert(key.clone(), json!({"mode": "own", "split": {"cols": split.cols, "rows": split.rows}}));
+            map.insert(key.clone(), json!({"mode": "own", "split": split.to_json()}));
         }
     }
     Value::Object(map)
@@ -162,7 +163,7 @@ fn parse_displays_obj(v: &Value) -> Result<(HashMap<String, Mode>, HashMap<Strin
             _ => return Err(format!("Invalid profile file: display {key:?} has unknown mode.")),
         };
         if let Some(split_val) = entry_obj.get("split") {
-            let Some(split) = crate::screens::parse_split_value(split_val) else {
+            let Some(split) = Split::from_json(split_val) else {
                 return Err(format!("Invalid profile file: display {key:?} has invalid split."));
             };
             splits.insert(key.clone(), split);
@@ -510,12 +511,26 @@ mod tests {
         assert!(splits.is_empty());
 
         let mut sp = HashMap::new();
-        sp.insert("Acme A".into(), Split { cols: 2, rows: 1 });
+        sp.insert("Acme A".into(), Split::Grid { cols: 2, rows: 1 });
         let val_sp = displays_to_json_with_splits(&displays, &sp);
         assert_eq!(val_sp["Acme A"], json!({"mode": "own", "split": {"cols": 2, "rows": 1}}));
         let (parsed2, splits2) = parse_displays_obj(&val_sp).unwrap();
         assert_eq!(parsed2, displays);
         assert_eq!(splits2, sp);
+
+        // Split lines are saved beside grids, and what is out of bounds is refused.
+        let lines = json!({"direction": "vertical", "position": 0.3, "second": {"direction": "horizontal", "position": 0.65}});
+        sp.insert("Acme B".into(), Split::from_json(&lines).unwrap());
+        sp.insert("Acme D".into(), Split::from_json(&lines).unwrap());
+        let val_lines = displays_to_json_with_splits(&displays, &sp);
+        assert_eq!(val_lines["Acme B"], json!({"mode": "duplicate", "of": "Acme A", "split": lines}));
+        assert_eq!(val_lines["Acme D"], json!({"mode": "own", "split": lines}));
+        let raw = serde_json::to_vec(&json!({"displays": val_lines, "screens": {"Acme B#3": "42"}})).unwrap();
+        let p = parse_profile(&raw, "Lines").unwrap();
+        assert_eq!((p.splits, p.screens["Acme B#3"].as_str()), (sp, "42"));
+        for position in [json!(0), json!(1.5), json!("0.3")] {
+            assert!(parse_displays_obj(&json!({"Acme A": {"mode": "own", "split": {"direction": "vertical", "position": position}}})).is_err());
+        }
 
         assert!(parse_displays_obj(&json!({"Acme A": {"mode": "own", "split": {"cols": 5, "rows": 1}}})).is_err());
         assert!(parse_displays_obj(&json!({"Acme A": {"mode": "own", "split": {"cols": 1, "rows": 1}}})).is_err());

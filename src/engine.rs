@@ -5,7 +5,8 @@ use crate::scene::{self, Assets};
 use crate::ctl::{Action, ApplicationRule, LoadTarget, RuleAction, Rules};
 use crate::playlist::{self, DayNightPeriod, DayNightSource, Playlist};
 use crate::script::SoundCmd;
-use crate::screens::{self, Group, Mode, Region, ScreenInfo, Split};
+use crate::screens::{self, Group, Mode, Region, ScreenInfo};
+use crate::split::{Edit, Renumber, Split, Target};
 use crate::tex::TextureResolution;
 use crate::vk::{Gpu, Msaa, R, Swapchain, Texture, VramUsage};
 use crate::wl::{LayerLevel, Surface, Wl};
@@ -559,6 +560,16 @@ pub struct Engine {
     pub changed: bool,
 }
 
+/// A monitor's new split, for the files that keep it.
+pub struct SplitChange {
+    pub key: String,
+    pub split: Split,
+    /// How what is saved for its regions moves.
+    pub renumber: Option<Renumber>,
+    /// Whether the saved wallpapers or playlists changed.
+    pub state_changed: bool,
+}
+
 /// Which group plays a command aimed at screen `name` (None: the first screen), or the error to show.
 fn target(infos: &[ScreenInfo], groups: &[Group], name: Option<&str>) -> Result<usize, String> {
     let id = match name {
@@ -583,7 +594,7 @@ fn out_size(g: &Group, regions: &[Region], screens: &HashMap<u32, Screen>) -> [f
     } else if let Some(r) = regions.iter().find(|r| r.info.id == g.members[0].0) {
         let ext = screens.get(&r.output_id).map(Screen::extent).unwrap_or(g.picture);
         if r.split.is_active() {
-            let [_, _, w, h] = r.split.cell_rect_u32(r.col, r.row, ext);
+            let [_, _, w, h] = r.rect(ext);
             [w, h]
         } else {
             ext
@@ -604,7 +615,7 @@ fn group_member_rects(g: &Group, regions: &[Region], screens: &HashMap<u32, Scre
         .filter_map(|m| {
             let r = regions.iter().find(|r| r.info.id == m.0)?;
             let ext = screens.get(&r.output_id).map(Screen::extent).unwrap_or(g.picture);
-            Some((r.output_id, r.split.cell_rect_u32(r.col, r.row, ext)))
+            Some((r.output_id, r.rect(ext)))
         })
         .collect()
 }
@@ -675,14 +686,14 @@ fn blit_src_rect(g: &Group, member_idx: usize, pic: &Texture) -> [f32; 4] {
 /// Maps a physical-output pointer position into whichever split region contains it.
 fn pointer_to_region<'a>(p: [f32; 2], extent: [u32; 2], output_regions: &[&'a Region]) -> Option<(&'a Region, [f32; 2], [u32; 2])> {
     for &r in output_regions {
-        let [x, y, w, h] = r.split.cell_rect_u32(r.col, r.row, extent);
+        let [x, y, w, h] = r.rect(extent);
         let (x0, y0, x1, y1) = (x as f32, y as f32, (x + w) as f32, (y + h) as f32);
         if p[0] >= x0 && p[0] <= x1 && p[1] >= y0 && p[1] <= y1 {
             return Some((r, [p[0] - x0, p[1] - y0], [w, h]));
         }
     }
     let &r = output_regions.first()?;
-    let [x, y, w, h] = r.split.cell_rect_u32(r.col, r.row, extent);
+    let [x, y, w, h] = r.rect(extent);
     Some((r, [(p[0] - x as f32).clamp(0.0, w as f32), (p[1] - y as f32).clamp(0.0, h as f32)], [w, h]))
 }
 
@@ -1141,7 +1152,7 @@ impl Engine {
                 has_web = true;
             } else {
                 has_non_web = true;
-                let rect = r.split.cell_rect_u32(r.col, r.row, ext);
+                let rect = r.rect(ext);
                 non_web_rects.push(rect);
                 if group.is_some_and(|g| g.w.mouse) {
                     want_mouse = true;
@@ -2274,40 +2285,67 @@ impl Engine {
         Ok(())
     }
 
-    /// Split a physical monitor into an equal `cols x rows` grid, or unsplit it (`1x1`).
-    /// Returns `(physical_key, split, state_changed)`.
-    pub fn set_split(&mut self, output_name: &str, split: Split) -> R<(String, Split, bool)> {
+    /// Split a monitor (`DP-1`) into a grid or unsplit it, or add, move or remove a split line there or at one of
+    /// its regions (`DP-1#2`) or lines (`DP-1/L`). What the other regions show and have saved stays with them.
+    pub fn edit_split(&mut self, target: &str, edit: &Edit) -> R<SplitChange> {
         self.dismiss_profile()?;
         let phys = self.physical_infos();
-        let Some(idx) = phys.iter().position(|s| s.name == output_name) else {
-            if let Some(r) = self.regions.iter().find(|r| r.info.name == output_name) {
-                return Err(format!("cannot split region {output_name}; split physical monitor {} instead", r.physical_name).into());
-            }
-            let names: Vec<_> = phys.iter().map(|s| s.name.as_str()).collect();
-            return Err(format!("screen {output_name} not connected (have {names:?})").into());
+        let (idx, at) = match phys.iter().position(|s| s.name == target) {
+            Some(i) => (i, Target::Monitor),
+            None => Target::parse(target)
+                .and_then(|(name, at)| Some((phys.iter().position(|s| s.name == name)?, at)))
+                .ok_or_else(|| format!("screen {target} not connected (have {:?})", phys.iter().map(|s| s.name.as_str()).collect::<Vec<_>>()))?,
         };
-        let phys_keys = screens::keys(&phys);
-        let phys_key = phys_keys[idx].clone();
-        let was_split = screens::lookup(&self.splits, &phys_key, &phys[idx]).is_some_and(|s| s.is_active());
-        let mut state_changed = false;
-        if !was_split && split.is_active() {
-            let r1_key = format!("{phys_key}#1");
-            if !self.saved.contains_key(&r1_key)
-                && let Some(wp) = screens::lookup(&self.saved, &phys_key, &phys[idx]).cloned()
-            {
-                self.saved.insert(r1_key.clone(), wp);
-                state_changed = true;
+        let (info, key) = (&phys[idx], screens::keys(&phys).swap_remove(idx));
+        let before = screens::lookup(&self.splits, &key, info).cloned().unwrap_or_default();
+        let (split, moved) = before.edit(&at, edit).map_err(|e| format!("cannot split {target}: {e}"))?;
+        let renumber = Renumber::new(&key, &info.name, &before, moved, |i| {
+            let r = self.regions.iter().find(|r| r.output_id == info.id && r.index == i)?;
+            match r.lookup_in(&self.displays)? {
+                Mode::Own => None,
+                Mode::Duplicate(of) | Mode::Extend(of) => Some(of.clone()),
             }
-            if !self.playlists.contains_key(&r1_key)
-                && let Some(pl) = screens::lookup(&self.playlists, &phys_key, &phys[idx]).cloned()
-            {
-                self.playlists.insert(r1_key, pl);
-                state_changed = true;
+        });
+        let mut state_changed = renumber.is_some();
+        if let Some(r) = &renumber {
+            self.renumber_regions(info.id, r);
+        }
+        if !before.is_active() && split.is_active() {
+            let r1_key = format!("{key}#1");
+            for map in [&mut self.saved, &mut self.playlists] {
+                if !map.contains_key(&r1_key)
+                    && let Some(v) = screens::lookup(map, &key, info).cloned()
+                {
+                    map.insert(r1_key.clone(), v);
+                    state_changed = true;
+                }
             }
         }
-        apply_split_map(&mut self.splits, &phys_key, &phys[idx], split);
+        apply_split_map(&mut self.splits, &key, info, split.clone());
         self.regroup()?;
-        Ok((phys_key, split, state_changed))
+        Ok(SplitChange { key, split, renumber, state_changed })
+    }
+
+    /// Give the regions of `output` their new numbers. They keep their ids, so what they show plays on.
+    fn renumber_regions(&mut self, output: u32, r: &Renumber) {
+        r.entries(&mut self.saved);
+        r.entries(&mut self.playlists);
+        r.entries(&mut self.displays);
+        r.entries(&mut self.flips);
+        r.entries(&mut self.muted_screens);
+        for (key, mode) in &mut self.displays {
+            if let Mode::Duplicate(of) | Mode::Extend(of) = mode
+                && let Some(new) = r.rename(of)
+            {
+                if new == *key {
+                    *mode = Mode::Own;
+                } else {
+                    *of = new;
+                }
+            }
+        }
+        self.logon_done = self.logon_done.drain().map(|(key, list)| (r.rename(&key).unwrap_or(key), list)).collect();
+        self.region_ids = self.region_ids.drain().filter_map(|((out, i), id)| Some(((out, if out == output { r.index(i)? } else { i }), id))).collect();
     }
 
     /// Advance to the next wallpaper in the active playlist, or in the supported Workshop library.
@@ -2498,8 +2536,11 @@ impl Engine {
                     "position": r.info.pos,
                 });
                 if r.split.is_active() {
-                    entry["split"] = serde_json::json!({"cols": r.split.cols, "rows": r.split.rows});
+                    let origin = self.regions.iter().find(|o| o.output_id == r.output_id).map_or(r.info.pos, |o| o.info.pos);
+                    entry["split"] = r.split.to_json();
                     entry["region"] = serde_json::json!(r.index + 1);
+                    entry["region_path"] = serde_json::json!(r.split.path(r.index));
+                    entry["region_rect"] = serde_json::json!([r.info.pos[0] - origin[0], r.info.pos[1] - origin[1], r.info.size[0], r.info.size[1]]);
                 }
                 entry
             })
@@ -2514,7 +2555,7 @@ impl Engine {
         let playing = self.groups.iter().find(|g| g.group.members.iter().any(|m| m.0 == r.info.id)).and_then(|g| g.w.shown.current.clone());
         let ext = self.screens.get(&r.output_id).map(Screen::extent).unwrap_or_default();
         let size = if r.split.is_active() {
-            let [_, _, w, h] = r.split.cell_rect_u32(r.col, r.row, ext);
+            let [_, _, w, h] = r.rect(ext);
             [w, h]
         } else {
             ext
@@ -2994,7 +3035,7 @@ impl Engine {
             if transparent {
                 crate::vk::clear_dst_transparent(d, sc.cb, dst);
                 for r in &non_web_regions {
-                    let dst_rect = r.split.cell_rect_u32(r.col, r.row, [sc.sc.extent.width, sc.sc.extent.height]);
+                    let dst_rect = r.rect([sc.sc.extent.width, sc.sc.extent.height]);
                     crate::vk::clear_dst_rect_black(d, sc.cb, dst_view, dst, dst_rect);
                 }
             } else if !all_ready {
@@ -3004,7 +3045,7 @@ impl Engine {
                 let Some(run) = self.groups.iter().find(|g| g.group.members.iter().any(|m| m.0 == r.info.id)) else { continue };
                 let (Some(pic), true) = (run.picture.as_ref(), run.pic_ready) else { continue };
                 let Some(mi) = run.group.members.iter().position(|m| m.0 == r.info.id) else { continue };
-                let dst_rect = r.split.cell_rect_u32(r.col, r.row, [sc.sc.extent.width, sc.sc.extent.height]);
+                let dst_rect = r.rect([sc.sc.extent.width, sc.sc.extent.height]);
                 let src_rect = blit_src_rect(&run.group, mi, pic);
                 let flip = run.flipped.contains(&r.info.id);
                 crate::vk::blit_region(d, sc.cb, pic.image, src_rect, dst, dst_rect, flip);
@@ -3465,9 +3506,9 @@ mod tests {
     }
 
     /// Regions 100.. of monitor A (id 1) and 200.. of B (id 2, to its right), and the groups they form. An unsplit monitor keeps its id.
-    fn split_groups(a: Split, b: Split, displays: serde_json::Value) -> (Vec<Region>, Vec<Group>) {
+    fn split_groups(a: &Split, b: &Split, displays: serde_json::Value) -> (Vec<Region>, Vec<Group>) {
         let info = |id: u32, name: &str, x: i32| ScreenInfo { id, name: name.into(), make: String::new(), model: String::new(), pos: [x, 0], size: [1920, 1080] };
-        let splits = HashMap::from([("A".to_string(), a), ("B".to_string(), b)]);
+        let splits = HashMap::from([("A".to_string(), a.clone()), ("B".to_string(), b.clone())]);
         let regions = screens::expand_splits(&[info(1, "A", 0), info(2, "B", 1920)], &splits, &mut |out, i| out * 100 + i as u32);
         let groups = screens::resolve_regions(&regions, &screens::parse_displays(&displays));
         (regions, groups)
@@ -3482,11 +3523,11 @@ mod tests {
         let ext = || serde_json::json!({"mode": "extend", "of": "A#1"});
         let dup = |of: &str| serde_json::json!({"mode": "duplicate", "of": of});
         let own = || serde_json::json!({"mode": "own"});
-        let pages = |a: Split, b: Split, displays| {
+        let pages = |a: &Split, b: &Split, displays| {
             let (regions, groups) = split_groups(a, b, displays);
             web_pages(&groups[0], &regions)
         };
-        let (off, halves, quarters) = (Split::unsplit(), Split { cols: 2, rows: 1 }, Split { cols: 2, rows: 2 });
+        let (off, halves, quarters) = (&Split::unsplit(), &Split::Grid { cols: 2, rows: 1 }, &Split::Grid { cols: 2, rows: 2 });
         let (left, right) = ([0, 0, 960, 1080], [960, 0, 960, 1080]);
 
         assert_eq!(pages(quarters, off, serde_json::json!({"A#2": ext(), "B": own()})), Ok(vec![page(100, 1, Some([0, 0, 1920, 540]))]));
@@ -3501,6 +3542,13 @@ mod tests {
         assert!(err(halves, halves, serde_json::json!({"A#2": ext(), "B#1": ext(), "B#2": ext()})).contains("more than one monitor"));
         assert!(err(halves, off, serde_json::json!({"B": ext()})).contains("more than one monitor"));
         assert!(err(off, halves, serde_json::json!({"B#1": {"mode": "extend", "of": "A"}})).contains("more than one monitor"));
+        // Regions of any size, as long as they form a rectangle.
+        let uneven = &Split::from_json(&serde_json::json!({"direction": "vertical", "position": 0.3, "second": {"direction": "horizontal", "position": 0.6}})).unwrap();
+        let of2 = || serde_json::json!({"mode": "extend", "of": "A#2"});
+        let (regions, groups) = split_groups(uneven, off, serde_json::json!({"A#3": of2(), "B": own()}));
+        assert_eq!(web_pages(&groups[1], &regions), Ok(vec![page(101, 1, Some([576, 0, 1344, 1080]))]));
+        assert_eq!(pages(uneven, off, serde_json::json!({"A#2": ext(), "A#3": ext(), "B": own()})), Ok(vec![page(100, 1, Some([0, 0, 1920, 1080]))]));
+        assert!(err(uneven, off, serde_json::json!({"A#2": ext(), "B": own()})).contains("rectangle"));
         // Unsplit monitors keep a helper each.
         assert_eq!(pages(off, off, serde_json::json!({"B": {"mode": "extend", "of": "A"}})), Ok(vec![page(1, 1, None), page(2, 2, None)]));
     }
@@ -3552,7 +3600,7 @@ mod tests {
     fn a_group_over_several_cells_of_a_monitor_is_on_it_once() {
         let ext = || serde_json::json!({"mode": "extend", "of": "A#1"});
         let outputs = |displays| {
-            let (regions, groups) = split_groups(Split { cols: 2, rows: 2 }, Split::unsplit(), displays);
+            let (regions, groups) = split_groups(&Split::Grid { cols: 2, rows: 2 }, &Split::unsplit(), displays);
             member_outputs(&groups[0], &regions)
         };
         assert_eq!(outputs(serde_json::json!({"A#2": ext(), "A#3": ext(), "A#4": ext(), "B": {"mode": "own"}})), vec![1]);
@@ -3571,13 +3619,13 @@ mod tests {
 
     #[test]
     fn a_changed_span_moves_the_web_page() {
-        let quarters = Split { cols: 2, rows: 2 };
+        let quarters = Split::Grid { cols: 2, rows: 2 };
         let layout = |cells: &[&str]| {
             let mut displays = serde_json::json!({"B": {"mode": "own"}});
             for c in cells {
                 displays[*c] = serde_json::json!({"mode": "extend", "of": "A#1"});
             }
-            let (regions, groups) = split_groups(quarters, Split::unsplit(), displays);
+            let (regions, groups) = split_groups(&quarters, &Split::unsplit(), displays);
             (web_pages(&groups[0], &regions), groups[0].picture)
         };
         let (one, two, bent, all) = (layout(&[]), layout(&["A#2"]), layout(&["A#2", "A#3"]), layout(&["A#2", "A#3", "A#4"]));
@@ -3736,7 +3784,7 @@ mod tests {
     #[test]
     fn pointer_to_region_maps_into_split_cells() {
         let phys = [ScreenInfo { id: 1, name: "DP-1".into(), make: "Acme".into(), model: "UW".into(), pos: [0, 0], size: [3840, 1080] }];
-        let splits = HashMap::from([("Acme UW".to_string(), Split { cols: 2, rows: 1 })]);
+        let splits = HashMap::from([("Acme UW".to_string(), Split::Grid { cols: 2, rows: 1 })]);
         let mut next = 100u32;
         let regions = screens::expand_splits(&phys, &splits, &mut |_, _| {
             let id = next;
@@ -3756,11 +3804,11 @@ mod tests {
     fn apply_split_map_clears_key_and_aliases_when_unsplit() {
         let info = ScreenInfo { id: 1, name: "DP-1".into(), make: "Acme".into(), model: "UW".into(), pos: [0, 0], size: [3840, 1080] };
         let mut splits = HashMap::from([
-            ("Acme UW".to_string(), Split { cols: 2, rows: 1 }),
-            ("Acme UW (DP-1)".to_string(), Split { cols: 3, rows: 1 }),
+            ("Acme UW".to_string(), Split::Grid { cols: 2, rows: 1 }),
+            ("Acme UW (DP-1)".to_string(), Split::Grid { cols: 3, rows: 1 }),
         ]);
-        apply_split_map(&mut splits, "Acme UW", &info, Split { cols: 2, rows: 2 });
-        assert_eq!(splits.get("Acme UW"), Some(&Split { cols: 2, rows: 2 }));
+        apply_split_map(&mut splits, "Acme UW", &info, Split::Grid { cols: 2, rows: 2 });
+        assert_eq!(splits.get("Acme UW"), Some(&Split::Grid { cols: 2, rows: 2 }));
         assert!(!splits.contains_key("Acme UW (DP-1)"));
 
         apply_split_map(&mut splits, "Acme UW", &info, Split::unsplit());
