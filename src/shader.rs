@@ -1176,12 +1176,19 @@ fn parse_unit_meta(src: &str) -> UnitMeta {
 }
 
 fn strip_zero_sampler_combos(v_meta: &UnitMeta, f_meta: &UnitMeta, active: &mut BTreeMap<String, i32>) {
-    // Sampler combos like NORMALMAP are checked with #ifdef/#ifndef in WE shaders
-    // (e.g. genericparticle.frag `#ifndef NORMALMAP`, generic4.frag `#ifdef NORMALMAP`),
-    // so drop explicit 0 values AFTER both stages have run to prevent stage 2 re-enabling a bound slot.
+    // Sampler combos like NORMALMAP (and PBR mask component combos like EMISSIVE_MAP) may be
+    // checked with #ifdef/#ifndef in WE and custom shaders, so drop explicit 0 values AFTER both
+    // stages have run to prevent stage 2 re-enabling a bound slot or #ifdef seeing a 0 define.
     for (_, combo, _, _, _) in v_meta.sampler_combos.iter().chain(&f_meta.sampler_combos) {
         if active.get(combo) == Some(&0) {
             active.remove(combo);
+        }
+    }
+    for (_, combos) in v_meta.components.iter().chain(&f_meta.components) {
+        for c in combos {
+            if !c.is_empty() && active.get(c) == Some(&0) {
+                active.remove(c);
+            }
         }
     }
 }
@@ -1272,7 +1279,7 @@ fn apply_meta_combos(m: &UnitMeta, bound: &BTreeMap<usize, u32>, active: &mut BT
         if gated_slots.contains(idx) {
             for c in combos {
                 if !c.is_empty() {
-                    active.insert(c.clone(), 0);
+                    active.remove(c);
                 }
             }
             continue;
@@ -2805,8 +2812,9 @@ mod tests {
         let m = parse_unit_meta(src);
         let mut off = BTreeMap::from([("LIGHTING".to_string(), 0), ("REFLECTION".to_string(), 0), ("PBRMASKS".to_string(), 1), ("EMISSIVE_MAP".to_string(), 1)]);
         apply_meta_combos(&m, &BTreeMap::from([(0, 0), (2, 0b1111)]), &mut off);
+        strip_zero_sampler_combos(&UnitMeta::default(), &m, &mut off);
         for k in ["PBRMASKS", "METALLIC_MAP", "ROUGHNESS_MAP", "REFLECTION_MAP", "EMISSIVE_MAP"] {
-            assert_eq!(off.get(k).copied().unwrap_or(0), 0, "{k} should be gated off");
+            assert_eq!(off.get(k), None, "{k} should be stripped (not defined as 0) when gated off");
         }
 
         // When LIGHTING is 1 and REFLECTION is 0, non-reflection PBR maps stay enabled while REFLECTION_MAP stays off.
