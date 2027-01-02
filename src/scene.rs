@@ -1627,6 +1627,10 @@ pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>, level: Po
                         // wallpaper64.exe 0x14025d9c1, for scenes with an orthographic camera
                         l.near = 1.0;
                     }
+                    if !vis && !has_vis_anim {
+                        // off until a script shows it, which takes its colour from the script's copy
+                        l.color = [0.0; 3];
+                    }
                     collect_script(&mut scripts, ScriptTarget::Color(id), o.get("color"), ScriptVal::Vec3(color));
                     lights.push(l);
                 }
@@ -2796,6 +2800,22 @@ mod tests {
         };
         assert!(!t1.spec.block_align);
         assert!(t2.spec.block_align);
+    }
+
+    #[test]
+    fn a_hidden_light_a_script_names_starts_dark() {
+        let dir = std::env::temp_dir().join(format!("rust_lwpe_hidden_light_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = "export function cursorClick() { thisScene.getLayer('Lamp').visible = true; }";
+        let scene = json!({"objects": [
+            {"id": 1, "name": "Lamp", "light": "lpoint", "intensity": 3.0, "visible": false},
+            {"id": 2, "name": "Sun", "light": "ldirectional", "intensity": 3.0, "color": {"script": script, "value": "1 1 1"}}
+        ]});
+        std::fs::write(dir.join("project.json"), json!({"type": "scene", "file": "scene.json"}).to_string()).unwrap();
+        std::fs::write(dir.join("scene.json"), scene.to_string()).unwrap();
+        let sc = load(&Assets::open(&dir, None).unwrap()).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(sc.lights.iter().map(|l| (l.id, l.color, l.intensity)).collect::<Vec<_>>(), [(1, [0.0; 3], 3.0), (2, [3.0; 3], 3.0)]);
     }
 
     #[test]

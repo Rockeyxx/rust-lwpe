@@ -543,13 +543,21 @@ pub fn point_shadow_face_rect(face: usize) -> [f32; 4] {
 pub fn shadow_tile(lights: &[Light], i: usize) -> usize {
     let order = [LightKind::Spot, LightKind::Directional, LightKind::Point];
     let rank = |k: LightKind| order.iter().position(|o| *o == k);
-    let before = lights.iter().enumerate().filter(|(j, l)| (rank(l.kind), *j) < (rank(lights[i].kind), i)).map(|(_, l)| l.clone());
-    shadow_tiles(&before.collect::<Vec<_>>())
+    let at = (rank(lights[i].kind), i);
+    lights.iter().enumerate().filter(|(j, l)| (rank(l.kind), *j) < at).map(|(_, l)| tiles_of(l)).sum()
+}
+
+fn tiles_of(l: &Light) -> usize {
+    match (l.shadow, l.kind) {
+        (false, _) => 0,
+        (true, LightKind::Directional) => 3,
+        (true, _) => 1,
+    }
 }
 
 /// How many tiles a scene's shadow atlas has: spot lights, three cascades per directional light, then point lights.
 pub fn shadow_tiles(lights: &[Light]) -> usize {
-    lights.iter().filter(|l| l.shadow).map(|l| if l.kind == LightKind::Directional { 3 } else { 1 }).sum()
+    lights.iter().map(tiles_of).sum()
 }
 
 /// The combos wallpaper64.exe sets to a scene's light counts: every light of a kind, then those with a shadow map or a
@@ -1326,15 +1334,25 @@ fn keep_vulkan_screen_uv(src: &str) -> String {
     src.replace("screenUVDepth.xy * vec2(0.5, -0.5)", "screenUVDepth.xy * vec2(0.5, 0.5)")
 }
 
+/// What stands before and after each use of the identifier `word`.
+fn uses<'a>(src: &'a str, word: &'a str) -> impl Iterator<Item = (&'a str, &'a str)> {
+    let ident = |c: char| c.is_alphanumeric() || c == '_';
+    src.match_indices(word).map(move |(i, _)| (&src[..i], &src[i + word.len()..])).filter(move |(b, a)| !b.ends_with(ident) && !a.starts_with(ident))
+}
+
 /// Whether preprocessed fragment code can drop a pixel: a `discard`, or a call of WE's `clip`.
 fn drops_pixels(src: &str) -> bool {
-    let ident = |c: char| c.is_alphanumeric() || c == '_';
-    ["discard", "clip"].iter().any(|word| {
-        src.match_indices(word).any(|(i, _)| {
-            let after = &src[i + word.len()..];
-            !src[..i].ends_with(ident) && !after.starts_with(ident) && (*word == "discard" || after.trim_start().starts_with('('))
-        })
-    })
+    uses(src, "discard").next().is_some() || uses(src, "clip").any(|(_, after)| after.trim_start().starts_with('('))
+}
+
+/// Whether fragment code calls HLSL's `clip`, which GLSL lacks: a shader may also have a function or variable of that name.
+fn needs_clip(src: &str) -> bool {
+    let mut calls = uses(src, "clip").map(|(before, after)| {
+        let before = before.trim_end();
+        let word = &before[before.rfind(|c: char| !(c.is_alphanumeric() || c == '_')).map_or(0, |i| i + 1)..];
+        after.trim_start().starts_with('(') && matches!(word, "" | "else" | "do")
+    });
+    calls.next().is_some_and(|first| first && calls.all(|c| c))
 }
 
 #[derive(Default)]
@@ -1913,7 +1931,7 @@ fn emit_stage(
     }
     if !is_vert {
         out.push_str("layout(location = 0) out vec4 lwpe_FragColor;\n#define gl_FragColor lwpe_FragColor\n");
-        if !["float", "vec2", "vec3", "vec4", "void"].iter().any(|ty| pp.contains(&format!("{ty} clip("))) {
+        if needs_clip(pp) {
             out.push_str(
                 "void clip(float x) { if (x < 0.0) discard; }\n\
                  void clip(vec2 x) { if (any(lessThan(x, vec2(0.0)))) discard; }\n\
@@ -2671,6 +2689,10 @@ mod tests {
         let calls = "void main() { clip(0.5 - 1.0); clip(vec2(1.0)); gl_FragColor = vec4(1.0); }";
         compile_glsl("frag", &emit(calls), "t").unwrap();
         compile_glsl("frag", &emit(&format!("float clip(float x) {{ return x; }}\n{}", calls.replace("clip(vec2(1.0));", ""))), "t").unwrap();
+        assert!(needs_clip("void main() { if (a) x = 1.0; else clip (a); }"));
+        for own in ["bool clip (float x) { return x < 0.0; } void main() { if (clip(1.0)) discard; }", "void main() { float a = clip * 2.0; }", "void main() { discard; }"] {
+            assert!(!needs_clip(own), "{own}");
+        }
     }
 
     #[test]
