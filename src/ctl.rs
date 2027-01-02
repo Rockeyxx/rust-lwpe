@@ -1870,7 +1870,7 @@ mod tests {
         assert_eq!(split, grid);
         assert_eq!(d2, json!({"Acme UW": {"mode": "own", "split": {"cols": 2, "rows": 1}}, "Acme UW#2": {"mode": "own", "muted": true}, "Acme M": {"mode": "duplicate", "of": "Acme UW#2"}}));
         let (_, d3) = run(&split, "split off DP-1");
-        assert_eq!(d3["Acme UW"], json!({"mode": "own"}));
+        assert_eq!(d3, json!({"Acme UW": {"mode": "own"}, "Acme M": {"mode": "duplicate", "of": "Acme UW"}}));
     }
 
     #[test]

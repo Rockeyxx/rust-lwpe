@@ -193,11 +193,12 @@ pub fn expand_splits(
         let phys_plain = plain_key(s);
         let phys_key = phys_keys[i].clone();
         let split = lookup(splits, &phys_key, s).cloned().unwrap_or_default();
-        if !split.is_active() {
+        let extent = s.size.map(|v| v.max(0) as u32);
+        if !split.is_active() || !split.fits(extent) {
             out.push(Region {
                 output_id: s.id,
                 index: 0,
-                split,
+                split: Split::unsplit(),
                 info: s.clone(),
                 key: phys_key.clone(),
                 physical_key: phys_key,
@@ -207,7 +208,7 @@ pub fn expand_splits(
             continue;
         }
         for idx in 0..split.regions() {
-            let [x, y, w, h] = split.rect(idx, s.size.map(|v| v.max(1) as u32)).map(|v| v as i32);
+            let [x, y, w, h] = split.rect(idx, extent).map(|v| v as i32);
             let info = ScreenInfo {
                 id: alloc_id(s.id, idx),
                 name: format!("{}#{}", s.name, idx + 1),
@@ -1075,5 +1076,41 @@ mod tests {
         assert_eq!(g[0].span, [0, 1]);
         assert_eq!(g[0].members.len(), 4);
         assert_eq!(g[1].span, [3]);
+    }
+
+    #[test]
+    fn expand_splits_never_emits_overlapping_regions_on_tiny_monitors() {
+        let splits_to_test = [
+            Split::Grid { cols: 2, rows: 2 },
+            Split::Grid { cols: 3, rows: 1 },
+            Split::Grid { cols: 1, rows: 3 },
+            uneven(),
+        ];
+        for split in splits_to_test {
+            for size in [[0, 0], [1, 1], [2, 1], [1, 2], [2, 2], [3, 2], [2, 3], [3, 3]] {
+                let phys = [scr(1, "DP-1", "Tiny", [10, 20], size)];
+                let map = HashMap::from([("Acme Tiny".to_string(), split.clone())]);
+                let regions = expand_splits(&phys, &map, &mut |_, i| 100 + i as u32);
+                if split.fits(size.map(|v| v.max(0) as u32)) {
+                    assert_eq!(regions.len(), split.regions(), "{split:?} {size:?}");
+                    for (i, a) in regions.iter().enumerate() {
+                        assert!(a.info.size[0] >= 1 && a.info.size[1] >= 1, "{split:?} {size:?} {a:?}");
+                        for b in &regions[i + 1..] {
+                            let apart = a.info.pos[0] + a.info.size[0] <= b.info.pos[0]
+                                || b.info.pos[0] + b.info.size[0] <= a.info.pos[0]
+                                || a.info.pos[1] + a.info.size[1] <= b.info.pos[1]
+                                || b.info.pos[1] + b.info.size[1] <= a.info.pos[1];
+                            assert!(apart, "overlapping regions on {split:?} {size:?}: {a:?} vs {b:?}");
+                        }
+                    }
+                    let all_ids: Vec<u32> = regions.iter().map(|r| r.info.id).collect();
+                    assert_eq!(web_split_rect(&all_ids, &regions), Ok([0, 0, size[0] as u32, size[1] as u32]), "{split:?} {size:?}");
+                } else {
+                    assert_eq!(regions.len(), 1, "{split:?} {size:?} should fall back to unsplit");
+                    assert!(!regions[0].split.is_active(), "{split:?} {size:?}");
+                    assert_eq!(regions[0].info.name, "DP-1");
+                }
+            }
+        }
     }
 }

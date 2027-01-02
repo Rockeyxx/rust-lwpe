@@ -165,15 +165,39 @@ impl Split {
         grids.find(|g| g.regions() == regions && same(&g.lines(), &root)).unwrap_or_else(|| root.map_or_else(Self::unsplit, |l| Split::Lines(Arc::from(l))))
     }
 
+    /// The smallest monitor `[width, height]` in pixels that can tile every region at least 1x1 without overlapping.
+    pub fn min_extent(&self) -> [u32; 2] {
+        match *self {
+            Split::Grid { cols, rows } => [u32::from(cols.max(1)), u32::from(rows.max(1))],
+            Split::Lines(_) => {
+                let root = self.lines();
+                [least(&root, 0), least(&root, 1)]
+            }
+        }
+    }
+
+    /// Whether `extent` has room to tile every region at least 1x1 pixel without overlapping.
+    pub fn fits(&self, extent: [u32; 2]) -> bool {
+        let min = self.min_extent();
+        extent[0] >= min[0] && extent[1] >= min[1]
+    }
+
     /// Region `index`'s exact `[x, y, w, h]` within `extent`. Neighbours share their edges, so regions leave no gap
     /// and do not overlap, and each is at least a pixel wide and high as long as `extent` has room for that.
     pub fn rect(&self, mut index: usize, extent: [u32; 2]) -> [u32; 4] {
         let root: &Line = match self {
             &Split::Grid { cols, rows } => {
-                let edge = |i: usize, n: u8, size: u32| (i as u64 * u64::from(size) / u64::from(n.max(1))) as u32;
-                let (col, row) = (index % usize::from(cols.max(1)), index / usize::from(cols.max(1)));
+                let (cols, rows) = (cols.max(1), rows.max(1));
+                let index = index.min(usize::from(cols) * usize::from(rows) - 1);
+                let edge = |i: usize, n: u8, size: u32| (i as u64 * u64::from(size) / u64::from(n)) as u32;
+                let (col, row) = (index % usize::from(cols), index / usize::from(cols));
                 let ([x0, x1], [y0, y1]) = ([col, col + 1].map(|i| edge(i, cols, extent[0])), [row, row + 1].map(|i| edge(i, rows, extent[1])));
-                return [x0, y0, x1.saturating_sub(x0).max(1), y1.saturating_sub(y0).max(1)];
+                return [
+                    x0.min(extent[0].saturating_sub(1)),
+                    y0.min(extent[1].saturating_sub(1)),
+                    x1.saturating_sub(x0).max(1),
+                    y1.saturating_sub(y0).max(1),
+                ];
             }
             Split::Lines(l) => l,
         };
@@ -217,7 +241,15 @@ impl Split {
             Target::Path(p) => p.clone(),
         };
         if let Edit::Set(split) = edit {
-            return if *target == Target::Monitor { Ok((split.clone(), Moved::Kept)) } else { Err("a grid or off applies to a whole monitor; use v, h, move or remove on a region".into()) };
+            if *target != Target::Monitor {
+                return Err("a grid or off applies to a whole monitor; use v, h, move or remove on a region".into());
+            }
+            let moved = match (self.is_active(), split.is_active()) {
+                (false, true) => Moved::Added { region: 0 },
+                (true, false) => Moved::Removed { first: 0, count: self.regions() },
+                _ => Moved::Kept,
+            };
+            return Ok((split.clone(), moved));
         }
         let mut side = &mut root;
         // Regions before the target.
@@ -418,9 +450,7 @@ impl Renumber {
         let mut new = Renumber { keys: key_forms(key, output), regions, moved, keep: 0 };
         match moved {
             Moved::Kept => return None,
-            // Between a whole monitor and its regions, set_split carries the wallpaper over.
-            Moved::Added { .. } if regions == 1 => return None,
-            Moved::Removed { count, .. } if count == regions => return None,
+            Moved::Removed { count, .. } if regions <= 1 || count == 0 => return None,
             Moved::Added { .. } => {}
             Moved::Removed { first, count } => {
                 let joined = first..first + count;
@@ -430,6 +460,21 @@ impl Renumber {
             }
         }
         Some(new)
+    }
+
+    /// The canonical key of the monitor being renumbered.
+    pub fn monitor_key(&self) -> &str {
+        &self.keys[0]
+    }
+
+    /// Splitting an unsplit monitor into regions (`1 -> N`).
+    pub fn splits_whole(&self) -> bool {
+        self.regions == 1 && matches!(self.moved, Moved::Added { .. })
+    }
+
+    /// Joining every region back into one unsplit monitor (`N -> 1`).
+    pub fn joins_all(&self) -> bool {
+        matches!(self.moved, Moved::Removed { first: 0, count } if count == self.regions)
     }
 
     /// Which region `key` is for, among those before the edit.
@@ -443,8 +488,11 @@ impl Renumber {
         format!("{}#{}", self.keys[0], index + 1)
     }
 
-    /// The new number of region `index`, from 0. None when it was joined into another.
+    /// The new number of region `index`, from 0. None when it was joined into another or became unsplit.
     pub fn index(&self, index: usize) -> Option<usize> {
+        if self.joins_all() {
+            return None;
+        }
         match self.moved {
             Moved::Removed { first, count } if (first..first + count).contains(&index) => (index == self.keep).then_some(first),
             Moved::Removed { first, count } if index > first => Some(index + 1 - count),
@@ -453,9 +501,16 @@ impl Renumber {
         }
     }
 
-    /// The new key for a region's `key`; the region it was joined into counts. None for any other key.
+    /// The new key for a region's (or monitor's) `key`; the region it was joined into counts. None for any other key.
     pub fn rename(&self, key: &str) -> Option<String> {
-        let index = self.index(self.region(key)?);
+        if self.splits_whole() {
+            return self.keys.iter().any(|k| k == key).then(|| self.key(0));
+        }
+        let r = self.region(key)?;
+        if self.joins_all() {
+            return Some(self.keys[0].clone());
+        }
+        let index = self.index(r);
         Some(self.key(index.unwrap_or(match self.moved {
             Moved::Removed { first, .. } => first,
             _ => 0,
@@ -465,6 +520,31 @@ impl Renumber {
     /// Takes each region's entry out with `remove` and returns them under their new keys.
     fn take<T>(&self, mut remove: impl FnMut(&str) -> Option<T>) -> Vec<(String, T)> {
         let mut out: Vec<(String, T)> = Vec::new();
+        if self.splits_whole() {
+            // Purge any stale region entries left from an earlier split, and move the monitor's own entry to #1.
+            for monitor in &self.keys {
+                if let Some(entry) = remove(monitor) && out.is_empty() {
+                    out.push((self.key(0), entry));
+                }
+                for i in 0..MAX_REGIONS {
+                    let _ = remove(&format!("{monitor}#{}", i + 1));
+                }
+            }
+            return out;
+        }
+        if self.joins_all() {
+            // Promote the kept region to the unsplit monitor key and purge all region entries.
+            for monitor in &self.keys {
+                let _ = remove(monitor);
+                for i in 0..MAX_REGIONS {
+                    let Some(entry) = remove(&format!("{monitor}#{}", i + 1)) else { continue };
+                    if i == self.keep && out.is_empty() {
+                        out.push((self.keys[0].clone(), entry));
+                    }
+                }
+            }
+            return out;
+        }
         for monitor in &self.keys {
             for i in 0..MAX_REGIONS {
                 let Some(entry) = remove(&format!("{monitor}#{}", i + 1)) else { continue };
@@ -487,8 +567,16 @@ impl Renumber {
     /// The same for `displays` in `settings.json`, and for the screens there that follow one of the regions.
     pub fn displays(&self, displays: &mut Value) {
         let Some(map) = displays.as_object_mut() else { return };
-        for (key, entry) in self.take(|k| map.remove(k)) {
+        for (key, mut entry) in self.take(|k| map.remove(k)) {
+            if self.splits_whole()
+                && let Some(obj) = entry.as_object_mut()
+            {
+                obj.remove("split");
+            }
             map.insert(key, entry);
+        }
+        if self.joins_all() && !map.contains_key(&self.keys[0]) {
+            map.insert(self.keys[0].clone(), json!({"mode": "own"}));
         }
         for (key, entry) in map.iter_mut().filter_map(|(k, e)| Some((k, e.as_object_mut()?))) {
             let Some(of) = entry.get("of").and_then(Value::as_str).and_then(|of| self.rename(of)) else { continue };
@@ -503,17 +591,16 @@ impl Renumber {
     }
 }
 
-/// A monitor's key with the other forms it may be saved under, with and without its connector, in lookup order.
+/// A monitor's key with any other form that belongs exclusively to it, in lookup order.
+/// When `key` already carries ` (<output>)`, twin monitors share the same make and model,
+/// so the bare plain key belongs to no single twin and must not be migrated or deleted.
 fn key_forms(key: &str, output: &str) -> Vec<String> {
     let suffix = format!(" ({output})");
-    let plain = key.strip_suffix(suffix.as_str()).unwrap_or(key);
-    let mut forms = vec![key.to_string()];
-    for form in [plain.to_string(), format!("{plain}{suffix}")] {
-        if !forms.contains(&form) {
-            forms.push(form);
-        }
+    if output.is_empty() || key.ends_with(&suffix) {
+        vec![key.to_string()]
+    } else {
+        vec![key.to_string(), format!("{key}{suffix}")]
     }
-    forms
 }
 
 #[cfg(test)]
@@ -669,8 +756,10 @@ mod tests {
         assert_eq!(edit(&two, "DP-1#2", "remove").unwrap(), (one.clone(), Moved::Removed { first: 1, count: 2 }));
         // The line beside #1 has the other line on its far side: both go.
         assert_eq!(edit(&two, "DP-1#1", "remove").unwrap(), (Split::unsplit(), Moved::Removed { first: 0, count: 3 }));
-        assert_eq!(edit(&two, "DP-1", "off").unwrap(), (Split::unsplit(), Moved::Kept));
-        assert_eq!(edit(&two, "DP-1", "2x2").unwrap().0, Split::Grid { cols: 2, rows: 2 });
+        assert_eq!(edit(&two, "DP-1", "off").unwrap(), (Split::unsplit(), Moved::Removed { first: 0, count: 3 }));
+        assert_eq!(edit(&Split::unsplit(), "DP-1", "off").unwrap(), (Split::unsplit(), Moved::Kept));
+        assert_eq!(edit(&Split::unsplit(), "DP-1", "2x2").unwrap(), (Split::Grid { cols: 2, rows: 2 }, Moved::Added { region: 0 }));
+        assert_eq!(edit(&two, "DP-1", "2x2").unwrap(), (Split::Grid { cols: 2, rows: 2 }, Moved::Kept));
 
         for (split, target, words) in [
             (&two, "DP-1", "v 0.5"),
@@ -764,10 +853,128 @@ mod tests {
         let follower = Renumber::new("M", "DP-1", &Split::Grid { cols: 4, rows: 1 }, Moved::Removed { first: 1, count: 2 }, |i| (i == 1).then(|| "M#3".into())).unwrap();
         assert_eq!(apply(&follower, &[("M#2", "b"), ("M#3", "c")]), "M#2=c");
 
-        // Nothing to move: a line that only moved, the first line, and the last one.
+        // Nothing to move when a line only moved.
         assert_eq!(Renumber::new("M", "DP-1", &sample(), Moved::Kept, none), None);
-        assert_eq!(Renumber::new("M", "DP-1", &Split::unsplit(), Moved::Added { region: 0 }, none), None);
-        assert_eq!(Renumber::new("M", "DP-1", &sample(), Moved::Removed { first: 0, count: 3 }, none), None);
+    }
+
+    #[test]
+    fn removing_last_split_line_and_resplitting_migrates_and_purges_stale_state() {
+        let grid2 = Split::Grid { cols: 2, rows: 1 };
+        // 2 -> 1 where #1 follows #2: #2's wallpaper promotes to M, #1 and #2 are purged, followers re-point to M.
+        let r_unsplit = Renumber::new("M", "DP-1", &grid2, Moved::Removed { first: 0, count: 2 }, |i| (i == 0).then(|| "M#2".into())).unwrap();
+        assert!(r_unsplit.joins_all());
+        assert_eq!(r_unsplit.index(0), None);
+        assert_eq!(r_unsplit.index(1), None);
+        assert_eq!(r_unsplit.rename("M#1"), Some("M".into()));
+        assert_eq!(r_unsplit.rename("M#2"), Some("M".into()));
+        assert_eq!(r_unsplit.rename("M"), None);
+
+        let mut saved: HashMap<String, String> = [("M", "ancient"), ("M#1", "w1"), ("M#2", "w2"), ("M#5", "stale"), ("N#1", "other")]
+            .into_iter()
+            .map(|(k, v)| (k.into(), v.into()))
+            .collect();
+        r_unsplit.entries(&mut saved);
+        assert_eq!(saved, HashMap::from([("M".into(), "w2".into()), ("N#1".into(), "other".into())]));
+
+        let mut d = json!({
+            "M": {"mode": "own", "split": {"cols": 2, "rows": 1}},
+            "M#1": {"mode": "duplicate", "of": "M#2", "flip": true},
+            "M#2": {"mode": "own", "muted": true},
+            "M#4": {"mode": "own", "muted": true},
+            "N": {"mode": "extend", "of": "M#1"}
+        });
+        r_unsplit.displays(&mut d);
+        assert_eq!(d, json!({
+            "M": {"mode": "own", "muted": true},
+            "N": {"mode": "extend", "of": "M"}
+        }));
+
+        // 2 -> 1 -> 2 round-trip: even if stale M#1/M#2 existed before 1 -> 2, they are purged and M moves to M#1.
+        saved.insert("M#1".into(), "stale1".into());
+        saved.insert("M#2".into(), "stale2".into());
+        d["M#2"] = json!({"mode": "duplicate", "of": "N", "flip": true, "muted": true});
+        let r_split = Renumber::new("M", "DP-1", &Split::unsplit(), Moved::Added { region: 0 }, |_| None).unwrap();
+        assert!(r_split.splits_whole());
+        assert_eq!(r_split.rename("M"), Some("M#1".into()));
+        assert_eq!(r_split.rename("M#1"), None);
+
+        r_split.entries(&mut saved);
+        assert_eq!(saved, HashMap::from([("M#1".into(), "w2".into()), ("N#1".into(), "other".into())]));
+
+        r_split.displays(&mut d);
+        assert_eq!(d, json!({
+            "M#1": {"mode": "own", "muted": true},
+            "N": {"mode": "extend", "of": "M#1"}
+        }));
+
+        // 2 -> 1 where both regions followed each other collapses to Own and clears flip.
+        let mut loop_d = json!({
+            "M": {"mode": "own", "split": {"cols": 2, "rows": 1}},
+            "M#1": {"mode": "duplicate", "of": "M#2", "flip": true},
+            "M#2": {"mode": "extend", "of": "M#1"},
+            "N": {"mode": "duplicate", "of": "M#2"}
+        });
+        let r_loop = Renumber::new("M", "DP-1", &grid2, Moved::Removed { first: 0, count: 2 }, |i| ["M#2", "M#1"].get(i).map(|s| s.to_string())).unwrap();
+        r_loop.displays(&mut loop_d);
+        assert_eq!(loop_d, json!({
+            "M": {"mode": "own"},
+            "N": {"mode": "duplicate", "of": "M"}
+        }));
+    }
+
+    #[test]
+    fn twin_monitor_renumber_does_not_clobber_shared_plain_key_entries() {
+        let grid = Split::Grid { cols: 2, rows: 1 };
+        let r = Renumber::new("Acme UW (DP-1)", "DP-1", &grid, Moved::Added { region: 0 }, |_| None).unwrap();
+        let mut saved: HashMap<String, String> = [
+            ("Acme UW (DP-1)#1", "dp1_a"),
+            ("Acme UW (DP-1)#2", "dp1_b"),
+            ("Acme UW (DP-2)#1", "dp2_a"),
+            ("Acme UW (DP-2)#2", "dp2_b"),
+            ("Acme UW#1", "shared_a"),
+            ("Acme UW#2", "shared_b"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.into(), v.into()))
+        .collect();
+        r.entries(&mut saved);
+        assert_eq!(saved.get("Acme UW (DP-1)#1").map(String::as_str), Some("dp1_a"));
+        assert_eq!(saved.get("Acme UW (DP-1)#2"), None);
+        assert_eq!(saved.get("Acme UW (DP-1)#3").map(String::as_str), Some("dp1_b"));
+        assert_eq!(saved.get("Acme UW (DP-2)#1").map(String::as_str), Some("dp2_a"));
+        assert_eq!(saved.get("Acme UW (DP-2)#2").map(String::as_str), Some("dp2_b"));
+        assert_eq!(saved.get("Acme UW#1").map(String::as_str), Some("shared_a"));
+        assert_eq!(saved.get("Acme UW#2").map(String::as_str), Some("shared_b"));
+
+        let mut d = json!({
+            "Acme UW (DP-1)#2": {"mode": "own", "muted": true},
+            "Acme UW#2": {"mode": "own", "muted": true},
+            "Other1": {"mode": "duplicate", "of": "Acme UW (DP-1)#2"},
+            "Other2": {"mode": "duplicate", "of": "Acme UW#2"}
+        });
+        r.displays(&mut d);
+        assert_eq!(d, json!({
+            "Acme UW (DP-1)#3": {"mode": "own", "muted": true},
+            "Acme UW#2": {"mode": "own", "muted": true},
+            "Other1": {"mode": "duplicate", "of": "Acme UW (DP-1)#3"},
+            "Other2": {"mode": "duplicate", "of": "Acme UW#2"}
+        }));
+    }
+
+    #[test]
+    fn grid_rect_clamps_out_of_bounds_index_and_min_extent_checks_fit() {
+        let g = Split::Grid { cols: 2, rows: 2 };
+        assert_eq!(g.min_extent(), [2, 2]);
+        assert!(g.fits([2, 2]));
+        assert!(!g.fits([1, 2]));
+        assert!(!g.fits([2, 1]));
+        // Out-of-bounds index clamps to the last cell instead of escaping extent.
+        assert_eq!(g.rect(99, [100, 80]), g.rect(3, [100, 80]));
+        assert_eq!(g.rect(99, [0, 0]), [0, 0, 1, 1]);
+        assert_eq!(sample().min_extent(), [2, 2]);
+        assert!(sample().fits([2, 2]));
+        assert!(!sample().fits([1, 2]));
+        assert!(!sample().fits([2, 1]));
     }
 
     #[test]

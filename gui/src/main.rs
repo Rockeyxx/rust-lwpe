@@ -2290,6 +2290,7 @@ impl App {
         }
         if save {
             self.capturing_hotkey = None;
+            self.moving_split = None;
             self.audio_sources_rx = None;
             match self.save_settings() {
                 Ok(()) => self.reload(ctx),
@@ -2307,6 +2308,7 @@ impl App {
         self.show_settings = show;
         self.capturing = None;
         self.capturing_hotkey = None;
+        self.moving_split = None;
         self.settings = Settings::from_json(&model::read_json(&model::config_dir().join("settings.json")));
         self.media_blocklist_text = self.settings.media_blocklist.join(", ");
         if show {
@@ -2600,40 +2602,54 @@ impl App {
         for s in physical {
             self.split_ui(ui, s, &mut cmds);
         }
+        let split_pending = !cmds.is_empty() || self.pending.is_some();
         egui::Grid::new("displays").num_columns(3).show(ui, |ui| {
             for s in &screens {
                 let (mut mode, mut of) = model::display_mode(&self.settings.displays, s);
                 let l = ui.label(&s.name).on_hover_text(&s.key);
                 let before = (mode.clone(), of.clone());
                 if multi {
-                    egui::ComboBox::from_id_salt(("mode", &s.key))
-                        .selected_text(modes.iter().find(|m| m.0 == mode).map_or("Own wallpaper", |m| m.1))
-                        .show_ui(ui, |ui| {
-                            for (v, n) in modes {
-                                ui.selectable_value(&mut mode, v.to_string(), n);
-                            }
-                        })
-                        .response
-                        .labelled_by(l.id);
-                    if mode == "own" {
-                        ui.label("");
-                    } else {
-                        let others: Vec<&model::ScreenStatus> = screens.iter().filter(|o| o.key != s.key).collect();
-                        if !others.iter().any(|o| o.key == of) {
-                            of = others.first().map(|o| o.key.clone()).unwrap_or_default();
-                        }
-                        let name = others.iter().find(|o| o.key == of).map_or(String::new(), |o| format!("of {}", o.name));
-                        egui::ComboBox::from_id_salt(("of", &s.key))
-                            .selected_text(name)
+                    let mut edited = false;
+                    ui.add_enabled_ui(!split_pending, |ui| {
+                        egui::ComboBox::from_id_salt(("mode", &s.key))
+                            .selected_text(modes.iter().find(|m| m.0 == mode).map_or("Own wallpaper", |m| m.1))
                             .show_ui(ui, |ui| {
-                                for o in &others {
-                                    ui.selectable_value(&mut of, o.key.clone(), format!("of {}", o.name));
+                                for (v, n) in modes {
+                                    if ui.selectable_value(&mut mode, v.to_string(), n).changed() {
+                                        edited = true;
+                                    }
                                 }
                             })
                             .response
                             .labelled_by(l.id);
+                    });
+                    if mode == "own" {
+                        ui.label("");
+                    } else {
+                        let others: Vec<&model::ScreenStatus> = screens.iter().filter(|o| o.key != s.key).collect();
+                        if edited && !others.iter().any(|o| o.key == of) {
+                            of = others.first().map(|o| o.key.clone()).unwrap_or_default();
+                        }
+                        let name = others
+                            .iter()
+                            .find(|o| o.key == of)
+                            .map(|o| format!("of {}", o.name))
+                            .unwrap_or_else(|| if of.is_empty() { String::new() } else { format!("of {of}") });
+                        ui.add_enabled_ui(!split_pending, |ui| {
+                            egui::ComboBox::from_id_salt(("of", &s.key))
+                                .selected_text(name)
+                                .show_ui(ui, |ui| {
+                                    for o in &others {
+                                        if ui.selectable_value(&mut of, o.key.clone(), format!("of {}", o.name)).changed() {
+                                            edited = true;
+                                        }
+                                    }
+                                })
+                                .response
+                                .labelled_by(l.id);
+                        });
                     }
-                    if (mode.clone(), of.clone()) != before {
+                    if edited && !split_pending && (mode.clone(), of.clone()) != before {
                         model::set_display(&mut self.settings.displays, &s.key, &mode, &of);
                     }
                 } else {
@@ -2790,13 +2806,15 @@ impl App {
                                     .update_while_editing(false);
                                 let r = ui.add(field).labelled_by(l.id);
                                 if r.changed() {
-                                    self.moving_split = Some((target.clone(), ((percent * 10.0).round() / 1000.0).clamp(split::MIN_POSITION, split::MAX_POSITION)));
+                                    self.moving_split = Some((target.clone(), (percent / 100.0).clamp(split::MIN_POSITION, split::MAX_POSITION)));
                                 }
                                 if !r.dragged()
                                     && let Some((_, position)) = self.moving_split.take_if(|m| m.0 == target)
-                                    && position != line.position
                                 {
-                                    edit = Some((at.clone(), Edit::Move(position)));
+                                    let position = ((position * 1000.0).round() / 1000.0).clamp(split::MIN_POSITION, split::MAX_POSITION);
+                                    if (position - line.position).abs() > 1e-9 {
+                                        edit = Some((at.clone(), Edit::Move(position)));
+                                    }
                                 }
                                 if ui.small_button("Remove").on_hover_text("Joins the regions on both sides of this line, and removes the lines inside them").clicked() {
                                     edit = Some((at, Edit::Remove));
@@ -3877,10 +3895,91 @@ esac
         }
         assert!(app.settings.displays.is_null() && app.pending.is_none());
 
-        // A line that was let go is moved in the settings and by the daemon.
-        app.moving_split = Some(("DP-1/R".into(), 0.4));
+        // A line that was let go is moved in the settings (rounded to 0.1%) and by the daemon.
+        app.moving_split = Some(("DP-1/R".into(), 0.4004));
         show(&mut app);
         assert_eq!(app.settings.displays["Acme UW"]["split"]["second"]["position"], 0.4);
         assert!(app.moving_split.is_none() && app.pending.is_some());
+
+        // Closing settings clears any in-progress split drag.
+        app.moving_split = Some(("DP-1/R".into(), 0.55));
+        app.toggle_settings(&ctx, false);
+        assert!(app.moving_split.is_none());
+    }
+
+    #[test]
+    fn adding_a_split_line_preserves_shifted_of_targets_across_the_same_frame() {
+        let mut app = App::with_cli(PathBuf::from("/nonexistent/rust-lwpe"));
+        let status = r#"{"screens":[
+            {"name":"DP-1#1","key":"Acme UW#1","physical_name":"DP-1","physical_key":"Acme UW","region":1,"mode":"own","anchor":"DP-1#1","size":[1920,1080],"split":{"cols":2,"rows":1}},
+            {"name":"DP-1#2","key":"Acme UW#2","physical_name":"DP-1","physical_key":"Acme UW","region":2,"mode":"own","anchor":"DP-1#2","size":[1920,1080],"split":{"cols":2,"rows":1}},
+            {"name":"DP-2","key":"Acme B","physical_name":"DP-2","physical_key":"Acme B","mode":"duplicate","of":"Acme UW#2","anchor":"DP-1#2","size":[1920,1080]}
+        ]}"#;
+        app.status = model::parse_status(Some(status));
+        app.settings.displays = serde_json::json!({
+            "Acme UW": {"mode": "own", "split": {"cols": 2, "rows": 1}},
+            "Acme UW#2": {"mode": "own", "muted": true},
+            "Acme B": {"mode": "duplicate", "of": "Acme UW#2"}
+        });
+        let ctx = egui::Context::default();
+        ctx.memory_mut(|m| m.set_everything_is_visible(true));
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, 1200.0));
+
+        // Simulate adding a split line to DP-1#1 (shifting Acme UW#2 -> Acme UW#3) while screens is still the stale pre-edit snapshot.
+        let s0 = app.status.screens[0].clone();
+        model::edit_display_split(&mut app.settings.displays, &s0, &Target::Region(0), &Edit::Add(Direction::Horizontal, 0.5)).unwrap();
+        assert_eq!(app.settings.displays["Acme B"]["of"], "Acme UW#3");
+        let (_tx, rx) = std::sync::mpsc::channel();
+        app.pending = Some(rx);
+
+        for _ in 0..3 {
+            let _ = ctx.run(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| app.displays_ui(ui, ctx));
+            });
+        }
+        // Rendering displays_ui against the stale screens snapshot must NOT overwrite Acme B's shifted `of` target.
+        assert_eq!(app.settings.displays["Acme B"]["of"], "Acme UW#3");
+        assert_eq!(app.settings.displays["Acme B"]["mode"], "duplicate");
+
+        // Even once pending clears (before screens refreshes), passive rendering must not overwrite `of`.
+        app.pending = None;
+        let _ = ctx.run(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| app.displays_ui(ui, ctx));
+        });
+        assert_eq!(app.settings.displays["Acme B"]["of"], "Acme UW#3");
+
+        // Also click the live "Remove" button inside displays_ui so split_ui mutates displays and queues cmds
+        // on the exact same frame the grid iterates the stale pre-edit screens snapshot (2 -> 1 shifts of -> "Acme UW").
+        let mut app2 = App::with_cli(PathBuf::from("/nonexistent/rust-lwpe"));
+        app2.status = model::parse_status(Some(status));
+        app2.settings.displays = serde_json::json!({
+            "Acme UW": {"mode": "own", "split": {"cols": 2, "rows": 1}},
+            "Acme UW#2": {"mode": "own", "muted": true},
+            "Acme B": {"mode": "duplicate", "of": "Acme UW#2"}
+        });
+        let ctx2 = egui::Context::default();
+        ctx2.memory_mut(|m| m.set_everything_is_visible(true));
+        let mut remove_pos = None;
+        for _ in 0..2 {
+            let out = ctx2.run(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| app2.displays_ui(ui, ctx));
+            });
+            remove_pos = painted_texts(&out.shapes).into_iter().find(|t| t.0 == "Remove").map(|t| t.1.center());
+        }
+        let pos = remove_pos.expect("Remove button should be painted");
+        let click = egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
+            ],
+            ..Default::default()
+        };
+        let _ = ctx2.run(click, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| app2.displays_ui(ui, ctx));
+        });
+        assert_eq!(app2.settings.displays["Acme B"]["of"], "Acme UW");
+        assert!(app2.pending.is_some());
     }
 }

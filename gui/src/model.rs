@@ -149,10 +149,31 @@ pub fn physical_name(s: &ScreenStatus) -> &str {
 
 /// Edits the split of the monitor that `s` is on, and moves its regions' entries to their new numbers as the daemon does.
 pub fn edit_display_split(displays: &mut Value, s: &ScreenStatus, target: &Target, edit: &Edit) -> Result<(), String> {
-    let (key, before) = (physical_key(s), display_split(displays, s));
+    let (key, name, before) = (physical_key(s), physical_name(s), display_split(displays, s));
     let (split, moved) = before.edit(target, edit)?;
-    let follows = |i: usize| displays.get(format!("{key}#{}", i + 1))?.get("of")?.as_str().map(str::to_string);
-    if let Some(r) = Renumber::new(key, physical_name(s), &before, moved, follows) {
+    let suffix = format!(" ({name})");
+    let plain = key.strip_suffix(suffix.as_str()).unwrap_or(key);
+    let mut forms = vec![key.to_string()];
+    for form in [plain.to_string(), format!("{plain}{suffix}")] {
+        if !forms.contains(&form) {
+            forms.push(form);
+        }
+    }
+    let follows = |i: usize| {
+        forms
+            .iter()
+            .find_map(|f| {
+                let e = displays.get(format!("{f}#{}", i + 1))?;
+                let of = e.get("of").and_then(Value::as_str).map(str::to_string);
+                match (e.get("mode").and_then(Value::as_str)?, of) {
+                    ("own", _) => Some(None),
+                    ("duplicate" | "extend", Some(of)) => Some(Some(of)),
+                    _ => None,
+                }
+            })
+            .flatten()
+    };
+    if let Some(r) = Renumber::new(key, name, &before, moved, follows) {
         r.displays(displays);
     }
     if !displays.is_object() {
@@ -1449,8 +1470,39 @@ mod tests {
         let before = d.clone();
         assert!(edit_display_split(&mut d, &s, &Target::Region(7), &Edit::Remove).is_err());
         assert_eq!(d, before);
+        set_display_muted(&mut d, "Acme UW#1", "own", "", true);
         edit_display_split(&mut d, &s, &Target::Monitor, &Edit::Set(Split::unsplit())).unwrap();
         assert_eq!(d["Acme UW"], json!({"mode": "own", "muted": true}));
+        assert!(d.get("Acme UW#1").is_none() && d.get("Acme UW#3").is_none());
+    }
+
+    #[test]
+    fn edit_display_split_matches_daemon_follows_lookup_on_alternate_key_forms() {
+        let grid = Split::Grid { cols: 2, rows: 1 };
+        let status = json!({"screens": [
+            {"name": "DP-1#1", "key": "Acme UW#1", "physical_name": "DP-1", "physical_key": "Acme UW", "split": grid.to_json(), "region": 1, "mode": "duplicate", "of": "Acme UW#2", "anchor": "DP-1#2"}
+        ]});
+        let s = parse_status(Some(&status.to_string())).screens.remove(0);
+
+        // #1 is stored under the alternate suffixed key form and follows #2; #2 is muted.
+        let mut d = json!({
+            "Acme UW": {"mode": "own", "split": grid.to_json()},
+            "Acme UW (DP-1)#1": {"mode": "duplicate", "of": "Acme UW#2", "flip": true},
+            "Acme UW#2": {"mode": "own", "muted": true}
+        });
+        edit_display_split(&mut d, &s, &Target::Path(vec![]), &Edit::Remove).unwrap();
+        // Because #1 followed #2 (found via the alternate key form), #2's entry promotes to Acme UW.
+        assert_eq!(d, json!({"Acme UW": {"mode": "own", "muted": true}}));
+
+        // An entry with mode="own" and a stray "of" field is NOT treated as following #2,
+        // so #1 (unmuted) wins over #2 (muted), and the stray self-referencing "of" is stripped.
+        let mut d_own = json!({
+            "Acme UW": {"mode": "own", "split": grid.to_json()},
+            "Acme UW#1": {"mode": "own", "of": "Acme UW#2"},
+            "Acme UW#2": {"mode": "own", "muted": true}
+        });
+        edit_display_split(&mut d_own, &s, &Target::Path(vec![]), &Edit::Remove).unwrap();
+        assert_eq!(d_own, json!({"Acme UW": {"mode": "own"}}));
     }
 
     #[test]

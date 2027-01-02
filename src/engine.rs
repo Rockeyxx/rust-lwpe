@@ -723,6 +723,42 @@ fn apply_split_map(splits: &mut HashMap<String, Split>, phys_key: &str, info: &S
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn renumber_state(
+    output: u32,
+    r: &Renumber,
+    saved: &mut HashMap<String, String>,
+    playlists: &mut HashMap<String, String>,
+    displays: &mut HashMap<String, Mode>,
+    flips: &mut HashMap<String, bool>,
+    muted_screens: &mut HashMap<String, bool>,
+    logon_done: &mut HashSet<(String, String)>,
+    region_ids: &mut HashMap<(u32, usize), u32>,
+) {
+    r.entries(saved);
+    r.entries(playlists);
+    r.entries(displays);
+    r.entries(flips);
+    r.entries(muted_screens);
+    if r.joins_all() && !displays.contains_key(r.monitor_key()) {
+        displays.insert(r.monitor_key().to_string(), Mode::Own);
+    }
+    for (key, mode) in displays.iter_mut() {
+        if let Mode::Duplicate(of) | Mode::Extend(of) = mode
+            && let Some(new) = r.rename(of)
+        {
+            if new == *key {
+                *mode = Mode::Own;
+                flips.remove(key);
+            } else {
+                *of = new;
+            }
+        }
+    }
+    *logon_done = logon_done.drain().map(|(key, list)| (r.rename(&key).unwrap_or(key), list)).collect();
+    *region_ids = region_ids.drain().filter_map(|((out, i), id)| Some(((out, if out == output { r.index(i)? } else { i }), id))).collect();
+}
+
 /// A web wallpaper without helpers has nothing to render: `composite_output` draws its screens black.
 fn should_render_picture(has_picture: bool, has_wallpaper: bool, web: bool) -> bool {
     !web && (!has_picture || has_wallpaper)
@@ -2320,6 +2356,21 @@ impl Engine {
                     state_changed = true;
                 }
             }
+            if !self.muted_screens.contains_key(&r1_key)
+                && let Some(&v) = screens::lookup(&self.muted_screens, &key, info)
+            {
+                self.muted_screens.insert(r1_key.clone(), v);
+            }
+            if !self.displays.contains_key(&r1_key)
+                && let Some(v) = screens::lookup(&self.displays, &key, info).cloned()
+            {
+                self.displays.insert(r1_key.clone(), v);
+            }
+            if !self.flips.contains_key(&r1_key)
+                && let Some(&v) = screens::lookup(&self.flips, &key, info)
+            {
+                self.flips.insert(r1_key.clone(), v);
+            }
         }
         apply_split_map(&mut self.splits, &key, info, split.clone());
         self.regroup()?;
@@ -2328,24 +2379,17 @@ impl Engine {
 
     /// Give the regions of `output` their new numbers. They keep their ids, so what they show plays on.
     fn renumber_regions(&mut self, output: u32, r: &Renumber) {
-        r.entries(&mut self.saved);
-        r.entries(&mut self.playlists);
-        r.entries(&mut self.displays);
-        r.entries(&mut self.flips);
-        r.entries(&mut self.muted_screens);
-        for (key, mode) in &mut self.displays {
-            if let Mode::Duplicate(of) | Mode::Extend(of) = mode
-                && let Some(new) = r.rename(of)
-            {
-                if new == *key {
-                    *mode = Mode::Own;
-                } else {
-                    *of = new;
-                }
-            }
-        }
-        self.logon_done = self.logon_done.drain().map(|(key, list)| (r.rename(&key).unwrap_or(key), list)).collect();
-        self.region_ids = self.region_ids.drain().filter_map(|((out, i), id)| Some(((out, if out == output { r.index(i)? } else { i }), id))).collect();
+        renumber_state(
+            output,
+            r,
+            &mut self.saved,
+            &mut self.playlists,
+            &mut self.displays,
+            &mut self.flips,
+            &mut self.muted_screens,
+            &mut self.logon_done,
+            &mut self.region_ids,
+        );
     }
 
     /// Advance to the next wallpaper in the active playlist, or in the supported Workshop library.
@@ -3819,6 +3863,59 @@ mod tests {
         assert!(!should_render_picture(true, false, false));
         // drawn straight into the swapchain, a split's dead web cell would cover the other cells
         assert!(!should_render_picture(false, true, true));
+    }
+
+    #[test]
+    fn renumber_state_migrates_unsplit_resplit_and_clears_flip_on_self_follow() {
+        let grid2 = Split::Grid { cols: 2, rows: 1 };
+        let mut saved = HashMap::from([
+            ("Acme UW#1".into(), "wp1".into()),
+            ("Acme UW#2".into(), "wp2".into()),
+            ("Acme B".into(), "other".into()),
+        ]);
+        let mut playlists = HashMap::from([("Acme UW#2".into(), "Night".into())]);
+        let mut displays = HashMap::from([
+            ("Acme UW#1".into(), Mode::Duplicate("Acme UW#2".into())),
+            ("Acme UW#2".into(), Mode::Own),
+            ("Acme B".into(), Mode::Extend("Acme UW#1".into())),
+        ]);
+        let mut flips = HashMap::from([("Acme UW#1".into(), true)]);
+        let mut muted = HashMap::from([("Acme UW#2".into(), true)]);
+        let mut logon_done = HashSet::from([("Acme UW#2".into(), "Night".into())]);
+        let mut region_ids = HashMap::from([((1, 0), 100), ((1, 1), 101), ((2, 0), 200)]);
+
+        // 2 -> 1: #1 follows #2, so #2 promotes to Acme UW, all stale #1/#2 entries are purged, and Acme B follows Acme UW.
+        let r_down = Renumber::new("Acme UW", "DP-1", &grid2, crate::split::Moved::Removed { first: 0, count: 2 }, |i| (i == 0).then(|| "Acme UW#2".into())).unwrap();
+        renumber_state(1, &r_down, &mut saved, &mut playlists, &mut displays, &mut flips, &mut muted, &mut logon_done, &mut region_ids);
+        assert_eq!(saved, HashMap::from([("Acme UW".into(), "wp2".into()), ("Acme B".into(), "other".into())]));
+        assert_eq!(playlists, HashMap::from([("Acme UW".into(), "Night".into())]));
+        assert_eq!(displays, HashMap::from([("Acme UW".into(), Mode::Own), ("Acme B".into(), Mode::Extend("Acme UW".into()))]));
+        assert!(flips.is_empty());
+        assert_eq!(muted, HashMap::from([("Acme UW".into(), true)]));
+        assert_eq!(logon_done, HashSet::from([("Acme UW".into(), "Night".into())]));
+        assert_eq!(region_ids, HashMap::from([((2, 0), 200)]));
+
+        // 2 -> 1 -> 2 round-trip: Acme UW moves into Acme UW#1, Acme UW#2 is fresh, and Acme B follows Acme UW#1.
+        let r_up = Renumber::new("Acme UW", "DP-1", &Split::unsplit(), crate::split::Moved::Added { region: 0 }, |_| None).unwrap();
+        renumber_state(1, &r_up, &mut saved, &mut playlists, &mut displays, &mut flips, &mut muted, &mut logon_done, &mut region_ids);
+        assert_eq!(saved, HashMap::from([("Acme UW#1".into(), "wp2".into()), ("Acme B".into(), "other".into())]));
+        assert_eq!(playlists, HashMap::from([("Acme UW#1".into(), "Night".into())]));
+        assert_eq!(displays, HashMap::from([("Acme UW#1".into(), Mode::Own), ("Acme B".into(), Mode::Extend("Acme UW#1".into()))]));
+        assert!(flips.is_empty());
+        assert_eq!(muted, HashMap::from([("Acme UW#1".into(), true)]));
+        assert_eq!(logon_done, HashSet::from([("Acme UW#1".into(), "Night".into())]));
+
+        // Self-follow collapse on 3 -> 2 clears stale flip entry as well as collapsing to Mode::Own.
+        let grid3 = Split::Grid { cols: 3, rows: 1 };
+        let mut d_loop = HashMap::from([
+            ("Acme UW#1".into(), Mode::Duplicate("Acme UW#2".into())),
+            ("Acme UW#2".into(), Mode::Extend("Acme UW#1".into())),
+        ]);
+        let mut f_loop = HashMap::from([("Acme UW#1".into(), true)]);
+        let r_collapse = Renumber::new("Acme UW", "DP-1", &grid3, crate::split::Moved::Removed { first: 0, count: 2 }, |i| ["Acme UW#2", "Acme UW#1"].get(i).map(|s| s.to_string())).unwrap();
+        renumber_state(1, &r_collapse, &mut HashMap::new(), &mut HashMap::new(), &mut d_loop, &mut f_loop, &mut HashMap::new(), &mut HashSet::new(), &mut HashMap::new());
+        assert_eq!(d_loop, HashMap::from([("Acme UW#1".into(), Mode::Own)]));
+        assert!(f_loop.is_empty());
     }
 
     #[test]
