@@ -1737,6 +1737,7 @@ impl Engine {
         }
         let mut format_changed = false;
         let mut hdr_sync_needed = false;
+        let mut recreated = false;
         let want_transparent = has_web && has_non_web;
         let transparent_changed = self.screens.get(&output_id).is_some_and(|sc| sc.transparent != want_transparent);
         let now = Instant::now();
@@ -1759,6 +1760,7 @@ impl Engine {
                 let old_fallback = sc.hdr_fallback;
                 if sc.try_recreate_with_options(gpu, output_id, (ext[0], ext[1]), want_transparent, want_hdr, hdr_params)? {
                     sc.dirty = true;
+                    recreated = true;
                     format_changed = sc.swapchain_state() != old_state;
                     let newly_fell_back = !old_fallback && sc.hdr_fallback;
                     let cleared_fallback = retrying_opaque_hdr && !sc.hdr_fallback;
@@ -1770,6 +1772,9 @@ impl Engine {
             self.sync_hdr_states()?;
         } else if format_changed {
             self.rebuild_group_renderers_for_output(output_id)?;
+        }
+        if recreated {
+            self.refit_groups_on(&HashSet::from([output_id]))?;
         }
         let Some(sc) = self.screens.get(&output_id) else { return Ok(()) };
         self.wl.show(&sc.surface)?;
@@ -2168,19 +2173,13 @@ impl Engine {
                 self.groups[gi].w.dirty = true;
                 self.mark_group_outputs_dirty(gi);
             }
-            if !recreated_outputs.is_empty()
-                && self.groups[gi].group.members.iter().any(|m| self.region_output_id(m.0).is_some_and(|o| recreated_outputs.contains(&o)))
-            {
-                self.groups[gi].w.dirty = true;
-                self.mark_group_outputs_dirty(gi);
-            }
             if let Some((format, swapchain_hdr)) = self.group_swapchain_state(&self.groups[gi].group, self.groups[gi].picture.is_some())
                 && (self.groups[gi].w.renderer.format() != format || self.groups[gi].w.renderer.swapchain_hdr() != swapchain_hdr)
             {
                 self.rebuild_group_renderer(gi, format, swapchain_hdr)?;
             }
         }
-        Ok(())
+        self.refit_groups_on(&recreated_outputs)
     }
 
     fn handle_hdr_surface_lost(&mut self, output_id: u32) -> R<()> {
@@ -2254,6 +2253,19 @@ impl Engine {
             }
         }
         run.w.renderer.final_layout = if run.picture.is_some() { vk::ImageLayout::TRANSFER_SRC_OPTIMAL } else { vk::ImageLayout::PRESENT_SRC_KHR };
+        Ok(())
+    }
+
+    /// Fits and redraws the groups on `outputs`, whose swapchains were just recreated. A failed recreate leaves its
+    /// groups alone until the retry works, so a GPU out of memory is not asked for a larger picture as well.
+    fn refit_groups_on(&mut self, outputs: &HashSet<u32>) -> R<()> {
+        for gi in 0..self.groups.len() {
+            if self.groups[gi].group.members.iter().any(|m| self.region_output_id(m.0).is_some_and(|o| outputs.contains(&o))) {
+                self.fit_picture(gi)?;
+                self.groups[gi].w.dirty = true;
+                self.mark_group_outputs_dirty(gi);
+            }
+        }
         Ok(())
     }
 
@@ -3616,7 +3628,7 @@ impl Engine {
                 ([size.0, size.1] != sc.extent() && size.0 > 0 && size.1 > 0).then_some((id, size))
             })
             .collect();
-        let mut resized_outputs = Vec::new();
+        let mut resized_outputs = HashSet::new();
         let mut format_changed = Vec::new();
         let mut any_resize_fallback = false;
         let want_resize = if to_resize.is_empty() { HashMap::new() } else { self.resolved_hdr_outputs() };
@@ -3631,6 +3643,7 @@ impl Engine {
                 sc.recreate_backoff.reset();
                 if sc.try_recreate_with_options(gpu, id, size, transparent, want_hdr, hdr_params)? {
                     sc.dirty = true;
+                    resized_outputs.insert(id);
                     if sc.swapchain_state() != old_state {
                         format_changed.push(id);
                     }
@@ -3638,8 +3651,6 @@ impl Engine {
                         any_resize_fallback = true;
                     }
                 }
-                // Also after a failure: `extent` is already the new size, and the retry in `sync_hdr_states` does not refit pictures.
-                resized_outputs.push(id);
             }
         }
         if any_resize_fallback {
@@ -3649,20 +3660,7 @@ impl Engine {
                 self.rebuild_group_renderers_for_output(id)?;
             }
         }
-        if !resized_outputs.is_empty() {
-            let affected: Vec<usize> = self
-                .groups
-                .iter()
-                .enumerate()
-                .filter(|(_, g)| g.group.members.iter().any(|m| self.region_output_id(m.0).is_some_and(|o| resized_outputs.contains(&o))))
-                .map(|(i, _)| i)
-                .collect();
-            for gi in affected {
-                self.fit_picture(gi)?;
-                self.groups[gi].w.dirty = true;
-                self.mark_group_outputs_dirty(gi);
-            }
-        }
+        self.refit_groups_on(&resized_outputs)?;
         if std::mem::take(&mut self.wl.state.pointer_moved)
             && let (Some(on), Some(p)) = (self.wl.state.pointer_on, self.wl.state.pointer)
             && let Some(sc) = self.screens.get(&on)
@@ -5593,7 +5591,7 @@ mod tests {
     }
 
     #[test]
-    fn double_failure_preserves_hdr_fallback_state_and_does_not_downgrade_peers() {
+    fn only_a_completed_sdr_fallback_downgrades_hdr_peers() {
         use scene::PostProcessing::DisplayHdr;
         let groups = vec![vec![1, 2]];
 
