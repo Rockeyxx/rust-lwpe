@@ -1480,9 +1480,13 @@ fn parse_split_cmd(line: &str) -> Result<(Edit, &str), String> {
 }
 
 fn split_displays(displays: &mut Value, change: &SplitChange) {
-    if let Some(r) = &change.renumber {
+    let on_disk = crate::split::lookup_display_split(displays, &change.key, &change.output).unwrap_or_default();
+    if on_disk != change.split
+        && let Some(r) = &change.renumber
+    {
         r.displays(displays);
     }
+    crate::split::clear_alias_splits(displays, &change.key, &change.output);
     crate::screens::write_display_split(displays, &change.key, &change.split);
 }
 
@@ -1856,7 +1860,7 @@ mod tests {
             let (name, at) = crate::split::Target::parse(target).unwrap();
             let (split, moved) = before.edit(&at, &edit).unwrap();
             let renumber = crate::split::Renumber::new("Acme UW", name, before, moved, |_| None);
-            split_displays(&mut d, &SplitChange { key: "Acme UW".into(), split: split.clone(), renumber, state_changed: false });
+            split_displays(&mut d, &SplitChange { key: "Acme UW".into(), output: name.into(), split: split.clone(), renumber, state_changed: false });
             (split, d.clone())
         };
         let (split, d1) = run(&grid, "split h 0.3 DP-1#1");
@@ -1865,6 +1869,10 @@ mod tests {
             "Acme UW#3": {"mode": "own", "muted": true},
             "Acme M": {"mode": "duplicate", "of": "Acme UW#3"}
         }));
+        // Re-applying the same SplitChange after settings.json already holds the new split (e.g. GUI saved early)
+        // must NOT renumber a second time.
+        let (_, d1_dup) = run(&grid, "split h 0.3 DP-1#1");
+        assert_eq!(d1_dup, d1);
         // Without the line it is the grid it was, saved as one.
         let (split, d2) = run(&split, "split remove DP-1#2");
         assert_eq!(split, grid);

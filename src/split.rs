@@ -247,6 +247,7 @@ impl Split {
             let moved = match (self.is_active(), split.is_active()) {
                 (false, true) => Moved::Added { region: 0 },
                 (true, false) => Moved::Removed { first: 0, count: self.regions() },
+                (true, true) if self.regions() != split.regions() => Moved::Resized { regions: split.regions() },
                 _ => Moved::Kept,
             };
             return Ok((split.clone(), moved));
@@ -430,6 +431,8 @@ pub enum Moved {
     Added { region: usize },
     /// `count` regions from `first` on became one.
     Removed { first: usize, count: usize },
+    /// Replaced the whole split with `regions` regions (e.g. shrinking `2x2` to `2x1` or growing `2x1` to `2x2`).
+    Resized { regions: usize },
 }
 
 /// Moves what is saved for a monitor's regions, under `<monitor key>#<number>`, to their new numbers.
@@ -447,11 +450,12 @@ impl Renumber {
     /// which key a region duplicates or extends.
     pub fn new(key: &str, output: &str, before: &Split, moved: Moved, follows: impl Fn(usize) -> Option<String>) -> Option<Self> {
         let regions = before.regions();
-        let mut new = Renumber { keys: key_forms(key, output), regions, moved, keep: 0 };
+        let mut new = Renumber { keys: owned_key_forms(key, output), regions, moved, keep: 0 };
         match moved {
             Moved::Kept => return None,
             Moved::Removed { count, .. } if regions <= 1 || count == 0 => return None,
-            Moved::Added { .. } => {}
+            Moved::Resized { regions: next } if next <= 1 || regions <= 1 => return None,
+            Moved::Added { .. } | Moved::Resized { .. } => {}
             Moved::Removed { first, count } => {
                 let joined = first..first + count;
                 // One that shows another's wallpaper has none of its own to keep.
@@ -488,7 +492,7 @@ impl Renumber {
         format!("{}#{}", self.keys[0], index + 1)
     }
 
-    /// The new number of region `index`, from 0. None when it was joined into another or became unsplit.
+    /// The new number of region `index`, from 0. None when it was joined into another, dropped, or became unsplit.
     pub fn index(&self, index: usize) -> Option<usize> {
         if self.joins_all() {
             return None;
@@ -497,6 +501,7 @@ impl Renumber {
             Moved::Removed { first, count } if (first..first + count).contains(&index) => (index == self.keep).then_some(first),
             Moved::Removed { first, count } if index > first => Some(index + 1 - count),
             Moved::Added { region } if index > region => Some(index + 1),
+            Moved::Resized { regions } => (index < self.regions.min(regions)).then_some(index),
             _ => Some(index),
         }
     }
@@ -591,15 +596,50 @@ impl Renumber {
     }
 }
 
+/// All forms a monitor's entry may be read from, in lookup order: `key`, `plain`, `plain (<output>)`.
+pub fn lookup_key_forms(key: &str, output: &str) -> Vec<String> {
+    if output.is_empty() {
+        return vec![key.to_string()];
+    }
+    let suffix = format!(" ({output})");
+    let plain = key.strip_suffix(suffix.as_str()).unwrap_or(key);
+    let mut forms = vec![key.to_string()];
+    for form in [plain.to_string(), format!("{plain}{suffix}")] {
+        if !forms.contains(&form) {
+            forms.push(form);
+        }
+    }
+    forms
+}
+
 /// A monitor's key with any other form that belongs exclusively to it, in lookup order.
 /// When `key` already carries ` (<output>)`, twin monitors share the same make and model,
 /// so the bare plain key belongs to no single twin and must not be migrated or deleted.
-fn key_forms(key: &str, output: &str) -> Vec<String> {
+pub fn owned_key_forms(key: &str, output: &str) -> Vec<String> {
     let suffix = format!(" ({output})");
     if output.is_empty() || key.ends_with(&suffix) {
         vec![key.to_string()]
     } else {
         vec![key.to_string(), format!("{key}{suffix}")]
+    }
+}
+
+/// Reads the saved split for monitor `(key, output)` from `displays` JSON using the daemon's lookup order.
+pub fn lookup_display_split(displays: &Value, key: &str, output: &str) -> Option<Split> {
+    lookup_key_forms(key, output)
+        .into_iter()
+        .find_map(|form| displays.get(&form)?.get("split").and_then(Split::from_json))
+}
+
+/// Removes `"split"` from any owned alias entry of `(key, output)` so an old alias split cannot resurrect.
+pub fn clear_alias_splits(displays: &mut Value, key: &str, output: &str) {
+    let Some(map) = displays.as_object_mut() else { return };
+    for form in owned_key_forms(key, output) {
+        if form != key
+            && let Some(obj) = map.get_mut(&form).and_then(Value::as_object_mut)
+        {
+            obj.remove("split");
+        }
     }
 }
 
@@ -759,7 +799,9 @@ mod tests {
         assert_eq!(edit(&two, "DP-1", "off").unwrap(), (Split::unsplit(), Moved::Removed { first: 0, count: 3 }));
         assert_eq!(edit(&Split::unsplit(), "DP-1", "off").unwrap(), (Split::unsplit(), Moved::Kept));
         assert_eq!(edit(&Split::unsplit(), "DP-1", "2x2").unwrap(), (Split::Grid { cols: 2, rows: 2 }, Moved::Added { region: 0 }));
-        assert_eq!(edit(&two, "DP-1", "2x2").unwrap(), (Split::Grid { cols: 2, rows: 2 }, Moved::Kept));
+        assert_eq!(edit(&two, "DP-1", "2x2").unwrap(), (Split::Grid { cols: 2, rows: 2 }, Moved::Resized { regions: 4 }));
+        assert_eq!(edit(&Split::Grid { cols: 2, rows: 2 }, "DP-1", "2x1").unwrap(), (Split::Grid { cols: 2, rows: 1 }, Moved::Resized { regions: 2 }));
+        assert_eq!(edit(&Split::Grid { cols: 2, rows: 1 }, "DP-1", "1x2").unwrap(), (Split::Grid { cols: 1, rows: 2 }, Moved::Kept));
 
         for (split, target, words) in [
             (&two, "DP-1", "v 0.5"),
@@ -1001,5 +1043,65 @@ mod tests {
         let of = |i: usize| ["M#2", "M#1"].get(i).map(|s| s.to_string());
         Renumber::new("M", "DP-1", &grid, Moved::Removed { first: 0, count: 2 }, of).unwrap().displays(&mut d);
         assert_eq!(d, json!({"M#1": {"mode": "own"}, "N": {"mode": "extend", "of": "M#1"}}));
+    }
+
+    #[test]
+    fn grid_set_off_to_on_and_shrink_to_grow_purge_stale_regions_and_fix_followers() {
+        let g22 = Split::Grid { cols: 2, rows: 2 };
+        let g21 = Split::Grid { cols: 2, rows: 1 };
+
+        // Shrink 2x2 -> 2x1: #3 and #4 are purged; followers of #3/#4 re-point to #1; #1 following #3 collapses to Own.
+        let (_, moved_shrink) = g22.edit(&Target::Monitor, &Edit::Set(g21.clone())).unwrap();
+        assert_eq!(moved_shrink, Moved::Resized { regions: 2 });
+        let r_shrink = Renumber::new("M", "DP-1", &g22, moved_shrink, |_| None).unwrap();
+        let mut saved: HashMap<String, String> = [("M#1", "a"), ("M#2", "b"), ("M#3", "c"), ("M#4", "d"), ("N#3", "keep")]
+            .into_iter()
+            .map(|(k, v)| (k.into(), v.into()))
+            .collect();
+        r_shrink.entries(&mut saved);
+        assert_eq!(saved, HashMap::from([("M#1".into(), "a".into()), ("M#2".into(), "b".into()), ("N#3".into(), "keep".into())]));
+
+        let mut d = json!({
+            "M": {"mode": "own", "split": g22.to_json()},
+            "M#1": {"mode": "duplicate", "of": "M#3", "flip": true},
+            "M#2": {"mode": "extend", "of": "M#4"},
+            "M#3": {"mode": "own", "muted": true},
+            "M#4": {"mode": "own", "muted": true},
+            "N": {"mode": "duplicate", "of": "M#4"}
+        });
+        r_shrink.displays(&mut d);
+        assert_eq!(d, json!({
+            "M": {"mode": "own", "split": g22.to_json()},
+            "M#1": {"mode": "own"},
+            "M#2": {"mode": "extend", "of": "M#1"},
+            "N": {"mode": "duplicate", "of": "M#1"}
+        }));
+
+        // Grow 2x1 -> 2x2: even if stale #3/#4 were injected beforehand, growing purges them so #3/#4 start fresh.
+        saved.insert("M#3".into(), "stale_c".into());
+        d["M#4"] = json!({"mode": "own", "muted": true});
+        let (_, moved_grow) = g21.edit(&Target::Monitor, &Edit::Set(g22.clone())).unwrap();
+        assert_eq!(moved_grow, Moved::Resized { regions: 4 });
+        let r_grow = Renumber::new("M", "DP-1", &g21, moved_grow, |_| None).unwrap();
+        r_grow.entries(&mut saved);
+        assert_eq!(saved, HashMap::from([("M#1".into(), "a".into()), ("M#2".into(), "b".into()), ("N#3".into(), "keep".into())]));
+        r_grow.displays(&mut d);
+        assert!(d.get("M#3").is_none() && d.get("M#4").is_none());
+
+        // Off -> On via Set(unsplit) then Set(2x1): off promotes #1 -> M and purges #1..#4; on moves M -> #1 with fresh #2.
+        let (_, moved_off) = g22.edit(&Target::Monitor, &Edit::Set(Split::unsplit())).unwrap();
+        let r_off = Renumber::new("M", "DP-1", &g22, moved_off, |_| None).unwrap();
+        r_off.entries(&mut saved);
+        assert_eq!(saved, HashMap::from([("M".into(), "a".into()), ("N#3".into(), "keep".into())]));
+        r_off.displays(&mut d);
+        assert_eq!(d, json!({"M": {"mode": "own"}, "N": {"mode": "duplicate", "of": "M"}}));
+
+        saved.insert("M#2".into(), "ghost".into());
+        let (_, moved_on) = Split::unsplit().edit(&Target::Monitor, &Edit::Set(g21)).unwrap();
+        let r_on = Renumber::new("M", "DP-1", &Split::unsplit(), moved_on, |_| None).unwrap();
+        r_on.entries(&mut saved);
+        assert_eq!(saved, HashMap::from([("M#1".into(), "a".into()), ("N#3".into(), "keep".into())]));
+        r_on.displays(&mut d);
+        assert_eq!(d, json!({"M#1": {"mode": "own"}, "N": {"mode": "duplicate", "of": "M#1"}}));
     }
 }

@@ -133,9 +133,14 @@ pub fn can_flip_display(mode: &str) -> Result<(), &'static str> {
 
 /// How a monitor is split: as edited in settings, else as the daemon reports it.
 pub fn display_split(displays: &Value, s: &ScreenStatus) -> Split {
-    match displays.get(physical_key(s)) {
-        Some(entry) => entry.get("split").and_then(Split::from_json).unwrap_or_default(),
-        None => s.split.clone().unwrap_or_default(),
+    let (key, name) = (physical_key(s), physical_name(s));
+    if let Some(split) = split::lookup_display_split(displays, key, name) {
+        return split;
+    }
+    if displays.get(key).is_some() {
+        Split::unsplit()
+    } else {
+        s.split.clone().unwrap_or_default()
     }
 }
 
@@ -151,14 +156,7 @@ pub fn physical_name(s: &ScreenStatus) -> &str {
 pub fn edit_display_split(displays: &mut Value, s: &ScreenStatus, target: &Target, edit: &Edit) -> Result<(), String> {
     let (key, name, before) = (physical_key(s), physical_name(s), display_split(displays, s));
     let (split, moved) = before.edit(target, edit)?;
-    let suffix = format!(" ({name})");
-    let plain = key.strip_suffix(suffix.as_str()).unwrap_or(key);
-    let mut forms = vec![key.to_string()];
-    for form in [plain.to_string(), format!("{plain}{suffix}")] {
-        if !forms.contains(&form) {
-            forms.push(form);
-        }
-    }
+    let forms = split::lookup_key_forms(key, name);
     let follows = |i: usize| {
         forms
             .iter()
@@ -179,6 +177,7 @@ pub fn edit_display_split(displays: &mut Value, s: &ScreenStatus, target: &Targe
     if !displays.is_object() {
         *displays = json!({});
     }
+    split::clear_alias_splits(displays, key, name);
     let mut entry = displays.get(key).and_then(Value::as_object).cloned().unwrap_or_default();
     if !entry.contains_key("mode") {
         entry.insert("mode".into(), json!("own"));
@@ -1503,6 +1502,46 @@ mod tests {
         });
         edit_display_split(&mut d_own, &s, &Target::Path(vec![]), &Edit::Remove).unwrap();
         assert_eq!(d_own, json!({"Acme UW": {"mode": "own"}}));
+    }
+
+    #[test]
+    fn edit_display_split_uses_shared_lookup_and_clears_owned_alias_splits() {
+        let grid = Split::Grid { cols: 2, rows: 1 };
+        let s = ScreenStatus {
+            name: "DP-1".into(),
+            key: "Acme UW".into(),
+            physical_name: "DP-1".into(),
+            physical_key: "Acme UW".into(),
+            mode: "own".into(),
+            anchor: "DP-1".into(),
+            ..Default::default()
+        };
+        // Split saved under old suffixed alias is seen by display_split, and clearing it removes alias split so it cannot resurrect.
+        let mut d = json!({
+            "Acme UW (DP-1)": {"mode": "own", "split": grid.to_json()}
+        });
+        assert_eq!(display_split(&d, &s), grid);
+        edit_display_split(&mut d, &s, &Target::Monitor, &Edit::Set(Split::unsplit())).unwrap();
+        assert_eq!(display_split(&d, &s), Split::unsplit());
+        assert!(d["Acme UW (DP-1)"].get("split").is_none());
+
+        // Twin monitor ("Acme UW (DP-1)") must NOT clear bare "Acme UW" split shared with its twin.
+        let twin = ScreenStatus {
+            name: "DP-1".into(),
+            key: "Acme UW (DP-1)".into(),
+            physical_name: "DP-1".into(),
+            physical_key: "Acme UW (DP-1)".into(),
+            mode: "own".into(),
+            anchor: "DP-1".into(),
+            ..Default::default()
+        };
+        let mut d_twin = json!({
+            "Acme UW": {"mode": "own", "split": grid.to_json()},
+            "Acme UW (DP-1)": {"mode": "own", "split": grid.to_json()}
+        });
+        edit_display_split(&mut d_twin, &twin, &Target::Monitor, &Edit::Set(Split::Grid { cols: 3, rows: 1 })).unwrap();
+        assert_eq!(d_twin["Acme UW"]["split"], grid.to_json());
+        assert_eq!(d_twin["Acme UW (DP-1)"]["split"], Split::Grid { cols: 3, rows: 1 }.to_json());
     }
 
     #[test]

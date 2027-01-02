@@ -2273,7 +2273,7 @@ impl App {
             self.hotkeys_ui(ui);
             self.controls_ui(ui);
             ui.horizontal(|ui| {
-                save = ui.button("Save").clicked();
+                save = ui.add_enabled(self.pending.is_none(), egui::Button::new("Save")).clicked();
                 info_tip(ui, "Saving restarts the wallpaper if it is running, unless only keys changed.");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(egui::RichText::new(concat!("v", env!("CARGO_PKG_VERSION"))).small().weak());
@@ -2288,7 +2288,7 @@ impl App {
             let r = self.cli(&["autostart", if autostart { "on" } else { "off" }]).map(drop);
             self.report(r);
         }
-        if save {
+        if save && self.pending.is_none() {
             self.capturing_hotkey = None;
             self.moving_split = None;
             self.audio_sources_rx = None;
@@ -3981,5 +3981,31 @@ esac
         });
         assert_eq!(app2.settings.displays["Acme B"]["of"], "Acme UW");
         assert!(app2.pending.is_some());
+
+        // Clicking Save while a split command is pending must be disabled so settings cannot race ahead of the daemon.
+        app2.show_settings = true;
+        let ctx3 = egui::Context::default();
+        let tall = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, 2400.0));
+        let mut save_pos = None;
+        for _ in 0..3 {
+            let out = ctx3.run(egui::RawInput { screen_rect: Some(tall), ..Default::default() }, |ctx| {
+                app2.settings_window(ctx);
+            });
+            save_pos = painted_texts(&out.shapes).into_iter().find(|t| t.0 == "Save").map(|t| t.1.center());
+        }
+        let spos = save_pos.expect("Save button should be painted");
+        let click_save = egui::RawInput {
+            screen_rect: Some(tall),
+            events: vec![
+                egui::Event::PointerMoved(spos),
+                egui::Event::PointerButton { pos: spos, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+                egui::Event::PointerButton { pos: spos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
+            ],
+            ..Default::default()
+        };
+        let _ = ctx3.run(click_save, |ctx| {
+            app2.settings_window(ctx);
+        });
+        assert!(app2.show_settings, "Save must stay disabled while pending is Some");
     }
 }

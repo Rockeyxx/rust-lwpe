@@ -563,6 +563,7 @@ pub struct Engine {
 /// A monitor's new split, for the files that keep it.
 pub struct SplitChange {
     pub key: String,
+    pub output: String,
     pub split: Split,
     /// How what is saved for its regions moves.
     pub renumber: Option<Renumber>,
@@ -2373,8 +2374,9 @@ impl Engine {
             }
         }
         apply_split_map(&mut self.splits, &key, info, split.clone());
+        let output = info.name.clone();
         self.regroup()?;
-        Ok(SplitChange { key, split, renumber, state_changed })
+        Ok(SplitChange { key, output, split, renumber, state_changed })
     }
 
     /// Give the regions of `output` their new numbers. They keep their ids, so what they show plays on.
@@ -3916,6 +3918,27 @@ mod tests {
         renumber_state(1, &r_collapse, &mut HashMap::new(), &mut HashMap::new(), &mut d_loop, &mut f_loop, &mut HashMap::new(), &mut HashSet::new(), &mut HashMap::new());
         assert_eq!(d_loop, HashMap::from([("Acme UW#1".into(), Mode::Own)]));
         assert!(f_loop.is_empty());
+
+        // Grid shrink 2x2 -> 2x1 purges #3/#4, preserves #1/#2 region_ids, re-points followers to #1, and clears self-follow flip.
+        let grid22 = Split::Grid { cols: 2, rows: 2 };
+        let mut s_shrink = HashMap::from([("Acme UW#1".into(), "w1".into()), ("Acme UW#2".into(), "w2".into()), ("Acme UW#3".into(), "w3".into()), ("Acme UW#4".into(), "w4".into())]);
+        let mut pl_shrink = HashMap::from([("Acme UW#3".into(), "Old".into())]);
+        let mut d_shrink = HashMap::from([
+            ("Acme UW#1".into(), Mode::Duplicate("Acme UW#3".into())),
+            ("Acme UW#3".into(), Mode::Own),
+            ("Acme B".into(), Mode::Extend("Acme UW#4".into())),
+        ]);
+        let mut f_shrink = HashMap::from([("Acme UW#1".into(), true), ("Acme UW#4".into(), true)]);
+        let mut m_shrink = HashMap::from([("Acme UW#2".into(), true), ("Acme UW#3".into(), true)]);
+        let mut rids = HashMap::from([((1, 0), 100), ((1, 1), 101), ((1, 2), 102), ((1, 3), 103)]);
+        let r_shrink = Renumber::new("Acme UW", "DP-1", &grid22, crate::split::Moved::Resized { regions: 2 }, |_| None).unwrap();
+        renumber_state(1, &r_shrink, &mut s_shrink, &mut pl_shrink, &mut d_shrink, &mut f_shrink, &mut m_shrink, &mut HashSet::new(), &mut rids);
+        assert_eq!(s_shrink, HashMap::from([("Acme UW#1".into(), "w1".into()), ("Acme UW#2".into(), "w2".into())]));
+        assert!(pl_shrink.is_empty());
+        assert_eq!(d_shrink, HashMap::from([("Acme UW#1".into(), Mode::Own), ("Acme B".into(), Mode::Extend("Acme UW#1".into()))]));
+        assert!(f_shrink.is_empty());
+        assert_eq!(m_shrink, HashMap::from([("Acme UW#2".into(), true)]));
+        assert_eq!(rids, HashMap::from([((1, 0), 100), ((1, 1), 101)]));
     }
 
     #[test]
