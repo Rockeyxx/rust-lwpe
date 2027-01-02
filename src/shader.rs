@@ -3056,6 +3056,14 @@ mod tests {
     }
 
     #[test]
+    fn the_depth_prepass_writes_a_normal_only_where_one_is_read_and_known() {
+        for (normals, known) in [(false, false), (false, true), (true, false), (true, true)] {
+            let src = prepass_stage("#version 450\nvoid main() {}\n", PrepassOut { normals, alpha_test: false }, known);
+            assert_eq!(src.contains("lwpe_FragColor = vec4(lwpe_Octahedral(v_WorldNormal.xyz), 0.0, 1.0);"), normals && known, "{normals} {known}");
+        }
+    }
+
+    #[test]
     fn a_shader_keeps_its_own_cut_out_in_the_depth_prepass() {
         let dir = std::env::temp_dir().join(format!("rust_lwpe_prepass_{}", std::process::id()));
         std::fs::create_dir_all(dir.join("shaders")).unwrap();

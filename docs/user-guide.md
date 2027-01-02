@@ -313,7 +313,7 @@ Single-mip textures, pixel-art textures, sprite sheets, LUTs, masks, morph maps,
 | MSAA x4 | `"x4"` | 4x multisampled scene pass |
 | MSAA x8 | `"x8"` | 8x multisampled scene pass |
 
-If your GPU does not support the requested sample count for both color and depth attachments, rust-lwpe clamps it down to the highest supported level. The multisampled scene color target is resolved back to 1x before framebuffer snapshots, bloom, HDR bloom, color grading/LUTs, and mirror/extend copies; offscreen effect passes, bloom targets, shadow maps, video wallpapers, and web wallpapers stay 1x. Higher sample counts multiply VRAM used by the full-size scene color target (and depth buffer in 3D/perspective scenes) and increase GPU load, especially in HDR scenes (`R16G16B16A16_SFLOAT`) and at **MSAA x8**.
+If your GPU cannot draw and sample both color and depth images at the requested sample count, rust-lwpe clamps it down to the highest supported level. The multisampled scene color target is resolved back to 1x before framebuffer snapshots, bloom, HDR bloom, color grading/LUTs, and mirror/extend copies; offscreen effect passes, bloom targets, shadow maps, video wallpapers, and web wallpapers stay 1x. Higher sample counts multiply VRAM used by the full-size scene color target (and depth buffer in 3D/perspective scenes) and increase GPU load, especially in HDR scenes (`R16G16B16A16_SFLOAT`) and at **MSAA x8**.
 
 ## Shadows
 
@@ -340,7 +340,7 @@ Soft shadows (`"pcss": true`) apply percentage-closer soft shadow filtering (dis
 | High | `"high"` | half resolution, capped at 1280×720 (720×1280 portrait) | 4 slices, 5 steps |
 | Ultra | `"ultra"` | uncapped half resolution | 6 slices, 6 steps; adds a world-space normal prepass buffer for smoother shading |
 
-SSAO applies to lit 3D scenes only; 2D orthographic scenes ignore it and allocate no extra buffers. Because it adds a depth prepass and screen-space occlusion passes, Wallpaper Engine recommends a desktop graphics card when it is enabled. Changing this setting in the desktop app restarts a running daemon so active scenes reload with the updated shaders.
+SSAO applies to lit 3D scenes only; 2D orthographic scenes ignore it and allocate no extra buffers. Because it adds a depth prepass and screen-space occlusion passes, Wallpaper Engine recommends a desktop graphics card when it is enabled. Changing this setting in the desktop app restarts a running daemon so active scenes reload with the updated shaders. If the GPU has no memory for these buffers, the scene plays without ambient occlusion, and its materials read an empty scene depth until it is loaded again.
 
 ## Reflections
 

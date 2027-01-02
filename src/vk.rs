@@ -37,7 +37,7 @@ impl Msaa {
     }
 
     /// Clamps the requested sample count down to the largest supported bit in `supported`
-    /// (`limits.framebuffer_color_sample_counts & limits.framebuffer_depth_sample_counts`).
+    /// (what the GPU can both draw to and sample, for color and depth: `Gpu::msaa_sample_counts`).
     pub fn resolve_samples(self, supported: vk::SampleCountFlags) -> vk::SampleCountFlags {
         clamp_sample_count(self.count(), supported)
     }

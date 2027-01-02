@@ -320,10 +320,15 @@ fn in_depth_prepass(depth_cull: Option<(bool, bool, bool)>, blend: Blend, alpha_
     depth_cull.is_some_and(|(test, write, _)| test && write) && (alpha_test || blend == Blend::Opaque)
 }
 
-/// Whether a shader reads an image the frame draws after the depth prepass. Its holes may come from that image, and the
-/// prepass would cut them from the frame before.
-fn reads_later_image(slots: &[Option<TexRef>]) -> bool {
-    slots.iter().flatten().any(|s| matches!(s, TexRef::FullDepth | TexRef::Scratch(..) | TexRef::Named(..)))
+/// Whether a surface's holes may come from an image the frame draws after the depth prepass, which would cut them from the
+/// frame before. Wallpaper Engine's shaders take only colour from the framebuffer images, so those count only for a shader
+/// that `cuts` holes itself.
+fn holes_from_later_image(slots: &[Option<TexRef>], cuts: bool) -> bool {
+    slots.iter().flatten().any(|s| match s {
+        TexRef::FullDepth | TexRef::Scratch(..) | TexRef::Named(..) => true,
+        TexRef::FullFb | TexRef::MipMappedFb | TexRef::Reflection => cuts,
+        _ => false,
+    })
 }
 
 fn mip_map_info(levels: u32) -> f32 {
@@ -3621,6 +3626,8 @@ impl Renderer {
                 return Err(format!("the script's vertex format has no {input} for shader {}", sp.mat.shader).into());
             }
 
+            // a shader has no samplers of its own past these, and the next slot holds the SSAO image
+            slot_names.retain(|i, _| *i < TEXTURE_SLOTS);
             // Populate default textures when slot is not explicitly set
             for (di, dn) in &sh.default_textures {
                 if dn == shader::RAW_ATLAS || dn == shader::SSAO_TEX {
@@ -3692,8 +3699,9 @@ impl Renderer {
 
             write_static_uniforms(&sh, &mut ubo_init, sc, &self.lights, &self.shadow_maps, img, sp.passthrough_final, &sp.mat.constants, &sp.constants);
             let alpha_test = sp.mat.alpha_test;
-            let own = alpha_test || sh.frag_discards || sh.frag_writes_depth;
-            let in_prepass = !offscreen && in_depth_prepass(depth_cull, sp.mat.blend, alpha_test) && !(own && reads_later_image(&slots));
+            let cuts = sh.frag_discards || sh.frag_writes_depth;
+            let own = alpha_test || cuts;
+            let in_prepass = !offscreen && in_depth_prepass(depth_cull, sp.mat.blend, alpha_test) && !(own && holes_from_later_image(&slots, cuts));
             let prepass = in_prepass.then(|| {
                 Box::new(PrepassSource {
                     vert_spv: sh.vert_spv.clone(),
@@ -8458,7 +8466,7 @@ fn check_mip_sizes(fmt: vk::Format, mips: &[tex::Mip]) -> R<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{builtin_render_target_ref, capture_old_layout, reads_later_image, in_depth_prepass, depth_linearize_params, mip_map_info, ortho_depth_linearize_params, reflection_blit_offsets, reflective_ortho_vp, screen_uniform, should_use_prelighting, ssao_extent_and_texel, ssao_proj_params, ORTHO_Z, SnapshotTracker, light_cookie, bone_slots, clear_stray_bones, ortho_depth, ortho_eye, layer_view, pass_transform, flat_view, is_tipped, turned_persp, turned_scene_camera, PerspView, ViewTurn, caster_push, skinned_caster_push, submesh_material, scene_model_budget, ModelBudget, tex_frame, BoneSlots, CasterPush, SkinnedCasterPush, SHADOW_IMAGE_FRAG, SHADOW_IMAGE_VERT, SHADOW_SKINNED_VERT, SKINNED_ATTRIBUTES, custom_view_proj_3d, proj_3d, event_to_parent, image_model, is_morph_slot, keep_full_texture_path, layer_brightness, layer_color, layer_local_persp, layer_writes, normal_matrix, particle_cursor_local, particle_is_lit, particle_lighting_view, particle_lit_combos, particle_mvp, particle_shader_name, pass0_blend, passthrough_blend, persp_front_face, persp_mvp_shaken, resolve_shape_quad_points, scene_auto_projection, add_light_combos, caster_bias, shadow_lights, shadow_scissor, shadow_views, ShadowView, shape_quad_verts, texture_uv_and_res, write_particle_static_uniforms, Align, FX_SLOTS, bloom_sizes, hdr_bloom_sizes, hdr_passes, hdr_threshold, front_face, model_view_proj, model_view_proj_3d, scene_camera, shake_offset, shake_offset_3d, anchor_offset, scene_insets, EffectFailed, PosTex, Scaling, image_rect, cover, edge_blits, strip_layout, frame_uv, is_render_target, mip_count, scene_scratch, PassDst, TexRef, rgba_mips, screen_footprint, Cursor, cursor_events, cursor_world, layer_local, parallax_offset, parallax_step, persp_mvp, place, pointer_uv, refit, retry_without_failing_effects, write_field_slice};
+    use super::{builtin_render_target_ref, capture_old_layout, holes_from_later_image, in_depth_prepass, depth_linearize_params, mip_map_info, ortho_depth_linearize_params, reflection_blit_offsets, reflective_ortho_vp, screen_uniform, should_use_prelighting, ssao_extent_and_texel, ssao_proj_params, ORTHO_Z, SnapshotTracker, light_cookie, bone_slots, clear_stray_bones, ortho_depth, ortho_eye, layer_view, pass_transform, flat_view, is_tipped, turned_persp, turned_scene_camera, PerspView, ViewTurn, caster_push, skinned_caster_push, submesh_material, scene_model_budget, ModelBudget, tex_frame, BoneSlots, CasterPush, SkinnedCasterPush, SHADOW_IMAGE_FRAG, SHADOW_IMAGE_VERT, SHADOW_SKINNED_VERT, SKINNED_ATTRIBUTES, custom_view_proj_3d, proj_3d, event_to_parent, image_model, is_morph_slot, keep_full_texture_path, layer_brightness, layer_color, layer_local_persp, layer_writes, normal_matrix, particle_cursor_local, particle_is_lit, particle_lighting_view, particle_lit_combos, particle_mvp, particle_shader_name, pass0_blend, passthrough_blend, persp_front_face, persp_mvp_shaken, resolve_shape_quad_points, scene_auto_projection, add_light_combos, caster_bias, shadow_lights, shadow_scissor, shadow_views, ShadowView, shape_quad_verts, texture_uv_and_res, write_particle_static_uniforms, Align, FX_SLOTS, bloom_sizes, hdr_bloom_sizes, hdr_passes, hdr_threshold, front_face, model_view_proj, model_view_proj_3d, scene_camera, shake_offset, shake_offset_3d, anchor_offset, scene_insets, EffectFailed, PosTex, Scaling, image_rect, cover, edge_blits, strip_layout, frame_uv, is_render_target, mip_count, scene_scratch, PassDst, TexRef, rgba_mips, screen_footprint, Cursor, cursor_events, cursor_world, layer_local, parallax_offset, parallax_step, persp_mvp, place, pointer_uv, refit, retry_without_failing_effects, write_field_slice};
     use crate::particles;
     use crate::scene::{self, Assets, Blend, HdrBloom, Light, LightKind, ShadowQuality, SsaoQuality};
     use std::collections::BTreeMap;
@@ -10629,9 +10637,11 @@ mod tests {
     fn holes_cut_by_an_image_drawn_later_stay_out_of_the_depth_prepass() {
         let named = TexRef::Named("x".into(), 1, 1, vk::Format::R8G8B8A8_UNORM);
         for later in [TexRef::FullDepth, TexRef::Scratch(1, 1, 0), named] {
-            assert!(reads_later_image(&[Some(TexRef::Asset(0)), None, Some(later)]));
+            assert!(holes_from_later_image(&[Some(TexRef::Asset(0)), None, Some(later)], false));
         }
-        // these only change a surface's colour in Wallpaper Engine's shaders
-        assert!(!reads_later_image(&[Some(TexRef::Asset(0)), None, Some(TexRef::Ssao), Some(TexRef::ShadowAtlas)]));
+        assert!(!holes_from_later_image(&[Some(TexRef::Asset(0)), None, Some(TexRef::Ssao), Some(TexRef::ShadowAtlas)], true));
+        // a reflective cut-out takes only its colour from the framebuffer, a shader with its own holes may take those as well
+        let reflective = [Some(TexRef::Asset(0)), Some(TexRef::MipMappedFb)];
+        assert!(!holes_from_later_image(&reflective, false) && holes_from_later_image(&reflective, true));
     }
 }
