@@ -3592,6 +3592,7 @@ fn layer_props(sc: &Scene, scene_doc: &serde_json::Value) -> String {
         }
         if let Some(ltype) = o.get("light").map(scene::val).and_then(serde_json::Value::as_str) {
             let lf = |k: &str, d: f32| num(scene::f(o.get(k), d));
+            let volume = scene::Volume::DEFAULT;
             give_props(&mut out, id, "light", json!({
                 "light": ltype,
                 "intensity": lf("intensity", 1.0),
@@ -3599,10 +3600,10 @@ fn layer_props(sc: &Scene, scene_doc: &serde_json::Value) -> String {
                 "exponent": lf("exponent", 2.0),
                 "innercone": lf("innercone", 20.0),
                 "outercone": lf("outercone", 30.0),
-                "density": lf("density", 1.0),
-                "volumetricsscattering": lf("volumetricsscattering", 0.5),
-                "volumetricsexponent": lf("volumetricsexponent", 2.0),
-                "distance": lf("distance", 100.0),
+                "density": lf("density", volume.density),
+                "volumetricsscattering": lf("volumetricsscattering", volume.scattering),
+                "volumetricsexponent": lf("volumetricsexponent", volume.exponent),
+                "distance": lf("distance", volume.distance),
                 "cascadedistance0": lf("cascadedistance0", 3.0),
                 "cascadedistance1": lf("cascadedistance1", 10.0),
                 "cascadedistance2": lf("cascadedistance2", 100.0),
@@ -3869,6 +3870,7 @@ fn take_lights(json: &str, out: &mut ScriptPatch) {
             _ => "lpoint",
         }
         .to_string();
+        let volume = scene::Volume::DEFAULT;
         out.lights.push(LightPatch {
             id,
             light,
@@ -3884,10 +3886,10 @@ fn take_lights(json: &str, out: &mut ScriptPatch) {
             lightsourcesize: f1("lightsourcesize", 0.0, 1e6, 0.0),
             controlpoint: v3("controlpoint", [0.0; 3]).map(|c| c.clamp(-1e7, 1e7)),
             cascades,
-            density: f1("density", 0.0, 1e4, 1.0),
-            volumetricsscattering: f1("volumetricsscattering", 0.0, 1e4, 0.5),
-            volumetricsexponent: f1("volumetricsexponent", 0.0, 1e4, 2.0),
-            distance: f1("distance", 0.0, 1e7, 100.0),
+            density: f1("density", 0.0, 1e4, volume.density),
+            volumetricsscattering: f1("volumetricsscattering", 0.0, 1e4, volume.scattering),
+            volumetricsexponent: f1("volumetricsexponent", 0.0, 1e4, volume.exponent),
+            distance: f1("distance", 0.0, 1e7, volume.distance),
             castvolumetrics: v.get("castvolumetrics").and_then(Value::as_bool).unwrap_or(false),
         });
     }

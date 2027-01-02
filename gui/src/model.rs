@@ -636,6 +636,7 @@ pub struct Settings {
     pub shadows: String,
     pub pcss: bool,
     pub ssao: String,
+    pub volumetrics: String,
     pub reflection: bool,
     pub process_priority: String,
     pub media_blocklist: Vec<String>,
@@ -710,6 +711,15 @@ pub const MSAA: [(&str, &str); 4] = [("none", "None"), ("x2", "MSAA x2"), ("x4",
 
 /// Wallpaper Engine's Shadows levels (`shadows` in `config.json`): settings value and name.
 pub const SHADOW_QUALITY: [(&str, &str); 5] = [
+    ("disabled", "Disabled"),
+    ("low", "Low"),
+    ("medium", "Medium"),
+    ("high", "High"),
+    ("ultra", "Ultra"),
+];
+
+/// Wallpaper Engine's Volumetric lighting levels (`volumetrics` in `config.json`): settings value and name.
+pub const VOLUMETRICS_QUALITY: [(&str, &str); 5] = [
     ("disabled", "Disabled"),
     ("low", "Low"),
     ("medium", "Medium"),
@@ -813,7 +823,7 @@ pub fn parse_pactl_sources(output: &str) -> Vec<String> {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { fix_for_kde: false, override_wallpaper: true, fps: 30.0, output: String::new(), discrete_gpu: false, pause_vram: false, show_tray_icon: true, wallpaper_engine: String::new(), muted: true, audio_output_device: None, playback: ["play", "pause", "stop", "mute", "play", "stop"].map(String::from), playback_screens: "each".into(), application_rules: Vec::new(), post_processing: "enabled".into(), resolution: "full".into(), msaa: "none".into(), shadows: "medium".into(), pcss: false, ssao: "disabled".into(), reflection: true, process_priority: "normal".into(), media_blocklist: Vec::new(), audio_input_device: AUDIO_INPUT_DEFAULT_DEVICE.into(), audio_input_volume: AUDIO_INPUT_DEFAULT_VOLUME, audio_input_threshold: AUDIO_INPUT_DEFAULT_THRESHOLD, displays: Value::Null, hotkeys: Vec::new(), keys: Default::default() }
+        Self { fix_for_kde: false, override_wallpaper: true, fps: 30.0, output: String::new(), discrete_gpu: false, pause_vram: false, show_tray_icon: true, wallpaper_engine: String::new(), muted: true, audio_output_device: None, playback: ["play", "pause", "stop", "mute", "play", "stop"].map(String::from), playback_screens: "each".into(), application_rules: Vec::new(), post_processing: "enabled".into(), resolution: "full".into(), msaa: "none".into(), shadows: "medium".into(), pcss: false, ssao: "disabled".into(), volumetrics: "medium".into(), reflection: true, process_priority: "normal".into(), media_blocklist: Vec::new(), audio_input_device: AUDIO_INPUT_DEFAULT_DEVICE.into(), audio_input_volume: AUDIO_INPUT_DEFAULT_VOLUME, audio_input_threshold: AUDIO_INPUT_DEFAULT_THRESHOLD, displays: Value::Null, hotkeys: Vec::new(), keys: Default::default() }
     }
 }
 
@@ -839,6 +849,7 @@ impl Settings {
             shadows: v.get("shadows").and_then(Value::as_str).filter(|s| SHADOW_QUALITY.iter().any(|l| l.0 == *s)).unwrap_or(&d.shadows).to_string(),
             pcss: v.get("pcss").and_then(Value::as_bool).unwrap_or(d.pcss),
             ssao: v.get("ssao").and_then(Value::as_str).filter(|s| SSAO_QUALITY.iter().any(|l| l.0 == *s)).unwrap_or(&d.ssao).to_string(),
+            volumetrics: v.get("volumetrics").and_then(Value::as_str).filter(|s| VOLUMETRICS_QUALITY.iter().any(|l| l.0 == *s)).unwrap_or(&d.volumetrics).to_string(),
             reflection: v.get("reflection").and_then(Value::as_bool).unwrap_or(d.reflection),
             process_priority: v.get("process_priority").and_then(Value::as_str).filter(|p| PROCESS_PRIORITY.iter().any(|l| l.0 == *p)).unwrap_or(&d.process_priority).to_string(),
             media_blocklist: parse_media_blocklist_json(v.get("media_blocklist")),
@@ -900,6 +911,7 @@ impl Settings {
             "shadows": self.shadows,
             "pcss": self.pcss,
             "ssao": self.ssao,
+            "volumetrics": self.volumetrics,
             "reflection": self.reflection,
             "process_priority": self.process_priority,
             "media_blocklist": normalize_media_blocklist(self.media_blocklist.iter().map(String::as_str)),
@@ -1948,6 +1960,21 @@ malformed line without tabs
             assert_eq!(Settings::from_json(&json!({"ssao": bad})).ssao, "disabled", "{bad}");
         }
         assert!(!needs_restart(&d, &Settings::from_json(&json!({"ssao": "disabled"}))));
+    }
+
+    #[test]
+    fn volumetrics_round_trips_and_restarts_the_daemon() {
+        let d = Settings::default();
+        assert_eq!((d.volumetrics.as_str(), d.to_json()["volumetrics"].as_str()), ("medium", Some("medium")));
+        for lvl in ["disabled", "low", "high", "ultra"] {
+            let s = Settings { volumetrics: lvl.into(), ..d.clone() };
+            assert_eq!(s.to_json()["volumetrics"], lvl);
+            assert_eq!(Settings::from_json(&s.to_json()), s);
+            assert!(needs_restart(&d, &s));
+        }
+        for bad in [json!("off"), json!("HIGH"), json!(4)] {
+            assert_eq!(Settings::from_json(&json!({"volumetrics": bad})).volumetrics, "medium", "{bad}");
+        }
     }
 
     #[test]

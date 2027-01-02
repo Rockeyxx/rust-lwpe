@@ -523,6 +523,50 @@ impl SsaoQuality {
     }
 }
 
+/// Wallpaper Engine's Volumetric lighting setting (`volumetrics` in `config.json`), numbered as wallpaper64.exe 2.9.74
+/// reads it: the volume shaders get the number as `QUALITY`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum VolumetricsQuality {
+    Disabled = 0,
+    Low = 1,
+    #[default]
+    Medium = 2,
+    High = 3,
+    Ultra = 4,
+}
+
+impl VolumetricsQuality {
+    /// WE's own names; anything else is its default.
+    pub fn parse(v: Option<&Value>) -> Self {
+        match v.and_then(Value::as_str) {
+            Some("disabled") => Self::Disabled,
+            Some("low") => Self::Low,
+            Some("high") => Self::High,
+            Some("ultra") => Self::Ultra,
+            _ => Self::Medium,
+        }
+    }
+}
+
+/// The glow a light with `castvolumetrics` leaves in the air.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Volume {
+    pub cast: bool,
+    /// The editor's Volume thickness.
+    pub density: f32,
+    /// The editor's Volume brightness.
+    pub scattering: f32,
+    /// How fast the glow fades towards the light's radius.
+    pub exponent: f32,
+    /// How far from the camera a directional light's glow reaches.
+    pub distance: f32,
+}
+
+impl Volume {
+    /// The values wallpaper64.exe 2.9.74's light constructor sets (light offsets 0x318 to 0x324).
+    pub const DEFAULT: Volume = Volume { cast: false, density: 2.0, scattering: 0.5, exponent: 1.0, distance: 100.0 };
+}
+
 /// A scene light with the values wallpaper64.exe hands to the lighting shader.
 #[derive(Clone, Debug)]
 pub struct Light {
@@ -552,6 +596,7 @@ pub struct Light {
     pub penumbra: f32,
     /// `cascadedistance0..2`: how far ahead of the camera each of a directional light's shadow maps reaches.
     pub cascades: [f32; 3],
+    pub volume: Volume,
 }
 
 #[derive(Clone, Debug)]
@@ -1038,6 +1083,16 @@ fn parse_light(o: &Value, world: &Xform, id: i64) -> Option<Light> {
             c[1] = c[1].max(c[0]);
             c[2] = c[2].max(c[1]);
             c
+        },
+        volume: {
+            let d = Volume::DEFAULT;
+            Volume {
+                cast: b(o.get("castvolumetrics"), d.cast),
+                density: clamp_nan(f(o.get("density"), d.density), 0.0, 1e4),
+                scattering: clamp_nan(f(o.get("volumetricsscattering"), d.scattering), 0.0, 1e4),
+                exponent: clamp_nan(f(o.get("volumetricsexponent"), d.exponent), 0.0, 1e4),
+                distance: clamp_nan(f(o.get("distance"), d.distance), 0.0, 1e7),
+            }
         },
     })
 }
@@ -1572,6 +1627,10 @@ pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>, level: Po
                         // wallpaper64.exe 0x14025d9c1, for scenes with an orthographic camera
                         l.near = 1.0;
                     }
+                    if !vis && !has_vis_anim {
+                        // off until a script shows it, which takes its colour from the script's copy
+                        l.color = [0.0; 3];
+                    }
                     collect_script(&mut scripts, ScriptTarget::Color(id), o.get("color"), ScriptVal::Vec3(color));
                     lights.push(l);
                 }
@@ -2073,6 +2132,22 @@ mod tests {
         let q = |v: Value| ShadowQuality::parse(Some(&v));
         assert_eq!(["disabled", "low", "medium", "high", "ultra"].map(|n| q(json!(n)) as i32), [0, 1, 2, 3, 4]);
         assert_eq!([q(json!("off")), q(json!(4)), ShadowQuality::parse(None)], [ShadowQuality::Medium; 3]);
+    }
+
+    #[test]
+    fn volumetrics_quality_reads_wallpaper_engines_names() {
+        let q = |v: Value| VolumetricsQuality::parse(Some(&v));
+        assert_eq!(["disabled", "low", "medium", "high", "ultra"].map(|n| q(json!(n)) as i32), [0, 1, 2, 3, 4]);
+        assert_eq!([q(json!("off")), q(json!(4)), VolumetricsQuality::parse(None)], [VolumetricsQuality::Medium; 3]);
+    }
+
+    #[test]
+    fn lights_read_their_volume_and_default_like_wallpaper_engine() {
+        assert_eq!(light_at_origin(json!({"light": "lpoint"}), 1).volume, Volume { cast: false, density: 2.0, scattering: 0.5, exponent: 1.0, distance: 100.0 });
+        let set = json!({"light": "lspot", "castvolumetrics": {"value": true}, "density": 3, "volumetricsscattering": 1.5, "volumetricsexponent": 4, "distance": 60});
+        assert_eq!(light_at_origin(set, 1).volume, Volume { cast: true, density: 3.0, scattering: 1.5, exponent: 4.0, distance: 60.0 });
+        let bad = light_at_origin(json!({"light": "lspot", "density": -1, "volumetricsexponent": 1e9}), 1).volume;
+        assert_eq!((bad.density, bad.exponent), (0.0, 1e4));
     }
 
     #[test]
@@ -2725,6 +2800,22 @@ mod tests {
         };
         assert!(!t1.spec.block_align);
         assert!(t2.spec.block_align);
+    }
+
+    #[test]
+    fn a_hidden_light_a_script_names_starts_dark() {
+        let dir = std::env::temp_dir().join(format!("rust_lwpe_hidden_light_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = "export function cursorClick() { thisScene.getLayer('Lamp').visible = true; }";
+        let scene = json!({"objects": [
+            {"id": 1, "name": "Lamp", "light": "lpoint", "intensity": 3.0, "visible": false},
+            {"id": 2, "name": "Sun", "light": "ldirectional", "intensity": 3.0, "color": {"script": script, "value": "1 1 1"}}
+        ]});
+        std::fs::write(dir.join("project.json"), json!({"type": "scene", "file": "scene.json"}).to_string()).unwrap();
+        std::fs::write(dir.join("scene.json"), scene.to_string()).unwrap();
+        let sc = load(&Assets::open(&dir, None).unwrap()).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(sc.lights.iter().map(|l| (l.id, l.color, l.intensity)).collect::<Vec<_>>(), [(1, [0.0; 3], 3.0), (2, [3.0; 3], 3.0)]);
     }
 
     #[test]

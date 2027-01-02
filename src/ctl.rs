@@ -488,6 +488,7 @@ pub struct Settings {
     pub shadows: crate::scene::ShadowQuality,
     pub pcss: bool,
     pub ssao: crate::scene::SsaoQuality,
+    pub volumetrics: crate::scene::VolumetricsQuality,
     pub reflection: bool,
     pub process_priority: ProcessPriority,
     pub media_blocklist: Vec<String>,
@@ -567,7 +568,7 @@ fn parse_action(v: Option<&Value>) -> Option<Action> {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { fix_for_kde: false, override_wallpaper: true, fps: 30.0, output: None, discrete_gpu: false, wallpaper_engine: None, muted: true, audio_output_device: None, rules: Rules::default(), application_rules: Vec::new(), displays: Value::Null, playback_each: true, post_processing: PostProcessing::default(), resolution: TextureResolution::default(), msaa: Msaa::default(), shadows: crate::scene::ShadowQuality::default(), pcss: false, ssao: crate::scene::SsaoQuality::default(), reflection: true, process_priority: ProcessPriority::default(), media_blocklist: Vec::new(), audio_input: AudioInputSettings::default(), pause_vram: false, show_tray_icon: true, hotkeys: Vec::new() }
+        Self { fix_for_kde: false, override_wallpaper: true, fps: 30.0, output: None, discrete_gpu: false, wallpaper_engine: None, muted: true, audio_output_device: None, rules: Rules::default(), application_rules: Vec::new(), displays: Value::Null, playback_each: true, post_processing: PostProcessing::default(), resolution: TextureResolution::default(), msaa: Msaa::default(), shadows: crate::scene::ShadowQuality::default(), pcss: false, ssao: crate::scene::SsaoQuality::default(), volumetrics: crate::scene::VolumetricsQuality::default(), reflection: true, process_priority: ProcessPriority::default(), media_blocklist: Vec::new(), audio_input: AudioInputSettings::default(), pause_vram: false, show_tray_icon: true, hotkeys: Vec::new() }
     }
 }
 
@@ -1059,6 +1060,7 @@ pub fn load_settings_from(path: &Path) -> Settings {
         shadows: crate::scene::ShadowQuality::parse(v.get("shadows")),
         pcss: v.get("pcss").and_then(Value::as_bool).unwrap_or(false),
         ssao: crate::scene::SsaoQuality::parse(v.get("ssao")),
+        volumetrics: crate::scene::VolumetricsQuality::parse(v.get("volumetrics")),
         reflection: v.get("reflection").and_then(Value::as_bool).unwrap_or(true),
         process_priority: ProcessPriority::parse(v.get("process_priority")),
         media_blocklist: parse_media_blocklist(v.get("media_blocklist")),
@@ -1554,6 +1556,7 @@ pub fn daemon(output: Option<&str>, fps: f32, layer: LayerLevel, sound: &Setting
     eng.shadow_quality = sound.shadows;
     eng.shadow_pcss = sound.pcss;
     eng.ssao = sound.ssao;
+    eng.volumetrics = sound.volumetrics;
     eng.reflection = sound.reflection;
     crate::media::set_blocklist(&sound.media_blocklist);
     eng.audio_input = sound.audio_input.clone();
@@ -2145,6 +2148,20 @@ mod tests {
         ] {
             std::fs::write(&p, raw).unwrap();
             assert_eq!(load_settings_from(&p).ssao, want, "{raw}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn volumetrics_reads_we_levels_and_defaults_to_medium() {
+        use crate::scene::VolumetricsQuality as Q;
+        let dir = std::env::temp_dir().join(format!("rust_lwpe_ctl_volumetrics_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let p = dir.join("settings.json");
+        assert_eq!((Settings::default().volumetrics, load_settings_from(&p).volumetrics), (Q::Medium, Q::Medium));
+        for (raw, want) in [("\"disabled\"", Q::Disabled), ("\"low\"", Q::Low), ("\"medium\"", Q::Medium), ("\"high\"", Q::High), ("\"ultra\"", Q::Ultra), ("\"bogus\"", Q::Medium), ("4", Q::Medium)] {
+            std::fs::write(&p, format!("{{\"volumetrics\":{raw}}}")).unwrap();
+            assert_eq!(load_settings_from(&p).volumetrics, want, "{raw}");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
