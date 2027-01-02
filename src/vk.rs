@@ -37,7 +37,7 @@ impl Msaa {
     }
 
     /// Clamps the requested sample count down to the largest supported bit in `supported`
-    /// (`limits.framebuffer_color_sample_counts & limits.framebuffer_depth_sample_counts`).
+    /// (what the GPU can both draw to and sample, for color and depth: `Gpu::msaa_sample_counts`).
     pub fn resolve_samples(self, supported: vk::SampleCountFlags) -> vk::SampleCountFlags {
         clamp_sample_count(self.count(), supported)
     }
@@ -174,7 +174,7 @@ pub struct Gpu {
     pub max_aniso: f32,
     /// Swapchain images can be sampled, so bloom reads the scene from the screen image without a full-size copy.
     pub swap_sampled: bool,
-    /// Sample counts supported by both framebuffer color and depth attachments.
+    /// Sample counts that color and depth images support both as attachments and when shaders read them (the depth resolve).
     pub msaa_sample_counts: vk::SampleCountFlags,
     /// Whether `VK_EXT_memory_budget` was advertised and enabled on this device.
     pub memory_budget: bool,
@@ -222,7 +222,10 @@ impl Gpu {
                 let name = props.device_name_as_c_str().unwrap_or_default().to_string_lossy().into_owned();
                 let ubo_align = props.limits.min_uniform_buffer_offset_alignment.max(16);
                 let aniso = unsafe { instance.get_physical_device_features(pdev) }.sampler_anisotropy == vk::TRUE;
-                let msaa_sample_counts = props.limits.framebuffer_color_sample_counts & props.limits.framebuffer_depth_sample_counts;
+                let msaa_sample_counts = props.limits.framebuffer_color_sample_counts
+                    & props.limits.framebuffer_depth_sample_counts
+                    & props.limits.sampled_image_color_sample_counts
+                    & props.limits.sampled_image_depth_sample_counts;
                 best = Some((score, pdev, qfi, name, ubo_align, if aniso { props.limits.max_sampler_anisotropy.min(16.0) } else { 1.0 }, msaa_sample_counts, props.vendor_id, props.device_id));
             }
         }
@@ -511,11 +514,10 @@ impl Texture {
         Self::depth_msaa(gpu, width, height, sampled, vk::SampleCountFlags::TYPE_1)
     }
 
-    /// A D32 depth attachment with the given sample count. Multisampled depth attachments cannot be sampled.
+    /// A D32 depth attachment with the given sample count. Sets `SAMPLED` when requested and supported by the device.
     pub fn depth_msaa(gpu: &Gpu, width: u32, height: u32, sampled: bool, samples: vk::SampleCountFlags) -> R<Self> {
         let d = &gpu.device;
         let (width, height, format) = (width.max(1), height.max(1), vk::Format::D32_SFLOAT);
-        let sampled = sampled && samples == vk::SampleCountFlags::TYPE_1;
         unsafe {
             let image = d.create_image(
                 &vk::ImageCreateInfo::default()
@@ -539,6 +541,22 @@ impl Texture {
 
     /// Multisampled color render target in `UNDEFINED` layout (for scene MSAA, resolved with `resolve_image`).
     pub fn target_msaa(gpu: &Gpu, format: vk::Format, width: u32, height: u32, samples: vk::SampleCountFlags) -> R<Self> {
+        Self::target_msaa_usage(gpu, format, width, height, samples, vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC)
+    }
+
+    /// Multisampled sampled color render target in `UNDEFINED` layout (for Ultra `_rt_SSAONormals` sample-0 resolve).
+    pub fn target_msaa_sampled(gpu: &Gpu, format: vk::Format, width: u32, height: u32, samples: vk::SampleCountFlags) -> R<Self> {
+        Self::target_msaa_usage(gpu, format, width, height, samples, vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED)
+    }
+
+    fn target_msaa_usage(
+        gpu: &Gpu,
+        format: vk::Format,
+        width: u32,
+        height: u32,
+        samples: vk::SampleCountFlags,
+        usage: vk::ImageUsageFlags,
+    ) -> R<Self> {
         let d = &gpu.device;
         let (width, height) = (width.max(1), height.max(1));
         unsafe {
@@ -551,7 +569,7 @@ impl Texture {
                     .array_layers(1)
                     .samples(samples)
                     .tiling(vk::ImageTiling::OPTIMAL)
-                    .usage(vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC)
+                    .usage(usage)
                     .initial_layout(vk::ImageLayout::UNDEFINED),
                 None,
             )?;

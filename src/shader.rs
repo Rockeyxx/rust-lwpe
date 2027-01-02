@@ -1,7 +1,7 @@
 //! Translates Wallpaper Engine HLSL-flavored GLSL shaders to Vulkan `#version 450`
 //! and compiles them to disk-cached SPIR-V on demand via `glslc`.
 
-use crate::scene::{Assets, Light, LightKind, ShadowQuality};
+use crate::scene::{Assets, Light, LightKind, ShadowQuality, SsaoQuality};
 use glam::{Mat4, Vec3, Vec4};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -9,7 +9,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
-const CACHE_VER: u32 = 6;
+const CACHE_VER: u32 = 8;
 
 /// Texture bindings a pass has: `g_Texture0` to `g_Texture9`.
 const TEXTURE_SLOTS: u32 = 10;
@@ -17,6 +17,13 @@ const TEXTURE_SLOTS: u32 = 10;
 /// PCSS's plain sampler of the shadow atlas in common_pbr_2.h, and the texture name `default_textures` gives it.
 const RAW_ATLAS_SAMPLER: &str = "g_TextureShadowAtlasRaw";
 pub const RAW_ATLAS: &str = "_rt_shadowAtlasRaw";
+
+/// Dedicated binding for `g_TextureSSAO` (`common_scene_ssao.h`), matching WE's dedicated register (`0xd`) so it
+/// never collides with `g_Texture0..9` or `g_TextureShadowAtlasRaw`.
+const SSAO_SAMPLER: &str = "g_TextureSSAO";
+pub const SSAO_TEX: &str = "_rt_SSAO";
+pub const SSAO_BINDING: u32 = TEXTURE_SLOTS;
+pub const FULL_DEPTH_TEX: &str = "_rt_FullDepthBuffer";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UniformTy {
@@ -128,6 +135,12 @@ pub struct CompiledShader {
     pub params: Vec<ParamMeta>,
     pub default_textures: Vec<(usize, String)>,
     pub attrs: Vec<(u32, String)>,
+    /// Varying `(location, is_vec4)` of `v_WorldNormal` when written by the vertex shader (for Ultra SSAO normals).
+    pub world_normal_varying: Option<(u32, bool)>,
+    /// True when the fragment stage writes `gl_FragDepth`.
+    pub frag_writes_depth: bool,
+    /// True when the fragment stage can drop pixels (`discard`, or WE's `clip`).
+    pub frag_discards: bool,
 }
 
 impl CompiledShader {
@@ -828,6 +841,121 @@ pub fn apply_reflection_setting(combos: &mut BTreeMap<String, i32>, enabled: boo
     }
 }
 
+/// Apply Wallpaper Engine's Ambient occlusion (SSAO) combo gating (`wallpaper64.exe` 2.9.74 `0x1401c81a0..0x1401c82b4`):
+/// inject `SCENESSAO = 1` only for 3D non-ortho lit passes when `quality >= Medium` and `RECEIVESSAO` is not `0`.
+/// Shader-level `[COMBO] {"combo":"RECEIVESSAO","default":0}` (e.g. `fur4.frag`) is enforced again after parsing unit meta.
+pub fn apply_ssao_setting(combos: &mut BTreeMap<String, i32>, quality: SsaoQuality, ortho: bool, lit: bool) {
+    if quality.enabled() && !ortho && lit && combos.get("RECEIVESSAO") != Some(&0) {
+        combos.insert("SCENESSAO".into(), 1);
+    } else {
+        combos.insert("SCENESSAO".into(), 0);
+    }
+}
+
+/// What a fragment shader writes instead of its colour when it draws into the depth prepass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PrepassOut {
+    /// World normals, for Ultra SSAO.
+    pub normals: bool,
+    /// Drop pixels whose alpha is below one half (`alphatocoverage`).
+    pub alpha_test: bool,
+}
+
+/// How a material's or the renderer's own shader is compiled.
+#[derive(Clone, Copy, Default)]
+struct Variant {
+    /// Its `sampler2DBackBuffer` reads a multisampled image.
+    backbuffer_ms: bool,
+    prepass: Option<PrepassOut>,
+}
+
+/// WE's octahedral world normal in two 8-bit channels (`wallpaper64.exe` 2.9.74 `0x1402a6e10..0x1402a6e75`); 0 stands for
+/// a surface that has none.
+const OCTAHEDRAL_NORMAL: &str = "\
+vec2 lwpe_Octahedral(vec3 n) {
+    float len = dot(abs(n), vec3(1.0));
+    if (len <= 0.00000001) return vec2(0.0);
+    n /= len;
+    vec2 oct = n.z < 0.0 ? (1.0 - abs(n.yx)) * (step(vec2(0.0), n.xy) * 2.0 - 1.0) : n.xy;
+    return oct * (127.0 / 255.0) + (128.0 / 255.0);
+}
+";
+
+/// Turns a material's fragment shader into its depth prepass one, as WE does: the shader itself decides which pixels it
+/// drops and how deep they are, and only its colour is replaced.
+fn prepass_stage(frag: &str, out: PrepassOut, world_normal: bool) -> String {
+    let normal = if out.normals && world_normal { "vec4(lwpe_Octahedral(v_WorldNormal.xyz), 0.0, 1.0)" } else { "vec4(0.0, 0.0, 0.0, 1.0)" };
+    let test = if out.alpha_test { "    if (lwpe_FragColor.a < 0.5) discard;\n" } else { "" };
+    frag.replacen("#version 450\n", "#version 450\n#define main lwpe_MaterialMain\n", 1)
+        + "\n#undef main\n"
+        + OCTAHEDRAL_NORMAL
+        + &format!("void main() {{\n    lwpe_MaterialMain();\n{test}    lwpe_FragColor = {normal};\n}}\n")
+}
+
+/// The fragment shader that writes a solid surface's world normal in the depth prepass. `world_normal` is the location of
+/// the vertex shader's `v_WorldNormal` and whether it is a vec4; without one the surface only covers what is behind it.
+pub fn compile_depth_prepass_frag(world_normal: Option<(u32, bool)>) -> Result<Vec<u8>, String> {
+    let (input, normal) = match world_normal {
+        Some((loc, is_vec4)) => {
+            let ty = if is_vec4 { "vec4" } else { "vec3" };
+            (format!("layout(location = {loc}) in {ty} v_WorldNormal;\n"), "lwpe_Octahedral(v_WorldNormal.xyz)")
+        }
+        None => (String::new(), "vec2(0.0)"),
+    };
+    let src = format!("#version 450\n{input}layout(location = 0) out vec4 lwpe_FragColor;\n{OCTAHEDRAL_NORMAL}void main() {{\n    lwpe_FragColor = vec4({normal}, 0.0, 1.0);\n}}\n");
+
+    let key = fnv128(&[&CACHE_VER.to_le_bytes(), b"depth_prepass_frag", src.as_bytes()]);
+    if let Some(dir) = cache_dir("shaders")
+        && let Ok(spv) = std::fs::read(dir.join(format!("{key}.frag.spv")))
+    {
+        return Ok(spv);
+    }
+    let spv = compile_glsl("frag", &src, "depth_prepass")?;
+    if let Some(dir) = cache_dir("shaders")
+        && std::fs::create_dir_all(&dir).is_ok()
+    {
+        let _ = std::fs::write(dir.join(format!("{key}.frag.spv")), &spv);
+    }
+    Ok(spv)
+}
+
+/// Compile a tiny `.rg` sample-0 resolve shader for Ultra `_rt_SSAONormals` when MSAA > 1 or letterboxed.
+pub fn compile_normals_resolve_shader(assets: &Assets, msaa: bool) -> Result<CompiledShader, String> {
+    const VERT_SRC: &str = "\
+attribute vec3 a_Position;
+attribute vec2 a_TexCoord;
+varying vec2 v_TexCoord;
+void main() {
+    gl_Position = vec4(a_Position, 1.0);
+    v_TexCoord = a_TexCoord;
+}
+";
+    const FRAG_SRC: &str = "\
+varying vec2 v_TexCoord;
+uniform sampler2DBackBuffer g_Texture0;
+uniform vec4 g_Texture0Resolution;
+void main() {
+    gl_FragColor = vec4(texSample2DBackBuffer(g_Texture0, v_TexCoord, g_Texture0Resolution.xy).rg, 0.0, 1.0);
+}
+";
+    compile_shader_sources(assets, None, "ssao_normals_resolve", VERT_SRC, FRAG_SRC, &[], &[(0, 0)], 0, 0, Variant { backbuffer_ms: msaa, prepass: None })
+}
+
+/// Compiles one of Wallpaper Engine's fullscreen shaders for a pass of the renderer's own. `backbuffer_ms`: its
+/// `sampler2DBackBuffer` reads a multisampled image.
+pub fn compile_stock_pass(
+    assets: &Assets,
+    name: &str,
+    combos: &[(String, i32)],
+    bound_slots: &[(usize, u32)],
+    backbuffer_ms: bool,
+) -> Result<CompiledShader, String> {
+    let stock = assets.stock().ok_or("the Wallpaper Engine assets folder is missing")?;
+    let v_raw = read_shader(&stock, None, name, "vert")?;
+    let f_raw = read_shader(&stock, None, name, "frag")?;
+    compile_shader_sources(&stock, None, name, &v_raw, &f_raw, combos, bound_slots, 0, 0, Variant { backbuffer_ms, prepass: None })
+}
+
 pub fn compile_shader(
     assets: &Assets,
     effect_dir: Option<&str>,
@@ -839,7 +967,26 @@ pub fn compile_shader(
 ) -> Result<CompiledShader, String> {
     let v_raw = read_shader(assets, effect_dir, shader_name, "vert")?;
     let f_raw = read_shader(assets, effect_dir, shader_name, "frag")?;
-    compile_shader_sources(assets, effect_dir, shader_name, &v_raw, &f_raw, combos, bound_slots, tex0_fmt, tex1_fmt)
+    compile_shader_sources(assets, effect_dir, shader_name, &v_raw, &f_raw, combos, bound_slots, tex0_fmt, tex1_fmt, Variant::default())
+}
+
+/// The depth prepass version of a fragment shader `compile_shader` compiled with the same arguments. It reads the same
+/// uniforms and textures.
+#[allow(clippy::too_many_arguments)]
+pub fn compile_prepass_shader(
+    assets: &Assets,
+    effect_dir: Option<&str>,
+    shader_name: &str,
+    combos: &[(String, i32)],
+    bound_slots: &[(usize, u32)],
+    tex0_fmt: i32,
+    tex1_fmt: i32,
+    out: PrepassOut,
+) -> Result<CompiledShader, String> {
+    let v_raw = read_shader(assets, effect_dir, shader_name, "vert")?;
+    let f_raw = read_shader(assets, effect_dir, shader_name, "frag")?;
+    let variant = Variant { backbuffer_ms: false, prepass: Some(out) };
+    compile_shader_sources(assets, effect_dir, shader_name, &v_raw, &f_raw, combos, bound_slots, tex0_fmt, tex1_fmt, variant)
 }
 
 /// Compile Wallpaper Engine's particle fragment shader (`genericparticle`, `genericropeparticle`,
@@ -864,7 +1011,7 @@ pub fn compile_particle_shader(
         })
         .cloned()
         .collect();
-    compile_shader_sources(assets, None, shader_name, PARTICLE_INST_VERT, &f_raw, &sanitized, bound_slots, tex0_fmt, tex1_fmt)
+    compile_shader_sources(assets, None, shader_name, PARTICLE_INST_VERT, &f_raw, &sanitized, bound_slots, tex0_fmt, tex1_fmt, Variant::default())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -878,6 +1025,7 @@ fn compile_shader_sources(
     bound_slots: &[(usize, u32)],
     tex0_fmt: i32,
     tex1_fmt: i32,
+    variant: Variant,
 ) -> Result<CompiledShader, String> {
     let count = |k: &str| combos.iter().find(|(n, _)| n.eq_ignore_ascii_case(k)).map_or(0, |&(_, v)| v.max(0) as usize);
     let lights = LIGHT_COMBOS.map(count);
@@ -901,9 +1049,22 @@ fn compile_shader_sources(
     for (k, v) in v_meta.combos.iter().chain(&f_meta.combos) {
         active.entry(k.clone()).or_insert(*v);
     }
+    if active.get("RECEIVESSAO") == Some(&0) {
+        active.insert("SCENESSAO".into(), 0);
+    }
     apply_meta_combos(&v_meta, &bound, &mut active);
     apply_meta_combos(&f_meta, &bound, &mut active);
     strip_zero_sampler_combos(&v_meta, &f_meta, &mut active);
+    // it follows the image that is bound: a material that set it would read a plain texture as a multisampled one
+    let backbuffer_ms = variant.backbuffer_ms;
+    if backbuffer_ms || active.contains_key("BACKBUFFER_MS") {
+        active.insert("BACKBUFFER_MS".into(), i32::from(backbuffer_ms));
+    }
+    // a combo so that the cache keeps the versions apart; a material that set it would take the other version's place
+    active.remove("LWPE_PREPASS");
+    if let Some(out) = variant.prepass {
+        active.insert("LWPE_PREPASS".into(), 1 + 2 * i32::from(out.normals) + 4 * i32::from(out.alpha_test));
+    }
 
     let key = cache_hash(&v_exp, &f_exp, &active);
     if let Some(hit) = load_cache(&key) {
@@ -926,7 +1087,7 @@ fn compile_shader_sources(
         .collect();
 
     let (ubo_fields, ubo_size) = build_ubo_layout(&v_decl.uniforms, &f_decl.uniforms);
-    let samplers = collect_samplers(&v_decl.samplers, &f_decl.samplers);
+    let samplers = collect_samplers(&v_decl.samplers, &f_decl.samplers, backbuffer_ms);
     let raw_atlas = samplers.iter().find(|s| s.2 == RAW_ATLAS_SAMPLER).map(|s| s.0);
     if raw_atlas.is_some_and(|b| b >= TEXTURE_SLOTS) {
         // a Workshop shader with every texture slot taken keeps the plain shadow filter
@@ -937,12 +1098,16 @@ fn compile_shader_sources(
         eprintln!("rust-lwpe: {shader_name}: all {TEXTURE_SLOTS} texture slots used, falling back from PCSS to fixed shadow filter");
         let mut plain: Vec<_> = combos.iter().filter(|(k, _)| !k.eq_ignore_ascii_case(&pcss.0)).cloned().collect();
         plain.push(pcss);
-        return compile_shader_sources(assets, effect_dir, shader_name, v_raw, f_raw, &plain, bound_slots, tex0_fmt, tex1_fmt);
+        return compile_shader_sources(assets, effect_dir, shader_name, v_raw, f_raw, &plain, bound_slots, tex0_fmt, tex1_fmt, variant);
     }
+    let ssao_slot = samplers.iter().find(|s| s.2 == SSAO_SAMPLER).map(|s| s.0);
     let attrs = collect_attrs(&v_decl.attrs);
 
-    let v_glsl = emit_stage(true, &v_pp, &attrs, &varyings, &promoted, &samplers, &ubo_fields);
-    let f_glsl = emit_stage(false, &f_pp, &attrs, &varyings, &promoted, &samplers, &ubo_fields);
+    let v_glsl = emit_stage(true, &v_pp, &attrs, &varyings, &promoted, &samplers, &ubo_fields, backbuffer_ms);
+    let mut f_glsl = emit_stage(false, &f_pp, &attrs, &varyings, &promoted, &samplers, &ubo_fields, backbuffer_ms);
+    if let Some(out) = variant.prepass {
+        f_glsl = prepass_stage(&f_glsl, out, f_decl.varyings.iter().any(|v| v.name == "v_WorldNormal"));
+    }
 
     let vert_spv = compile_glsl("vert", &v_glsl, shader_name)?;
     let frag_spv = compile_glsl("frag", &f_glsl, shader_name)?;
@@ -965,8 +1130,30 @@ fn compile_shader_sources(
         })
         .collect();
     default_textures.extend(raw_atlas.map(|b| (b as usize, RAW_ATLAS.to_string())));
+    default_textures.extend(ssao_slot.map(|b| (b as usize, SSAO_TEX.to_string())));
 
-    let compiled = CompiledShader { vert_spv, frag_spv, ubo_fields, ubo_size, params, default_textures, attrs };
+    // `compile_depth_prepass_frag` reads it as vec3 or vec4; any other type would not match the vertex output
+    let world_normal_varying = v_decl
+        .varyings
+        .iter()
+        .find(|d| d.name == "v_WorldNormal")
+        .and_then(|_| varyings.iter().find(|v| v.name == "v_WorldNormal" && v.count == 0 && matches!(v.ty.as_str(), "vec3" | "vec4")))
+        .map(|v| (v.loc, v.ty == "vec4"));
+    let frag_writes_depth = f_pp.contains("gl_FragDepth");
+    let frag_discards = drops_pixels(&f_pp);
+
+    let compiled = CompiledShader {
+        vert_spv,
+        frag_spv,
+        ubo_fields,
+        ubo_size,
+        params,
+        default_textures,
+        attrs,
+        world_normal_varying,
+        frag_writes_depth,
+        frag_discards,
+    };
     save_cache(&key, &compiled);
     Ok(compiled)
 }
@@ -1071,6 +1258,11 @@ fn expand_includes_seen(
                 let guard = include_guard_macro(&key);
                 stack.insert(key.clone());
                 let expanded = expand_includes_seen(a, effect_dir, &content, depth + 1, lights, seen, stack, budget, cond_depth);
+                let expanded = match key.as_str() {
+                    "common_scene_ssao.h" => neutralize_ssao_glsl_y_flip(&expanded),
+                    "common_softblending.h" => keep_vulkan_clip_depth(&expanded),
+                    _ => expanded,
+                };
                 stack.remove(&key);
                 out.push_str("#ifndef ");
                 out.push_str(&guard);
@@ -1095,6 +1287,38 @@ fn expand_includes_seen(
         out.push('\n');
     }
     out
+}
+
+/// WE's `common_scene_ssao.h` negates `slope.y` under `#if GLSL` because OpenGL framebuffers are bottom-up
+/// while `dFdy` is top-down. In Vulkan both framebuffer UV (`ClipSpaceToScreenSpace`) and `dFdy` are top-down,
+/// so negating `slope.y` inverts the predicted depth gradient on tilted surfaces and breaks bilateral upsampling.
+fn neutralize_ssao_glsl_y_flip(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    for line in src.lines() {
+        if line.trim_start().starts_with("slope.y = -slope.y;") {
+            out.push_str("\t// Vulkan dFdy and framebuffer UV are both top-down; keep slope.y unflipped.\n");
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// WE's `common_softblending.h` maps clip depth from OpenGL's -1..1 unless `HLSL` is set. Vulkan's is 0..1 already.
+fn keep_vulkan_clip_depth(src: &str) -> String {
+    src.replace("particleDepthSample = particleDepthSample * 0.5 + 0.5;", "")
+}
+
+/// Whether preprocessed fragment code can drop a pixel: a `discard`, or a call of WE's `clip`.
+fn drops_pixels(src: &str) -> bool {
+    let ident = |c: char| c.is_alphanumeric() || c == '_';
+    ["discard", "clip"].iter().any(|word| {
+        src.match_indices(word).any(|(i, _)| {
+            let after = &src[i + word.len()..];
+            !src[..i].ends_with(ident) && !after.starts_with(ident) && (*word == "discard" || after.trim_start().starts_with('('))
+        })
+    })
 }
 
 #[derive(Default)]
@@ -1501,28 +1725,31 @@ fn collect_attrs(attrs: &[Decl]) -> Vec<(u32, String)> {
         .collect()
 }
 
-fn collect_samplers(v: &[Decl], f: &[Decl]) -> Vec<(u32, String, String)> {
+fn collect_samplers(v: &[Decl], f: &[Decl], backbuffer_ms: bool) -> Vec<(u32, String, String)> {
     let mut map: BTreeMap<String, (u32, String)> = BTreeMap::new();
-    let mut next_extra = TEXTURE_SLOTS;
+    let mut next_extra = SSAO_BINDING + 1;
     let taken = |b: u32| v.iter().chain(f).any(|d| d.name == format!("g_Texture{b}"));
     for d in v.iter().chain(f.iter()) {
         if map.contains_key(&d.name) {
             continue;
         }
-        let b = d
-            .name
-            .strip_prefix("g_Texture")
-            .and_then(|s| s.parse::<u32>().ok())
-            .or_else(|| (0..TEXTURE_SLOTS).rev().find(|&b| d.name == RAW_ATLAS_SAMPLER && !taken(b)))
-            .unwrap_or_else(|| {
-                let c = next_extra;
-                next_extra += 1;
-                c
-            });
+        let b = if d.name == SSAO_SAMPLER {
+            SSAO_BINDING
+        } else {
+            d.name
+                .strip_prefix("g_Texture")
+                .and_then(|s| s.parse::<u32>().ok())
+                .or_else(|| (0..TEXTURE_SLOTS).rev().find(|&b| d.name == RAW_ATLAS_SAMPLER && !taken(b)))
+                .unwrap_or_else(|| {
+                    let c = next_extra;
+                    next_extra += 1;
+                    c
+                })
+        };
         let ty = if d.ty == "sampler2DComparison" {
             "sampler2DShadow".to_string()
         } else if d.ty == "sampler2DBackBuffer" {
-            "sampler2D".to_string()
+            if backbuffer_ms { "sampler2DMS".to_string() } else { "sampler2D".to_string() }
         } else {
             d.ty.clone()
         };
@@ -1566,7 +1793,6 @@ const VK_GLSL_PREAMBLE: &str = "\
 #define ddy dFdy
 #define atan2 atan
 #define texSample2D texture
-#define texSample2DBackBuffer texture
 #define texSample2DLod textureLod
 #define texSample3D texture
 #define texSample2DCompare lwpe_cmp
@@ -1577,7 +1803,6 @@ const VK_GLSL_PREAMBLE: &str = "\
 #define mediump
 #define lowp
 #define highp
-#define sampler2DBackBuffer sampler2D
 #define input lwpe_input
 #define sample lwpe_sample
 float lwpe_mix(float a, float b, float t) { return a + (b - a) * t; }
@@ -1636,6 +1861,7 @@ float min(int a, float b) { return min(float(a), b); }
 float min(float a, int b) { return min(a, float(b)); }
 ";
 
+#[allow(clippy::too_many_arguments)]
 fn emit_stage(
     is_vert: bool,
     pp: &str,
@@ -1644,9 +1870,21 @@ fn emit_stage(
     promoted: &BTreeSet<String>,
     samplers: &[(u32, String, String)],
     ubo: &[UboField],
+    backbuffer_ms: bool,
 ) -> String {
     let mut out = String::from("#version 450\n");
     out.push_str(VK_GLSL_PREAMBLE);
+    if backbuffer_ms {
+        out.push_str(
+            "#define sampler2DBackBuffer sampler2DMS\n\
+             #define texSample2DBackBuffer(s, u, r) texelFetch((s), clamp(ivec2((u) * (r)), ivec2(0), textureSize(s) - ivec2(1)), 0)\n",
+        );
+    } else {
+        out.push_str(
+            "#define sampler2DBackBuffer sampler2D\n\
+             #define texSample2DBackBuffer(s, u, r) texture((s), (u))\n",
+        );
+    }
     if !pp.contains("log10(float") {
         out.push_str(
             "float log10(float x) { return log(x) * 0.4342944819; }\n\
@@ -2118,7 +2356,25 @@ fn load_cache(key: &str) -> Option<CompiledShader> {
         .iter()
         .filter_map(|v| Some((v.get(0)?.as_u64()? as u32, v.get(1)?.as_str()?.to_string())))
         .collect();
-    Some(CompiledShader { vert_spv, frag_spv, ubo_fields, ubo_size, params, default_textures, attrs })
+    let parse_var = |k: &str| {
+        let a = meta.get(k)?.as_array()?;
+        Some((a.first()?.as_u64()? as u32, a.get(1)?.as_bool()?))
+    };
+    let world_normal_varying = parse_var("world_normal_varying");
+    let frag_writes_depth = meta.get("frag_writes_depth").and_then(Value::as_bool).unwrap_or(false);
+    let frag_discards = meta.get("frag_discards").and_then(Value::as_bool).unwrap_or(false);
+    Some(CompiledShader {
+        vert_spv,
+        frag_spv,
+        ubo_fields,
+        ubo_size,
+        params,
+        default_textures,
+        attrs,
+        world_normal_varying,
+        frag_writes_depth,
+        frag_discards,
+    })
 }
 
 fn save_cache(key: &str, c: &CompiledShader) {
@@ -2140,6 +2396,9 @@ fn save_cache(key: &str, c: &CompiledShader) {
         }).collect::<Vec<_>>(),
         "def_tex": c.default_textures.iter().map(|(i, n)| json!([i, n])).collect::<Vec<_>>(),
         "attrs": c.attrs.iter().map(|(l, n)| json!([l, n])).collect::<Vec<_>>(),
+        "world_normal_varying": c.world_normal_varying.map(|(l, v4)| json!([l, v4])),
+        "frag_writes_depth": c.frag_writes_depth,
+        "frag_discards": c.frag_discards,
     });
     if let Ok(s) = serde_json::to_vec(&meta) {
         let _ = std::fs::write(dir.join(format!("{key}.json")), s);
@@ -2733,12 +2992,228 @@ mod tests {
         let d = |n: &str| Decl { ty: "sampler2D".into(), name: n.into(), count: 0 };
         let slot = |names: &[&str]| {
             let f: Vec<Decl> = names.iter().map(|n| d(n)).chain([d(RAW_ATLAS_SAMPLER)]).collect();
-            collect_samplers(&[], &f).into_iter().find(|s| s.2 == RAW_ATLAS_SAMPLER).unwrap().0
+            collect_samplers(&[], &f, false).into_iter().find(|s| s.2 == RAW_ATLAS_SAMPLER).unwrap().0
         };
         assert_eq!(slot(&["g_Texture0", "g_Texture8"]), 9);
         assert_eq!(slot(&["g_Texture9", "g_Texture8"]), 7);
         let all: Vec<String> = (0..10).map(|i| format!("g_Texture{i}")).collect();
         assert!(slot(&all.iter().map(String::as_str).collect::<Vec<_>>()) >= TEXTURE_SLOTS);
+    }
+
+    #[test]
+    fn fragment_code_that_drops_pixels_is_found() {
+        assert!(drops_pixels("if (a < 0.5) discard;") && drops_pixels("clip (a - 0.5);") && drops_pixels("x;clip(a);"));
+        assert!(!drops_pixels("vec4 clipPos = ClipSpaceToScreenSpace(p); float clip; my_clip(a); discarded = 1;"));
+    }
+
+    #[test]
+    fn soft_blending_keeps_vulkan_clip_depth() {
+        let Some(a) = we_assets() else { return };
+        let src = expand_includes(&a, None, "#include \"common_softblending.h\"\n", 0, [0; 9]);
+        assert!(src.contains("float particleDepthSample = screenCoord.z / screenCoord.w;"));
+        assert!(!src.contains("particleDepthSample * 0.5"), "clip depth is 0..1 in Vulkan: {src}");
+    }
+
+    #[test]
+    fn ssao_combo_gating_and_dedicated_sampler_binding() {
+        // WE 2.9.74 0x1401c81a0..0x1401c82b4: 3D non-ortho lit pass with ssao >= Medium and RECEIVESSAO != 0.
+        for (q, ortho, lit, recv, want) in [
+            (SsaoQuality::Disabled, false, true, None, 0),
+            (SsaoQuality::Medium, true, true, None, 0),
+            (SsaoQuality::Ultra, false, false, None, 0),
+            (SsaoQuality::Medium, false, true, None, 1),
+            (SsaoQuality::High, false, true, Some(1), 1),
+            (SsaoQuality::Ultra, false, true, Some(0), 0),
+        ] {
+            let mut combos = BTreeMap::new();
+            if let Some(r) = recv {
+                combos.insert("RECEIVESSAO".into(), r);
+            }
+            apply_ssao_setting(&mut combos, q, ortho, lit);
+            assert_eq!(combos.get("SCENESSAO"), Some(&want), "{q:?} ortho={ortho} lit={lit} recv={recv:?}");
+        }
+
+        // Dedicated SSAO_BINDING (10) never collides with g_Texture0..9 or g_TextureShadowAtlasRaw.
+        let d = |n: &str| Decl { ty: "sampler2D".into(), name: n.into(), count: 0 };
+        let mut f: Vec<Decl> = (0..9).map(|i| d(&format!("g_Texture{i}"))).collect();
+        f.push(d(RAW_ATLAS_SAMPLER));
+        f.push(d(SSAO_SAMPLER));
+        let s = collect_samplers(&[], &f, false);
+        assert_eq!(s.iter().find(|x| x.2 == SSAO_SAMPLER).unwrap().0, SSAO_BINDING);
+        assert_eq!(s.iter().find(|x| x.2 == RAW_ATLAS_SAMPLER).unwrap().0, 9);
+
+        // Even when all 10 numbered slots g_Texture0..9 are occupied, g_TextureSSAO still sits on slot 10 cleanly.
+        let mut full: Vec<Decl> = (0..10).map(|i| d(&format!("g_Texture{i}"))).collect();
+        full.push(d(SSAO_SAMPLER));
+        let s_full = collect_samplers(&[], &full, false);
+        assert_eq!(s_full.iter().find(|x| x.2 == SSAO_SAMPLER).unwrap().0, SSAO_BINDING);
+
+        // common_scene_ssao.h GL-only Y-flip must be neutralized for Vulkan top-down coordinates.
+        let sample_hdr = "vec2 slope = vec2(ddx(inverseDepth), ddy(inverseDepth));\n#if GLSL\n\tslope.y = -slope.y; // gl\n#endif\n";
+        let fixed = neutralize_ssao_glsl_y_flip(sample_hdr);
+        assert!(!fixed.contains("slope.y = -slope.y"), "slope.y flip survived: {fixed}");
+        assert!(fixed.contains("#if GLSL") && fixed.contains("#endif"), "preprocessor balance broken: {fixed}");
+    }
+
+    #[test]
+    fn the_depth_prepass_writes_a_normal_only_where_one_is_read_and_known() {
+        for (normals, known) in [(false, false), (false, true), (true, false), (true, true)] {
+            let src = prepass_stage("#version 450\nvoid main() {}\n", PrepassOut { normals, alpha_test: false }, known);
+            assert_eq!(src.contains("lwpe_FragColor = vec4(lwpe_Octahedral(v_WorldNormal.xyz), 0.0, 1.0);"), normals && known, "{normals} {known}");
+        }
+    }
+
+    #[test]
+    fn a_shader_keeps_its_own_cut_out_in_the_depth_prepass() {
+        let dir = std::env::temp_dir().join(format!("rust_lwpe_prepass_{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("shaders")).unwrap();
+        let vert = "attribute vec3 a_Position;\nvarying vec3 v_WorldNormal;\nvoid main() { gl_Position = vec4(a_Position, 1.0); v_WorldNormal = a_Position; }\n";
+        // neither its alpha nor its holes come from a texture
+        let frag = "varying vec3 v_WorldNormal;\nuniform float g_Fade;\nuniform float g_Hole;\n\
+                    void main() { if (v_WorldNormal.x > g_Hole) discard; gl_FragColor = vec4(1.0, 1.0, 1.0, g_Fade); }\n";
+        std::fs::write(dir.join("shaders/holes.vert"), vert).unwrap();
+        std::fs::write(dir.join("shaders/holes.frag"), frag).unwrap();
+        let a = Assets::open(&dir, None).unwrap();
+        // OpKill and its newer names
+        let kills = |c: &CompiledShader| {
+            let words: Vec<u32> = c.frag_spv.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect();
+            let (mut at, mut n) = (5, 0);
+            while let Some(&w) = words.get(at) {
+                n += matches!(w & 0xffff, 252 | 4416 | 5380) as usize;
+                at += (w >> 16).max(1) as usize;
+            }
+            n
+        };
+        let drawn = compile_shader(&a, None, "holes", &[], &[], 0, 0).unwrap();
+        assert!(drawn.frag_discards && kills(&drawn) == 1);
+        for normals in [false, true] {
+            let pre = |alpha_test| compile_prepass_shader(&a, None, "holes", &[], &[], 0, 0, PrepassOut { normals, alpha_test }).unwrap();
+            assert_eq!((kills(&pre(false)), kills(&pre(true))), (1, 2), "its own hole, and then its alpha as well");
+            assert_eq!(pre(true).ubo_fields.iter().map(|f| (&f.name, f.offset)).collect::<Vec<_>>(), drawn.ubo_fields.iter().map(|f| (&f.name, f.offset)).collect::<Vec<_>>());
+        }
+        let claimed = [("LWPE_PREPASS".to_string(), 5)];
+        assert_eq!(kills(&compile_shader(&a, None, "holes", &claimed, &[], 0, 0).unwrap()), 1, "a material cannot ask for the prepass version");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_wallpaper_can_neither_replace_the_renderers_passes_nor_ask_for_a_multisampled_texture() {
+        let dir = std::env::temp_dir().join(format!("rust_lwpe_stock_pass_{}", std::process::id()));
+        let (own, stock) = (dir.join("wallpaper"), dir.join("assets"));
+        let vert = "attribute vec3 a_Position;\nvoid main() { gl_Position = vec4(a_Position, 1.0); }\n";
+        let frag = |uniform: &str| {
+            format!(
+                "// [COMBO] {{\"combo\":\"BACKBUFFER_MS\",\"default\":1}}\nuniform sampler2DBackBuffer g_Texture0;\nuniform vec2 {uniform};\n\
+                 void main() {{ gl_FragColor = texSample2DBackBuffer(g_Texture0, {uniform}, {uniform}); }}\n"
+            )
+        };
+        for (root, uniform) in [(&own, "g_Own"), (&stock, "g_Stock")] {
+            std::fs::create_dir_all(root.join("shaders")).unwrap();
+            std::fs::write(root.join("shaders/depthresolve.vert"), vert).unwrap();
+            std::fs::write(root.join("shaders/depthresolve.frag"), frag(uniform)).unwrap();
+        }
+        let a = Assets::open(&own, Some(stock)).unwrap();
+        let uniforms = |c: &CompiledShader| c.ubo_fields.iter().map(|f| f.name.clone()).collect::<Vec<_>>();
+        // a multisampled image in SPIR-V: OpTypeImage (25) with its MS operand set
+        let multisampled = |c: &CompiledShader| {
+            let words: Vec<u32> = c.frag_spv.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect();
+            let mut at = 5;
+            while let Some(&w) = words.get(at) {
+                if w & 0xffff == 25 {
+                    return words[at + 6] == 1;
+                }
+                at += (w >> 16).max(1) as usize;
+            }
+            panic!("no image type");
+        };
+        for ms in [false, true] {
+            let pass = compile_stock_pass(&a, "depthresolve", &[], &[(0, 0)], ms).unwrap();
+            assert_eq!((uniforms(&pass), multisampled(&pass)), (vec!["g_Stock".to_string()], ms));
+        }
+        let material = compile_shader(&a, None, "depthresolve", &[("BACKBUFFER_MS".into(), 1)], &[(0, 0)], 0, 0).unwrap();
+        assert_eq!((uniforms(&material), multisampled(&material)), (vec!["g_Own".to_string()], false));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn we_ssao_depthresolve_and_scenessao_shaders_compile_to_spirv() {
+        let Some(a) = we_assets() else { return };
+        // ssao.frag: Medium (2), High (3), Ultra (4), and Blur (SSAOBLUR=1).
+        for q in [2, 3, 4] {
+            let c = compile_stock_pass(&a, "ssao", &[("SSAOQUALITY".into(), q)], &[(0, 0)], false)
+                .unwrap_or_else(|e| panic!("ssao SSAOQUALITY={q}: {e}"));
+            assert!(!c.vert_spv.is_empty() && !c.frag_spv.is_empty());
+            for u in ["g_RenderVar0", "g_RenderVar1", "g_Radius", "g_DepthLinearizeParams", "g_Texture0Resolution"] {
+                assert!(c.ubo_fields.iter().any(|f| f.name == u), "ssao q={q} missing {u}");
+            }
+            if q >= 4 {
+                for u in ["g_ViewRight", "g_ViewUp", "g_ViewForward"] {
+                    assert!(c.ubo_fields.iter().any(|f| f.name == u), "ssao ultra missing {u}");
+                }
+            }
+        }
+        let blur = compile_stock_pass(&a, "ssao", &[("SSAOBLUR".into(), 1)], &[(0, 0)], false).expect("ssao blur");
+        assert!(blur.ubo_fields.iter().any(|f| f.name == "g_Texture0Resolution"));
+
+        for ms in [false, true] {
+            let dr = compile_stock_pass(&a, "depthresolve", &[], &[(0, 0)], ms)
+                .unwrap_or_else(|e| panic!("depthresolve ms={ms}: {e}"));
+            assert!(!dr.vert_spv.is_empty() && !dr.frag_spv.is_empty());
+            assert!(dr.ubo_fields.iter().any(|f| f.name == "g_Texture0Resolution"));
+        }
+
+        // Ultra normals resolve + depth-prepass fragment shaders (no normal, vec3 normal, vec4 normal).
+        for ms in [false, true] {
+            let nr = compile_normals_resolve_shader(&a, ms).unwrap_or_else(|e| panic!("normals_resolve ms={ms}: {e}"));
+            assert!(!nr.vert_spv.is_empty() && !nr.frag_spv.is_empty());
+        }
+        for normal in [None, Some((2, false)), Some((3, true))] {
+            compile_depth_prepass_frag(normal).unwrap_or_else(|e| panic!("depth_prepass_frag {normal:?}: {e}"));
+        }
+        // stock shaders that cut holes, each in its own way
+        for (name, combos) in [("generic4", vec![("TINTMASKALPHA".to_string(), 1)]), ("generic4", vec![]), ("fur4", vec![]), ("foliage4", vec![])] {
+            for normals in [false, true] {
+                let c = compile_shader(&a, None, name, &combos, &[(0, 0)], 0, 0).unwrap();
+                let pre = compile_prepass_shader(&a, None, name, &combos, &[(0, 0)], 0, 0, PrepassOut { normals, alpha_test: true }).unwrap_or_else(|e| panic!("{name} prepass: {e}"));
+                assert_eq!(format!("{:?}", pre.ubo_fields), format!("{:?}", c.ubo_fields), "{name}: they share one uniform block");
+            }
+        }
+
+        // All five WE SCENESSAO model shaders (plus PCSS + SOFTBLENDING simultaneously on generic4).
+        let base = [
+            ("LIGHTING", 1),
+            ("LIGHTS_POINT", 1),
+            ("LIGHTS_SHADOW_MAPPING", 1),
+            ("LIGHTS_SHADOW_MAPPING_QUALITY", 4),
+            ("SHADOW_PCSS_ENABLED", 1),
+            ("LIGHTS_POINT_SHADOW", 1),
+            ("SCENESSAO", 1),
+        ];
+        for s in ["generic4", "billboard4", "chroma4", "foliage4"] {
+            let mut combos: Vec<(String, i32)> = base.iter().map(|(k, v)| (k.to_string(), *v)).collect();
+            if s == "generic4" {
+                combos.push(("SOFTBLENDING".into(), 1));
+            }
+            let c = compile_shader(&a, None, s, &combos, &[(0, 0), (1, 0), (2, 0b1111)], 0, 0)
+                .unwrap_or_else(|e| panic!("{s} SCENESSAO=1: {e}"));
+            assert!(c.default_textures.contains(&(SSAO_BINDING as usize, SSAO_TEX.into())), "{s} missing _rt_SSAO on binding {SSAO_BINDING}");
+            assert!(c.ubo_fields.iter().any(|f| f.name == "g_TextureSSAOTexel" && f.ty == UniformTy::Vec4), "{s} missing g_TextureSSAOTexel");
+            assert!(c.ubo_fields.iter().any(|f| f.name == "g_TexelSize" && f.ty == UniformTy::Vec2), "{s} missing g_TexelSize");
+            assert!(c.world_normal_varying.is_some(), "{s} should expose v_WorldNormal varying for Ultra SSAO");
+        }
+
+        // fur4.frag defaults RECEIVESSAO=0: SCENESSAO=1 gets suppressed unless RECEIVESSAO=1 is explicitly set.
+        let fur_combos: Vec<(String, i32)> = base.iter().map(|(k, v)| (k.to_string(), *v)).collect();
+        let fur_def = compile_shader(&a, None, "fur4", &fur_combos, &[(0, 0)], 0, 0).expect("fur4 default");
+        assert!(
+            !fur_def.default_textures.iter().any(|(_, n)| n == SSAO_TEX),
+            "fur4 default RECEIVESSAO=0 must suppress SCENESSAO"
+        );
+        let mut fur_on_combos = fur_combos;
+        fur_on_combos.push(("RECEIVESSAO".into(), 1));
+        let fur_on = compile_shader(&a, None, "fur4", &fur_on_combos, &[(0, 0)], 0, 0).expect("fur4 RECEIVESSAO=1");
+        assert!(fur_on.default_textures.contains(&(SSAO_BINDING as usize, SSAO_TEX.into())), "fur4 RECEIVESSAO=1 missing _rt_SSAO");
+        assert_eq!(fur_on.world_normal_varying.map(|(_, v4)| v4), Some(true), "fur4 v_WorldNormal is vec4");
     }
 
     #[test]

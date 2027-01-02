@@ -2,7 +2,7 @@
 
 This list compares rust-lwpe with Wallpaper Engine 2.8.42 (its settings, its SceneScript API and the scenes in one Workshop library). It was last counted at v1.18.0.
 
-On `main` (after Batch 20): 58 features, 52 done, 4 partly done and 2 missing, so 93% is done and 7% is still to do. Most of the remaining gaps are optional 3D rendering effects.
+On `main` (after SSAO): 58 features, 53 done, 4 partly done and 1 missing, so 95% is done and 5% is still to do. Most of the remaining gaps are optional 3D rendering effects.
 
 Each feature counts as 1 when it is done, as 0.5 when only part of it is done, and as 0 when it is missing. Not counted: Windows-only settings, the editor, browsing the Workshop (Steam does that), application wallpapers, Take screenshot and the wallpaper and lock screen image.
 
@@ -34,7 +34,7 @@ Each feature counts as 1 when it is done, as 0.5 when only part of it is done, a
 | Light-shaft layers (`shape` layers) | done | |
 | Camera paths and camera fade | done | `camera.paths`, `general.camerafade`, camera layers with `path` files (`loop`, `mirror`, `single`, `timeofday`), `globalanimations` shared clocks, path `events` firing `animationEvent`, camera-layer animation by script or timeline, turning a 2D view, queue options, and the `ICamera`/`ICameraPath`/`cameraEvent` SceneScript API (`random` path start option is not built) |
 | Soft shadows (PCSS) | done | five shadow quality levels (`disabled`, `low`, `medium`, `high`, `ultra`) and optional `pcss` percentage-closer soft shadows at High and Ultra (Settings > Shadows and Soft shadows (PCSS)); falls back to the fixed shadow filter when a custom shader uses all ten texture slots or a toon shading gradient |
-| Ambient occlusion (SSAO) | missing | |
+| Ambient occlusion (SSAO) | done | shared 3D depth prepass (`_rt_FullDepthBuffer` with MSAA sample-0 resolve), Ultra world-space octahedral normal prepass (`_rt_SSAONormals`), half-res horizon SSAO and depth-aware blur (`_rt_SSAORaw`, `_rt_SSAO`), `SCENESSAO`/`RECEIVESSAO` forward integration, and **Settings > Ambient occlusion (SSAO)** (`disabled`, `medium`, `high`, `ultra`); a surface with holes that also has an effect or blends softly against the scene depth is missing from the depth buffer, so it gets no occlusion of its own; has not been compared side-by-side with Wallpaper Engine yet |
 | Volumetric lighting | missing | |
 | Reflections | done | `_rt_MipMappedFrameBuffer` (full mip chain and `g_Texture*MipMapInfo`), `_rt_Reflection` planar mirror, `REFLECTION` combo and **Settings > Reflections** toggle; reflective skinned puppets with post-effects use scratch-space UVs, and reflections have not been compared with Wallpaper Engine yet |
 | HDR output to the screen | partly | HDR10 ST.2084 PQ swapchain output (`VK_COLOR_SPACE_HDR10_ST2084_EXT`, `A2B10G10R10_UNORM_PACK32` with FP16 fallback, `VK_EXT_hdr_metadata`), read-only `wp-color-management-v1` output queries, linear-light HDR fades and PQ-aware transitions, **Settings > Display HDR**, and automatic Ultra SDR fallback; end-to-end output on a live HDR Wayland compositor has not been verified yet |

@@ -504,6 +504,7 @@ fn run(id: &str, output: Option<&str>, fps: f32, layer: wl::LayerLevel, sound: &
     eng.msaa = sound.msaa;
     eng.shadow_quality = sound.shadows;
     eng.shadow_pcss = sound.pcss;
+    eng.ssao = sound.ssao;
     eng.reflection = sound.reflection;
     media::set_blocklist(&sound.media_blocklist);
     eng.audio_input = sound.audio_input.clone();
