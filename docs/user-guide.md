@@ -335,7 +335,7 @@ Soft shadows (`"pcss": true`) apply percentage-closer soft shadow filtering (dis
 
 | Level | `settings.json` | Resolution | Notes |
 |---|---|---|---|
-| Disabled (default) | `"disabled"` | none | turns SSAO off with no extra depth prepass, normal buffer, or AO targets |
+| Disabled (default) | `"disabled"` | none | no ambient occlusion passes; a scene whose materials read the scene depth still draws a depth prepass |
 | Medium | `"medium"` | half resolution, capped at 1280×720 (720×1280 portrait) | 3 slices, 4 steps |
 | High | `"high"` | half resolution, capped at 1280×720 (720×1280 portrait) | 4 slices, 5 steps |
 | Ultra | `"ultra"` | uncapped half resolution | 6 slices, 6 steps; adds a world-space normal prepass buffer for smoother shading |

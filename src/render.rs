@@ -320,6 +320,12 @@ fn in_depth_prepass(depth_cull: Option<(bool, bool, bool)>, blend: Blend, alpha_
     depth_cull.is_some_and(|(test, write, _)| test && write) && (alpha_test || blend == Blend::Opaque)
 }
 
+/// Whether a shader reads an image the frame draws after the depth prepass. Its holes may come from that image, and the
+/// prepass would cut them from the frame before.
+fn reads_later_image(slots: &[Option<TexRef>]) -> bool {
+    slots.iter().flatten().any(|s| matches!(s, TexRef::FullDepth | TexRef::Scratch(..) | TexRef::Named(..)))
+}
+
 fn mip_map_info(levels: u32) -> f32 {
     levels.saturating_sub(1) as f32
 }
@@ -2433,6 +2439,21 @@ impl Renderer {
         }
     }
 
+    /// The SSAO pass, its blur and, at Ultra, the resolve of the normals it reads.
+    fn build_ssao_passes(&mut self, gpu: &Gpu, assets: &Assets, msaa: bool, ubo_bytes: &mut Vec<u8>) -> R<()> {
+        let normals = self.ssao.uses_normals();
+        let bound = if normals { &[(0usize, 0u32), (1, 0)][..] } else { &[(0usize, 0u32)][..] };
+        let ao = shader::compile_stock_pass(assets, "ssao", &[("SSAOQUALITY".to_string(), self.ssao.combo_value())], bound, false)?;
+        let blur = shader::compile_stock_pass(assets, "ssao", &[("SSAOBLUR".to_string(), 1)], &[(0, 0)], false)?;
+        self.ssao_pass = Some(self.build_fullscreen_util_pass(gpu, vk::Format::R16G16_SFLOAT, &ao, ubo_bytes)?);
+        self.ssao_blur_pass = Some(self.build_fullscreen_util_pass(gpu, vk::Format::R16G16_SFLOAT, &blur, ubo_bytes)?);
+        if normals {
+            let resolve = shader::compile_normals_resolve_shader(assets, msaa)?;
+            self.normals_resolve = Some(self.build_fullscreen_util_pass(gpu, vk::Format::R8G8_UNORM, &resolve, ubo_bytes)?);
+        }
+        Ok(())
+    }
+
     fn build_fullscreen_util_pass(
         &mut self,
         gpu: &Gpu,
@@ -2714,65 +2735,31 @@ impl Renderer {
         }
 
         // Shared 3D depth prepass & SSAO fullscreen utility passes (zero allocations when unused).
+        let msaa_active = self.msaa_samples != vk::SampleCountFlags::TYPE_1;
         self.needs_ssao &= self.ssao.enabled() && !self.ortho;
+        if self.needs_ssao && let Err(e) = self.build_ssao_passes(gpu, assets, msaa_active, &mut ubo_bytes) {
+            self.notes.push(format!("ssao: {e}"));
+            self.needs_ssao = false;
+        }
         self.needs_full_depth = self.needs_ssao || self.forward_reads_full_depth;
         self.depth_prepass_writes_normals = self.needs_ssao && self.ssao.uses_normals();
         // Without a surface to stop the view every depth is the far plane, which the blank texture stands for.
-        if !self.build_depth_prepass(gpu, assets) {
+        let mut has_depth = self.build_depth_prepass(gpu, assets);
+        if has_depth {
+            match shader::compile_stock_pass(assets, "depthresolve", &[], &[(0, 0)], msaa_active)
+                .and_then(|sh| self.build_fullscreen_util_pass(gpu, vk::Format::R32_SFLOAT, &sh, &mut ubo_bytes).map_err(|e| e.to_string()))
+            {
+                Ok(p) => self.depth_resolve = Some(p),
+                Err(e) => {
+                    self.notes.push(format!("depthresolve: {e}"));
+                    has_depth = false;
+                }
+            }
+        }
+        if !has_depth {
             self.needs_ssao = false;
             self.needs_full_depth = false;
             self.forward_reads_full_depth = false;
-        }
-        let msaa_active = self.msaa_samples != vk::SampleCountFlags::TYPE_1;
-        if self.needs_ssao {
-            let ssao_combos = [("SSAOQUALITY".to_string(), self.ssao.combo_value())];
-            let blur_combos = [("SSAOBLUR".to_string(), 1)];
-            let bound = if self.ssao.uses_normals() { &[(0usize, 0u32), (1, 0)][..] } else { &[(0usize, 0u32)][..] };
-            match (
-                shader::compile_stock_pass(assets, "ssao", &ssao_combos, bound, false),
-                shader::compile_stock_pass(assets, "ssao", &blur_combos, &[(0, 0)], false),
-            ) {
-                (Ok(sh_ao), Ok(sh_blur)) => {
-                    let ao_res = self.build_fullscreen_util_pass(gpu, vk::Format::R16G16_SFLOAT, &sh_ao, &mut ubo_bytes);
-                    let blur_res = self.build_fullscreen_util_pass(gpu, vk::Format::R16G16_SFLOAT, &sh_blur, &mut ubo_bytes);
-                    match (ao_res, blur_res) {
-                        (Ok(ao_p), Ok(blur_p)) => {
-                            self.ssao_pass = Some(ao_p);
-                            self.ssao_blur_pass = Some(blur_p);
-                            if self.ssao.uses_normals() {
-                                match shader::compile_normals_resolve_shader(assets, msaa_active)
-                                    .and_then(|sh_nr| self.build_fullscreen_util_pass(gpu, vk::Format::R8G8_UNORM, &sh_nr, &mut ubo_bytes).map_err(|e| e.to_string()))
-                                {
-                                    Ok(nr_p) => self.normals_resolve = Some(nr_p),
-                                    Err(e) => self.notes.push(format!("ssao normals resolve: {e}")),
-                                }
-                            }
-                        }
-                        (Err(e), _) | (_, Err(e)) => {
-                            self.notes.push(format!("ssao pipeline: {e}"));
-                            self.needs_ssao = false;
-                            if !self.forward_reads_full_depth {
-                                self.needs_full_depth = false;
-                            }
-                        }
-                    }
-                }
-                (Err(e), _) | (_, Err(e)) => {
-                    self.notes.push(format!("ssao shader: {e}"));
-                    self.needs_ssao = false;
-                    if !self.forward_reads_full_depth {
-                        self.needs_full_depth = false;
-                    }
-                }
-            }
-        }
-        if self.needs_full_depth {
-            match shader::compile_stock_pass(assets, "depthresolve", &[], &[(0, 0)], msaa_active)
-                .and_then(|sh_dr| self.build_fullscreen_util_pass(gpu, vk::Format::R32_SFLOAT, &sh_dr, &mut ubo_bytes).map_err(|e| e.to_string()))
-            {
-                Ok(dr_p) => self.depth_resolve = Some(dr_p),
-                Err(e) => self.notes.push(format!("depthresolve shader: {e}")),
-            }
         }
 
         // Dynamic UBO offsets require a finite range within the buffer and device limit; puppet casters also read 64 KB.
@@ -3705,8 +3692,9 @@ impl Renderer {
 
             write_static_uniforms(&sh, &mut ubo_init, sc, &self.lights, &self.shadow_maps, img, sp.passthrough_final, &sp.mat.constants, &sp.constants);
             let alpha_test = sp.mat.alpha_test;
-            let prepass = (!offscreen && in_depth_prepass(depth_cull, sp.mat.blend, alpha_test)).then(|| {
-                let own = alpha_test || sh.frag_discards || sh.frag_writes_depth;
+            let own = alpha_test || sh.frag_discards || sh.frag_writes_depth;
+            let in_prepass = !offscreen && in_depth_prepass(depth_cull, sp.mat.blend, alpha_test) && !(own && reads_later_image(&slots));
+            let prepass = in_prepass.then(|| {
                 Box::new(PrepassSource {
                     vert_spv: sh.vert_spv.clone(),
                     world_normal: sh.world_normal_varying,
@@ -8470,7 +8458,7 @@ fn check_mip_sizes(fmt: vk::Format, mips: &[tex::Mip]) -> R<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{builtin_render_target_ref, capture_old_layout, in_depth_prepass, depth_linearize_params, mip_map_info, ortho_depth_linearize_params, reflection_blit_offsets, reflective_ortho_vp, screen_uniform, should_use_prelighting, ssao_extent_and_texel, ssao_proj_params, ORTHO_Z, SnapshotTracker, light_cookie, bone_slots, clear_stray_bones, ortho_depth, ortho_eye, layer_view, pass_transform, flat_view, is_tipped, turned_persp, turned_scene_camera, PerspView, ViewTurn, caster_push, skinned_caster_push, submesh_material, scene_model_budget, ModelBudget, tex_frame, BoneSlots, CasterPush, SkinnedCasterPush, SHADOW_IMAGE_FRAG, SHADOW_IMAGE_VERT, SHADOW_SKINNED_VERT, SKINNED_ATTRIBUTES, custom_view_proj_3d, proj_3d, event_to_parent, image_model, is_morph_slot, keep_full_texture_path, layer_brightness, layer_color, layer_local_persp, layer_writes, normal_matrix, particle_cursor_local, particle_is_lit, particle_lighting_view, particle_lit_combos, particle_mvp, particle_shader_name, pass0_blend, passthrough_blend, persp_front_face, persp_mvp_shaken, resolve_shape_quad_points, scene_auto_projection, add_light_combos, caster_bias, shadow_lights, shadow_scissor, shadow_views, ShadowView, shape_quad_verts, texture_uv_and_res, write_particle_static_uniforms, Align, FX_SLOTS, bloom_sizes, hdr_bloom_sizes, hdr_passes, hdr_threshold, front_face, model_view_proj, model_view_proj_3d, scene_camera, shake_offset, shake_offset_3d, anchor_offset, scene_insets, EffectFailed, PosTex, Scaling, image_rect, cover, edge_blits, strip_layout, frame_uv, is_render_target, mip_count, scene_scratch, PassDst, TexRef, rgba_mips, screen_footprint, Cursor, cursor_events, cursor_world, layer_local, parallax_offset, parallax_step, persp_mvp, place, pointer_uv, refit, retry_without_failing_effects, write_field_slice};
+    use super::{builtin_render_target_ref, capture_old_layout, reads_later_image, in_depth_prepass, depth_linearize_params, mip_map_info, ortho_depth_linearize_params, reflection_blit_offsets, reflective_ortho_vp, screen_uniform, should_use_prelighting, ssao_extent_and_texel, ssao_proj_params, ORTHO_Z, SnapshotTracker, light_cookie, bone_slots, clear_stray_bones, ortho_depth, ortho_eye, layer_view, pass_transform, flat_view, is_tipped, turned_persp, turned_scene_camera, PerspView, ViewTurn, caster_push, skinned_caster_push, submesh_material, scene_model_budget, ModelBudget, tex_frame, BoneSlots, CasterPush, SkinnedCasterPush, SHADOW_IMAGE_FRAG, SHADOW_IMAGE_VERT, SHADOW_SKINNED_VERT, SKINNED_ATTRIBUTES, custom_view_proj_3d, proj_3d, event_to_parent, image_model, is_morph_slot, keep_full_texture_path, layer_brightness, layer_color, layer_local_persp, layer_writes, normal_matrix, particle_cursor_local, particle_is_lit, particle_lighting_view, particle_lit_combos, particle_mvp, particle_shader_name, pass0_blend, passthrough_blend, persp_front_face, persp_mvp_shaken, resolve_shape_quad_points, scene_auto_projection, add_light_combos, caster_bias, shadow_lights, shadow_scissor, shadow_views, ShadowView, shape_quad_verts, texture_uv_and_res, write_particle_static_uniforms, Align, FX_SLOTS, bloom_sizes, hdr_bloom_sizes, hdr_passes, hdr_threshold, front_face, model_view_proj, model_view_proj_3d, scene_camera, shake_offset, shake_offset_3d, anchor_offset, scene_insets, EffectFailed, PosTex, Scaling, image_rect, cover, edge_blits, strip_layout, frame_uv, is_render_target, mip_count, scene_scratch, PassDst, TexRef, rgba_mips, screen_footprint, Cursor, cursor_events, cursor_world, layer_local, parallax_offset, parallax_step, persp_mvp, place, pointer_uv, refit, retry_without_failing_effects, write_field_slice};
     use crate::particles;
     use crate::scene::{self, Assets, Blend, HdrBloom, Light, LightKind, ShadowQuality, SsaoQuality};
     use std::collections::BTreeMap;
@@ -10635,5 +10623,15 @@ mod tests {
         for depth_cull in [None, Some((true, false, true)), Some((false, true, true))] {
             assert!(!in_depth_prepass(depth_cull, Blend::Opaque, false), "{depth_cull:?}");
         }
+    }
+
+    #[test]
+    fn holes_cut_by_an_image_drawn_later_stay_out_of_the_depth_prepass() {
+        let named = TexRef::Named("x".into(), 1, 1, vk::Format::R8G8B8A8_UNORM);
+        for later in [TexRef::FullDepth, TexRef::Scratch(1, 1, 0), named] {
+            assert!(reads_later_image(&[Some(TexRef::Asset(0)), None, Some(later)]));
+        }
+        // these only change a surface's colour in Wallpaper Engine's shaders
+        assert!(!reads_later_image(&[Some(TexRef::Asset(0)), None, Some(TexRef::Ssao), Some(TexRef::ShadowAtlas)]));
     }
 }

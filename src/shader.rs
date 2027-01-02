@@ -1060,7 +1060,8 @@ fn compile_shader_sources(
     if backbuffer_ms || active.contains_key("BACKBUFFER_MS") {
         active.insert("BACKBUFFER_MS".into(), i32::from(backbuffer_ms));
     }
-    // a combo so that the cache keeps the versions apart
+    // a combo so that the cache keeps the versions apart; a material that set it would take the other version's place
+    active.remove("LWPE_PREPASS");
     if let Some(out) = variant.prepass {
         active.insert("LWPE_PREPASS".into(), 1 + 2 * i32::from(out.normals) + 4 * i32::from(out.alpha_test));
     }
@@ -3082,6 +3083,8 @@ mod tests {
             assert_eq!((kills(&pre(false)), kills(&pre(true))), (1, 2), "its own hole, and then its alpha as well");
             assert_eq!(pre(true).ubo_fields.iter().map(|f| (&f.name, f.offset)).collect::<Vec<_>>(), drawn.ubo_fields.iter().map(|f| (&f.name, f.offset)).collect::<Vec<_>>());
         }
+        let claimed = [("LWPE_PREPASS".to_string(), 5)];
+        assert_eq!(kills(&compile_shader(&a, None, "holes", &claimed, &[], 0, 0).unwrap()), 1, "a material cannot ask for the prepass version");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
