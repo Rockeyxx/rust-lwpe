@@ -2,9 +2,10 @@
 //! the CLI sends. The CLI process exits after each command.
 
 use crate::audio::AudioInputSettings;
-use crate::engine::Engine;
+use crate::engine::{Engine, SplitChange};
 use crate::render::{Align, Grade, Scaling};
 use crate::scene::PostProcessing;
+use crate::split::{EDIT_USAGE, Edit, Split};
 use crate::tex::TextureResolution;
 use crate::vk::{Msaa, R};
 use crate::wl::{LayerLevel, WinState};
@@ -1335,8 +1336,15 @@ fn status_lines(v: &Value) -> Vec<String> {
     }];
     for s in v.get("screens").and_then(Value::as_array).into_iter().flatten() {
         let (name, key) = (s["name"].as_str().unwrap_or("?"), s["key"].as_str().unwrap_or(""));
-        let split_note = match (s.get("split").and_then(|sp| sp.get("cols")).and_then(Value::as_u64), s.get("split").and_then(|sp| sp.get("rows")).and_then(Value::as_u64), s.get("physical_name").and_then(Value::as_str)) {
-            (Some(c), Some(r), Some(p)) if c > 1 || r > 1 => format!(" [split {c}x{r} of {p}]"),
+        let split_note = match (s.get("split").and_then(Split::from_json), s.get("physical_name").and_then(Value::as_str)) {
+            (Some(split), Some(p)) => {
+                // The regions of a grid are all the same size.
+                let at = match (&split, s["region_rect"].as_array().map(Vec::as_slice)) {
+                    (Split::Lines(_), Some([x, y, w, h])) => format!(", {w}x{h} at {x},{y}"),
+                    _ => String::new(),
+                };
+                format!(" [split {} of {p}{at}]", split.format_short())
+            }
             _ => String::new(),
         };
         let what = match (s["anchor"].as_str(), s["playing"].as_str()) {
@@ -1462,25 +1470,37 @@ fn parse_pair_cmd<'a>(line: &'a str, cmd: &str) -> Result<(&'a str, &'a str), St
     Ok((a, b))
 }
 
-fn parse_split_cmd(line: &str) -> Result<(crate::screens::Split, &str), String> {
-    let mut it = line.split_whitespace();
-    let _ = it.next();
-    let spec = it.next().ok_or_else(|| "usage: split <CxR|off> <output>".to_string())?;
-    let split = crate::screens::Split::parse(spec).ok_or_else(|| {
-        format!("invalid split {spec:?} (expected off or CxR with 1..={} per axis, e.g. 2x1)", crate::screens::MAX_SPLIT_AXIS)
-    })?;
-    let output = it.next().ok_or_else(|| "usage: split <CxR|off> <output>".to_string())?;
-    if let Some(extra) = it.next() {
-        return Err(format!("split: unexpected argument {extra:?}"));
+/// `split <edit> <target>`, as [`Edit::parse`] and [`crate::split::Target::parse`] read them.
+fn parse_split_cmd(line: &str) -> Result<(Edit, &str), String> {
+    let words: Vec<&str> = line.split_whitespace().skip(1).collect();
+    match words.split_last() {
+        Some((target, edit)) if !edit.is_empty() => Ok((Edit::parse(edit)?, target)),
+        _ => Err(format!("usage: split <{EDIT_USAGE}> <output or region>")),
     }
-    Ok((split, output))
 }
 
-fn save_display_split(key: &str, split: crate::screens::Split) -> Result<(), String> {
+fn split_displays(displays: &mut Value, change: &SplitChange) {
+    if let Some(plain) = crate::split::plain_key_of(&change.key, &change.output) {
+        crate::split::materialize_plain_displays(displays, plain, &change.twins);
+    }
+    // Skip renumbering when settings.json already holds the target split (e.g. GUI saved early).
+    // Note: if settings.json was hand-edited to the same split shape without renumbering regions,
+    // this guard intentionally avoids double-renumbering the already-written layout.
+    let on_disk = crate::split::lookup_display_split(displays, &change.key, &change.output).unwrap_or_default();
+    if on_disk != change.split
+        && let Some(r) = &change.renumber
+    {
+        r.displays(displays);
+    }
+    crate::split::clear_alias_splits(displays, &change.key, &change.output);
+    crate::screens::write_display_split(displays, &change.key, &change.split);
+}
+
+fn save_display_split(change: &SplitChange) -> Result<(), String> {
     let settings_path = config_dir().join("settings.json");
     let doc = read_settings_object(&settings_path)?;
     let mut displays = doc.get("displays").filter(|v| v.is_object()).cloned().unwrap_or_else(|| json!({}));
-    crate::screens::write_display_split(&mut displays, key, split);
+    split_displays(&mut displays, change);
     write_settings_displays(&settings_path, doc, &displays)
 }
 
@@ -1642,11 +1662,11 @@ fn handle(eng: &mut Engine, s: UnixStream, assets: Option<&Path>, output: Option
             },
             Err(e) => json!({"error": e}),
         },
-        (Some("split"), ..) => match parse_split_cmd(&line).and_then(|(split, out)| eng.set_split(out, split).map_err(|e| e.to_string())) {
-            Ok((key, split, state_changed)) => {
-                let save_res = if state_changed { try_save_state(eng) } else { Ok(()) };
-                match save_res.and_then(|()| save_display_split(&key, split)) {
-                    Ok(()) => json!({"ok": true, "split": split.format_short()}),
+        (Some("split"), ..) => match parse_split_cmd(&line).and_then(|(edit, target)| eng.edit_split(target, &edit).map_err(|e| e.to_string())) {
+            Ok(change) => {
+                let save_res = if change.state_changed { try_save_state(eng) } else { Ok(()) };
+                match save_res.and_then(|()| save_display_split(&change)) {
+                    Ok(()) => json!({"ok": true, "split": change.split.format_short()}),
                     Err(e) => json!({"error": e}),
                 }
             }
@@ -1817,11 +1837,153 @@ mod tests {
             {"name": "DP-1#1", "key": "Acme UW#1", "physical_name": "DP-1", "physical_key": "Acme UW", "split": {"cols": 2, "rows": 1}, "region": 1, "anchor": "DP-1#1", "playing": "42"},
         ]});
         assert_eq!(status_lines(&v)[1], "  DP-1#1 (Acme UW#1) [split 2x1 of DP-1]: playing 42");
-        assert_eq!(parse_split_cmd("split 2x1 DP-1\n"), Ok((crate::screens::Split { cols: 2, rows: 1 }, "DP-1")));
-        assert_eq!(parse_split_cmd("split off DP-1"), Ok((crate::screens::Split::unsplit(), "DP-1")));
+        let lines = json!({"direction": "vertical", "position": 0.3, "second": {"direction": "horizontal", "position": 0.5}});
+        let v = json!({"screens": [
+            {"name": "DP-1#2", "key": "Acme UW#2", "physical_name": "DP-1", "physical_key": "Acme UW", "split": lines, "region": 2, "region_path": "/R/L", "region_rect": [576, 0, 1344, 540], "anchor": "DP-1#2"},
+        ]});
+        assert_eq!(status_lines(&v)[1], "  DP-1#2 (Acme UW#2) [split v30%(#1, h50%(#2, #3)) of DP-1, 1344x540 at 576,0]: idle");
+
+        use crate::split::Direction;
+        assert_eq!(parse_split_cmd("split 2x1 DP-1\n"), Ok((Edit::Set(Split::Grid { cols: 2, rows: 1 }), "DP-1")));
+        assert_eq!(parse_split_cmd("split off DP-1"), Ok((Edit::Set(Split::unsplit()), "DP-1")));
+        assert_eq!(parse_split_cmd("split v 0.3 DP-1#1"), Ok((Edit::Add(Direction::Vertical, 0.3), "DP-1#1")));
+        assert_eq!(parse_split_cmd("split move 0.25 DP-1/R"), Ok((Edit::Move(0.25), "DP-1/R")));
+        assert_eq!(parse_split_cmd("split remove DP-1#2"), Ok((Edit::Remove, "DP-1#2")));
+        for bad in ["split", "split v DP-1", "split v 1.2 DP-1", "split move DP-1", "split remove"] {
+            assert!(parse_split_cmd(bad).is_err(), "{bad}");
+        }
         assert!(parse_split_cmd("split 5x1 DP-1").is_err());
         assert!(parse_split_cmd("split 2x1").is_err());
         assert!(parse_split_cmd("split 2x1 DP-1 extra").is_err());
+    }
+
+    #[test]
+    fn a_split_edit_keeps_the_other_regions_in_settings() {
+        let grid = Split::Grid { cols: 2, rows: 1 };
+        let mut d = json!({"Acme UW": {"mode": "own", "split": grid.to_json()}, "Acme UW#2": {"mode": "own", "muted": true}, "Acme M": {"mode": "duplicate", "of": "Acme UW#2"}});
+        let mut run = |before: &Split, line: &str| {
+            let (edit, target) = parse_split_cmd(line).unwrap();
+            let (name, at) = crate::split::Target::parse(target).unwrap();
+            let (split, moved) = before.edit(&at, &edit).unwrap();
+            let renumber = crate::split::Renumber::new("Acme UW", name, before, moved, |_| None);
+            split_displays(&mut d, &SplitChange { key: "Acme UW".into(), output: name.into(), twins: Vec::new(), split: split.clone(), renumber, state_changed: false });
+            (split, d.clone())
+        };
+        let (split, d1) = run(&grid, "split h 0.3 DP-1#1");
+        assert_eq!(d1, json!({
+            "Acme UW": {"mode": "own", "split": {"direction": "vertical", "position": 0.5, "first": {"direction": "horizontal", "position": 0.3}}},
+            "Acme UW#3": {"mode": "own", "muted": true},
+            "Acme M": {"mode": "duplicate", "of": "Acme UW#3"}
+        }));
+        // Re-applying the same SplitChange after settings.json already holds the new split (e.g. GUI saved early)
+        // must NOT renumber a second time.
+        let (_, d1_dup) = run(&grid, "split h 0.3 DP-1#1");
+        assert_eq!(d1_dup, d1);
+        // Without the line it is the grid it was, saved as one.
+        let (split, d2) = run(&split, "split remove DP-1#2");
+        assert_eq!(split, grid);
+        assert_eq!(d2, json!({"Acme UW": {"mode": "own", "split": {"cols": 2, "rows": 1}}, "Acme UW#2": {"mode": "own", "muted": true}, "Acme M": {"mode": "duplicate", "of": "Acme UW#2"}}));
+        let (_, d3) = run(&split, "split off DP-1");
+        assert_eq!(d3, json!({"Acme UW": {"mode": "own"}, "Acme M": {"mode": "duplicate", "of": "Acme UW"}}));
+    }
+
+    #[test]
+    fn twin_split_displays_materializes_plain_key_for_off_add_and_first_split() {
+        let grid = Split::Grid { cols: 2, rows: 1 };
+        let twins = vec!["Acme UW (DP-1)".to_string(), "Acme UW (DP-2)".to_string()];
+
+        // Twin plain split -> DP-1 Off: DP-1 stays unsplit after parse_splits, DP-2 keeps 2x1 and its entries.
+        let mut d_off = json!({
+            "Acme UW": {"mode": "own", "split": grid.to_json()},
+            "Acme UW#1": {"mode": "own", "muted": true},
+            "Acme UW#2": {"mode": "own"}
+        });
+        let (next_off, moved_off) = grid.edit(&crate::split::Target::Monitor, &Edit::Set(Split::unsplit())).unwrap();
+        let r_off = crate::split::Renumber::new("Acme UW (DP-1)", "DP-1", &grid, moved_off, |_| None);
+        let ch_off = SplitChange { key: "Acme UW (DP-1)".into(), output: "DP-1".into(), twins: twins.clone(), split: next_off, renumber: r_off, state_changed: true };
+        split_displays(&mut d_off, &ch_off);
+        assert_eq!(crate::screens::parse_splits(&d_off), HashMap::from([("Acme UW (DP-2)".into(), grid.clone())]));
+        assert_eq!(crate::split::lookup_display_split(&d_off, "Acme UW (DP-1)", "DP-1"), None);
+        assert_eq!(crate::split::lookup_display_split(&d_off, "Acme UW (DP-2)", "DP-2"), Some(grid.clone()));
+        assert_eq!(d_off["Acme UW (DP-1)"], json!({"mode": "own", "muted": true}));
+        assert_eq!(d_off["Acme UW (DP-2)#1"], json!({"mode": "own", "muted": true}));
+        assert!(d_off.get("Acme UW").is_none() && d_off.get("Acme UW#1").is_none() && d_off.get("Acme UW#2").is_none());
+        // Re-applying after GUI saved early is a no-op (double-renumber guard).
+        let snap = d_off.clone();
+        split_displays(&mut d_off, &ch_off);
+        assert_eq!(d_off, snap);
+
+        // Twin plain split -> DP-1 add line at #1: DP-1's #2 shifts to #3, DP-2 keeps 2x1 and #1/#2.
+        let mut d_add = json!({
+            "Acme UW": {"mode": "own", "split": grid.to_json()},
+            "Acme UW#1": {"mode": "own"},
+            "Acme UW#2": {"mode": "own", "muted": true}
+        });
+        let (next_add, moved_add) = grid.edit(&crate::split::Target::Region(0), &Edit::Add(crate::split::Direction::Horizontal, 0.5)).unwrap();
+        let r_add = crate::split::Renumber::new("Acme UW (DP-1)", "DP-1", &grid, moved_add, |_| None);
+        let ch_add = SplitChange { key: "Acme UW (DP-1)".into(), output: "DP-1".into(), twins: twins.clone(), split: next_add.clone(), renumber: r_add, state_changed: true };
+        split_displays(&mut d_add, &ch_add);
+        assert_eq!(crate::screens::parse_splits(&d_add), HashMap::from([("Acme UW (DP-1)".into(), next_add), ("Acme UW (DP-2)".into(), grid.clone())]));
+        assert_eq!(d_add["Acme UW (DP-1)#3"], json!({"mode": "own", "muted": true}));
+        assert!(d_add.get("Acme UW (DP-1)#2").is_none());
+        assert_eq!(d_add["Acme UW (DP-2)#2"], json!({"mode": "own", "muted": true}));
+        assert!(d_add.get("Acme UW").is_none() && d_add.get("Acme UW#2").is_none());
+
+        // Twin first split (1 -> 2) persists plain unsplit mute/mode onto DP-1#1 while preserving DP-2.
+        let mut d_first = json!({
+            "Acme UW": {"mode": "own", "muted": true}
+        });
+        let (next_first, moved_first) = Split::unsplit().edit(&crate::split::Target::Monitor, &Edit::Set(grid.clone())).unwrap();
+        let r_first = crate::split::Renumber::new("Acme UW (DP-1)", "DP-1", &Split::unsplit(), moved_first, |_| None);
+        let ch_first = SplitChange { key: "Acme UW (DP-1)".into(), output: "DP-1".into(), twins, split: next_first, renumber: r_first, state_changed: true };
+        split_displays(&mut d_first, &ch_first);
+        assert_eq!(d_first["Acme UW (DP-1)"], json!({"mode": "own", "split": grid.to_json()}));
+        assert_eq!(d_first["Acme UW (DP-1)#1"], json!({"mode": "own", "muted": true}));
+        assert_eq!(d_first["Acme UW (DP-2)"], json!({"mode": "own", "muted": true}));
+        assert!(d_first.get("Acme UW").is_none());
+    }
+
+    #[test]
+    fn twin_split_displays_merges_mixed_plain_and_existing_twin_entries_and_reparses() {
+        let grid = Split::Grid { cols: 2, rows: 1 };
+        let twins = vec!["Acme UW (DP-1)".to_string(), "Acme UW (DP-2)".to_string()];
+        let mut d = json!({
+            "Acme UW": {"muted": true, "split": grid.to_json()},
+            "Acme UW#1": {"mode": "duplicate", "of": "Acme UW#2", "flip": true, "muted": true},
+            "Acme UW#2": {"mode": "own"},
+            "Acme UW (DP-2)": {"mode": "own"},
+            "Acme UW (DP-2)#1": {"mode": "duplicate", "of": "Acme UW (DP-2)#2"}
+        });
+        let (next, moved) = grid.edit(&crate::split::Target::Region(0), &Edit::Add(crate::split::Direction::Horizontal, 0.5)).unwrap();
+        let r = crate::split::Renumber::new("Acme UW (DP-1)", "DP-1", &grid, moved, |_| None);
+        let ch = SplitChange { key: "Acme UW (DP-1)".into(), output: "DP-1".into(), twins, split: next.clone(), renumber: r, state_changed: true };
+        split_displays(&mut d, &ch);
+
+        // DP-2 and DP-2#1 inherit muted, flip, and split in JSON.
+        assert_eq!(d["Acme UW (DP-2)"], json!({"mode": "own", "muted": true, "split": grid.to_json()}));
+        assert_eq!(d["Acme UW (DP-2)#1"], json!({"mode": "duplicate", "of": "Acme UW (DP-2)#2", "flip": true, "muted": true}));
+        assert_eq!(d["Acme UW (DP-2)#2"], json!({"mode": "own"}));
+        assert!(d.get("Acme UW").is_none() && d.get("Acme UW#1").is_none() && d.get("Acme UW#2").is_none());
+
+        // All inherited fields survive re-parse (simulating daemon restart).
+        assert_eq!(
+            crate::screens::parse_splits(&d),
+            HashMap::from([("Acme UW (DP-1)".into(), next), ("Acme UW (DP-2)".into(), grid)])
+        );
+        let parsed_displays = crate::screens::parse_displays(&d);
+        assert_eq!(parsed_displays.get("Acme UW (DP-2)"), Some(&crate::screens::Mode::Own));
+        assert_eq!(
+            parsed_displays.get("Acme UW (DP-2)#1"),
+            Some(&crate::screens::Mode::Duplicate("Acme UW (DP-2)#2".into()))
+        );
+        let parsed_flips = crate::screens::parse_flips(&d);
+        assert_eq!(parsed_flips.get("Acme UW (DP-2)#1"), Some(&true));
+        assert_eq!(parsed_flips.get("Acme UW (DP-1)#1"), Some(&true));
+        let parsed_muted = crate::screens::parse_muted(&d);
+        assert_eq!(parsed_muted.get("Acme UW (DP-2)"), Some(&true));
+        assert_eq!(parsed_muted.get("Acme UW (DP-2)#1"), Some(&true));
+        assert_eq!(parsed_muted.get("Acme UW (DP-1)"), Some(&true));
+        assert_eq!(parsed_muted.get("Acme UW (DP-1)#1"), Some(&true));
     }
 
     #[test]

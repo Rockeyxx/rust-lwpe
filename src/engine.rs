@@ -5,7 +5,8 @@ use crate::scene::{self, Assets};
 use crate::ctl::{Action, ApplicationRule, LoadTarget, RuleAction, Rules};
 use crate::playlist::{self, DayNightPeriod, DayNightSource, Playlist};
 use crate::script::SoundCmd;
-use crate::screens::{self, Group, Mode, Region, ScreenInfo, Split};
+use crate::screens::{self, Group, Mode, Region, ScreenInfo};
+use crate::split::{self, Edit, Renumber, Split, Target};
 use crate::tex::TextureResolution;
 use crate::vk::{Gpu, Msaa, R, Swapchain, Texture, VramUsage};
 use crate::wl::{LayerLevel, Surface, Wl};
@@ -559,6 +560,19 @@ pub struct Engine {
     pub changed: bool,
 }
 
+/// A monitor's new split, for the files that keep it.
+pub struct SplitChange {
+    pub key: String,
+    pub output: String,
+    /// Connected twin monitor keys sharing the same plain key (non-empty when `key` carries a connector suffix).
+    pub twins: Vec<String>,
+    pub split: Split,
+    /// How what is saved for its regions moves.
+    pub renumber: Option<Renumber>,
+    /// Whether the saved wallpapers or playlists changed.
+    pub state_changed: bool,
+}
+
 /// Which group plays a command aimed at screen `name` (None: the first screen), or the error to show.
 fn target(infos: &[ScreenInfo], groups: &[Group], name: Option<&str>) -> Result<usize, String> {
     let id = match name {
@@ -583,7 +597,7 @@ fn out_size(g: &Group, regions: &[Region], screens: &HashMap<u32, Screen>) -> [f
     } else if let Some(r) = regions.iter().find(|r| r.info.id == g.members[0].0) {
         let ext = screens.get(&r.output_id).map(Screen::extent).unwrap_or(g.picture);
         if r.split.is_active() {
-            let [_, _, w, h] = r.split.cell_rect_u32(r.col, r.row, ext);
+            let [_, _, w, h] = r.rect(ext);
             [w, h]
         } else {
             ext
@@ -604,7 +618,7 @@ fn group_member_rects(g: &Group, regions: &[Region], screens: &HashMap<u32, Scre
         .filter_map(|m| {
             let r = regions.iter().find(|r| r.info.id == m.0)?;
             let ext = screens.get(&r.output_id).map(Screen::extent).unwrap_or(g.picture);
-            Some((r.output_id, r.split.cell_rect_u32(r.col, r.row, ext)))
+            Some((r.output_id, r.rect(ext)))
         })
         .collect()
 }
@@ -675,14 +689,14 @@ fn blit_src_rect(g: &Group, member_idx: usize, pic: &Texture) -> [f32; 4] {
 /// Maps a physical-output pointer position into whichever split region contains it.
 fn pointer_to_region<'a>(p: [f32; 2], extent: [u32; 2], output_regions: &[&'a Region]) -> Option<(&'a Region, [f32; 2], [u32; 2])> {
     for &r in output_regions {
-        let [x, y, w, h] = r.split.cell_rect_u32(r.col, r.row, extent);
+        let [x, y, w, h] = r.rect(extent);
         let (x0, y0, x1, y1) = (x as f32, y as f32, (x + w) as f32, (y + h) as f32);
         if p[0] >= x0 && p[0] <= x1 && p[1] >= y0 && p[1] <= y1 {
             return Some((r, [p[0] - x0, p[1] - y0], [w, h]));
         }
     }
     let &r = output_regions.first()?;
-    let [x, y, w, h] = r.split.cell_rect_u32(r.col, r.row, extent);
+    let [x, y, w, h] = r.rect(extent);
     Some((r, [(p[0] - x as f32).clamp(0.0, w as f32), (p[1] - y as f32).clamp(0.0, h as f32)], [w, h]))
 }
 
@@ -704,7 +718,11 @@ fn group_is_muted(global: bool, anchor_muted: bool, member_mutes: &[bool]) -> bo
 }
 
 fn apply_split_map(splits: &mut HashMap<String, Split>, phys_key: &str, info: &ScreenInfo, split: Split) {
-    remove_aliases(splits, phys_key, info);
+    for alias in split::owned_key_forms(phys_key, &info.name) {
+        if alias != phys_key {
+            splits.remove(&alias);
+        }
+    }
     if split.is_active() {
         splits.insert(phys_key.to_string(), split);
     } else {
@@ -712,19 +730,116 @@ fn apply_split_map(splits: &mut HashMap<String, Split>, phys_key: &str, info: &S
     }
 }
 
+/// Copies plain monitor state (`plain` and `plain#1..#N`) onto each connected twin in `twins` that does
+/// not already have its own entry, rewrites `"of"` references so twins stay self-consistent and external
+/// followers do not dangle, and removes the plain entries. Returns whether `saved` or `playlists` changed.
+#[allow(clippy::too_many_arguments)]
+fn materialize_plain_state(
+    plain: &str,
+    twins: &[String],
+    splits: &mut HashMap<String, Split>,
+    saved: &mut HashMap<String, String>,
+    playlists: &mut HashMap<String, String>,
+    displays: &mut HashMap<String, Mode>,
+    flips: &mut HashMap<String, bool>,
+    muted_screens: &mut HashMap<String, bool>,
+    logon_done: &mut HashSet<(String, String)>,
+) -> bool {
+    if !twins.iter().any(|t| t.as_str() != plain) {
+        return false;
+    }
+    split::materialize_plain_map(splits, plain, twins, false);
+    let saved_changed = split::materialize_plain_map(saved, plain, twins, true);
+    let pl_changed = split::materialize_plain_map(playlists, plain, twins, true);
+    split::materialize_plain_map(flips, plain, twins, true);
+    split::materialize_plain_map(muted_screens, plain, twins, true);
+
+    if let Some(plain_mode) = displays.remove(plain) {
+        for twin in twins {
+            if twin != plain {
+                displays.entry(twin.clone()).or_insert_with(|| plain_mode.clone());
+            }
+        }
+    }
+    for n in 1..=split::MAX_REGIONS {
+        let plain_region = format!("{plain}#{n}");
+        if let Some(plain_mode) = displays.remove(&plain_region) {
+            for twin in twins {
+                if twin != plain {
+                    displays.entry(format!("{twin}#{n}")).or_insert_with(|| plain_mode.clone());
+                }
+            }
+        }
+    }
+    for (key, mode) in displays.iter_mut() {
+        if let Mode::Duplicate(of) | Mode::Extend(of) = mode
+            && let Some(new_of) = split::rewrite_plain_ref_for_key(of, key, plain, twins)
+        {
+            *of = new_of;
+        }
+    }
+
+    let plain_logon: Vec<(String, String)> = logon_done
+        .iter()
+        .filter(|(k, _)| split::rewrite_plain_ref(k, plain, plain).is_some())
+        .cloned()
+        .collect();
+    for (k, list) in plain_logon {
+        logon_done.remove(&(k.clone(), list.clone()));
+        for twin in twins {
+            if twin != plain
+                && let Some(new_k) = split::rewrite_plain_ref(&k, plain, twin)
+            {
+                logon_done.insert((new_k, list.clone()));
+            }
+        }
+    }
+
+    saved_changed || pl_changed
+}
+
+#[allow(clippy::too_many_arguments)]
+fn renumber_state(
+    output: u32,
+    r: &Renumber,
+    saved: &mut HashMap<String, String>,
+    playlists: &mut HashMap<String, String>,
+    displays: &mut HashMap<String, Mode>,
+    flips: &mut HashMap<String, bool>,
+    muted_screens: &mut HashMap<String, bool>,
+    logon_done: &mut HashSet<(String, String)>,
+    region_ids: &mut HashMap<(u32, usize), u32>,
+) {
+    r.entries(saved);
+    r.entries(playlists);
+    r.entries(displays);
+    r.entries(flips);
+    r.entries(muted_screens);
+    if r.joins_all() && !displays.contains_key(r.monitor_key()) {
+        displays.insert(r.monitor_key().to_string(), Mode::Own);
+    }
+    for key in r.promoted_keys() {
+        displays.entry(key).or_insert(Mode::Own);
+    }
+    for (key, mode) in displays.iter_mut() {
+        if let Mode::Duplicate(of) | Mode::Extend(of) = mode
+            && let Some(new) = r.rename(of)
+        {
+            if new == *key {
+                *mode = Mode::Own;
+                flips.remove(key);
+            } else {
+                *of = new;
+            }
+        }
+    }
+    *logon_done = logon_done.drain().map(|(key, list)| (r.rename(&key).unwrap_or(key), list)).collect();
+    *region_ids = region_ids.drain().filter_map(|((out, i), id)| Some(((out, if out == output { r.index(i)? } else { i }), id))).collect();
+}
+
 /// A web wallpaper without helpers has nothing to render: `composite_output` draws its screens black.
 fn should_render_picture(has_picture: bool, has_wallpaper: bool, web: bool) -> bool {
     !web && (!has_picture || has_wallpaper)
-}
-
-fn remove_aliases<T>(map: &mut HashMap<String, T>, key: &str, s: &ScreenInfo) {
-    let plain = screens::plain_key(s);
-    let suffixed = format!("{plain} ({})", s.name);
-    for alias in [plain, suffixed] {
-        if alias != key {
-            map.remove(&alias);
-        }
-    }
 }
 
 fn effective_action(action: Action, manual_paused: bool, vram_paused: bool) -> Action {
@@ -1141,7 +1256,7 @@ impl Engine {
                 has_web = true;
             } else {
                 has_non_web = true;
-                let rect = r.split.cell_rect_u32(r.col, r.row, ext);
+                let rect = r.rect(ext);
                 non_web_rects.push(rect);
                 if group.is_some_and(|g| g.w.mouse) {
                     want_mouse = true;
@@ -2274,40 +2389,73 @@ impl Engine {
         Ok(())
     }
 
-    /// Split a physical monitor into an equal `cols x rows` grid, or unsplit it (`1x1`).
-    /// Returns `(physical_key, split, state_changed)`.
-    pub fn set_split(&mut self, output_name: &str, split: Split) -> R<(String, Split, bool)> {
+    /// Split a monitor (`DP-1`) into a grid or unsplit it, or add, move or remove a split line there or at one of
+    /// its regions (`DP-1#2`) or lines (`DP-1/L`). What the other regions show and have saved stays with them.
+    pub fn edit_split(&mut self, target: &str, edit: &Edit) -> R<SplitChange> {
         self.dismiss_profile()?;
         let phys = self.physical_infos();
-        let Some(idx) = phys.iter().position(|s| s.name == output_name) else {
-            if let Some(r) = self.regions.iter().find(|r| r.info.name == output_name) {
-                return Err(format!("cannot split region {output_name}; split physical monitor {} instead", r.physical_name).into());
-            }
-            let names: Vec<_> = phys.iter().map(|s| s.name.as_str()).collect();
-            return Err(format!("screen {output_name} not connected (have {names:?})").into());
+        let (idx, at) = match phys.iter().position(|s| s.name == target) {
+            Some(i) => (i, Target::Monitor),
+            None => Target::parse(target)
+                .and_then(|(name, at)| Some((phys.iter().position(|s| s.name == name)?, at)))
+                .ok_or_else(|| format!("screen {target} not connected (have {:?})", phys.iter().map(|s| s.name.as_str()).collect::<Vec<_>>()))?,
         };
         let phys_keys = screens::keys(&phys);
-        let phys_key = phys_keys[idx].clone();
-        let was_split = screens::lookup(&self.splits, &phys_key, &phys[idx]).is_some_and(|s| s.is_active());
-        let mut state_changed = false;
-        if !was_split && split.is_active() {
-            let r1_key = format!("{phys_key}#1");
-            if !self.saved.contains_key(&r1_key)
-                && let Some(wp) = screens::lookup(&self.saved, &phys_key, &phys[idx]).cloned()
-            {
-                self.saved.insert(r1_key.clone(), wp);
-                state_changed = true;
+        let (info, key) = (&phys[idx], phys_keys[idx].clone());
+        let before = screens::lookup(&self.splits, &key, info).cloned().unwrap_or_default();
+        let (split, moved) = before.edit(&at, edit).map_err(|e| format!("cannot split {target}: {e}"))?;
+        let (twins, materialized_state) = if let Some(plain) = split::plain_key_of(&key, &info.name) {
+            let twins: Vec<String> = phys
+                .iter()
+                .zip(&phys_keys)
+                .filter(|(s, k)| split::plain_key_of(k, &s.name) == Some(plain))
+                .map(|(_, k)| k.clone())
+                .collect();
+            let changed = materialize_plain_state(
+                plain,
+                &twins,
+                &mut self.splits,
+                &mut self.saved,
+                &mut self.playlists,
+                &mut self.displays,
+                &mut self.flips,
+                &mut self.muted_screens,
+                &mut self.logon_done,
+            );
+            (twins, changed)
+        } else {
+            (Vec::new(), false)
+        };
+        let renumber = Renumber::new(&key, &info.name, &before, moved, |i| {
+            let r = self.regions.iter().find(|r| r.output_id == info.id && r.index == i)?;
+            match r.lookup_in(&self.displays)? {
+                Mode::Own => None,
+                Mode::Duplicate(of) | Mode::Extend(of) => Some(of.clone()),
             }
-            if !self.playlists.contains_key(&r1_key)
-                && let Some(pl) = screens::lookup(&self.playlists, &phys_key, &phys[idx]).cloned()
-            {
-                self.playlists.insert(r1_key, pl);
-                state_changed = true;
-            }
+        });
+        let state_changed = materialized_state || renumber.is_some();
+        if let Some(r) = &renumber {
+            self.renumber_regions(info.id, r);
         }
-        apply_split_map(&mut self.splits, &phys_key, &phys[idx], split);
+        apply_split_map(&mut self.splits, &key, info, split.clone());
+        let output = info.name.clone();
         self.regroup()?;
-        Ok((phys_key, split, state_changed))
+        Ok(SplitChange { key, output, twins, split, renumber, state_changed })
+    }
+
+    /// Give the regions of `output` their new numbers. They keep their ids, so what they show plays on.
+    fn renumber_regions(&mut self, output: u32, r: &Renumber) {
+        renumber_state(
+            output,
+            r,
+            &mut self.saved,
+            &mut self.playlists,
+            &mut self.displays,
+            &mut self.flips,
+            &mut self.muted_screens,
+            &mut self.logon_done,
+            &mut self.region_ids,
+        );
     }
 
     /// Advance to the next wallpaper in the active playlist, or in the supported Workshop library.
@@ -2498,8 +2646,11 @@ impl Engine {
                     "position": r.info.pos,
                 });
                 if r.split.is_active() {
-                    entry["split"] = serde_json::json!({"cols": r.split.cols, "rows": r.split.rows});
+                    let origin = self.regions.iter().find(|o| o.output_id == r.output_id).map_or(r.info.pos, |o| o.info.pos);
+                    entry["split"] = r.split.to_json();
                     entry["region"] = serde_json::json!(r.index + 1);
+                    entry["region_path"] = serde_json::json!(r.split.path(r.index));
+                    entry["region_rect"] = serde_json::json!([r.info.pos[0] - origin[0], r.info.pos[1] - origin[1], r.info.size[0], r.info.size[1]]);
                 }
                 entry
             })
@@ -2514,7 +2665,7 @@ impl Engine {
         let playing = self.groups.iter().find(|g| g.group.members.iter().any(|m| m.0 == r.info.id)).and_then(|g| g.w.shown.current.clone());
         let ext = self.screens.get(&r.output_id).map(Screen::extent).unwrap_or_default();
         let size = if r.split.is_active() {
-            let [_, _, w, h] = r.split.cell_rect_u32(r.col, r.row, ext);
+            let [_, _, w, h] = r.rect(ext);
             [w, h]
         } else {
             ext
@@ -2994,7 +3145,7 @@ impl Engine {
             if transparent {
                 crate::vk::clear_dst_transparent(d, sc.cb, dst);
                 for r in &non_web_regions {
-                    let dst_rect = r.split.cell_rect_u32(r.col, r.row, [sc.sc.extent.width, sc.sc.extent.height]);
+                    let dst_rect = r.rect([sc.sc.extent.width, sc.sc.extent.height]);
                     crate::vk::clear_dst_rect_black(d, sc.cb, dst_view, dst, dst_rect);
                 }
             } else if !all_ready {
@@ -3004,7 +3155,7 @@ impl Engine {
                 let Some(run) = self.groups.iter().find(|g| g.group.members.iter().any(|m| m.0 == r.info.id)) else { continue };
                 let (Some(pic), true) = (run.picture.as_ref(), run.pic_ready) else { continue };
                 let Some(mi) = run.group.members.iter().position(|m| m.0 == r.info.id) else { continue };
-                let dst_rect = r.split.cell_rect_u32(r.col, r.row, [sc.sc.extent.width, sc.sc.extent.height]);
+                let dst_rect = r.rect([sc.sc.extent.width, sc.sc.extent.height]);
                 let src_rect = blit_src_rect(&run.group, mi, pic);
                 let flip = run.flipped.contains(&r.info.id);
                 crate::vk::blit_region(d, sc.cb, pic.image, src_rect, dst, dst_rect, flip);
@@ -3465,9 +3616,9 @@ mod tests {
     }
 
     /// Regions 100.. of monitor A (id 1) and 200.. of B (id 2, to its right), and the groups they form. An unsplit monitor keeps its id.
-    fn split_groups(a: Split, b: Split, displays: serde_json::Value) -> (Vec<Region>, Vec<Group>) {
+    fn split_groups(a: &Split, b: &Split, displays: serde_json::Value) -> (Vec<Region>, Vec<Group>) {
         let info = |id: u32, name: &str, x: i32| ScreenInfo { id, name: name.into(), make: String::new(), model: String::new(), pos: [x, 0], size: [1920, 1080] };
-        let splits = HashMap::from([("A".to_string(), a), ("B".to_string(), b)]);
+        let splits = HashMap::from([("A".to_string(), a.clone()), ("B".to_string(), b.clone())]);
         let regions = screens::expand_splits(&[info(1, "A", 0), info(2, "B", 1920)], &splits, &mut |out, i| out * 100 + i as u32);
         let groups = screens::resolve_regions(&regions, &screens::parse_displays(&displays));
         (regions, groups)
@@ -3482,11 +3633,11 @@ mod tests {
         let ext = || serde_json::json!({"mode": "extend", "of": "A#1"});
         let dup = |of: &str| serde_json::json!({"mode": "duplicate", "of": of});
         let own = || serde_json::json!({"mode": "own"});
-        let pages = |a: Split, b: Split, displays| {
+        let pages = |a: &Split, b: &Split, displays| {
             let (regions, groups) = split_groups(a, b, displays);
             web_pages(&groups[0], &regions)
         };
-        let (off, halves, quarters) = (Split::unsplit(), Split { cols: 2, rows: 1 }, Split { cols: 2, rows: 2 });
+        let (off, halves, quarters) = (&Split::unsplit(), &Split::Grid { cols: 2, rows: 1 }, &Split::Grid { cols: 2, rows: 2 });
         let (left, right) = ([0, 0, 960, 1080], [960, 0, 960, 1080]);
 
         assert_eq!(pages(quarters, off, serde_json::json!({"A#2": ext(), "B": own()})), Ok(vec![page(100, 1, Some([0, 0, 1920, 540]))]));
@@ -3501,6 +3652,13 @@ mod tests {
         assert!(err(halves, halves, serde_json::json!({"A#2": ext(), "B#1": ext(), "B#2": ext()})).contains("more than one monitor"));
         assert!(err(halves, off, serde_json::json!({"B": ext()})).contains("more than one monitor"));
         assert!(err(off, halves, serde_json::json!({"B#1": {"mode": "extend", "of": "A"}})).contains("more than one monitor"));
+        // Regions of any size, as long as they form a rectangle.
+        let uneven = &Split::from_json(&serde_json::json!({"direction": "vertical", "position": 0.3, "second": {"direction": "horizontal", "position": 0.6}})).unwrap();
+        let of2 = || serde_json::json!({"mode": "extend", "of": "A#2"});
+        let (regions, groups) = split_groups(uneven, off, serde_json::json!({"A#3": of2(), "B": own()}));
+        assert_eq!(web_pages(&groups[1], &regions), Ok(vec![page(101, 1, Some([576, 0, 1344, 1080]))]));
+        assert_eq!(pages(uneven, off, serde_json::json!({"A#2": ext(), "A#3": ext(), "B": own()})), Ok(vec![page(100, 1, Some([0, 0, 1920, 1080]))]));
+        assert!(err(uneven, off, serde_json::json!({"A#2": ext(), "B": own()})).contains("rectangle"));
         // Unsplit monitors keep a helper each.
         assert_eq!(pages(off, off, serde_json::json!({"B": {"mode": "extend", "of": "A"}})), Ok(vec![page(1, 1, None), page(2, 2, None)]));
     }
@@ -3552,7 +3710,7 @@ mod tests {
     fn a_group_over_several_cells_of_a_monitor_is_on_it_once() {
         let ext = || serde_json::json!({"mode": "extend", "of": "A#1"});
         let outputs = |displays| {
-            let (regions, groups) = split_groups(Split { cols: 2, rows: 2 }, Split::unsplit(), displays);
+            let (regions, groups) = split_groups(&Split::Grid { cols: 2, rows: 2 }, &Split::unsplit(), displays);
             member_outputs(&groups[0], &regions)
         };
         assert_eq!(outputs(serde_json::json!({"A#2": ext(), "A#3": ext(), "A#4": ext(), "B": {"mode": "own"}})), vec![1]);
@@ -3571,13 +3729,13 @@ mod tests {
 
     #[test]
     fn a_changed_span_moves_the_web_page() {
-        let quarters = Split { cols: 2, rows: 2 };
+        let quarters = Split::Grid { cols: 2, rows: 2 };
         let layout = |cells: &[&str]| {
             let mut displays = serde_json::json!({"B": {"mode": "own"}});
             for c in cells {
                 displays[*c] = serde_json::json!({"mode": "extend", "of": "A#1"});
             }
-            let (regions, groups) = split_groups(quarters, Split::unsplit(), displays);
+            let (regions, groups) = split_groups(&quarters, &Split::unsplit(), displays);
             (web_pages(&groups[0], &regions), groups[0].picture)
         };
         let (one, two, bent, all) = (layout(&[]), layout(&["A#2"]), layout(&["A#2", "A#3"]), layout(&["A#2", "A#3", "A#4"]));
@@ -3736,7 +3894,7 @@ mod tests {
     #[test]
     fn pointer_to_region_maps_into_split_cells() {
         let phys = [ScreenInfo { id: 1, name: "DP-1".into(), make: "Acme".into(), model: "UW".into(), pos: [0, 0], size: [3840, 1080] }];
-        let splits = HashMap::from([("Acme UW".to_string(), Split { cols: 2, rows: 1 })]);
+        let splits = HashMap::from([("Acme UW".to_string(), Split::Grid { cols: 2, rows: 1 })]);
         let mut next = 100u32;
         let regions = screens::expand_splits(&phys, &splits, &mut |_, _| {
             let id = next;
@@ -3756,21 +3914,217 @@ mod tests {
     fn apply_split_map_clears_key_and_aliases_when_unsplit() {
         let info = ScreenInfo { id: 1, name: "DP-1".into(), make: "Acme".into(), model: "UW".into(), pos: [0, 0], size: [3840, 1080] };
         let mut splits = HashMap::from([
-            ("Acme UW".to_string(), Split { cols: 2, rows: 1 }),
-            ("Acme UW (DP-1)".to_string(), Split { cols: 3, rows: 1 }),
+            ("Acme UW".to_string(), Split::Grid { cols: 2, rows: 1 }),
+            ("Acme UW (DP-1)".to_string(), Split::Grid { cols: 3, rows: 1 }),
         ]);
-        apply_split_map(&mut splits, "Acme UW", &info, Split { cols: 2, rows: 2 });
-        assert_eq!(splits.get("Acme UW"), Some(&Split { cols: 2, rows: 2 }));
+        apply_split_map(&mut splits, "Acme UW", &info, Split::Grid { cols: 2, rows: 2 });
+        assert_eq!(splits.get("Acme UW"), Some(&Split::Grid { cols: 2, rows: 2 }));
         assert!(!splits.contains_key("Acme UW (DP-1)"));
 
         apply_split_map(&mut splits, "Acme UW", &info, Split::unsplit());
         assert!(splits.is_empty());
+
+        // Defense-in-depth: editing a suffixed twin key via apply_split_map must not delete bare plain "Acme UW".
+        let mut twin_splits = HashMap::from([
+            ("Acme UW".to_string(), Split::Grid { cols: 2, rows: 1 }),
+            ("Acme UW (DP-1)".to_string(), Split::Grid { cols: 2, rows: 1 }),
+        ]);
+        apply_split_map(&mut twin_splits, "Acme UW (DP-1)", &info, Split::Grid { cols: 3, rows: 1 });
+        assert_eq!(twin_splits.get("Acme UW"), Some(&Split::Grid { cols: 2, rows: 1 }));
+        assert_eq!(twin_splits.get("Acme UW (DP-1)"), Some(&Split::Grid { cols: 3, rows: 1 }));
 
         assert!(should_render_picture(false, false, false));
         assert!(should_render_picture(true, true, false));
         assert!(!should_render_picture(true, false, false));
         // drawn straight into the swapchain, a split's dead web cell would cover the other cells
         assert!(!should_render_picture(false, true, true));
+    }
+
+    #[test]
+    fn renumber_state_migrates_unsplit_resplit_and_clears_flip_on_self_follow() {
+        let grid2 = Split::Grid { cols: 2, rows: 1 };
+        let mut saved = HashMap::from([
+            ("Acme UW#1".into(), "wp1".into()),
+            ("Acme UW#2".into(), "wp2".into()),
+            ("Acme B".into(), "other".into()),
+        ]);
+        let mut playlists = HashMap::from([("Acme UW#2".into(), "Night".into())]);
+        let mut displays = HashMap::from([
+            ("Acme UW#1".into(), Mode::Duplicate("Acme UW#2".into())),
+            ("Acme UW#2".into(), Mode::Own),
+            ("Acme B".into(), Mode::Extend("Acme UW#1".into())),
+        ]);
+        let mut flips = HashMap::from([("Acme UW#1".into(), true)]);
+        let mut muted = HashMap::from([("Acme UW#2".into(), true)]);
+        let mut logon_done = HashSet::from([("Acme UW#2".into(), "Night".into())]);
+        let mut region_ids = HashMap::from([((1, 0), 100), ((1, 1), 101), ((2, 0), 200)]);
+
+        // 2 -> 1: #1 follows #2, so #2 promotes to Acme UW, all stale #1/#2 entries are purged, and Acme B follows Acme UW.
+        let r_down = Renumber::new("Acme UW", "DP-1", &grid2, crate::split::Moved::Removed { first: 0, count: 2 }, |i| (i == 0).then(|| "Acme UW#2".into())).unwrap();
+        renumber_state(1, &r_down, &mut saved, &mut playlists, &mut displays, &mut flips, &mut muted, &mut logon_done, &mut region_ids);
+        assert_eq!(saved, HashMap::from([("Acme UW".into(), "wp2".into()), ("Acme B".into(), "other".into())]));
+        assert_eq!(playlists, HashMap::from([("Acme UW".into(), "Night".into())]));
+        assert_eq!(displays, HashMap::from([("Acme UW".into(), Mode::Own), ("Acme B".into(), Mode::Extend("Acme UW".into()))]));
+        assert!(flips.is_empty());
+        assert_eq!(muted, HashMap::from([("Acme UW".into(), true)]));
+        assert_eq!(logon_done, HashSet::from([("Acme UW".into(), "Night".into())]));
+        assert_eq!(region_ids, HashMap::from([((2, 0), 200)]));
+
+        // 2 -> 1 -> 2 round-trip: Acme UW moves into Acme UW#1, Acme UW#2 is fresh, and Acme B follows Acme UW#1.
+        let r_up = Renumber::new("Acme UW", "DP-1", &Split::unsplit(), crate::split::Moved::Added { region: 0 }, |_| None).unwrap();
+        renumber_state(1, &r_up, &mut saved, &mut playlists, &mut displays, &mut flips, &mut muted, &mut logon_done, &mut region_ids);
+        assert_eq!(saved, HashMap::from([("Acme UW#1".into(), "wp2".into()), ("Acme B".into(), "other".into())]));
+        assert_eq!(playlists, HashMap::from([("Acme UW#1".into(), "Night".into())]));
+        assert_eq!(displays, HashMap::from([("Acme UW#1".into(), Mode::Own), ("Acme B".into(), Mode::Extend("Acme UW#1".into()))]));
+        assert!(flips.is_empty());
+        assert_eq!(muted, HashMap::from([("Acme UW#1".into(), true)]));
+        assert_eq!(logon_done, HashSet::from([("Acme UW#1".into(), "Night".into())]));
+
+        // Self-follow collapse on 3 -> 2 clears stale flip entry as well as collapsing to Mode::Own.
+        let grid3 = Split::Grid { cols: 3, rows: 1 };
+        let mut d_loop = HashMap::from([
+            ("Acme UW#1".into(), Mode::Duplicate("Acme UW#2".into())),
+            ("Acme UW#2".into(), Mode::Extend("Acme UW#1".into())),
+        ]);
+        let mut f_loop = HashMap::from([("Acme UW#1".into(), true)]);
+        let r_collapse = Renumber::new("Acme UW", "DP-1", &grid3, crate::split::Moved::Removed { first: 0, count: 2 }, |i| ["Acme UW#2", "Acme UW#1"].get(i).map(|s| s.to_string())).unwrap();
+        renumber_state(1, &r_collapse, &mut HashMap::new(), &mut HashMap::new(), &mut d_loop, &mut f_loop, &mut HashMap::new(), &mut HashSet::new(), &mut HashMap::new());
+        assert_eq!(d_loop, HashMap::from([("Acme UW#1".into(), Mode::Own)]));
+        assert!(f_loop.is_empty());
+
+        // Grid shrink 2x2 -> 2x1 purges #3/#4, preserves #1/#2 region_ids, re-points followers to #1, and clears self-follow flip.
+        let grid22 = Split::Grid { cols: 2, rows: 2 };
+        let mut s_shrink = HashMap::from([("Acme UW#1".into(), "w1".into()), ("Acme UW#2".into(), "w2".into()), ("Acme UW#3".into(), "w3".into()), ("Acme UW#4".into(), "w4".into())]);
+        let mut pl_shrink = HashMap::from([("Acme UW#3".into(), "Old".into())]);
+        let mut d_shrink = HashMap::from([
+            ("Acme UW#1".into(), Mode::Duplicate("Acme UW#3".into())),
+            ("Acme UW#3".into(), Mode::Own),
+            ("Acme B".into(), Mode::Extend("Acme UW#4".into())),
+        ]);
+        let mut f_shrink = HashMap::from([("Acme UW#1".into(), true), ("Acme UW#4".into(), true)]);
+        let mut m_shrink = HashMap::from([("Acme UW#2".into(), true), ("Acme UW#3".into(), true)]);
+        let mut rids = HashMap::from([((1, 0), 100), ((1, 1), 101), ((1, 2), 102), ((1, 3), 103)]);
+        let r_shrink = Renumber::new("Acme UW", "DP-1", &grid22, crate::split::Moved::Resized { regions: 2 }, |_| None).unwrap();
+        renumber_state(1, &r_shrink, &mut s_shrink, &mut pl_shrink, &mut d_shrink, &mut f_shrink, &mut m_shrink, &mut HashSet::new(), &mut rids);
+        assert_eq!(s_shrink, HashMap::from([("Acme UW#1".into(), "w1".into()), ("Acme UW#2".into(), "w2".into())]));
+        assert!(pl_shrink.is_empty());
+        assert_eq!(d_shrink, HashMap::from([("Acme UW#1".into(), Mode::Own), ("Acme B".into(), Mode::Extend("Acme UW#1".into()))]));
+        assert!(f_shrink.is_empty());
+        assert_eq!(m_shrink, HashMap::from([("Acme UW#2".into(), true)]));
+        assert_eq!(rids, HashMap::from([((1, 0), 100), ((1, 1), 101)]));
+
+        // Grid shrink 2x2 -> 2x1 where #1 follows #3 promotes #3's wallpaper, playlist, mute, logon_done, and region_id onto #1.
+        let mut s_p = HashMap::from([("Acme UW#2".into(), "w2".into()), ("Acme UW#3".into(), "w3".into()), ("Acme UW#4".into(), "w4".into())]);
+        let mut pl_p = HashMap::from([("Acme UW#3".into(), "Night".into())]);
+        let mut d_p = HashMap::from([
+            ("Acme UW#1".into(), Mode::Duplicate("Acme UW#3".into())),
+            ("Acme UW#3".into(), Mode::Own),
+            ("Acme B".into(), Mode::Extend("Acme UW#3".into())),
+        ]);
+        let mut f_p = HashMap::from([("Acme UW#1".into(), true)]);
+        let mut m_p = HashMap::from([("Acme UW#3".into(), true)]);
+        let mut l_p = HashSet::from([("Acme UW#3".into(), "Night".into())]);
+        let mut rids_p = HashMap::from([((1, 0), 100), ((1, 1), 101), ((1, 2), 102), ((1, 3), 103)]);
+        let r_promote = Renumber::new("Acme UW", "DP-1", &grid22, crate::split::Moved::Resized { regions: 2 }, |i| (i == 0).then(|| "Acme UW#3".into())).unwrap();
+        renumber_state(1, &r_promote, &mut s_p, &mut pl_p, &mut d_p, &mut f_p, &mut m_p, &mut l_p, &mut rids_p);
+        assert_eq!(s_p, HashMap::from([("Acme UW#1".into(), "w3".into()), ("Acme UW#2".into(), "w2".into())]));
+        assert_eq!(pl_p, HashMap::from([("Acme UW#1".into(), "Night".into())]));
+        assert_eq!(d_p, HashMap::from([("Acme UW#1".into(), Mode::Own), ("Acme B".into(), Mode::Extend("Acme UW#1".into()))]));
+        assert!(f_p.is_empty());
+        assert_eq!(m_p, HashMap::from([("Acme UW#1".into(), true)]));
+        assert_eq!(l_p, HashSet::from([("Acme UW#1".into(), "Night".into())]));
+        assert_eq!(rids_p, HashMap::from([((1, 0), 102), ((1, 1), 101)]));
+    }
+
+    #[test]
+    fn twin_plain_split_materializes_on_dp1_off_and_add_line() {
+        let grid2 = Split::Grid { cols: 2, rows: 1 };
+        let dp1 = ScreenInfo { id: 1, name: "DP-1".into(), make: "Acme".into(), model: "UW".into(), pos: [0, 0], size: [3440, 1440] };
+        let twins = vec!["Acme UW (DP-1)".to_string(), "Acme UW (DP-2)".to_string()];
+
+        // Scenario 1: Plain "Acme UW" has 2x1 split; turn DP-1 Off.
+        let mut splits = HashMap::from([("Acme UW".into(), grid2.clone())]);
+        let mut saved = HashMap::from([("Acme UW#1".into(), "wp1".into()), ("Acme UW#2".into(), "wp2".into())]);
+        let mut playlists = HashMap::from([("Acme UW#1".into(), "pl1".into())]);
+        let mut displays = HashMap::from([("Acme UW#1".into(), Mode::Own), ("Acme UW#2".into(), Mode::Own)]);
+        let mut flips = HashMap::new();
+        let mut muted = HashMap::from([("Acme UW#1".into(), true)]);
+        let mut logon = HashSet::from([("Acme UW#1".into(), "pl1".into())]);
+        let mut rids = HashMap::from([((1, 0), 100), ((1, 1), 101), ((2, 0), 200), ((2, 1), 201)]);
+
+        assert!(materialize_plain_state("Acme UW", &twins, &mut splits, &mut saved, &mut playlists, &mut displays, &mut flips, &mut muted, &mut logon));
+        let (next, moved) = grid2.edit(&crate::split::Target::Monitor, &crate::split::Edit::Set(Split::unsplit())).unwrap();
+        let r_off = Renumber::new("Acme UW (DP-1)", "DP-1", &grid2, moved, |_| None).unwrap();
+        renumber_state(1, &r_off, &mut saved, &mut playlists, &mut displays, &mut flips, &mut muted, &mut logon, &mut rids);
+        apply_split_map(&mut splits, "Acme UW (DP-1)", &dp1, next);
+
+        assert_eq!(splits, HashMap::from([("Acme UW (DP-2)".into(), grid2.clone())]));
+        assert_eq!(saved.get("Acme UW (DP-1)").map(String::as_str), Some("wp1"));
+        assert_eq!(saved.get("Acme UW (DP-1)#1"), None);
+        assert_eq!(saved.get("Acme UW (DP-1)#2"), None);
+        assert_eq!(saved.get("Acme UW (DP-2)#1").map(String::as_str), Some("wp1"));
+        assert_eq!(saved.get("Acme UW (DP-2)#2").map(String::as_str), Some("wp2"));
+        assert_eq!(saved.get("Acme UW#1"), None);
+        assert_eq!(playlists.get("Acme UW (DP-1)").map(String::as_str), Some("pl1"));
+        assert_eq!(playlists.get("Acme UW (DP-2)#1").map(String::as_str), Some("pl1"));
+        assert_eq!(muted.get("Acme UW (DP-1)"), Some(&true));
+        assert_eq!(muted.get("Acme UW (DP-2)#1"), Some(&true));
+        assert!(logon.contains(&("Acme UW (DP-1)".into(), "pl1".into())));
+        assert!(logon.contains(&("Acme UW (DP-2)#1".into(), "pl1".into())));
+
+        // Scenario 2: Plain "Acme UW" has 2x1 split; add line at DP-1#1.
+        let mut splits2 = HashMap::from([("Acme UW".into(), grid2.clone())]);
+        let mut saved2 = HashMap::from([("Acme UW#1".into(), "wp1".into()), ("Acme UW#2".into(), "wp2".into())]);
+        let mut playlists2 = HashMap::from([("Acme UW#2".into(), "pl2".into())]);
+        let mut displays2 = HashMap::from([
+            ("Acme UW#1".into(), Mode::Duplicate("Acme UW#2".into())),
+            ("Acme UW#2".into(), Mode::Own),
+            ("Dell B".into(), Mode::Extend("Acme UW#2".into())),
+        ]);
+        let mut flips2 = HashMap::from([("Acme UW#1".into(), true)]);
+        let mut muted2 = HashMap::from([("Acme UW#2".into(), true)]);
+        let mut logon2 = HashSet::new();
+        let mut rids2 = HashMap::from([((1, 0), 100), ((1, 1), 101), ((2, 0), 200), ((2, 1), 201)]);
+
+        assert!(materialize_plain_state("Acme UW", &twins, &mut splits2, &mut saved2, &mut playlists2, &mut displays2, &mut flips2, &mut muted2, &mut logon2));
+        let (next2, moved2) = grid2.edit(&crate::split::Target::Region(0), &crate::split::Edit::Add(crate::split::Direction::Horizontal, 0.5)).unwrap();
+        let r_add = Renumber::new("Acme UW (DP-1)", "DP-1", &grid2, moved2, |_| None).unwrap();
+        renumber_state(1, &r_add, &mut saved2, &mut playlists2, &mut displays2, &mut flips2, &mut muted2, &mut logon2, &mut rids2);
+        apply_split_map(&mut splits2, "Acme UW (DP-1)", &dp1, next2.clone());
+
+        assert_eq!(splits2.get("Acme UW (DP-1)"), Some(&next2));
+        assert_eq!(splits2.get("Acme UW (DP-2)"), Some(&grid2));
+        assert!(!splits2.contains_key("Acme UW"));
+        assert_eq!(saved2.get("Acme UW (DP-1)#1").map(String::as_str), Some("wp1"));
+        assert_eq!(saved2.get("Acme UW (DP-1)#2"), None);
+        assert_eq!(saved2.get("Acme UW (DP-1)#3").map(String::as_str), Some("wp2"));
+        assert_eq!(saved2.get("Acme UW (DP-2)#1").map(String::as_str), Some("wp1"));
+        assert_eq!(saved2.get("Acme UW (DP-2)#2").map(String::as_str), Some("wp2"));
+        assert_eq!(saved2.get("Acme UW#2"), None);
+        assert_eq!(displays2.get("Acme UW (DP-1)#1"), Some(&Mode::Duplicate("Acme UW (DP-1)#3".into())));
+        assert_eq!(displays2.get("Acme UW (DP-2)#1"), Some(&Mode::Duplicate("Acme UW (DP-2)#2".into())));
+        assert_eq!(displays2.get("Dell B"), Some(&Mode::Extend("Acme UW (DP-1)#3".into())));
+        assert_eq!(playlists2.get("Acme UW (DP-1)#3").map(String::as_str), Some("pl2"));
+        assert_eq!(muted2.get("Acme UW (DP-1)#3"), Some(&true));
+
+        // Scenario 3: Hand-edited twin entry pointing at the plain key retargets to the other twin instead of self-linking.
+        let mut splits3 = HashMap::new();
+        let mut saved3 = HashMap::new();
+        let mut playlists3 = HashMap::new();
+        let mut displays3 = HashMap::from([
+            ("Acme UW (DP-2)".into(), Mode::Duplicate("Acme UW".into())),
+            ("Acme UW (DP-1)".into(), Mode::Extend("Acme UW#2".into())),
+            ("Acme UW (DP-2)#1".into(), Mode::Duplicate("Acme UW#1".into())),
+            ("Acme UW (DP-1)#1".into(), Mode::Duplicate("Acme UW#2".into())),
+        ]);
+        let mut flips3 = HashMap::new();
+        let mut muted3 = HashMap::new();
+        let mut logon3 = HashSet::new();
+        materialize_plain_state("Acme UW", &twins, &mut splits3, &mut saved3, &mut playlists3, &mut displays3, &mut flips3, &mut muted3, &mut logon3);
+        assert_eq!(displays3.get("Acme UW (DP-2)"), Some(&Mode::Duplicate("Acme UW (DP-1)".into())));
+        assert_eq!(displays3.get("Acme UW (DP-1)"), Some(&Mode::Extend("Acme UW (DP-2)#2".into())));
+        assert_eq!(displays3.get("Acme UW (DP-2)#1"), Some(&Mode::Duplicate("Acme UW (DP-1)#1".into())));
+        assert_eq!(displays3.get("Acme UW (DP-1)#1"), Some(&Mode::Duplicate("Acme UW (DP-1)#2".into())));
     }
 
     #[test]

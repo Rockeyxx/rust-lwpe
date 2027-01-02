@@ -16,6 +16,7 @@ How to use rust-lwpe once it is installed. Installation is in the [README](../RE
 - [Web wallpaper folders and files](#web-wallpaper-folders-and-files)
 - [Video in scenes](#video-in-scenes)
 - [Multiple monitors](#multiple-monitors)
+  - [Split a monitor](#split-a-monitor)
 - [Screen shape](#screen-shape)
 - [Flip, color and image filter](#flip-color-and-image-filter)
 - [Local presets](#local-presets)
@@ -40,6 +41,10 @@ How to use rust-lwpe once it is installed. Installation is in the [README](../RE
 | `rust-lwpe copy <FROM> <TO>` | copy a display's wallpaper and playlist to another display (sets TO to `own`) |
 | `rust-lwpe swap <A> <B>` | swap the wallpapers and playlists of two `own` displays |
 | `rust-lwpe flip [on\|off\|toggle] --output NAME` | flip a `duplicate` (clone) display horizontally (default: toggle) |
+| `rust-lwpe split <NAME> <CxR\|off>` | split a monitor into an equal grid, such as `2x1`, or remove all its splits (also `split <CxR\|off> --output NAME`) |
+| `rust-lwpe split <NAME> <v\|h> <POSITION>` | add a vertical or horizontal [split line](#split-a-monitor) to a monitor or to one of its regions (`DP-1#2`) |
+| `rust-lwpe split <NAME> move <POSITION>` | move a split line |
+| `rust-lwpe split <NAME> remove` | remove a split line |
 | `rust-lwpe next [--output NAME]` | play the next wallpaper in the active playlist, or the next supported Workshop item |
 | `rust-lwpe status [--json]` | what each screen shows and the daemon's memory |
 | `rust-lwpe quit` | stop the daemon |
@@ -211,6 +216,36 @@ Each display in **Settings > Displays** also has these actions:
 - **Swap with** (`rust-lwpe swap <A> <B>`): swaps the assigned wallpapers and playlists between two **Own wallpaper** displays.
 - **Flip clone display** (`rust-lwpe flip [on|off|toggle] --output NAME`): mirrors a **Duplicate** display left to right and saves `"flip": true` under `displays.<key>`. Scene and video wallpapers flip during the swapchain blit without an extra GPU image, and web wallpapers mirror via CSS `transform: scaleX(-1)`. Mouse coordinates on a flipped clone mirror to match. At least one display must remain the source display and cannot be flipped; `own` and `extend` displays are rejected in both the CLI and the GUI (shown disabled with a `(!)` tooltip).
 
+### Split a monitor
+
+A monitor can be split into regions that each play their own wallpaper. The regions of `DP-1` are named `DP-1#1`, `DP-1#2` and so on, and work wherever a screen name does: in `--output`, **Play on**, and the modes and actions above. A new region is an **Own wallpaper** screen with nothing playing, and the first region takes over the monitor's wallpaper.
+
+In **Settings > Displays**, next to **Split**:
+
+- The list has equal grids (`2×1`, `3×1`, `4×1`, `1×2`, `2×2` and `3×2`) and **Off**. It says **Custom** when the lines do not form an equal grid.
+- **Add split line** divides the screen, or one of its regions, in the middle: a vertical line into left and right, a horizontal one into top and bottom.
+- Each line is listed with the regions on its two sides. Drag its percentage, or click it and type one, to move the line. **Remove** joins the regions on both sides into one, along with any lines inside them.
+- **Remove all splits** makes the monitor one screen again.
+
+Changes apply at once and are saved, without **Save**. From the command line:
+
+```sh
+rust-lwpe split DP-1 2x2          # an equal grid, 1 to 4 columns and rows
+rust-lwpe split DP-1 off          # remove all splits
+rust-lwpe split DP-1 v 30%        # a vertical line 30% from the left
+rust-lwpe split DP-1#2 h 0.6      # divide the region on the right, 60% from its top
+rust-lwpe split DP-1#3 move 50%   # move the line beside region 3
+rust-lwpe split DP-1#3 remove     # remove it again
+```
+
+A position is a fraction (`0.05` to `0.95`) or a percentage (`5%` to `95%`) of the region that the line divides. `move` and `remove` act on the line that made the region you name, or on the monitor's first line if you name the monitor. To reach a line between those, give the sides that lead to it, `L` for left or top and `R` for right or bottom: `DP-1/R` is the line that divides the right side of `DP-1`. A cell of an equal grid can be divided too, and its lines moved.
+
+Regions are numbered from the first side of each line to the second, which is row by row in a grid. Adding or removing a line changes the numbers after it. Wallpapers, playlists, modes and mutes move along, so the other regions keep what they show. Joined regions keep the first one's wallpaper, unless that one showed another's. Turning a split off or shrinking a grid clears the removed regions' saved wallpapers, playlists, and modes. A monitor can have up to 16 regions, with up to 8 lines around each.
+
+**Extend** works across regions as it does across monitors. For a web wallpaper, the regions have to be on one monitor and form a rectangle; a single browser helper then shows the page over all of them.
+
+`status` shows each region's split. In `status --json`, `split` is `{"cols", "rows"}` for an equal grid and the split lines otherwise, `region` is the region's number, `region_path` the sides that lead to it, and `region_rect` its `[x, y, width, height]` on the monitor.
+
 ## Screen shape
 
 When a wallpaper and the screen have different shapes, the **Scaling** option at the top of each scene or video wallpaper's options decides what you see:
@@ -381,6 +416,6 @@ Plasma 6 supports `wlr-layer-shell`, but its desktop covers the background layer
 | `RUST_LWPE_ASSETS` | `steamapps/common/wallpaper_engine/assets` in the same library |
 | `RUST_LWPE_GPU=discrete` | use the discrete GPU instead of the integrated one |
 
-Saved settings live in `~/.config/rust-lwpe/settings.json` (`fix_for_kde`, `override_wallpaper`, `show_tray_icon`, `fps`, `output`, `discrete_gpu`, `pause_vram`, `post_processing` (`"disabled"`, `"enabled"` or `"ultra"`), `resolution` (`"full"`, `"half"` or `"auto"`), `msaa` (`"none"`, `"x2"`, `"x4"` or `"x8"`), `shadows` (`"disabled"`, `"low"`, `"medium"`, `"high"` or `"ultra"`), `pcss` (`true` or `false`), `reflection` (`true` or `false`, default `true`), `process_priority` (`"normal"` or `"belownormal"`), `media_blocklist` (array of MPRIS player names to ignore), `audioinputdevice`, `audioinputvolume` (`0` to `200`, default `50`), `audioinputthreshold` (`0` to `10`, default `0`), `wallpaper_engine`, `muted`, `audio_output_device` (PulseAudio/PipeWire sink name, or `null` for default), the six `playback_` keys, `playback_screens`, `application_rules`, `hotkeys` (see [Global hotkeys](#global-hotkeys)), `keys` (the app's keys, see [Keyboard](#keyboard)), and `displays`, which maps a monitor's make and model to `{"mode": "own"}`, `{"mode": "duplicate", "of": "<make> <model>"}` or `{"mode": "extend", "of": "<make> <model>"}`, with optional `"muted": true` and, on `duplicate` entries, `"flip": true`); command-line flags override them. The wallpaper each monitor plays is kept in `~/.local/state/rust-lwpe/screens.json`. Recent wallpapers for the tray menu live in `~/.local/state/rust-lwpe/recent.json`. Saved profiles live under `~/.config/rust-lwpe/profiles/<name>.json`. Saved local presets live under `~/.config/rust-lwpe/presets/<id>/<name>.json`. A wallpaper's changed options live in `~/.config/rust-lwpe/wallpapers/<id>.json` and apply the next time it plays. The same file holds `_scaling` (`"fill"`, `"fit"`, `"stretch"`, `"center"` or `"free"`), `_position`, `_x` and `_y` (0 to 100), `_zoom` (0 to 200), `_bars` (`"black"` or `"edge"`), `_mouse` (`false` turns the mouse off), `_particles` and `_audio` (`false` turns particles or audio reactivity off), `_volume` (0 to 100), `_rate` (a scene's or video's **Playback rate**, 10 to 200, 100 by default), `_flip`, `_color`, `_brightness`, `_contrast`, `_saturation` and `_hue` (0 to 100), `_filter` (a filter's file name, such as `"lutx32_amber"`), `_filter_amount` (0 to 100) and `_sound` (the custom sound's full path).
+Saved settings live in `~/.config/rust-lwpe/settings.json` (`fix_for_kde`, `override_wallpaper`, `show_tray_icon`, `fps`, `output`, `discrete_gpu`, `pause_vram`, `post_processing` (`"disabled"`, `"enabled"` or `"ultra"`), `resolution` (`"full"`, `"half"` or `"auto"`), `msaa` (`"none"`, `"x2"`, `"x4"` or `"x8"`), `shadows` (`"disabled"`, `"low"`, `"medium"`, `"high"` or `"ultra"`), `pcss` (`true` or `false`), `reflection` (`true` or `false`, default `true`), `process_priority` (`"normal"` or `"belownormal"`), `media_blocklist` (array of MPRIS player names to ignore), `audioinputdevice`, `audioinputvolume` (`0` to `200`, default `50`), `audioinputthreshold` (`0` to `10`, default `0`), `wallpaper_engine`, `muted`, `audio_output_device` (PulseAudio/PipeWire sink name, or `null` for default), the six `playback_` keys, `playback_screens`, `application_rules`, `hotkeys` (see [Global hotkeys](#global-hotkeys)), `keys` (the app's keys, see [Keyboard](#keyboard)), and `displays`, which maps a monitor's make and model to `{"mode": "own"}`, `{"mode": "duplicate", "of": "<make> <model>"}` or `{"mode": "extend", "of": "<make> <model>"}`, with optional `"muted": true` and, on `duplicate` entries, `"flip": true`; a split monitor also has `"split"`, either `{"cols": 2, "rows": 1}` or a line `{"direction": "vertical", "position": 0.3, "first": ..., "second": ...}`, whose sides are again lines, or left out for a region); command-line flags override them. The wallpaper each monitor plays is kept in `~/.local/state/rust-lwpe/screens.json`. Recent wallpapers for the tray menu live in `~/.local/state/rust-lwpe/recent.json`. Saved profiles live under `~/.config/rust-lwpe/profiles/<name>.json`. Saved local presets live under `~/.config/rust-lwpe/presets/<id>/<name>.json`. A wallpaper's changed options live in `~/.config/rust-lwpe/wallpapers/<id>.json` and apply the next time it plays. The same file holds `_scaling` (`"fill"`, `"fit"`, `"stretch"`, `"center"` or `"free"`), `_position`, `_x` and `_y` (0 to 100), `_zoom` (0 to 200), `_bars` (`"black"` or `"edge"`), `_mouse` (`false` turns the mouse off), `_particles` and `_audio` (`false` turns particles or audio reactivity off), `_volume` (0 to 100), `_rate` (a scene's or video's **Playback rate**, 10 to 200, 100 by default), `_flip`, `_color`, `_brightness`, `_contrast`, `_saturation` and `_hue` (0 to 100), `_filter` (a filter's file name, such as `"lutx32_amber"`), `_filter_amount` (0 to 100) and `_sound` (the custom sound's full path).
 
 By default only the boot GPU's Vulkan driver is loaded and implicit Vulkan layers are off. Setting `VK_LOADER_DRIVERS_SELECT` or `VK_LOADER_LAYERS_DISABLE` yourself overrides that.

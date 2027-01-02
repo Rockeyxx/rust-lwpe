@@ -1,86 +1,18 @@
 //! Which screens show which wallpaper: monitor keys, display modes, and groups of screens sharing one picture.
 
+use crate::split::Split;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
 pub const FLIP_LIMITATION_MSG: &str = "At least one display must be the source display and cannot be flipped.";
-pub const MAX_SPLIT_AXIS: u8 = 4;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Split {
-    pub cols: u8,
-    pub rows: u8,
-}
-
-impl Default for Split {
-    fn default() -> Self {
-        Self::unsplit()
-    }
-}
-
-impl Split {
-    pub const fn unsplit() -> Self {
-        Self { cols: 1, rows: 1 }
-    }
-
-    pub fn new(cols: u8, rows: u8) -> Option<Self> {
-        ((1..=MAX_SPLIT_AXIS).contains(&cols) && (1..=MAX_SPLIT_AXIS).contains(&rows)).then_some(Self { cols, rows })
-    }
-
-    pub fn is_active(self) -> bool {
-        self.cols > 1 || self.rows > 1
-    }
-
-    pub fn parse(s: &str) -> Option<Self> {
-        let t = s.trim();
-        if t.eq_ignore_ascii_case("off") || t.eq_ignore_ascii_case("none") {
-            return Some(Self::unsplit());
-        }
-        let (c, r) = t.split_once(['x', 'X', '×'])?;
-        let cols: u8 = c.trim().parse().ok()?;
-        let rows: u8 = r.trim().parse().ok()?;
-        Self::new(cols, rows)
-    }
-
-    pub fn format_short(self) -> String {
-        if self.is_active() { format!("{}x{}", self.cols, self.rows) } else { "off".into() }
-    }
-
-    /// Exact integer sub-rectangle `[x, y, w, h]` for `(col, row)` inside `extent`,
-    /// guaranteeing adjacent cells share exact edges with no gaps or overlaps.
-    pub fn cell_rect_u32(self, col: u8, row: u8, extent: [u32; 2]) -> [u32; 4] {
-        let (cols, rows) = (u64::from(self.cols.max(1)), u64::from(self.rows.max(1)));
-        let (c, r) = (u64::from(col), u64::from(row));
-        let (w, h) = (u64::from(extent[0]), u64::from(extent[1]));
-        let x0 = (c * w / cols) as u32;
-        let x1 = ((c + 1) * w / cols) as u32;
-        let y0 = (r * h / rows) as u32;
-        let y1 = ((r + 1) * h / rows) as u32;
-        [x0, y0, x1.saturating_sub(x0).max(1), y1.saturating_sub(y0).max(1)]
-    }
-
-    /// Exact integer logical `(pos, size)` for `(col, row)` inside a physical monitor rect.
-    pub fn cell_rect_i32(self, col: u8, row: u8, pos: [i32; 2], size: [i32; 2]) -> ([i32; 2], [i32; 2]) {
-        let (cols, rows) = (i64::from(self.cols.max(1)), i64::from(self.rows.max(1)));
-        let (c, r) = (i64::from(col), i64::from(row));
-        let (w, h) = (i64::from(size[0].max(1)), i64::from(size[1].max(1)));
-        let x0 = (c * w / cols) as i32;
-        let x1 = ((c + 1) * w / cols) as i32;
-        let y0 = (r * h / rows) as i32;
-        let y1 = ((r + 1) * h / rows) as i32;
-        ([pos[0] + x0, pos[1] + y0], [(x1 - x0).max(1), (y1 - y0).max(1)])
-    }
-}
 
 /// One logical display region derived from a physical Wayland output.
-/// An unsplit output produces one `Region` with `split == 1x1`, keeping its physical name, key, and id.
+/// An unsplit output produces one `Region` with no split, keeping its physical name, key, and id.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Region {
     pub output_id: u32,
     pub index: usize,
     pub split: Split,
-    pub col: u8,
-    pub row: u8,
     pub info: ScreenInfo,
     pub key: String,
     pub physical_key: String,
@@ -89,6 +21,11 @@ pub struct Region {
 }
 
 impl Region {
+    /// Its exact `[x, y, w, h]` on an output of `extent`.
+    pub fn rect(&self, extent: [u32; 2]) -> [u32; 4] {
+        self.split.rect(self.index, extent)
+    }
+
     pub fn plain_key(&self) -> String {
         if self.split.is_active() {
             format!("{}#{}", self.physical_plain, self.index + 1)
@@ -186,20 +123,11 @@ pub fn parse_muted(v: &Value) -> HashMap<String, bool> {
         .collect()
 }
 
-/// Parse a JSON `"split": {"cols": N, "rows": M}` object.
-/// Returns `Some(Split)` only for valid active splits (`1..=MAX_SPLIT_AXIS`, at least one `> 1`).
-pub fn parse_split_value(v: &Value) -> Option<Split> {
-    let obj = v.as_object()?;
-    let cols = obj.get("cols")?.as_u64().and_then(|n| u8::try_from(n).ok())?;
-    let rows = obj.get("rows")?.as_u64().and_then(|n| u8::try_from(n).ok())?;
-    Split::new(cols, rows).filter(|s| s.is_active())
-}
-
-/// Reads active per-monitor split grids from `displays` entries.
+/// Reads active per-monitor splits from `displays` entries.
 pub fn parse_splits(v: &Value) -> HashMap<String, Split> {
     let Some(m) = v.as_object() else { return HashMap::new() };
     m.iter()
-        .filter_map(|(k, e)| Some((k.clone(), parse_split_value(e.get("split")?)?)))
+        .filter_map(|(k, e)| Some((k.clone(), Split::from_json(e.get("split")?)?)))
         .collect()
 }
 
@@ -209,7 +137,7 @@ pub fn write_display_entry(displays: &mut Value, key: &str, mode: &Mode, flip: b
     if !displays.is_object() {
         *displays = serde_json::json!({});
     }
-    let existing_split = displays.get(key).and_then(|e| e.get("split")).and_then(parse_split_value);
+    let existing_split = displays.get(key).and_then(|e| e.get("split")).and_then(Split::from_json);
     let mut entry = serde_json::Map::new();
     match mode {
         Mode::Own => {
@@ -231,13 +159,13 @@ pub fn write_display_entry(displays: &mut Value, key: &str, mode: &Mode, flip: b
         entry.insert("muted".into(), serde_json::json!(true));
     }
     if let Some(split) = existing_split {
-        entry.insert("split".into(), serde_json::json!({"cols": split.cols, "rows": split.rows}));
+        entry.insert("split".into(), split.to_json());
     }
     displays[key] = Value::Object(entry);
 }
 
 /// Sets or clears a physical monitor's `displays.<key>.split` field while preserving other fields.
-pub fn write_display_split(displays: &mut Value, key: &str, split: Split) {
+pub fn write_display_split(displays: &mut Value, key: &str, split: &Split) {
     if !displays.is_object() {
         *displays = serde_json::json!({});
     }
@@ -246,7 +174,7 @@ pub fn write_display_split(displays: &mut Value, key: &str, split: Split) {
         entry.insert("mode".into(), serde_json::json!("own"));
     }
     if split.is_active() {
-        entry.insert("split".into(), serde_json::json!({"cols": split.cols, "rows": split.rows}));
+        entry.insert("split".into(), split.to_json());
     } else {
         entry.remove("split");
     }
@@ -264,14 +192,13 @@ pub fn expand_splits(
     for (i, s) in physical.iter().enumerate() {
         let phys_plain = plain_key(s);
         let phys_key = phys_keys[i].clone();
-        let split = lookup(splits, &phys_key, s).copied().filter(|sp| sp.is_active()).unwrap_or_else(Split::unsplit);
-        if !split.is_active() {
+        let split = lookup(splits, &phys_key, s).cloned().unwrap_or_default();
+        let extent = s.size.map(|v| v.max(0) as u32);
+        if !split.is_active() || !split.fits(extent) {
             out.push(Region {
                 output_id: s.id,
                 index: 0,
-                split,
-                col: 0,
-                row: 0,
+                split: Split::unsplit(),
                 info: s.clone(),
                 key: phys_key.clone(),
                 physical_key: phys_key,
@@ -280,32 +207,26 @@ pub fn expand_splits(
             });
             continue;
         }
-        let mut idx = 0usize;
-        for row in 0..split.rows {
-            for col in 0..split.cols {
-                let (pos, size) = split.cell_rect_i32(col, row, s.pos, s.size);
-                let info = ScreenInfo {
-                    id: alloc_id(s.id, idx),
-                    name: format!("{}#{}", s.name, idx + 1),
-                    make: s.make.clone(),
-                    model: s.model.clone(),
-                    pos,
-                    size,
-                };
-                out.push(Region {
-                    output_id: s.id,
-                    index: idx,
-                    split,
-                    col,
-                    row,
-                    info,
-                    key: format!("{phys_key}#{}", idx + 1),
-                    physical_key: phys_key.clone(),
-                    physical_plain: phys_plain.clone(),
-                    physical_name: s.name.clone(),
-                });
-                idx += 1;
-            }
+        for idx in 0..split.regions() {
+            let [x, y, w, h] = split.rect(idx, extent).map(|v| v as i32);
+            let info = ScreenInfo {
+                id: alloc_id(s.id, idx),
+                name: format!("{}#{}", s.name, idx + 1),
+                make: s.make.clone(),
+                model: s.model.clone(),
+                pos: [s.pos[0] + x, s.pos[1] + y],
+                size: [w, h],
+            };
+            out.push(Region {
+                output_id: s.id,
+                index: idx,
+                split: split.clone(),
+                info,
+                key: format!("{phys_key}#{}", idx + 1),
+                physical_key: phys_key.clone(),
+                physical_plain: phys_plain.clone(),
+                physical_name: s.name.clone(),
+            });
         }
     }
     out
@@ -582,17 +503,19 @@ pub fn web_split_rect(members: &[u32], regions: &[Region]) -> Result<[u32; 4], S
     if cells.iter().any(|c| c.output_id != a.output_id) {
         return Err(format!("a web wallpaper cannot extend across split regions of more than one monitor ({})", names()));
     }
-    if cells.iter().any(|c| c.split != a.split) {
-        return Err(format!("split regions in a web wallpaper span do not share the same grid ({})", names()));
-    }
-    let (c0, c1) = cells.iter().fold((a.col, a.col), |(lo, hi), c| (lo.min(c.col), hi.max(c.col)));
-    let (r0, r1) = cells.iter().fold((a.row, a.row), |(lo, hi), c| (lo.min(c.row), hi.max(c.row)));
-    if cells.len() != usize::from(c1 - c0 + 1) * usize::from(r1 - r0 + 1) {
+    // They fill their bounding box when they do not overlap and their areas add up to it.
+    let bounds = |c: &Region| [0, 1].map(|k| [i64::from(c.info.pos[k]), i64::from(c.info.pos[k]) + i64::from(c.info.size[k])]);
+    let boxes: Vec<[[i64; 2]; 2]> = cells.iter().map(|c| bounds(c)).collect();
+    let apart = |a: &[[i64; 2]; 2], b: &[[i64; 2]; 2]| (0..2).any(|k| a[k][1] <= b[k][0] || b[k][1] <= a[k][0]);
+    let area = |b: &[[i64; 2]; 2]| i128::from(b[0][1] - b[0][0]) * i128::from(b[1][1] - b[1][0]);
+    let whole = boxes.iter().skip(1).fold(boxes[0], |w, b| [0, 1].map(|k| [w[k][0].min(b[k][0]), w[k][1].max(b[k][1])]));
+    let overlap = boxes.iter().enumerate().any(|(i, a)| boxes[i + 1..].iter().any(|b| !apart(a, b)));
+    if overlap || boxes.iter().map(area).sum::<i128>() != area(&whole) {
         return Err(format!("a web wallpaper can only extend across split regions that form a rectangle ({} do not)", names()));
     }
     let origin = regions
         .iter()
-        .find(|r| r.output_id == a.output_id && r.col == 0 && r.row == 0)
+        .find(|r| r.output_id == a.output_id && r.index == 0)
         .map(|r| r.info.pos)
         .unwrap_or_else(|| {
             regions
@@ -600,12 +523,10 @@ pub fn web_split_rect(members: &[u32], regions: &[Region]) -> Result<[u32; 4], S
                 .filter(|r| r.output_id == a.output_id)
                 .fold([i32::MAX; 2], |acc, r| [acc[0].min(r.info.pos[0]), acc[1].min(r.info.pos[1])])
         });
-    let edge = |c: &Region, k: usize| i64::from(c.info.pos[k]) - i64::from(origin[k]);
     let axis = |k: usize, label: &str| -> Result<[u32; 2], String> {
-        let lo = cells.iter().map(|c| edge(c, k)).min().unwrap_or(0);
-        let hi = cells.iter().map(|c| edge(c, k) + i64::from(c.info.size[k])).max().unwrap_or(0);
+        let (lo, span) = (whole[k][0] - i64::from(origin[k]), whole[k][1] - whole[k][0]);
         let lo = u32::try_from(lo).map_err(|_| format!("web wallpaper region {label} offset {lo} is out of range"))?;
-        let span = u32::try_from(hi - lo as i64).map_err(|_| format!("web wallpaper region {label} size {} is out of range", hi - lo as i64))?;
+        let span = u32::try_from(span).map_err(|_| format!("web wallpaper region {label} size {span} is out of range"))?;
         Ok([lo, span])
     };
     let ([x, w], [y, h]) = (axis(0, "x")?, axis(1, "y")?);
@@ -883,25 +804,25 @@ mod tests {
         assert_eq!(Split::parse("off"), Some(Split::unsplit()));
         assert_eq!(Split::parse("NONE"), Some(Split::unsplit()));
         assert_eq!(Split::parse("1x1"), Some(Split::unsplit()));
-        assert_eq!(Split::parse("2x1"), Some(Split { cols: 2, rows: 1 }));
-        assert_eq!(Split::parse("3X2"), Some(Split { cols: 3, rows: 2 }));
-        assert_eq!(Split::parse("2×2"), Some(Split { cols: 2, rows: 2 }));
-        assert_eq!(Split::parse("4x4"), Some(Split { cols: 4, rows: 4 }));
+        assert_eq!(Split::parse("2x1"), Some(Split::Grid { cols: 2, rows: 1 }));
+        assert_eq!(Split::parse("3X2"), Some(Split::Grid { cols: 3, rows: 2 }));
+        assert_eq!(Split::parse("2×2"), Some(Split::Grid { cols: 2, rows: 2 }));
+        assert_eq!(Split::parse("4x4"), Some(Split::Grid { cols: 4, rows: 4 }));
         for bad in ["", "0x1", "1x0", "5x1", "1x5", "2", "axb", "2x-1"] {
             assert_eq!(Split::parse(bad), None, "expected None for {bad:?}");
         }
         assert!(!Split::unsplit().is_active());
         assert_eq!(Split::unsplit().format_short(), "off");
-        assert!(Split { cols: 2, rows: 1 }.is_active());
-        assert_eq!(Split { cols: 2, rows: 3 }.format_short(), "2x3");
+        assert!(Split::Grid { cols: 2, rows: 1 }.is_active());
+        assert_eq!(Split::Grid { cols: 2, rows: 3 }.format_short(), "2x3");
 
         // Non-divisible extent (1920x1080 split 3x3) tiles exact edges with zero gaps/overlaps.
-        let s3 = Split { cols: 3, rows: 3 };
+        let s3 = Split::Grid { cols: 3, rows: 3 };
         let mut area = 0u64;
         for row in 0..3 {
             let mut x_cursor = 0u32;
             for col in 0..3 {
-                let [x, y, w, h] = s3.cell_rect_u32(col, row, [1920, 1080]);
+                let [x, y, w, h] = s3.rect(row * 3 + col, [1920, 1080]);
                 assert_eq!(x, x_cursor);
                 x_cursor += w;
                 assert!(y + h <= 1080);
@@ -911,10 +832,9 @@ mod tests {
         }
         assert_eq!(area, 1920 * 1080);
 
-        let s2 = Split { cols: 3, rows: 1 };
-        let ([x0, y0], [w0, h0]) = s2.cell_rect_i32(0, 0, [100, 50], [1000, 600]);
-        let ([x1, _], [w1, _]) = s2.cell_rect_i32(1, 0, [100, 50], [1000, 600]);
-        let ([x2, _], [w2, _]) = s2.cell_rect_i32(2, 0, [100, 50], [1000, 600]);
+        let s2 = Split::Grid { cols: 3, rows: 1 };
+        let regions = expand_splits(&[scr(1, "DP-1", "UW", [100, 50], [1000, 600])], &HashMap::from([("Acme UW".to_string(), s2)]), &mut |_, i| i as u32);
+        let [([x0, y0], [w0, h0]), ([x1, _], [w1, _]), ([x2, _], [w2, _])] = [0, 1, 2].map(|i: usize| (regions[i].info.pos, regions[i].info.size));
         assert_eq!((x0, y0, h0), (100, 50, 600));
         assert_eq!(x1, x0 + w0);
         assert_eq!(x2, x1 + w1);
@@ -932,10 +852,10 @@ mod tests {
             "Acme Bad4": {"mode": "own", "split": {"cols": 2}}
         });
         let splits = parse_splits(&raw);
-        assert_eq!(splits, HashMap::from([("Acme W".to_string(), Split { cols: 2, rows: 1 })]));
+        assert_eq!(splits, HashMap::from([("Acme W".to_string(), Split::Grid { cols: 2, rows: 1 })]));
 
         let mut d = json!({"Acme W": {"mode": "own", "muted": true}});
-        write_display_split(&mut d, "Acme W", Split { cols: 2, rows: 1 });
+        write_display_split(&mut d, "Acme W", &Split::Grid { cols: 2, rows: 1 });
         assert_eq!(d["Acme W"], json!({"mode": "own", "muted": true, "split": {"cols": 2, "rows": 1}}));
 
         // write_display_entry preserves split on that key.
@@ -943,18 +863,18 @@ mod tests {
         assert_eq!(d["Acme W"], json!({"mode": "own", "split": {"cols": 2, "rows": 1}}));
 
         // Clearing split removes only the split field.
-        write_display_split(&mut d, "Acme W", Split::unsplit());
+        write_display_split(&mut d, "Acme W", &Split::unsplit());
         assert_eq!(d["Acme W"], json!({"mode": "own"}));
 
         // Setting split on a new key creates mode=own alongside split.
-        write_display_split(&mut d, "Acme New", Split { cols: 2, rows: 2 });
+        write_display_split(&mut d, "Acme New", &Split::Grid { cols: 2, rows: 2 });
         assert_eq!(d["Acme New"], json!({"mode": "own", "split": {"cols": 2, "rows": 2}}));
     }
 
     #[test]
     fn expand_splits_and_resolve_regions_default_split_cells_to_own() {
         let physical = [scr(1, "DP-1", "UW", [0, 0], [3840, 1080])];
-        let splits = HashMap::from([("Acme UW".to_string(), Split { cols: 2, rows: 1 })]);
+        let splits = HashMap::from([("Acme UW".to_string(), Split::Grid { cols: 2, rows: 1 })]);
         let mut next_id = 100u32;
         let regions = expand_splits(&physical, &splits, &mut |_, _| {
             let id = next_id;
@@ -989,7 +909,7 @@ mod tests {
             scr(1, "DP-1", "UW", [0, 0], [3440, 1440]),
             scr(2, "DP-2", "UW", [3440, 0], [3440, 1440]),
         ];
-        let splits = HashMap::from([("Acme UW (DP-2)".to_string(), Split { cols: 2, rows: 1 })]);
+        let splits = HashMap::from([("Acme UW (DP-2)".to_string(), Split::Grid { cols: 2, rows: 1 })]);
         let mut next_id = 200u32;
         let regions = expand_splits(&physical, &splits, &mut |_, _| {
             let id = next_id;
@@ -1007,12 +927,17 @@ mod tests {
     /// Monitors as `(size, split)`, left to right from x = 100. Cell ids are `monitor * 100 + cell`, from 0, and a
     /// monitor's own id is `monitor * 100 + 50`.
     fn split_monitors(monitors: &[([i32; 2], (u8, u8))]) -> Vec<Region> {
+        let monitors: Vec<_> = monitors.iter().map(|&(size, (cols, rows))| (size, Split::Grid { cols, rows })).collect();
+        monitors_with(&monitors)
+    }
+
+    fn monitors_with(monitors: &[([i32; 2], Split)]) -> Vec<Region> {
         let mut x = 100;
         let mut infos = Vec::new();
         let mut splits = HashMap::new();
-        for (i, &(size, (cols, rows))) in monitors.iter().enumerate() {
+        for (i, &(size, ref split)) in monitors.iter().enumerate() {
             infos.push(scr(i as u32 * 100 + 50, &format!("DP-{i}"), &format!("M{i}"), [x, -50], size));
-            splits.insert(format!("Acme M{i}"), Split { cols, rows });
+            splits.insert(format!("Acme M{i}"), split.clone());
             x += size[0];
         }
         expand_splits(&infos, &splits, &mut |out, i| out - 50 + i as u32)
@@ -1042,12 +967,12 @@ mod tests {
     fn web_split_rect_matches_its_cells_for_every_rectangle() {
         for size in [[1920, 1080], [1707, 961], [1366, 768], [2561, 1439]] {
             for (cols, rows) in (1..=4).flat_map(|c| (1..=4).map(move |r| (c, r))).filter(|&s| s != (1, 1)) {
-                let split = Split { cols, rows };
+                let split = Split::Grid { cols, rows };
                 let regions = split_monitors(&[([800, 600], (2, 2)), (size, (cols, rows))]);
-                let cell = |c, r| split.cell_rect_u32(c, r, size.map(|v| v as u32));
+                let cell = |c: u8, r: u8| split.rect(usize::from(r * cols + c), size.map(|v| v as u32));
                 for (c0, c1) in (0..cols).flat_map(|a| (a..cols).map(move |b| (a, b))) {
                     for (r0, r1) in (0..rows).flat_map(|a| (a..rows).map(move |b| (a, b))) {
-                        let ids: Vec<u32> = regions.iter().filter(|r| r.output_id == 150 && (c0..=c1).contains(&r.col) && (r0..=r1).contains(&r.row)).map(|r| r.info.id).collect();
+                        let ids: Vec<u32> = regions.iter().filter(|r| r.output_id == 150 && (c0..=c1).contains(&(r.index as u8 % cols)) && (r0..=r1).contains(&(r.index as u8 / cols))).map(|r| r.info.id).collect();
                         let ([x0, y0, ..], [x1, y1, w1, h1]) = (cell(c0, r0), cell(c1, r1));
                         assert_eq!(web_split_rect(&ids, &regions), Ok([x0, y0, x1 + w1 - x0, y1 + h1 - y0]), "{size:?} {split:?} {ids:?}");
                     }
@@ -1071,6 +996,53 @@ mod tests {
         }
         assert!(web_split_rect(&[], &regions).is_err());
         assert!(web_split_rect(&[999], &regions).is_err());
+    }
+
+    /// `#1` down the left, `#2` over `#3` and `#4` on the right, none of them on a grid.
+    fn uneven() -> Split {
+        Split::from_json(&json!({"direction": "vertical", "position": 0.3, "second": {"direction": "horizontal", "position": 0.4, "second": {"direction": "vertical", "position": 0.7}}})).unwrap()
+    }
+
+    #[test]
+    fn web_split_rect_joins_uneven_regions_that_form_a_rectangle() {
+        let regions = monitors_with(&[([1920, 1080], uneven()), ([1000, 1000], uneven())]);
+        let rect = |ids: &[u32]| web_split_rect(ids, &regions);
+        assert_eq!(rect(&[0]), Ok([0, 0, 576, 1080]));
+        assert_eq!(rect(&[3]), Ok([1516, 432, 404, 648]));
+        assert_eq!(rect(&[2, 3]), Ok([576, 432, 1344, 648]));
+        assert_eq!(rect(&[3, 1, 2]), Ok([576, 0, 1344, 1080]));
+        assert_eq!(rect(&[0, 1, 2, 3]), Ok([0, 0, 1920, 1080]));
+        assert_eq!(rect(&[101, 102, 103]), Ok([300, 0, 700, 1000]));
+        for bent in [&[0, 1][..], &[1, 2], &[0, 2, 3], &[0, 3], &[0, 1, 2]] {
+            assert!(rect(bent).unwrap_err().contains("form a rectangle"), "{bent:?}");
+        }
+        assert!(rect(&[1, 2, 3, 100]).unwrap_err().contains("more than one monitor"));
+        // Two that overlap are no rectangle either.
+        let mut overlapping = monitors_with(&[([1000, 1000], Split::Grid { cols: 2, rows: 2 })]);
+        overlapping[1].info.pos = overlapping[0].info.pos;
+        assert!(web_split_rect(&[0, 1], &overlapping).unwrap_err().contains("form a rectangle"));
+    }
+
+    #[test]
+    fn split_lines_make_named_regions_that_share_their_edges() {
+        let d = json!({"Acme UW": {"mode": "own", "muted": true, "split": uneven().to_json()}});
+        let regions = expand_splits(&[scr(1, "DP-1", "UW", [100, -50], [1920, 1080])], &parse_splits(&d), &mut |_, i| 10 + i as u32);
+        let seen: Vec<_> = regions.iter().map(|r| (r.info.name.as_str(), r.key.as_str(), r.info.pos, r.info.size)).collect();
+        assert_eq!(seen, [
+            ("DP-1#1", "Acme UW#1", [100, -50], [576, 1080]),
+            ("DP-1#2", "Acme UW#2", [676, -50], [1344, 432]),
+            ("DP-1#3", "Acme UW#3", [676, 382], [940, 648]),
+            ("DP-1#4", "Acme UW#4", [1616, 382], [404, 648]),
+        ]);
+        // A scene extended over them is one picture, and each shows its part.
+        let g = resolve_regions(&regions, &modes(json!({"Acme UW#3": {"mode": "extend", "of": "Acme UW#2"}, "Acme UW#4": {"mode": "extend", "of": "Acme UW#2"}})));
+        assert_eq!((g.len(), g[1].picture, &g[1].span), (2, [1344, 1080], &vec![11, 12, 13]));
+        assert_eq!(g[1].members[2], (13, [940.0, 432.0, 404.0, 648.0]));
+
+        // Changing the mode or the mute of the monitor keeps its lines.
+        let mut d = d;
+        write_display_entry(&mut d, "Acme UW", &Mode::Own, false, false);
+        assert_eq!(d["Acme UW"], json!({"mode": "own", "split": uneven().to_json()}));
     }
 
     #[test]
@@ -1104,5 +1076,41 @@ mod tests {
         assert_eq!(g[0].span, [0, 1]);
         assert_eq!(g[0].members.len(), 4);
         assert_eq!(g[1].span, [3]);
+    }
+
+    #[test]
+    fn expand_splits_never_emits_overlapping_regions_on_tiny_monitors() {
+        let splits_to_test = [
+            Split::Grid { cols: 2, rows: 2 },
+            Split::Grid { cols: 3, rows: 1 },
+            Split::Grid { cols: 1, rows: 3 },
+            uneven(),
+        ];
+        for split in splits_to_test {
+            for size in [[0, 0], [1, 1], [2, 1], [1, 2], [2, 2], [3, 2], [2, 3], [3, 3]] {
+                let phys = [scr(1, "DP-1", "Tiny", [10, 20], size)];
+                let map = HashMap::from([("Acme Tiny".to_string(), split.clone())]);
+                let regions = expand_splits(&phys, &map, &mut |_, i| 100 + i as u32);
+                if split.fits(size.map(|v| v.max(0) as u32)) {
+                    assert_eq!(regions.len(), split.regions(), "{split:?} {size:?}");
+                    for (i, a) in regions.iter().enumerate() {
+                        assert!(a.info.size[0] >= 1 && a.info.size[1] >= 1, "{split:?} {size:?} {a:?}");
+                        for b in &regions[i + 1..] {
+                            let apart = a.info.pos[0] + a.info.size[0] <= b.info.pos[0]
+                                || b.info.pos[0] + b.info.size[0] <= a.info.pos[0]
+                                || a.info.pos[1] + a.info.size[1] <= b.info.pos[1]
+                                || b.info.pos[1] + b.info.size[1] <= a.info.pos[1];
+                            assert!(apart, "overlapping regions on {split:?} {size:?}: {a:?} vs {b:?}");
+                        }
+                    }
+                    let all_ids: Vec<u32> = regions.iter().map(|r| r.info.id).collect();
+                    assert_eq!(web_split_rect(&all_ids, &regions), Ok([0, 0, size[0] as u32, size[1] as u32]), "{split:?} {size:?}");
+                } else {
+                    assert_eq!(regions.len(), 1, "{split:?} {size:?} should fall back to unsplit");
+                    assert!(!regions[0].split.is_active(), "{split:?} {size:?}");
+                    assert_eq!(regions[0].info.name, "DP-1");
+                }
+            }
+        }
     }
 }
