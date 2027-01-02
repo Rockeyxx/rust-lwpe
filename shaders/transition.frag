@@ -270,7 +270,8 @@ vec4 transition(int mode, vec2 uv, float t, float aspect, float seed) {
         vec4 c = t < 0.5 ? P(q) : N(q);
         float scan = 1.0 - 0.25 * a * step(0.5, fract(uv.y * float(textureSize(u_next, 0).y) * 0.5));
         float glow = 1.0 + 2.0 * smoothstep(0.3, 1.0, a);
-        return vec4(min(c.rgb * glow * scan, vec3(1.0)), c.a);
+        vec3 crt = c.rgb * glow * scan;
+        return vec4(v_hdr.x > 0.5 ? crt : min(crt, vec3(1.0)), c.a);
     }
     case 22: { // Radial wipe: a clock hand sweeps around from twelve o'clock
         vec2 d = (uv - 0.5) * vec2(aspect, 1.0) + vec2(1e-6, 0.0);

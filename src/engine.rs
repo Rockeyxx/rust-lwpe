@@ -408,6 +408,7 @@ impl Screen {
         if self.last_hdr_metadata_params != Some(hdr_params) {
             gpu.set_hdr_metadata(sc.swapchain, hdr_params);
             self.last_hdr_metadata_params = Some(hdr_params);
+            self.dirty = true;
         }
     }
 

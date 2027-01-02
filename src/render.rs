@@ -6024,8 +6024,8 @@ impl Renderer {
                 let area = vk::Rect2D { offset: vk::Offset2D::default(), extent: full };
                 d.cmd_begin_rendering(cb, &vk::RenderingInfo::default().render_area(area).layer_count(1).color_attachments(&att));
                 d.cmd_set_viewport(cb, 0, &[viewport(area)]);
-                // the glow would reach past the picture
-                d.cmd_set_scissor(cb, 0, &[if self.hdr.is_some() { rect } else { area }]);
+                // the glow (or HDR linear fade) would reach past the picture
+                d.cmd_set_scissor(cb, 0, &[if self.hdr.is_some() || self.swapchain_hdr { rect } else { area }]);
                 let (grade, mode) = self.grade_push(if self.hdr.is_some() { 32 } else { 2 });
                 let post_color = if self.swapchain_hdr { hdr_fade_push_color(self.fade_color, self.fade_alpha) } else { [1.0; 4] };
                 let push = Push { mvp: Mat4::IDENTITY.to_cols_array(), uv: grade, color: post_color, size: self.hdr_params, extra: mode };
