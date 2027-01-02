@@ -1143,6 +1143,12 @@ fn group_picture_size(g: &Group, regions: &[Region], screens: &HashMap<u32, Scre
     [(w.round() as u32).max(1), (h.round() as u32).max(1)]
 }
 
+/// The size a group's picture should have now. While its output waits for a swapchain of the new size (`live` is false),
+/// a picture keeps its old one: a GPU that had no memory for the swapchain has none for a larger picture either.
+fn picture_size_now(current: Option<[u32; 2]>, want: Option<[u32; 2]>, live: bool) -> Option<[u32; 2]> {
+    if live { want } else { want.and(current).or(want) }
+}
+
 fn blit_src_rect(g: &Group, member_idx: usize, pic: &Texture) -> [f32; 4] {
     if !g.shared && g.members.len() == 1 {
         [0.0, 0.0, pic.width as f32, pic.height as f32]
@@ -2239,10 +2245,16 @@ impl Engine {
     fn fit_picture(&mut self, gi: usize) -> R<()> {
         let exhausted = self.is_vram_paused();
         let gpu = self.gpu.as_ref().expect("gpu");
+        let group = &self.groups[gi].group;
+        // only an unshared group's picture follows the size of its output
+        let live = group.shared
+            || self.region_output_id(group.members[0].0).and_then(|o| self.screens.get(&o)).is_none_or(Screen::swapchain_matches_target);
         let run = &mut self.groups[gi];
         let is_web = run.w.shown.kind == "web";
         let want = (!exhausted && group_needs_picture(&run.group, &self.regions, is_web)).then(|| group_picture_size(&run.group, &self.regions, &self.screens));
-        if run.picture.as_ref().map(|t| [t.width, t.height]) != want {
+        let size = run.picture.as_ref().map(|t| [t.width, t.height]);
+        let want = picture_size_now(size, want, live);
+        if size != want {
             if let Some(t) = run.picture.take() {
                 unsafe { gpu.device.device_wait_idle()? };
                 crate::render::destroy_tex(gpu, t);
@@ -5591,15 +5603,22 @@ mod tests {
     }
 
     #[test]
+    fn a_picture_waits_for_its_outputs_new_swapchain() {
+        let (old, new) = (Some([1920, 1080]), Some([3840, 2160]));
+        assert_eq!(picture_size_now(old, new, false), old);
+        assert_eq!(picture_size_now(old, new, true), new);
+        assert_eq!(picture_size_now(None, new, false), new, "a group that has none yet still needs one to draw into");
+        assert_eq!(picture_size_now(old, None, false), None, "one that is no longer needed goes");
+    }
+
+    #[test]
     fn only_a_completed_sdr_fallback_downgrades_hdr_peers() {
         use scene::PostProcessing::DisplayHdr;
         let groups = vec![vec![1, 2]];
 
-        // Output 1 failed both HDR and SDR transiently: fallback set stays empty, so peer output 2
-        // stays HDR and output 1 retries HDR once its backoff expires.
-        let preserved = HashSet::new();
-        let want_after_double_fail = resolve_hdr_outputs(DisplayHdr, true, &[1, 2], &groups, |_| true, &preserved);
-        assert_eq!((want_after_double_fail[&1], want_after_double_fail[&2]), (true, true));
+        // With no output marked as fallen back, both want HDR.
+        let want = resolve_hdr_outputs(DisplayHdr, true, &[1, 2], &groups, |_| true, &HashSet::new());
+        assert_eq!((want[&1], want[&2]), (true, true));
 
         // Only when SDR fallback actually succeeds does next_hdr_fallback_state mark fallback = true
         // and cause connected peer output 2 to downgrade to SDR.
