@@ -2111,7 +2111,7 @@ impl App {
                 if let Some(hint) = model::display_hdr_status_hint(&self.settings.post_processing, &self.status) {
                     ui.label(egui::RichText::new(hint).small().weak());
                 }
-                info_tip(ui, "Outputs scRGB HDR through Wayland wp-color-management-v1 when supported. Otherwise it falls back automatically to Ultra SDR.");
+                info_tip(ui, "Outputs HDR10 (PQ) when your monitor and compositor support Wayland color management; falls back to Ultra SDR otherwise");
             });
             ui.horizontal(|ui| {
                 let l = ui.label("Texture resolution");

@@ -157,8 +157,12 @@ void main() {
     if (hdr && graded && !display_hdr) rgb = to_srgb(rgb);
     if (linear_output && !display_hdr) rgb = srgb_to_linear(clamp(rgb, 0.0, 1.0)) * v_hdr.x;
     if (linear_output) {
-        rgb = linear_scrgb_to_pq2020(clean_hdr(rgb * clean_hdr(v_col.rgb)));
-        o = vec4(rgb, v_col.a);
+        float fade_a = isnan(v_col.a) ? 0.0 : clamp(v_col.a, 0.0, 1.0);
+        if (fade_a > 0.0) {
+            rgb = mix(clean_hdr(rgb), srgb_to_linear(v_col.rgb) * v_hdr.x, fade_a);
+        }
+        rgb = linear_scrgb_to_pq2020(clean_hdr(rgb));
+        o = vec4(rgb, 1.0);
     } else {
         o = vec4(rgb, 1.0) * v_col;
     }

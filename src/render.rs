@@ -1142,6 +1142,7 @@ fn bloom_sizes(full: vk::Extent2D) -> [(u32, u32); 3] {
 const HDR_FORMAT: vk::Format = vk::Format::R16G16B16A16_SFLOAT;
 const SDR_FORMAT: vk::Format = vk::Format::B8G8R8A8_UNORM;
 const HDR_LEVELS: u32 = 8;
+#[cfg(test)]
 const HDR_MAX: f32 = 65504.0;
 
 /// Working format for SDR scenes, video textures, standard bloom, and non-wide effect FBOs.
@@ -1155,6 +1156,7 @@ fn scene_working_format(swapchain_format: vk::Format, swapchain_hdr: bool, hdr_b
 }
 
 /// Sanitizes non-finite (`NaN`, `±inf`) and out-of-range values to `[0.0, HDR_MAX]` matching `shaders/video.frag::clean_hdr`.
+#[cfg(test)]
 fn clean_hdr_channel(c: f32) -> f32 {
     if c.is_nan() || c <= 0.0 {
         0.0
@@ -1166,6 +1168,7 @@ fn clean_hdr_channel(c: f32) -> f32 {
 }
 
 /// Exact IEC 61966-2-1 sRGB -> linear transfer matching `shaders/video.frag`, sanitizing non-finite and negative values.
+#[cfg(test)]
 fn srgb_to_linear_channel(c: f32) -> f32 {
     let c = clean_hdr_channel(c);
     if c < 0.04045 {
@@ -1177,6 +1180,7 @@ fn srgb_to_linear_channel(c: f32) -> f32 {
 
 /// Converts linear Rec.709 in 80-nit units to SMPTE ST.2084 PQ Rec.2020 `[0, 1]`,
 /// matching `shaders/video.frag::linear_scrgb_to_pq2020` (exact `0.0 -> 0.0`).
+#[cfg(test)]
 fn linear_scrgb_to_pq2020(scrgb: [f32; 3]) -> [f32; 3] {
     let s = scrgb.map(clean_hdr_channel);
     let rec2020 = [
@@ -1197,6 +1201,76 @@ fn linear_scrgb_to_pq2020(scrgb: [f32; 3]) -> [f32; 3] {
         let ym1 = y.powf(M1);
         ((C1 + C2 * ym1) / (1.0 + C3 * ym1)).powf(M2)
     })
+}
+
+/// Encodes camera-fade tint and alpha into `Push.color` for `shaders/video.frag` when `linear_output` is active.
+/// Returns `[0.0; 4]` when no fade is active so `video.frag` skips linear-light fade mixing.
+fn hdr_fade_push_color(fade_color: [f32; 3], fade_alpha: f32) -> [f32; 4] {
+    if !fade_alpha.is_finite() || fade_alpha <= 0.0 {
+        return [0.0; 4];
+    }
+    [fade_color[0], fade_color[1], fade_color[2], fade_alpha.clamp(0.0, 1.0)]
+}
+
+#[cfg(test)]
+fn hdr_linear_fade_pq2020(scene_scrgb: [f32; 3], fade_color: [f32; 3], fade_alpha: f32, sdr_white_scale: f32) -> [f32; 3] {
+    let col = hdr_fade_push_color(fade_color, fade_alpha);
+    let mut rgb = scene_scrgb.map(clean_hdr_channel);
+    let a = col[3].clamp(0.0, 1.0);
+    if a > 0.0 {
+        let fade_lin = [col[0], col[1], col[2]].map(|c| srgb_to_linear_channel(c) * sdr_white_scale);
+        rgb = [0, 1, 2].map(|i| rgb[i] * (1.0 - a) + fade_lin[i] * a);
+    }
+    linear_scrgb_to_pq2020(rgb)
+}
+
+#[cfg(test)]
+fn pq2020_to_ext_srgb(pq: [f32; 3]) -> [f32; 3] {
+    const M1: f32 = 2610.0 / 16384.0;
+    const M2: f32 = 2523.0 / 4096.0 * 128.0;
+    const C1: f32 = 3424.0 / 4096.0;
+    const C2: f32 = 2413.0 / 4096.0 * 32.0;
+    const C3: f32 = 2392.0 / 4096.0 * 32.0;
+    let nits2020 = pq.map(|c| {
+        let x = clean_hdr_channel(c).clamp(0.0, 1.0);
+        if x <= 0.0 {
+            return 0.0;
+        }
+        let xp = x.powf(1.0 / M2);
+        let num = (xp - C1).max(0.0);
+        let den = (C2 - C3 * xp).max(1e-6);
+        let ratio = num / den;
+        if ratio <= 0.0 { 0.0 } else { ratio.powf(1.0 / M1) * 10000.0 }
+    });
+    let lin709 = [
+        1.660_491 * nits2020[0] - 0.5876411 * nits2020[1] - 0.0728499 * nits2020[2],
+        -0.1245505 * nits2020[0] + 1.1328999 * nits2020[1] - 0.0083494 * nits2020[2],
+        -0.0181508 * nits2020[0] - 0.1005789 * nits2020[1] + 1.1187297 * nits2020[2],
+    ];
+    lin709.map(|c| {
+        let v = clean_hdr_channel(c) / 203.0;
+        if v < 0.0031308 {
+            v * 12.92
+        } else {
+            1.055 * v.powf(1.0 / 2.4) - 0.055
+        }
+    })
+}
+
+#[cfg(test)]
+fn ext_srgb_to_pq2020(srgb: [f32; 3]) -> [f32; 3] {
+    let scrgb = srgb.map(|c| srgb_to_linear_channel(c) * (203.0 / 80.0));
+    linear_scrgb_to_pq2020(scrgb)
+}
+
+fn transition_push(t: f32, mode: u8, aspect: f32, seed: f32, swapchain_hdr: bool) -> Push {
+    Push {
+        mvp: Mat4::IDENTITY.to_cols_array(),
+        uv: [t.max(0.0), mode as f32, aspect, seed],
+        color: [1.0; 4],
+        size: [if swapchain_hdr { 1.0 } else { 0.0 }, 0.0],
+        extra: [0.0; 2],
+    }
 }
 
 #[cfg(test)]
@@ -1593,6 +1667,13 @@ fn shader(d: &ash::Device, code: &[u8]) -> R<vk::ShaderModule> {
     Ok(unsafe { d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None)? })
 }
 
+/// Color-blend attachment state for `build_video_pipeline` (opaque wallpaper output, bloom, transitions, fades).
+/// Always enables the alpha write mask (`RGBA`) so opaque wallpaper draws write `alpha = 1.0` on transparent
+/// premultiplied FP16 HDR swapchains and offscreen `picture` targets without altering uncovered web regions.
+fn video_pipeline_blend_att(blend: Blend) -> vk::PipelineColorBlendAttachmentState {
+    blend_att(blend, true)
+}
+
 fn blend_att(blend: Blend, offscreen: bool) -> vk::PipelineColorBlendAttachmentState {
     let base = match blend {
         Blend::Opaque => vk::PipelineColorBlendAttachmentState::default(),
@@ -1939,7 +2020,7 @@ impl Renderer {
             let dyns = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
             let ds = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyns);
             let formats = [format];
-            let atts = [blend_att(blend, false)];
+            let atts = [video_pipeline_blend_att(blend)];
             let cb = vk::PipelineColorBlendStateCreateInfo::default().attachments(&atts);
             let mut rendering = vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&formats);
             let info = vk::GraphicsPipelineCreateInfo::default()
@@ -3917,10 +3998,10 @@ impl Renderer {
     }
 
     unsafe fn draw_fade(&self, d: &ash::Device, cb: vk::CommandBuffer, rect: vk::Rect2D) {
-        if self.fade_set == vk::DescriptorSet::null() {
+        if self.swapchain_hdr || self.fade_set == vk::DescriptorSet::null() {
             return;
         }
-        let Some(push) = fade_overlay_push_for_format(self.fade_color, self.fade_alpha, self.swapchain_hdr, self.hdr_params[0]) else {
+        let Some(push) = fade_overlay_push(self.fade_color, self.fade_alpha) else {
             return;
         };
         unsafe {
@@ -5061,7 +5142,7 @@ impl Renderer {
         let d = &gpu.device;
         let area = vk::Rect2D { offset: vk::Offset2D::default(), extent };
         let aspect = extent.width as f32 / extent.height.max(1) as f32;
-        let push = Push { mvp: Mat4::IDENTITY.to_cols_array(), uv: [t.max(0.0), tr.mode as f32, aspect, tr.seed], color: [1.0; 4], size: [1.0, 1.0], extra: [0.0; 2] };
+        let push = transition_push(t, tr.mode, aspect, tr.seed, self.swapchain_hdr);
         unsafe {
             gvk::barrier(d, cb, swap_image, vk::ImageLayout::UNDEFINED, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, 1);
             let att = [vk::RenderingAttachmentInfo::default()
@@ -5110,7 +5191,8 @@ impl Renderer {
                 d.cmd_set_viewport(cb, 0, &[viewport(r)]);
                 d.cmd_set_scissor(cb, 0, &[r]);
                 let sc = video::cover_ndc_scale([w, h], msz);
-                let push = Push { mvp: (n * Mat4::from_scale(Vec3::new(sc[0], sc[1], 1.0))).to_cols_array(), uv: grade, color: [1.0; 4], size: self.hdr_params, extra: mode };
+                let video_color = if self.swapchain_hdr { [0.0; 4] } else { [1.0; 4] };
+                let push = Push { mvp: (n * Mat4::from_scale(Vec3::new(sc[0], sc[1], 1.0))).to_cols_array(), uv: grade, color: video_color, size: self.hdr_params, extra: mode };
                 d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, self.video_pipe);
                 d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::GRAPHICS, self.refract_layout, 0, &[v.desc_set], &[]);
                 d.cmd_push_constants(cb, self.refract_layout, vk::ShaderStageFlags::VERTEX, 0, bytes(std::slice::from_ref(&push)));
@@ -5933,14 +6015,20 @@ impl Renderer {
             if self.post() && scene_img != swap_image {
                 gvk::barrier(d, cb, scene_img, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, 1);
                 gvk::barrier(d, cb, swap_image, vk::ImageLayout::UNDEFINED, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, 1);
-                let att = [vk::RenderingAttachmentInfo::default().image_view(swap_view).image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL).load_op(vk::AttachmentLoadOp::CLEAR).store_op(vk::AttachmentStoreOp::STORE)];
+                let att = [vk::RenderingAttachmentInfo::default()
+                    .image_view(swap_view)
+                    .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                    .load_op(vk::AttachmentLoadOp::CLEAR)
+                    .store_op(vk::AttachmentStoreOp::STORE)
+                    .clear_value(vk::ClearValue { color: vk::ClearColorValue { float32: [0.0, 0.0, 0.0, 1.0] } })];
                 let area = vk::Rect2D { offset: vk::Offset2D::default(), extent: full };
                 d.cmd_begin_rendering(cb, &vk::RenderingInfo::default().render_area(area).layer_count(1).color_attachments(&att));
                 d.cmd_set_viewport(cb, 0, &[viewport(area)]);
                 // the glow would reach past the picture
                 d.cmd_set_scissor(cb, 0, &[if self.hdr.is_some() { rect } else { area }]);
                 let (grade, mode) = self.grade_push(if self.hdr.is_some() { 32 } else { 2 });
-                let push = Push { mvp: Mat4::IDENTITY.to_cols_array(), uv: grade, color: [1.0; 4], size: self.hdr_params, extra: mode };
+                let post_color = if self.swapchain_hdr { hdr_fade_push_color(self.fade_color, self.fade_alpha) } else { [1.0; 4] };
+                let push = Push { mvp: Mat4::IDENTITY.to_cols_array(), uv: grade, color: post_color, size: self.hdr_params, extra: mode };
                 d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, self.video_pipe);
                 d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::GRAPHICS, self.refract_layout, 0, &[self.post_set], &[]);
                 d.cmd_push_constants(cb, self.refract_layout, vk::ShaderStageFlags::VERTEX, 0, bytes(std::slice::from_ref(&push)));
@@ -6055,28 +6143,16 @@ fn filter_cursor_hits(
     hits
 }
 
-/// Push constants for the translucent fullscreen camera-fade overlay (`video.frag` mode 2 with `dummy` white texture).
-#[cfg(test)]
+/// Push constants for the SDR translucent fullscreen camera-fade overlay (`video.frag` mode 2 with `dummy` white texture).
 fn fade_overlay_push(fade_color: [f32; 3], fade_alpha: f32) -> Option<Push> {
-    fade_overlay_push_for_format(fade_color, fade_alpha, false, 1.0)
-}
-
-fn fade_overlay_push_for_format(fade_color: [f32; 3], fade_alpha: f32, swapchain_hdr: bool, sdr_white_scale: f32) -> Option<Push> {
     if !fade_alpha.is_finite() || fade_alpha <= 0.0 {
         return None;
     }
-    let scale = if sdr_white_scale.is_finite() && sdr_white_scale > 0.0 { sdr_white_scale } else { 1.0 };
-    let rgb = if swapchain_hdr {
-        let scrgb = fade_color.map(|c| clean_hdr_channel(srgb_to_linear_channel(c) * scale));
-        linear_scrgb_to_pq2020(scrgb)
-    } else {
-        fade_color
-    };
     Some(Push {
         mvp: Mat4::IDENTITY.to_cols_array(),
         uv: [0.0; 4],
-        color: [rgb[0], rgb[1], rgb[2], fade_alpha.clamp(0.0, 1.0)],
-        size: [scale, 0.0],
+        color: [fade_color[0], fade_color[1], fade_color[2], fade_alpha.clamp(0.0, 1.0)],
+        size: [1.0, 1.0],
         extra: [0.0, 2.0],
     })
 }
@@ -9259,26 +9335,88 @@ mod tests {
     }
 
     #[test]
-    fn fade_overlay_push_encodes_pq2020_for_hdr_swapchain_and_keeps_black_exact() {
+    fn hdr_linear_fade_blends_in_linear_light_before_pq2020_and_video_pipeline_writes_alpha() {
         let sdr_scale = crate::wl::DEFAULT_HDR_PARAMS[0];
-        let black = super::fade_overlay_push_for_format([0.0, 0.0, 0.0], 0.5, true, sdr_scale).unwrap();
-        assert_eq!(black.color, [0.0, 0.0, 0.0, 0.5]);
 
-        let white_hdr = super::fade_overlay_push_for_format([1.0, 1.0, 1.0], 0.75, true, sdr_scale).unwrap();
-        for c in &white_hdr.color[..3] {
-            assert!((c - 0.5806888).abs() < 1e-4, "expected 203-nit white fade PQ ~0.5807, got {c}");
-        }
-        assert_eq!(white_hdr.color[3], 0.75);
+        // Inactive/invalid fades encode [0.0; 4] so video.frag skips fade mixing.
+        assert_eq!(super::hdr_fade_push_color([1.0, 1.0, 1.0], 0.0), [0.0; 4]);
+        assert_eq!(super::hdr_fade_push_color([1.0, 1.0, 1.0], -0.25), [0.0; 4]);
+        assert_eq!(super::hdr_fade_push_color([1.0, 1.0, 1.0], f32::NAN), [0.0; 4]);
+        assert_eq!(super::hdr_fade_push_color([0.5, 0.25, 0.0], 1.5), [0.5, 0.25, 0.0, 1.0]);
 
-        let tint = [0.5, 0.25, 0.0];
-        let sdr = super::fade_overlay_push_for_format(tint, 0.4, false, sdr_scale).unwrap();
-        let hdr = super::fade_overlay_push_for_format(tint, 0.4, true, sdr_scale).unwrap();
-        assert_eq!(sdr.color, [0.5, 0.25, 0.0, 0.4]);
-        let expected_pq = super::linear_scrgb_to_pq2020(tint.map(|c| super::srgb_to_linear_channel(c) * sdr_scale));
+        // 50% white fade over black blends in linear light to 101.5 nits (~0.5096 PQ),
+        // NOT post-PQ alpha blending (0.5 * 0.5807 = 0.2903, ~8.9 nits).
+        let half_white_pq = super::hdr_linear_fade_pq2020([0.0; 3], [1.0, 1.0, 1.0], 0.5, sdr_scale);
+        let expected_101_5 = super::linear_scrgb_to_pq2020([101.5 / 80.0; 3]);
         for i in 0..3 {
-            assert!((hdr.color[i] - expected_pq[i]).abs() < 1e-5);
+            assert!((half_white_pq[i] - expected_101_5[i]).abs() < 1e-5, "ch {i}: {half_white_pq:?} vs {expected_101_5:?}");
+            assert!(half_white_pq[i] > 0.50, "50% white fade must be ~0.5096 PQ (101.5 nits), not ~0.2903 (~8.9 nits): {half_white_pq:?}");
         }
-        assert_eq!(hdr.color[3], 0.4);
+
+        // 50% black fade over 203-nit white also hits 101.5 nits.
+        let half_black_pq = super::hdr_linear_fade_pq2020([sdr_scale; 3], [0.0; 3], 0.5, sdr_scale);
+        for i in 0..3 {
+            assert!((half_black_pq[i] - expected_101_5[i]).abs() < 1e-5);
+        }
+
+        // 0% fade preserves 1000-nit highlights untouched; 100% white fade hits exact 203 nits.
+        let peak_1000 = [1000.0 / 80.0; 3];
+        assert_eq!(super::hdr_linear_fade_pq2020(peak_1000, [0.0; 3], 0.0, sdr_scale), super::linear_scrgb_to_pq2020(peak_1000));
+        let full_white = super::hdr_linear_fade_pq2020(peak_1000, [1.0; 3], 1.0, sdr_scale);
+        for c in full_white {
+            assert!((c - 0.5806888).abs() < 1e-4, "100% white fade must hit 203 nits (~0.5807 PQ), got {c}");
+        }
+
+        // Video/post/transition pipelines must include the alpha write mask so transparent FP16 HDR outputs keep alpha = 1.0.
+        for blend in [super::Blend::Opaque, super::Blend::Translucent, super::Blend::Additive] {
+            let att = super::video_pipeline_blend_att(blend);
+            assert!(att.color_write_mask.contains(vk::ColorComponentFlags::A), "blend {blend:?} must write alpha");
+            assert_eq!(att.color_write_mask, vk::ColorComponentFlags::RGBA);
+        }
+    }
+
+    #[test]
+    fn hdr_transition_pq2020_ext_srgb_roundtrip_and_sdr_white_cap() {
+        // Push constant signals HDR only when the swapchain is HDR.
+        assert_eq!(super::transition_push(0.5, 8, 16.0 / 9.0, 0.25, true).size, [1.0, 0.0]);
+        assert_eq!(super::transition_push(0.5, 8, 16.0 / 9.0, 0.25, false).size, [0.0, 0.0]);
+
+        // Exact black round-trips to exact black.
+        assert_eq!(super::pq2020_to_ext_srgb([0.0; 3]), [0.0; 3]);
+        assert_eq!(super::ext_srgb_to_pq2020([0.0; 3]), [0.0; 3]);
+
+        // SDR white constant 1.0 encodes to 203 nits (~0.5807 PQ), NOT 1.0 (10,000 nits).
+        let pq_white = super::ext_srgb_to_pq2020([1.0, 1.0, 1.0]);
+        for c in pq_white {
+            assert!((c - 0.5806888).abs() < 1e-4, "expected ~0.5807 PQ for 203-nit white, got {c}");
+        }
+        let srgb_white = super::pq2020_to_ext_srgb(pq_white);
+        for c in srgb_white {
+            assert!((c - 1.0).abs() < 1e-4, "expected 1.0 ext sRGB for 203-nit white, got {c}");
+        }
+        let pq_white_rt = super::ext_srgb_to_pq2020(srgb_white);
+        for i in 0..3 {
+            assert!((pq_white_rt[i] - pq_white[i]).abs() < 1e-4);
+        }
+
+        // 1000-nit HDR highlight and saturated Rec.709 color round-trip cleanly.
+        let pq_1000 = super::linear_scrgb_to_pq2020([1000.0 / 80.0; 3]);
+        let ext_1000 = super::pq2020_to_ext_srgb(pq_1000);
+        assert!(ext_1000[0] > 1.5, "1000-nit highlight stays > 1.0 in extended sRGB: {ext_1000:?}");
+        let pq_1000_rt = super::ext_srgb_to_pq2020(ext_1000);
+        for i in 0..3 {
+            assert!((pq_1000_rt[i] - pq_1000[i]).abs() < 1e-4);
+        }
+
+        let pq_color = super::linear_scrgb_to_pq2020([5.0, 1.25, 0.25]);
+        let pq_color_rt = super::ext_srgb_to_pq2020(super::pq2020_to_ext_srgb(pq_color));
+        for i in 0..3 {
+            assert!((pq_color_rt[i] - pq_color[i]).abs() < 1e-4, "channel {i}: {pq_color:?} vs {pq_color_rt:?}");
+        }
+
+        // NaN / negative inputs clamp to 0.0 and extreme values cap at 1.0 (10,000 nits).
+        assert_eq!(super::ext_srgb_to_pq2020([f32::NAN, -1.0, -0.0]), [0.0; 3]);
+        assert_eq!(super::ext_srgb_to_pq2020([1000.0; 3]), [1.0; 3]);
     }
 
     #[test]
