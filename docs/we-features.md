@@ -1,8 +1,8 @@
 # Wallpaper Engine features in rust-lwpe
 
-This list compares rust-lwpe with Wallpaper Engine 2.8.42 (its settings, its SceneScript API and the scenes in one Workshop library). It was last counted after v1.17.0.
+This list compares rust-lwpe with Wallpaper Engine 2.8.42 (its settings, its SceneScript API and the scenes in one Workshop library). It was last counted at v1.18.0.
 
-On `main` after Batch 19: 58 features, 51 done, 3 partly done and 4 missing, so 91% is done and 9% is still to do. Most of the remaining gaps are optional 3D rendering effects.
+On `main` (v1.18.0): 58 features, 51 done, 3 partly done and 4 missing, so 91% is done and 9% is still to do. Most of the remaining gaps are optional 3D rendering effects.
 
 Each feature counts as 1 when it is done, as 0.5 when only part of it is done, and as 0 when it is missing. Not counted: Windows-only settings, the editor, browsing the Workshop (Steam does that), application wallpapers, Take screenshot and the wallpaper and lock screen image.
 
@@ -20,7 +20,7 @@ Each feature counts as 1 when it is done, as 0.5 when only part of it is done, a
 | Video in scenes | done | |
 | Mouse input and camera parallax | done | |
 | User options of a wallpaper | done | |
-| SceneScript | partly | 579 of the 626 API members exist (by name; live renderer-wired additions include `ILightLayer` light and shadow uniforms with parent-transform resolution, `IParticleSystemInstance` `controlpoint0..7` and `controlpointangle0..7`, `IParticleSystem.emitParticles`, `IVideoTexture` playback/seek/rate/loop/ended callbacks, `IAnimationLayer` `rate`/`blend`/`visible`/`additive`/`play`/`pause`/`stop`, `ILayerBase` `sortorder`/`disablepropagation`/`getAttachment*`, and `thisScene.clearenabled` when offscreen without standard bloom/MSAA, alongside earlier model/camera/media/text/sound/timeline/tween APIs; `CursorEvent.hitBox`, `duplicateLayer` GPU cloning, scene fog/wind/gravity, `IMaterial` live render-state mutation, `executeMaterialFunction`, spatial sound, extended text style shaders, sprites, `pathfollow`, and state-machine `requestTarget` transitions stay JS-state/patch-only until their renderer subsystems exist; skeletal bone/blendshape and `editorDraw` APIs are not built) |
+| SceneScript | partly | 578 of the 626 API members exist (by name; live renderer-wired additions include `ILightLayer` light and shadow uniforms with parent-transform resolution, `IParticleSystemInstance` `controlpoint0..7` and `controlpointangle0..7`, `IParticleSystem.emitParticles`, `IVideoTexture` playback/seek/rate/loop/ended callbacks, `IAnimationLayer` `rate`/`blend`/`visible`/`additive`/`play`/`pause`/`stop`, `ILayerBase` `sortorder`/`disablepropagation`/`getAttachment*`, and `thisScene.clearenabled` when offscreen without standard bloom/MSAA, alongside earlier model/camera/media/text/sound/timeline/tween APIs; `CursorEvent.hitBox`, `duplicateLayer` GPU cloning, scene fog/wind/gravity, `IMaterial` live render-state mutation, `executeMaterialFunction`, spatial sound, extended text style shaders, sprites, `pathfollow`, and state-machine `requestTarget` transitions stay JS-state/patch-only until their renderer subsystems exist; skeletal bone/blendshape and `editorDraw` APIs are not built) |
 | Keyframe animation (timelines) | done | |
 | Bloom (standard, and HDR at Post-processing Ultra) | done | |
 | Camera shake and zoom | done | custom 3D `scene.json` cameras (`eye`/`center`/`up`, `nearz`/`farz`), WE's angled default 3D camera when `camera` is `null` (`[2, 2, 2]` looking at `[0, 0, 0]`, `nearz = 0.1`), and WE 3D shake math (`0x140199580`) match WE 2.9.23 on textured 3D scenes |
