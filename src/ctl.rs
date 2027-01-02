@@ -487,6 +487,7 @@ pub struct Settings {
     pub msaa: Msaa,
     pub shadows: crate::scene::ShadowQuality,
     pub pcss: bool,
+    pub ssao: crate::scene::SsaoQuality,
     pub reflection: bool,
     pub process_priority: ProcessPriority,
     pub media_blocklist: Vec<String>,
@@ -566,7 +567,7 @@ fn parse_action(v: Option<&Value>) -> Option<Action> {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { fix_for_kde: false, override_wallpaper: true, fps: 30.0, output: None, discrete_gpu: false, wallpaper_engine: None, muted: true, audio_output_device: None, rules: Rules::default(), application_rules: Vec::new(), displays: Value::Null, playback_each: true, post_processing: PostProcessing::default(), resolution: TextureResolution::default(), msaa: Msaa::default(), shadows: crate::scene::ShadowQuality::default(), pcss: false, reflection: true, process_priority: ProcessPriority::default(), media_blocklist: Vec::new(), audio_input: AudioInputSettings::default(), pause_vram: false, show_tray_icon: true, hotkeys: Vec::new() }
+        Self { fix_for_kde: false, override_wallpaper: true, fps: 30.0, output: None, discrete_gpu: false, wallpaper_engine: None, muted: true, audio_output_device: None, rules: Rules::default(), application_rules: Vec::new(), displays: Value::Null, playback_each: true, post_processing: PostProcessing::default(), resolution: TextureResolution::default(), msaa: Msaa::default(), shadows: crate::scene::ShadowQuality::default(), pcss: false, ssao: crate::scene::SsaoQuality::default(), reflection: true, process_priority: ProcessPriority::default(), media_blocklist: Vec::new(), audio_input: AudioInputSettings::default(), pause_vram: false, show_tray_icon: true, hotkeys: Vec::new() }
     }
 }
 
@@ -1057,6 +1058,7 @@ pub fn load_settings_from(path: &Path) -> Settings {
         msaa: Msaa::parse(v.get("msaa")),
         shadows: crate::scene::ShadowQuality::parse(v.get("shadows")),
         pcss: v.get("pcss").and_then(Value::as_bool).unwrap_or(false),
+        ssao: crate::scene::SsaoQuality::parse(v.get("ssao")),
         reflection: v.get("reflection").and_then(Value::as_bool).unwrap_or(true),
         process_priority: ProcessPriority::parse(v.get("process_priority")),
         media_blocklist: parse_media_blocklist(v.get("media_blocklist")),
@@ -1551,6 +1553,7 @@ pub fn daemon(output: Option<&str>, fps: f32, layer: LayerLevel, sound: &Setting
     eng.msaa = sound.msaa;
     eng.shadow_quality = sound.shadows;
     eng.shadow_pcss = sound.pcss;
+    eng.ssao = sound.ssao;
     eng.reflection = sound.reflection;
     crate::media::set_blocklist(&sound.media_blocklist);
     eng.audio_input = sound.audio_input.clone();
@@ -2120,6 +2123,29 @@ mod tests {
         assert!(!s.pcss);
         std::fs::write(&p, r#"{"shadows":"bogus"}"#).unwrap();
         assert_eq!(load_settings_from(&p).shadows, ShadowQuality::Medium);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ssao_reads_we_levels_and_defaults_to_disabled() {
+        use crate::scene::SsaoQuality;
+        let dir = std::env::temp_dir().join(format!("rust_lwpe_ctl_ssao_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let p = dir.join("settings.json");
+        assert_eq!(Settings::default().ssao, SsaoQuality::Disabled);
+        assert_eq!(load_settings_from(&p).ssao, SsaoQuality::Disabled);
+        for (raw, want) in [
+            (r#"{"ssao":"disabled"}"#, SsaoQuality::Disabled),
+            (r#"{"ssao":"low"}"#, SsaoQuality::Disabled),
+            (r#"{"ssao":"medium"}"#, SsaoQuality::Medium),
+            (r#"{"ssao":"high"}"#, SsaoQuality::High),
+            (r#"{"ssao":"ultra"}"#, SsaoQuality::Ultra),
+            (r#"{"ssao":"bogus"}"#, SsaoQuality::Disabled),
+            (r#"{"ssao":4}"#, SsaoQuality::Disabled),
+        ] {
+            std::fs::write(&p, raw).unwrap();
+            assert_eq!(load_settings_from(&p).ssao, want, "{raw}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

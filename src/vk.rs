@@ -176,6 +176,8 @@ pub struct Gpu {
     pub swap_sampled: bool,
     /// Sample counts supported by both framebuffer color and depth attachments.
     pub msaa_sample_counts: vk::SampleCountFlags,
+    /// Sample counts supported for sampling multisampled depth and color images (`sampler2DMS` depth/normal resolve).
+    pub sampled_msaa_counts: vk::SampleCountFlags,
     /// Whether `VK_EXT_memory_budget` was advertised and enabled on this device.
     pub memory_budget: bool,
     pub has_swapchain_colorspace: bool,
@@ -204,7 +206,7 @@ impl Gpu {
         } else {
             vk::PhysicalDeviceType::INTEGRATED_GPU
         };
-        let mut best: Option<(u8, vk::PhysicalDevice, u32, String, u64, f32, vk::SampleCountFlags, u32, u32)> = None;
+        let mut best: Option<(u8, vk::PhysicalDevice, u32, String, u64, f32, vk::SampleCountFlags, vk::SampleCountFlags, u32, u32)> = None;
         for pdev in unsafe { instance.enumerate_physical_devices()? } {
             let props = unsafe { instance.get_physical_device_properties(pdev) };
             if props.api_version < vk::API_VERSION_1_3 {
@@ -223,10 +225,11 @@ impl Gpu {
                 let ubo_align = props.limits.min_uniform_buffer_offset_alignment.max(16);
                 let aniso = unsafe { instance.get_physical_device_features(pdev) }.sampler_anisotropy == vk::TRUE;
                 let msaa_sample_counts = props.limits.framebuffer_color_sample_counts & props.limits.framebuffer_depth_sample_counts;
-                best = Some((score, pdev, qfi, name, ubo_align, if aniso { props.limits.max_sampler_anisotropy.min(16.0) } else { 1.0 }, msaa_sample_counts, props.vendor_id, props.device_id));
+                let sampled_msaa_counts = props.limits.sampled_image_depth_sample_counts & props.limits.sampled_image_color_sample_counts;
+                best = Some((score, pdev, qfi, name, ubo_align, if aniso { props.limits.max_sampler_anisotropy.min(16.0) } else { 1.0 }, msaa_sample_counts, sampled_msaa_counts, props.vendor_id, props.device_id));
             }
         }
-        let (_, pdev, qfi, name, ubo_align, max_aniso, msaa_sample_counts, vendor_id, device_id) = best.ok_or("no Vulkan 1.3 GPU can present to this Wayland surface")?;
+        let (_, pdev, qfi, name, ubo_align, max_aniso, msaa_sample_counts, sampled_msaa_counts, vendor_id, device_id) = best.ok_or("no Vulkan 1.3 GPU can present to this Wayland surface")?;
         let prio = [1.0];
         let qinfo = [vk::DeviceQueueCreateInfo::default().queue_family_index(qfi).queue_priorities(&prio)];
         let dev_exts = unsafe { instance.enumerate_device_extension_properties(pdev) }.unwrap_or_default();
@@ -261,7 +264,7 @@ impl Gpu {
         let swap_fn = khr::swapchain::Device::new(&instance, &device);
         let hdr_metadata_fn = has_hdr_metadata.then(|| ext::hdr_metadata::Device::new(&instance, &device));
         let swap_sampled = unsafe { surface_fn.get_physical_device_surface_capabilities(pdev, surface) }.is_ok_and(|c| c.supported_usage_flags.contains(vk::ImageUsageFlags::SAMPLED));
-        Ok((Gpu { _entry: entry, _instance: instance, pdev, device, queue, mem, pool, surface_fn, swap_fn, hdr_metadata_fn, wl_fn, name, ubo_align, max_aniso, swap_sampled, msaa_sample_counts, memory_budget, has_swapchain_colorspace, vendor_id, device_id }, surface))
+        Ok((Gpu { _entry: entry, _instance: instance, pdev, device, queue, mem, pool, surface_fn, swap_fn, hdr_metadata_fn, wl_fn, name, ubo_align, max_aniso, swap_sampled, msaa_sample_counts, sampled_msaa_counts, memory_budget, has_swapchain_colorspace, vendor_id, device_id }, surface))
     }
 
     /// Queries device-local VRAM usage and budget lazily without extra threads or subprocesses.
@@ -511,11 +514,11 @@ impl Texture {
         Self::depth_msaa(gpu, width, height, sampled, vk::SampleCountFlags::TYPE_1)
     }
 
-    /// A D32 depth attachment with the given sample count. Multisampled depth attachments cannot be sampled.
+    /// A D32 depth attachment with the given sample count. Sets `SAMPLED` when requested and supported by the device.
     pub fn depth_msaa(gpu: &Gpu, width: u32, height: u32, sampled: bool, samples: vk::SampleCountFlags) -> R<Self> {
         let d = &gpu.device;
         let (width, height, format) = (width.max(1), height.max(1), vk::Format::D32_SFLOAT);
-        let sampled = sampled && samples == vk::SampleCountFlags::TYPE_1;
+        let sampled = sampled && (samples == vk::SampleCountFlags::TYPE_1 || gpu.sampled_msaa_counts.contains(samples));
         unsafe {
             let image = d.create_image(
                 &vk::ImageCreateInfo::default()
@@ -539,6 +542,22 @@ impl Texture {
 
     /// Multisampled color render target in `UNDEFINED` layout (for scene MSAA, resolved with `resolve_image`).
     pub fn target_msaa(gpu: &Gpu, format: vk::Format, width: u32, height: u32, samples: vk::SampleCountFlags) -> R<Self> {
+        Self::target_msaa_usage(gpu, format, width, height, samples, vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC)
+    }
+
+    /// Multisampled sampled color render target in `UNDEFINED` layout (for Ultra `_rt_SSAONormals` sample-0 resolve).
+    pub fn target_msaa_sampled(gpu: &Gpu, format: vk::Format, width: u32, height: u32, samples: vk::SampleCountFlags) -> R<Self> {
+        Self::target_msaa_usage(gpu, format, width, height, samples, vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED)
+    }
+
+    fn target_msaa_usage(
+        gpu: &Gpu,
+        format: vk::Format,
+        width: u32,
+        height: u32,
+        samples: vk::SampleCountFlags,
+        usage: vk::ImageUsageFlags,
+    ) -> R<Self> {
         let d = &gpu.device;
         let (width, height) = (width.max(1), height.max(1));
         unsafe {
@@ -551,7 +570,7 @@ impl Texture {
                     .array_layers(1)
                     .samples(samples)
                     .tiling(vk::ImageTiling::OPTIMAL)
-                    .usage(vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC)
+                    .usage(usage)
                     .initial_layout(vk::ImageLayout::UNDEFINED),
                 None,
             )?;

@@ -149,6 +149,7 @@ pub struct Material {
     pub refract: bool,
     pub refract_amount: f32,
     pub blend: Blend,
+    pub alpha_test: bool,
     pub overbright: f32,
     pub depth_test: bool,
     pub depth_write: bool,
@@ -183,11 +184,13 @@ pub fn material_in(a: &Assets, subdir: Option<&str>, path: &str, props: &HashMap
             constants.push((key.into(), v.clone()));
         }
     }
+    let blending_str = pass.get("blending").and_then(Value::as_str);
     Some(Material {
         shader: pass.get("shader").and_then(Value::as_str).unwrap_or("").into(),
         refract: combos.iter().any(|(k, v)| k == "REFRACT" && *v != 0),
         refract_amount: f(pass.get("constantshadervalues").and_then(|c| c.get("ui_editor_properties_refract_amount")), 0.05),
-        blend: Blend::parse(pass.get("blending").and_then(Value::as_str)),
+        blend: Blend::parse(blending_str),
+        alpha_test: blending_str == Some("alphatocoverage"),
         overbright: f(pass.get("constantshadervalues").and_then(|c| c.get("ui_editor_properties_overbright")), 1.0),
         depth_test: pass.get("depthtest").and_then(Value::as_str) == Some("enabled"),
         depth_write: pass.get("depthwrite").and_then(Value::as_str) == Some("enabled"),
@@ -391,6 +394,7 @@ fn parse_effects_scripts(a: &Assets, props: &HashMap<String, Value>, obj: &Value
                             refract: false,
                             refract_amount: 0.0,
                             blend: Blend::Opaque,
+                            alpha_test: false,
                             overbright: 1.0,
                             depth_test: false,
                             depth_write: false,
@@ -473,6 +477,43 @@ impl ShadowQuality {
             Some("ultra") => Self::Ultra,
             _ => Self::Medium,
         }
+    }
+}
+
+/// Wallpaper Engine's Ambient occlusion (SSAO) setting (`ssao` in `config.json`), numbered as
+/// `wallpaper64.exe` 2.9.74 reads it (`0x14013029a` -> `0x14012a530`, default `0` = `"disabled"`).
+/// WE's UI omits `"low"` (`ssaoOptions` filters it out) and every runtime gate checks `ssao >= 2`
+/// (`0x1401747e2`, `0x1401c81a5`, `0x14017dc89`), so `"low"` and unrecognized values disable SSAO.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SsaoQuality {
+    #[default]
+    Disabled = 0,
+    Medium = 2,
+    High = 3,
+    Ultra = 4,
+}
+
+impl SsaoQuality {
+    /// WE's own names; `"low"` and unrecognized values disable SSAO.
+    pub fn parse(v: Option<&Value>) -> Self {
+        match v.and_then(Value::as_str) {
+            Some("medium") => Self::Medium,
+            Some("high") => Self::High,
+            Some("ultra") => Self::Ultra,
+            _ => Self::Disabled,
+        }
+    }
+
+    pub fn enabled(self) -> bool {
+        self != Self::Disabled
+    }
+
+    pub fn uses_normals(self) -> bool {
+        self == Self::Ultra
+    }
+
+    pub fn combo_value(self) -> i32 {
+        self as i32
     }
 }
 
@@ -1474,6 +1515,7 @@ pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>, level: Po
                     refract: false,
                     refract_amount: 0.0,
                     blend: Blend::Translucent,
+                    alpha_test: false,
                     overbright: 1.0,
                     depth_test: false,
                     depth_write: false,
@@ -1623,6 +1665,7 @@ pub fn load_with_props(a: &Assets, overrides: &HashMap<String, Value>, level: Po
                     refract: false,
                     refract_amount: 0.0,
                     blend: Blend::Additive,
+                    alpha_test: false,
                     overbright: 1.0,
                     depth_test: false,
                     depth_write: false,
@@ -2024,6 +2067,21 @@ mod tests {
         let q = |v: Value| ShadowQuality::parse(Some(&v));
         assert_eq!(["disabled", "low", "medium", "high", "ultra"].map(|n| q(json!(n)) as i32), [0, 1, 2, 3, 4]);
         assert_eq!([q(json!("off")), q(json!(4)), ShadowQuality::parse(None)], [ShadowQuality::Medium; 3]);
+    }
+
+    #[test]
+    fn ssao_quality_reads_we_2_9_74_levels_and_disables_low_or_unknown() {
+        let q = |v: Value| SsaoQuality::parse(Some(&v));
+        assert_eq!(SsaoQuality::default(), SsaoQuality::Disabled);
+        assert_eq!(["disabled", "medium", "high", "ultra"].map(|n| q(json!(n)).combo_value()), [0, 2, 3, 4]);
+        assert_eq!(
+            [q(json!("low")), q(json!("off")), q(json!("HIGH")), q(json!(4)), SsaoQuality::parse(None)],
+            [SsaoQuality::Disabled; 5]
+        );
+        assert!(!SsaoQuality::Disabled.enabled() && !SsaoQuality::Disabled.uses_normals());
+        assert!(SsaoQuality::Medium.enabled() && !SsaoQuality::Medium.uses_normals());
+        assert!(SsaoQuality::High.enabled() && !SsaoQuality::High.uses_normals());
+        assert!(SsaoQuality::Ultra.enabled() && SsaoQuality::Ultra.uses_normals());
     }
 
     #[test]
