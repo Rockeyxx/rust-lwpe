@@ -549,9 +549,13 @@ globalThis.__getMatState = function(objId, fxIdx, passIdx, init) {
 };
 globalThis.__takeMatStates = function() {
   if (globalThis.__matStateDirty.size === 0) return null;
-  const out = [...globalThis.__matStateDirty].map(m => [m.objId, m.fxIdx, m.passIdx, m.blending, m.colorwrite, m.depthtest, m.depthwrite, m.cullmode]);
-  globalThis.__matStateDirty.clear();
-  return JSON.stringify(out);
+  const out = [];
+  for (const m of globalThis.__matStateDirty) {
+    if (out.length >= 4096) break;
+    out.push([m.objId, m.fxIdx, m.passIdx, m.blending, m.colorwrite, m.depthtest, m.depthwrite, m.cullmode]);
+    globalThis.__matStateDirty.delete(m);
+  }
+  return out.length > 0 ? JSON.stringify(out) : null;
 };
 // IMaterial or IParticleSystemInstance: those values as properties. `bound` is the property getAnimation() means without a name.
 globalThis.__fxObject = function(objId, fxIdx, passIdx, vals, bound, matState) {
@@ -1826,6 +1830,10 @@ globalThis.__takeLights = function() {
       }
     }
     if (changed) {
+      if (out.length >= 256) {
+        globalThis.__lightDirty.add(id);
+        continue;
+      }
       l.__lightSnap = snap;
       globalThis.__lightDirty.delete(id);
       const pv = l.__props.vals;
@@ -1885,13 +1893,15 @@ globalThis.__giveProps = function(id, kind, vals) {
 };
 globalThis.__takeProps = function() {
   if (globalThis.__changedProps.size === 0) return null;
-  const out = [...globalThis.__changedProps].map(p => {
+  const out = [];
+  for (const p of globalThis.__changedProps) {
+    if (out.length >= 1024) break;
     const d = [...p.dirty];
     p.dirty.clear();
-    return [p.id, p.kind, p.vals, d];
-  });
-  globalThis.__changedProps.clear();
-  return JSON.stringify(out);
+    globalThis.__changedProps.delete(p);
+    out.push([p.id, p.kind, p.vals, d]);
+  }
+  return out.length > 0 ? JSON.stringify(out) : null;
 };
 globalThis.__particleEmits = new Map();
 globalThis.__setupParticle = function(id, vals) {
