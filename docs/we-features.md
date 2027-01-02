@@ -61,7 +61,7 @@ Each feature counts as 1 when it is done, as 0.5 when only part of it is done, a
 | Display asleep rule | done | |
 | Application rules | done | `play`/`mute`/`pause`/`stop`/`loadwallpaper`/`loadplaylist`/`loadprofile` matching window `app_id` (`running`, `focused`, `maximized`, `fullscreen`, including unfocused `maximized`/`fullscreen` while keeping global rules focus-gated), uncorked unmuted `pactl` stream names (`audio`, works without a window, 3 s hold, skips `parec` when global audio is `play`; `play` exempts that app from the global `audio` rule), and non-window processes via Linux `/proc` (`running`, polled every 2 s only when configured, excluding kernel threads, zombies, and `rust-lwpe`'s own process tree) |
 | Multiple monitors (own wallpaper, duplicate, extend) | done | |
-| Monitor splits | partly | equal `cols×rows` grid splits (1..=4 per axis), including single-cell, duplicated, and rectangular same-monitor extended web wallpapers alongside scenes and videos (each mirror shows the full page at its own size); no arbitrary split lines, non-rectangular spans, or cross-monitor extended web spans |
+| Monitor splits | partly | equal `cols×rows` grid splits (`1..=4` per axis) and arbitrary nested horizontal/vertical split lines (CLI `split`, profiles, GUI line editor), including single-cell, duplicated, and rectangular same-monitor extended web wallpapers alongside scenes and videos (each mirror shows the full page at its own size); no non-rectangular spans or cross-monitor extended web spans |
 | More display actions (mute one display, copy, swap, flip a clone) | done | |
 | Profiles | done | |
 | Local presets | done | |
