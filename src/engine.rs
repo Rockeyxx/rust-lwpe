@@ -74,7 +74,9 @@ impl SwapchainBackoff {
     }
 }
 
-/// Fatal Vulkan errors that cannot be recovered by retrying swapchain creation on the same device/surface.
+/// Fatal Vulkan errors that cannot be recovered by retrying swapchain creation on the same
+/// device/surface (`ERROR_SURFACE_LOST_KHR` during swapchain creation means `vk_surface` is dead;
+/// propagating it exits `tick()` so systemd restarts cleanly, matching `main`).
 fn is_fatal_swapchain_error(err: &(dyn std::error::Error + 'static)) -> bool {
     matches!(
         err.downcast_ref::<vk::Result>(),
@@ -259,7 +261,7 @@ fn hdr_stack_supported(wl_hdr: bool, vk_colorspace: bool) -> bool {
     wl_hdr && vk_colorspace
 }
 
-/// Updates `(hdr_fallback, hdr_transparent_fallback)` after swapchain creation/recreation.
+/// Updates `(hdr_fallback, hdr_transparent_fallback)` after swapchain creation/recreation succeeds.
 /// Preserves fallback across SDR recreates; transparent-only fallbacks clear when returning to opaque.
 fn next_hdr_fallback_state(
     prev_fallback: bool,
@@ -276,22 +278,6 @@ fn next_hdr_fallback_state(
         (false, false)
     } else {
         (prev_fallback, prev_transparent_fallback)
-    }
-}
-
-/// Computes the next `(hdr_fallback, hdr_transparent_fallback)` after a recreate attempt:
-/// `Some(actual_hdr)` on success, or `None` on complete failure (preserving prior fallback flags so
-/// transient failures neither downgrade healthy HDR peers nor lock out HDR retries).
-fn next_hdr_fallback_after_recreate(
-    prev_fallback: bool,
-    prev_transparent_fallback: bool,
-    want_transparent: bool,
-    want_hdr: bool,
-    recreated_hdr: Option<bool>,
-) -> (bool, bool) {
-    match recreated_hdr {
-        Some(actual_hdr) => next_hdr_fallback_state(prev_fallback, prev_transparent_fallback, want_transparent, want_hdr, actual_hdr),
-        None => (prev_fallback, prev_transparent_fallback),
     }
 }
 
@@ -339,23 +325,31 @@ fn screen_should_attempt_hdr_recreate(
 }
 
 /// Remaining backoff wait for a screen, or `None` when the screen does not need recreation.
+/// A backoff that no longer guards a pending recreation is cleared, so a later failure starts at the initial delay.
 fn screen_backoff_remaining(
     sc_valid: bool,
     want_hdr: bool,
     sc_hdr: bool,
     hdr_requested: bool,
     hdr_fallback: bool,
-    backoff: &SwapchainBackoff,
+    backoff: &mut SwapchainBackoff,
     now: Instant,
 ) -> Option<Duration> {
-    screen_needs_hdr_recreate(sc_valid, want_hdr, sc_hdr, hdr_requested, hdr_fallback)
-        .then(|| backoff.remaining(now))
-        .flatten()
+    if !screen_needs_hdr_recreate(sc_valid, want_hdr, sc_hdr, hdr_requested, hdr_fallback) {
+        backoff.reset();
+        return None;
+    }
+    backoff.remaining(now)
 }
 
 /// Clamps the tick sleep duration so the loop wakes in time for the earliest pending swapchain retry.
 fn clamp_sleep_for_backoff(sleep: Duration, backoffs: impl IntoIterator<Item = Option<Duration>>) -> Duration {
     backoffs.into_iter().flatten().fold(sleep, Duration::min)
+}
+
+/// How long a group sleeps: one frame while it moves and has a swapchain to draw to, else `idle`.
+fn group_sleep(moving: bool, has_swapchain: bool, fps: f32, idle: Duration) -> Duration {
+    if moving && has_swapchain { Duration::from_secs_f32(1.0 / fps.max(1.0)) } else { idle }
 }
 
 /// Computes `(has_swapchain, ready)` for a group's draw mode:
@@ -371,22 +365,54 @@ fn group_draw_readiness(has_picture: bool, member_states: &[(bool, bool)]) -> (b
     }
 }
 
+/// Whether a live swapchain matches the screen's target `extent` and `transparent` mode.
+fn swapchain_target_matches(
+    live: Option<(vk::Extent2D, bool)>,
+    target_extent: vk::Extent2D,
+    target_transparent: bool,
+) -> bool {
+    live == Some((target_extent, target_transparent))
+}
+
+/// Selects `(format, swapchain_hdr)` for a group's renderer:
+/// - Direct-drawn groups (`has_picture == false`) use only the anchor screen (`member_states[0]`).
+/// - Composite groups (`has_picture == true`) prefer the anchor's live swapchain state if present,
+///   otherwise fall back to the first member screen with a live swapchain.
+fn select_group_swapchain_state(
+    has_picture: bool,
+    member_states: &[Option<(vk::Format, bool)>],
+) -> Option<(vk::Format, bool)> {
+    if has_picture {
+        member_states.iter().copied().flatten().next()
+    } else {
+        member_states.first().copied().flatten()
+    }
+}
+
 type OutputLayoutKey = (Vec<([i32; 2], [i32; 2], String)>, Vec<(String, Vec<u32>)>);
 
-fn output_layout_key(output_id: u32, regions: &[Region], groups: &[GroupRun]) -> OutputLayoutKey {
+fn output_layout_key_from_parts<'a>(
+    output_id: u32,
+    regions: &[Region],
+    groups: impl IntoIterator<Item = &'a Group>,
+) -> OutputLayoutKey {
     let out_regions = regions
         .iter()
         .filter(|r| r.output_id == output_id)
         .map(|r| (r.info.pos, r.info.size, r.key.clone()))
         .collect();
     let out_groups = groups
-        .iter()
+        .into_iter()
         .filter_map(|g| {
-            let outs = member_outputs(&g.group, regions);
-            outs.contains(&output_id).then(|| (g.group.anchor_key.clone(), outs))
+            let outs = member_outputs(g, regions);
+            outs.contains(&output_id).then(|| (g.anchor_key.clone(), outs))
         })
         .collect();
     (out_regions, out_groups)
+}
+
+fn output_layout_key(output_id: u32, regions: &[Region], groups: &[GroupRun]) -> OutputLayoutKey {
+    output_layout_key_from_parts(output_id, regions, groups.iter().map(|g| &g.group))
 }
 
 /// Resets `backoff` only when an output's layout key changed (or was newly added).
@@ -529,6 +555,14 @@ impl Screen {
         self.sc.is_some()
     }
 
+    fn swapchain_matches_target(&self) -> bool {
+        swapchain_target_matches(
+            self.sc.as_ref().map(|s| (s.extent, s.transparent)),
+            self.extent,
+            self.transparent,
+        )
+    }
+
     fn is_hdr(&self) -> bool {
         self.sc.as_ref().is_some_and(|sc| sc.hdr)
     }
@@ -621,13 +655,8 @@ impl Screen {
                 match Swapchain::new_with_options(gpu, self.vk_surface, w, h, want_transparent, false, vk::SwapchainKHR::null()) {
                     Ok(sc) => sc,
                     Err(sdr_err) => {
-                        (self.hdr_fallback, self.hdr_transparent_fallback) = next_hdr_fallback_after_recreate(
-                            self.hdr_fallback,
-                            self.hdr_transparent_fallback,
-                            want_transparent,
-                            want_hdr,
-                            None,
-                        );
+                        // Preserve prior fallback flags on double failure so transient errors neither
+                        // downgrade healthy HDR peers nor permanently lock out HDR retries.
                         return Err(sdr_err);
                     }
                 }
@@ -652,13 +681,8 @@ impl Screen {
         self.transparent = new_sc.transparent;
         self.sc = Some(new_sc);
         self.hdr_requested = want_hdr;
-        (self.hdr_fallback, self.hdr_transparent_fallback) = next_hdr_fallback_after_recreate(
-            self.hdr_fallback,
-            self.hdr_transparent_fallback,
-            want_transparent,
-            want_hdr,
-            Some(actual_hdr),
-        );
+        (self.hdr_fallback, self.hdr_transparent_fallback) =
+            next_hdr_fallback_state(self.hdr_fallback, self.hdr_transparent_fallback, want_transparent, want_hdr, actual_hdr);
         self.sync_hdr_metadata(gpu, hdr_params);
         Ok(())
     }
@@ -685,7 +709,17 @@ impl Screen {
 }
 
 fn semaphores(gpu: &Gpu, n: usize) -> R<Vec<vk::Semaphore>> {
-    Ok((0..n).map(|_| unsafe { gpu.device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None) }).collect::<Result<_, _>>()?)
+    let mut created = Vec::with_capacity(n);
+    for _ in 0..n {
+        match unsafe { gpu.device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None) } {
+            Ok(s) => created.push(s),
+            Err(e) => {
+                unsafe { created.drain(..).for_each(|s| gpu.device.destroy_semaphore(s, None)) };
+                return Err(e.into());
+            }
+        }
+    }
+    Ok(created)
 }
 
 /// `RUST_LWPE_TEST_TIME=<seconds>`: every wallpaper runs on fixed 1/30 s steps and holds its frame at that time, so screenshots repeat exactly (tools/baseline.py).
@@ -1707,22 +1741,18 @@ impl Engine {
         let transparent_changed = self.screens.get(&output_id).is_some_and(|sc| sc.transparent != want_transparent);
         let now = Instant::now();
         let needs_recreate = self.screens.get(&output_id).is_some_and(|sc| {
-            transparent_changed || (!sc.has_swapchain() && sc.recreate_backoff.can_retry(now))
+            transparent_changed || (!sc.swapchain_matches_target() && sc.recreate_backoff.can_retry(now))
         });
         if needs_recreate && self.gpu.is_some() {
-            let cleared_transparent_fallback = self.screens.get_mut(&output_id).is_some_and(|sc| {
+            // Only clear `hdr_transparent_fallback` once opaque recreation succeeds (via
+            // `next_hdr_fallback_state`), so a transient failure does not flap HDR peers.
+            let retrying_opaque_hdr = self.screens.get_mut(&output_id).is_some_and(|sc| {
                 if transparent_changed {
                     sc.recreate_backoff.reset();
                 }
-                if !want_transparent && sc.hdr_transparent_fallback {
-                    sc.hdr_fallback = false;
-                    sc.hdr_transparent_fallback = false;
-                    true
-                } else {
-                    false
-                }
+                !want_transparent && sc.hdr_transparent_fallback
             });
-            let want_hdr = self.want_hdr_for_output(output_id);
+            let want_hdr = self.want_hdr_for_output(output_id, retrying_opaque_hdr);
             let hdr_params = self.wl.output_hdr_params(output_id);
             if let (Some(gpu), Some(sc)) = (self.gpu.as_ref(), self.screens.get_mut(&output_id)) {
                 let old_state = sc.swapchain_state();
@@ -1731,7 +1761,8 @@ impl Engine {
                     sc.dirty = true;
                     format_changed = sc.swapchain_state() != old_state;
                     let newly_fell_back = !old_fallback && sc.hdr_fallback;
-                    hdr_sync_needed = newly_fell_back || cleared_transparent_fallback;
+                    let cleared_fallback = retrying_opaque_hdr && !sc.hdr_fallback;
+                    hdr_sync_needed = newly_fell_back || cleared_fallback;
                 }
             }
         }
@@ -1756,6 +1787,16 @@ impl Engine {
         if let Err(e) = self.sync_output_surfaces(output_id) {
             eprintln!("rust-lwpe: could not update output surface: {e}");
         }
+    }
+
+    fn sync_output_mouse_or_fatal(&mut self, output_id: u32) -> R<()> {
+        if let Err(e) = self.sync_output_surfaces(output_id) {
+            if is_fatal_swapchain_error(e.as_ref()) {
+                return Err(e);
+            }
+            eprintln!("rust-lwpe: could not update output surface: {e}");
+        }
+        Ok(())
     }
 
     /// Group `gi`'s web helpers are gone and nothing else plays: take its screens back and have them drawn black.
@@ -1815,7 +1856,7 @@ impl Engine {
                 }
             };
             let gpu = self.gpu.as_ref().unwrap();
-            let want_hdr = self.want_hdr_for_output(info.id);
+            let want_hdr = self.want_hdr_for_output(info.id, false);
             let hdr_params = self.wl.output_hdr_params(info.id);
             self.screens.insert(info.id, Screen::new_with_hdr(gpu, &mut self.wl, surface, vk_surface, size, want_hdr, hdr_params)?);
             eprintln!("rust-lwpe: screen {} ({}) {}x{} at {:?}", info.name, screens::plain_key(&info), size.0, size.1, info.pos);
@@ -1912,7 +1953,7 @@ impl Engine {
             }
         }
         for out_id in out_ids {
-            self.sync_output_mouse(out_id);
+            self.sync_output_mouse_or_fatal(out_id)?;
         }
         self.sync_hdr_states()?;
         Ok(())
@@ -1937,13 +1978,18 @@ impl Engine {
         )
     }
 
-    fn want_hdr_for_output(&self, output_id: u32) -> bool {
+    fn want_hdr_for_output(&self, output_id: u32, ignore_self_fallback: bool) -> bool {
         let mut outputs: Vec<u32> = self.screens.keys().copied().collect();
         if !outputs.contains(&output_id) {
             outputs.push(output_id);
         }
         let group_outputs: Vec<Vec<u32>> = self.groups.iter().map(|g| member_outputs(&g.group, &self.regions)).collect();
-        let fallback: HashSet<u32> = self.screens.iter().filter(|(_, s)| s.hdr_fallback).map(|(&id, _)| id).collect();
+        let fallback: HashSet<u32> = self
+            .screens
+            .iter()
+            .filter(|(id, s)| s.hdr_fallback && !(ignore_self_fallback && **id == output_id))
+            .map(|(&id, _)| id)
+            .collect();
         resolve_hdr_outputs(
             self.post_processing,
             self.hdr_supported(),
@@ -1955,6 +2001,15 @@ impl Engine {
         .get(&output_id)
         .copied()
         .unwrap_or(false)
+    }
+
+    fn group_swapchain_state(&self, group: &Group, has_picture: bool) -> Option<(vk::Format, bool)> {
+        let member_states: Vec<Option<(vk::Format, bool)>> = group
+            .members
+            .iter()
+            .map(|m| self.region_output_id(m.0).and_then(|out| self.screens.get(&out)).and_then(Screen::swapchain_state))
+            .collect();
+        select_group_swapchain_state(has_picture, &member_states)
     }
 
     fn rebuild_group_renderer(&mut self, gi: usize, format: vk::Format, swapchain_hdr: bool) -> R<()> {
@@ -2008,18 +2063,21 @@ impl Engine {
     }
 
     fn rebuild_group_renderers_for_output(&mut self, output_id: u32) -> R<()> {
-        let Some((format, swapchain_hdr)) = self.screens.get(&output_id).and_then(Screen::swapchain_state) else { return Ok(()) };
-        let affected: Vec<usize> = self
+        let affected: Vec<(usize, vk::Format, bool)> = self
             .groups
             .iter()
             .enumerate()
-            .filter(|(_, g)| {
-                self.region_output_id(g.group.members[0].0) == Some(output_id)
-                    && (g.w.renderer.format() != format || g.w.renderer.swapchain_hdr() != swapchain_hdr)
+            .filter_map(|(i, g)| {
+                let uses_output = g.group.members.iter().any(|m| self.region_output_id(m.0) == Some(output_id));
+                if !uses_output {
+                    return None;
+                }
+                let (format, swapchain_hdr) = self.group_swapchain_state(&g.group, g.picture.is_some())?;
+                (g.w.renderer.format() != format || g.w.renderer.swapchain_hdr() != swapchain_hdr)
+                    .then_some((i, format, swapchain_hdr))
             })
-            .map(|(i, _)| i)
             .collect();
-        for gi in affected {
+        for (gi, format, swapchain_hdr) in affected {
             self.rebuild_group_renderer(gi, format, swapchain_hdr)?;
         }
         Ok(())
@@ -2053,7 +2111,7 @@ impl Engine {
             let hdr_params = self.wl.output_hdr_params(id);
             let Some(sc) = self.screens.get_mut(&id) else { continue };
             if screen_should_attempt_hdr_recreate(
-                sc.has_swapchain(),
+                sc.swapchain_matches_target(),
                 want_hdr,
                 sc.is_hdr(),
                 sc.hdr_requested,
@@ -2071,7 +2129,7 @@ impl Engine {
                         any_new_fallback = true;
                     }
                 }
-            } else if sc.has_swapchain() && !want_hdr && !sc.is_hdr() {
+            } else if sc.swapchain_matches_target() && !want_hdr && !sc.is_hdr() {
                 sc.hdr_requested = false;
                 sc.last_hdr_metadata_params = None;
             } else if sc.is_hdr() {
@@ -2086,14 +2144,14 @@ impl Engine {
                 let hdr_params = self.wl.output_hdr_params(id);
                 let Some(sc) = self.screens.get_mut(&id) else { continue };
                 if !want_hdr {
-                    if (sc.is_hdr() || !sc.has_swapchain()) && sc.recreate_backoff.can_retry(now) {
+                    if (sc.is_hdr() || !sc.swapchain_matches_target()) && sc.recreate_backoff.can_retry(now) {
                         let size = (sc.extent.width, sc.extent.height);
                         let transparent = sc.transparent;
                         if sc.try_recreate_with_options(gpu, id, size, transparent, false, hdr_params)? {
                             sc.dirty = true;
                             recreated_outputs.insert(id);
                         }
-                    } else if sc.has_swapchain() && !sc.is_hdr() {
+                    } else if sc.swapchain_matches_target() && !sc.is_hdr() {
                         sc.hdr_requested = false;
                         sc.last_hdr_metadata_params = None;
                     }
@@ -2116,7 +2174,7 @@ impl Engine {
                 self.groups[gi].w.dirty = true;
                 self.mark_group_outputs_dirty(gi);
             }
-            if let Some((format, swapchain_hdr)) = self.screens.get(&anchor_out).and_then(Screen::swapchain_state)
+            if let Some((format, swapchain_hdr)) = self.group_swapchain_state(&self.groups[gi].group, self.groups[gi].picture.is_some())
                 && (self.groups[gi].w.renderer.format() != format || self.groups[gi].w.renderer.swapchain_hdr() != swapchain_hdr)
             {
                 self.rebuild_group_renderer(gi, format, swapchain_hdr)?;
@@ -2153,7 +2211,10 @@ impl Engine {
     fn new_group(&mut self, group: Group) -> R<GroupRun> {
         let gpu = self.gpu.as_ref().ok_or("no gpu")?;
         let anchor_out = self.region_output_id(group.members[0].0).ok_or("anchor region missing")?;
-        let (format, swapchain_hdr) = self.screens.get(&anchor_out).map(|s| (s.format, s.is_hdr())).ok_or("anchor screen missing")?;
+        let (format, swapchain_hdr) = self
+            .group_swapchain_state(&group, group_needs_picture(&group, &self.regions, false))
+            .or_else(|| self.screens.get(&anchor_out).map(|s| (s.format, s.is_hdr())))
+            .ok_or("anchor screen missing")?;
         let mut renderer = match self.spare.iter().position(|r| r.format() == format && r.swapchain_hdr() == swapchain_hdr) {
             Some(i) => self.spare.swap_remove(i),
             None => Renderer::new(gpu, format, swapchain_hdr)?,
@@ -2423,7 +2484,7 @@ impl Engine {
         run.pic_ready = false;
         self.fit_picture(gi)?;
         for out_id in out_ids {
-            self.sync_output_mouse(out_id);
+            self.sync_output_mouse_or_fatal(out_id)?;
         }
         if self.groups[gi].w.shown.kind == "web" && self.groups[gi].w.web.is_empty() {
             self.mark_group_outputs_dirty(gi);
@@ -3534,7 +3595,7 @@ impl Engine {
             self.screens.iter().any(|(&id, sc)| {
                 let w = want.get(&id).copied().unwrap_or(false);
                 screen_should_attempt_hdr_recreate(
-                    sc.has_swapchain(),
+                    sc.swapchain_matches_target(),
                     w,
                     sc.is_hdr(),
                     sc.hdr_requested,
@@ -3577,6 +3638,7 @@ impl Engine {
                         any_resize_fallback = true;
                     }
                 }
+                // Also after a failure: `extent` is already the new size, and the retry in `sync_hdr_states` does not refit pictures.
                 resized_outputs.push(id);
             }
         }
@@ -3697,15 +3759,15 @@ impl Engine {
             let want = self.resolved_hdr_outputs();
             clamp_sleep_for_backoff(
                 sleep,
-                self.screens.iter().map(|(&id, sc)| {
+                self.screens.iter_mut().map(|(&id, sc)| {
                     let w = want.get(&id).copied().unwrap_or(false);
                     screen_backoff_remaining(
-                        sc.has_swapchain(),
+                        sc.swapchain_matches_target(),
                         w,
                         sc.is_hdr(),
                         sc.hdr_requested,
                         sc.hdr_fallback,
-                        &sc.recreate_backoff,
+                        &mut sc.recreate_backoff,
                         end,
                     )
                 }),
@@ -3837,9 +3899,9 @@ impl Engine {
                 _ => (0.0, 0),
             };
             self.advance(gi, day, weekday);
-            return Ok(Duration::from_secs_f32(1.0 / fps.max(1.0)));
+            return Ok(group_sleep(true, has_swapchain, fps, idle));
         }
-        Ok(if (animated || transitioning) && has_swapchain { Duration::from_secs_f32(1.0 / fps.max(1.0)) } else { idle })
+        Ok(group_sleep(animated || transitioning, has_swapchain, fps, idle))
     }
 
     fn draw_picture(&mut self, gi: usize) -> R<()> {
@@ -5450,29 +5512,117 @@ mod tests {
         stale.record_failure(t0);
         let after = t0 + Duration::from_secs(1);
         assert_eq!(stale.remaining(after), Some(Duration::ZERO));
-        let rem = screen_backoff_remaining(true, false, false, false, false, &stale, after);
+        let rem = screen_backoff_remaining(true, false, false, false, false, &mut stale, after);
         assert_eq!(rem, None);
         assert_eq!(clamp_sleep_for_backoff(idle, [rem]), idle);
         // When the swapchain is missing, the expired deadline still yields Duration::ZERO.
-        let missing = screen_backoff_remaining(false, false, false, false, false, &stale, after);
+        assert!(!stale.is_active());
+        stale.record_failure(t0);
+        let missing = screen_backoff_remaining(false, false, false, false, false, &mut stale, after);
         assert_eq!(missing, Some(Duration::ZERO));
         assert_eq!(clamp_sleep_for_backoff(idle, [missing]), Duration::ZERO);
     }
 
     #[test]
+    fn swapchain_target_mismatch_triggers_retry_and_sleep_clamping_until_matched() {
+        let t0 = Instant::now();
+        let target_ext = vk::Extent2D { width: 2560, height: 1440 };
+        let old_ext = vk::Extent2D { width: 1920, height: 1080 };
+        let mut backoff = SwapchainBackoff::default();
+        backoff.record_failure(t0);
+
+        // Live swapchain with stale extent or transparency does not match target -> retries after backoff.
+        assert!(!swapchain_target_matches(None, target_ext, false));
+        let extent_mismatch = swapchain_target_matches(Some((old_ext, false)), target_ext, false);
+        assert!(!extent_mismatch);
+        assert!(!screen_should_attempt_hdr_recreate(extent_mismatch, false, false, false, false, &backoff, t0 + Duration::from_millis(100)));
+        assert_eq!(
+            screen_backoff_remaining(extent_mismatch, false, false, false, false, &mut backoff, t0 + Duration::from_millis(100)),
+            Some(Duration::from_millis(150))
+        );
+        assert!(screen_should_attempt_hdr_recreate(extent_mismatch, false, false, false, false, &backoff, t0 + Duration::from_millis(250)));
+
+        let alpha_mismatch = swapchain_target_matches(Some((target_ext, false)), target_ext, true);
+        assert!(!alpha_mismatch);
+        assert!(screen_should_attempt_hdr_recreate(alpha_mismatch, false, false, false, false, &backoff, t0 + Duration::from_millis(250)));
+
+        // Once live swapchain matches both extent and transparency, retries and sleep clamping stop.
+        let matched = swapchain_target_matches(Some((target_ext, true)), target_ext, true);
+        assert!(matched);
+        assert!(!screen_should_attempt_hdr_recreate(matched, false, false, false, false, &backoff, t0 + Duration::from_secs(1)));
+        assert_eq!(screen_backoff_remaining(matched, false, false, false, false, &mut backoff, t0 + Duration::from_secs(1)), None);
+    }
+
+    #[test]
+    fn backoff_clears_once_the_screen_needs_no_recreate() {
+        let t0 = Instant::now();
+        let mut backoff = SwapchainBackoff::default();
+        for _ in 0..4 {
+            backoff.record_failure(t0);
+        }
+        assert_eq!(screen_backoff_remaining(true, false, false, false, false, &mut backoff, t0), None);
+        assert!(!backoff.is_active());
+        assert_eq!(backoff.record_failure(t0), SWAPCHAIN_BACKOFF_INITIAL);
+        // Still needed: the deadline stays.
+        assert_eq!(screen_backoff_remaining(false, false, false, false, false, &mut backoff, t0), Some(SWAPCHAIN_BACKOFF_INITIAL));
+        assert!(backoff.is_active());
+    }
+
+    #[test]
+    fn a_group_without_a_swapchain_sleeps_idle() {
+        let idle = Duration::from_millis(250);
+        assert_eq!(group_sleep(true, false, 50.0, idle), idle);
+        assert_eq!(group_sleep(true, true, 50.0, idle), Duration::from_millis(20));
+        assert_eq!(group_sleep(false, true, 50.0, idle), idle);
+    }
+
+    #[test]
+    fn select_group_swapchain_state_falls_back_to_live_member_only_for_composite() {
+        let sdr = (vk::Format::B8G8R8A8_UNORM, false);
+        let hdr = (vk::Format::A2B10G10R10_UNORM_PACK32, true);
+
+        // Composite group: prefers anchor when live, falls back to first live member when anchor is None.
+        assert_eq!(select_group_swapchain_state(true, &[Some(hdr), Some(sdr)]), Some(hdr));
+        assert_eq!(select_group_swapchain_state(true, &[None, Some(sdr), Some(hdr)]), Some(sdr));
+        assert_eq!(select_group_swapchain_state(true, &[None, None]), None);
+
+        // Direct-drawn group: uses anchor only.
+        assert_eq!(select_group_swapchain_state(false, &[None, Some(sdr)]), None);
+        assert_eq!(select_group_swapchain_state(false, &[Some(hdr), Some(sdr)]), Some(hdr));
+        assert_eq!(select_group_swapchain_state(false, &[]), None);
+    }
+
+    #[test]
     fn double_failure_preserves_hdr_fallback_state_and_does_not_downgrade_peers() {
-        // Double failure (recreated_hdr == None) keeps hdr_fallback == false so peers stay HDR
-        // and subsequent retries still attempt HDR.
-        assert_eq!(next_hdr_fallback_after_recreate(false, false, false, true, None), (false, false));
-        assert_eq!(next_hdr_fallback_after_recreate(false, false, true, true, None), (false, false));
-        // Existing sticky fallback is also preserved across a transient double failure.
-        assert_eq!(next_hdr_fallback_after_recreate(true, false, false, true, None), (true, false));
-        assert_eq!(next_hdr_fallback_after_recreate(true, true, true, true, None), (true, true));
-        // Only a successful SDR fallback sets hdr_fallback == true.
-        assert_eq!(next_hdr_fallback_after_recreate(false, false, false, true, Some(false)), (true, false));
-        assert_eq!(next_hdr_fallback_after_recreate(false, false, true, true, Some(false)), (true, true));
-        // A successful HDR recreate clears fallback.
-        assert_eq!(next_hdr_fallback_after_recreate(true, true, false, true, Some(true)), (false, false));
+        use scene::PostProcessing::DisplayHdr;
+        let groups = vec![vec![1, 2]];
+
+        // Output 1 failed both HDR and SDR transiently: fallback set stays empty, so peer output 2
+        // stays HDR and output 1 retries HDR once its backoff expires.
+        let preserved = HashSet::new();
+        let want_after_double_fail = resolve_hdr_outputs(DisplayHdr, true, &[1, 2], &groups, |_| true, &preserved);
+        assert_eq!((want_after_double_fail[&1], want_after_double_fail[&2]), (true, true));
+
+        // Only when SDR fallback actually succeeds does next_hdr_fallback_state mark fallback = true
+        // and cause connected peer output 2 to downgrade to SDR.
+        let (fb, tfb) = next_hdr_fallback_state(false, false, false, true, false);
+        assert_eq!((fb, tfb), (true, false));
+        let fallback_set = HashSet::from([1]);
+        let want_after_sdr_fallback = resolve_hdr_outputs(DisplayHdr, true, &[1, 2], &groups, |_| true, &fallback_set);
+        assert_eq!((want_after_sdr_fallback[&1], want_after_sdr_fallback[&2]), (false, false));
+
+        // Returning from transparent fallback to opaque:
+        // - If recreate fails transiently, fallback flags remain (true, true) -> peers do not flap to HDR.
+        // - When opaque recreate succeeds (HDR or SDR), next_hdr_fallback_state updates them cleanly.
+        assert_eq!(resolve_hdr_outputs(DisplayHdr, true, &[1, 2], &groups, |_| true, &fallback_set)[&2], false);
+        // Probing want_hdr while ignoring output 1's own transparent fallback sees HDR is desired:
+        assert!(resolve_hdr_outputs(DisplayHdr, true, &[1, 2], &groups, |_| true, &HashSet::new())[&1]);
+        // Successful opaque HDR recreate clears both flags:
+        assert_eq!(next_hdr_fallback_state(true, true, false, true, true), (false, false));
+        // Successful opaque SDR fallback promotes transparent fallback to sticky opaque fallback:
+        assert_eq!(next_hdr_fallback_state(true, true, false, true, false), (true, false));
+        // Successful opaque SDR recreate (when want_hdr == false) clears transparent-only fallback:
+        assert_eq!(next_hdr_fallback_state(true, true, false, false, false), (false, false));
     }
 
     #[test]
@@ -5503,24 +5653,52 @@ mod tests {
 
     #[test]
     fn layout_change_resets_backoff_only_for_affected_outputs() {
+        let make_region = |id: u32, name: &str, pos: [i32; 2], size: [i32; 2]| Region {
+            info: ScreenInfo { id, name: name.into(), make: "M".into(), model: name.into(), pos, size },
+            key: name.into(),
+            output_id: id,
+            physical_name: name.into(),
+            physical_key: name.into(),
+            physical_plain: name.into(),
+            split: Split::unsplit(),
+            index: 0,
+        };
+        let r1 = make_region(1, "DP-1", [0, 0], [1920, 1080]);
+        let r2 = make_region(2, "DP-2", [1920, 0], [1920, 1080]);
+        let r3 = make_region(3, "DP-3", [3840, 0], [1920, 1080]);
+        let g1 = Group { anchor_key: "DP-1".into(), members: vec![(1, [0.0, 0.0, 1.0, 1.0])], picture: [1920, 1080], shared: false, span: vec![1] };
+        let g2 = Group { anchor_key: "DP-2".into(), members: vec![(2, [0.0, 0.0, 1.0, 1.0])], picture: [1920, 1080], shared: false, span: vec![2] };
+        let g12 = Group {
+            anchor_key: "DP-1".into(),
+            members: vec![(1, [0.0, 0.0, 1.0, 1.0]), (2, [0.0, 0.0, 1.0, 1.0])],
+            picture: [1920, 1080],
+            shared: true,
+            span: vec![1],
+        };
+        let g3 = Group { anchor_key: "DP-3".into(), members: vec![(3, [0.0, 0.0, 1.0, 1.0])], picture: [1920, 1080], shared: false, span: vec![3] };
+
+        let before_regions = vec![r1.clone(), r2.clone(), r3.clone()];
+        let after_regions = vec![r1, r2, r3];
+        let k1_before = output_layout_key_from_parts(1, &before_regions, [&g1, &g2, &g3]);
+        let k3_before = output_layout_key_from_parts(3, &before_regions, [&g1, &g2, &g3]);
+        // Output 2 joins output 1's group while unrelated output 3 stays unchanged.
+        let k1_after = output_layout_key_from_parts(1, &after_regions, [&g12, &g3]);
+        let k3_after = output_layout_key_from_parts(3, &after_regions, [&g12, &g3]);
+
         let t0 = Instant::now();
-        let mut b_same = SwapchainBackoff::default();
-        let mut b_changed = SwapchainBackoff::default();
+        let mut b1 = SwapchainBackoff::default();
+        let mut b3 = SwapchainBackoff::default();
         let mut b_new = SwapchainBackoff::default();
-        b_same.record_failure(t0);
-        b_changed.record_failure(t0);
+        b1.record_failure(t0);
+        b3.record_failure(t0);
         b_new.record_failure(t0);
 
-        let before = (vec![([0, 0], [1920, 1080], "A".to_string())], vec![("A".to_string(), vec![1])]);
-        let after_same = before.clone();
-        let after_changed = (vec![([0, 0], [1920, 1080], "A".to_string())], vec![("A".to_string(), vec![1, 2])]);
+        reset_backoff_if_layout_changed(Some(&k1_before), &k1_after, &mut b1);
+        reset_backoff_if_layout_changed(Some(&k3_before), &k3_after, &mut b3);
+        reset_backoff_if_layout_changed(None, &k3_after, &mut b_new);
 
-        reset_backoff_if_layout_changed(Some(&before), &after_same, &mut b_same);
-        reset_backoff_if_layout_changed(Some(&before), &after_changed, &mut b_changed);
-        reset_backoff_if_layout_changed(None, &after_same, &mut b_new);
-
-        assert!(!b_same.can_retry(t0 + Duration::from_millis(10)));
-        assert!(b_changed.can_retry(t0 + Duration::from_millis(10)));
+        assert!(b1.can_retry(t0 + Duration::from_millis(10)));
+        assert!(!b3.can_retry(t0 + Duration::from_millis(10)));
         assert!(b_new.can_retry(t0 + Duration::from_millis(10)));
     }
 }
