@@ -595,10 +595,13 @@ impl Screen {
         hdr_params: [f32; 2],
     ) -> R<bool> {
         match self.recreate_with_options(gpu, size, want_transparent, want_hdr, hdr_params) {
-            Ok(()) => Ok(true),
+            Ok(()) => {
+                self.recreate_backoff.reset();
+                Ok(true)
+            }
             Err(e) if is_fatal_swapchain_error(e.as_ref()) => Err(e),
             Err(e) => {
-                let delay = self.recreate_backoff.delay;
+                let delay = self.recreate_backoff.record_failure(Instant::now());
                 eprintln!(
                     "rust-lwpe: swapchain recreate failed on output {output_id} ({e}); retrying in {} ms",
                     delay.as_millis()
@@ -609,25 +612,6 @@ impl Screen {
     }
 
     fn recreate_with_options(
-        &mut self,
-        gpu: &Gpu,
-        (w, h): (u32, u32),
-        want_transparent: bool,
-        want_hdr: bool,
-        hdr_params: [f32; 2],
-    ) -> R<()> {
-        let res = self.recreate_with_options_inner(gpu, (w, h), want_transparent, want_hdr, hdr_params);
-        match &res {
-            Ok(()) => self.recreate_backoff.reset(),
-            Err(e) if !is_fatal_swapchain_error(e.as_ref()) => {
-                self.recreate_backoff.record_failure(Instant::now());
-            }
-            Err(_) => {}
-        }
-        res
-    }
-
-    fn recreate_with_options_inner(
         &mut self,
         gpu: &Gpu,
         (w, h): (u32, u32),
@@ -648,9 +632,6 @@ impl Screen {
         let mut new_sc = match res {
             Ok(sc) => sc,
             Err(e) if want_hdr => {
-                if is_fatal_swapchain_error(e.as_ref()) {
-                    return Err(e);
-                }
                 eprintln!("rust-lwpe: HDR swapchain creation failed ({e}); falling back to SDR");
                 match Swapchain::new_with_options(gpu, self.vk_surface, w, h, want_transparent, false, vk::SwapchainKHR::null()) {
                     Ok(sc) => sc,
@@ -973,6 +954,8 @@ pub struct Engine {
     wl: Wl,
     gpu: Option<Gpu>,
     screens: HashMap<u32, Screen>,
+    /// Outputs whose swapchain was recreated outside `tick`, which then refits their pictures.
+    recreated_outputs: HashSet<u32>,
     regions: Vec<Region>,
     region_ids: HashMap<(u32, usize), u32>,
     next_region_id: u32,
@@ -1535,6 +1518,7 @@ impl Engine {
             wl,
             gpu: None,
             screens: HashMap::new(),
+            recreated_outputs: HashSet::new(),
             regions: Vec::new(),
             region_ids: HashMap::new(),
             next_region_id: 0x8000_0000,
@@ -1605,6 +1589,7 @@ impl Engine {
             wl,
             gpu: Some(gpu),
             screens,
+            recreated_outputs: HashSet::new(),
             regions: Vec::new(),
             region_ids: HashMap::new(),
             next_region_id: 0x8000_0000,
@@ -1743,7 +1728,6 @@ impl Engine {
         }
         let mut format_changed = false;
         let mut hdr_sync_needed = false;
-        let mut recreated = false;
         let want_transparent = has_web && has_non_web;
         let transparent_changed = self.screens.get(&output_id).is_some_and(|sc| sc.transparent != want_transparent);
         let now = Instant::now();
@@ -1766,7 +1750,7 @@ impl Engine {
                 let old_fallback = sc.hdr_fallback;
                 if sc.try_recreate_with_options(gpu, output_id, (ext[0], ext[1]), want_transparent, want_hdr, hdr_params)? {
                     sc.dirty = true;
-                    recreated = true;
+                    self.recreated_outputs.insert(output_id);
                     format_changed = sc.swapchain_state() != old_state;
                     let newly_fell_back = !old_fallback && sc.hdr_fallback;
                     let cleared_fallback = retrying_opaque_hdr && !sc.hdr_fallback;
@@ -1778,9 +1762,6 @@ impl Engine {
             self.sync_hdr_states()?;
         } else if format_changed {
             self.rebuild_group_renderers_for_output(output_id)?;
-        }
-        if recreated {
-            self.refit_groups_on(&HashSet::from([output_id]))?;
         }
         let Some(sc) = self.screens.get(&output_id) else { return Ok(()) };
         self.wl.show(&sc.surface)?;
@@ -3640,7 +3621,7 @@ impl Engine {
                 ([size.0, size.1] != sc.extent() && size.0 > 0 && size.1 > 0).then_some((id, size))
             })
             .collect();
-        let mut resized_outputs = HashSet::new();
+        let mut resized_outputs = std::mem::take(&mut self.recreated_outputs);
         let mut format_changed = Vec::new();
         let mut any_resize_fallback = false;
         let want_resize = if to_resize.is_empty() { HashMap::new() } else { self.resolved_hdr_outputs() };
@@ -5543,18 +5524,18 @@ mod tests {
 
         // Live swapchain with stale extent or transparency does not match target -> retries after backoff.
         assert!(!swapchain_target_matches(None, target_ext, false));
-        let extent_mismatch = swapchain_target_matches(Some((old_ext, false)), target_ext, false);
-        assert!(!extent_mismatch);
-        assert!(!screen_should_attempt_hdr_recreate(extent_mismatch, false, false, false, false, &backoff, t0 + Duration::from_millis(100)));
+        let extent_matches = swapchain_target_matches(Some((old_ext, false)), target_ext, false);
+        assert!(!extent_matches);
+        assert!(!screen_should_attempt_hdr_recreate(extent_matches, false, false, false, false, &backoff, t0 + Duration::from_millis(100)));
         assert_eq!(
-            screen_backoff_remaining(extent_mismatch, false, false, false, false, &mut backoff, t0 + Duration::from_millis(100)),
+            screen_backoff_remaining(extent_matches, false, false, false, false, &mut backoff, t0 + Duration::from_millis(100)),
             Some(Duration::from_millis(150))
         );
-        assert!(screen_should_attempt_hdr_recreate(extent_mismatch, false, false, false, false, &backoff, t0 + Duration::from_millis(250)));
+        assert!(screen_should_attempt_hdr_recreate(extent_matches, false, false, false, false, &backoff, t0 + Duration::from_millis(250)));
 
-        let alpha_mismatch = swapchain_target_matches(Some((target_ext, false)), target_ext, true);
-        assert!(!alpha_mismatch);
-        assert!(screen_should_attempt_hdr_recreate(alpha_mismatch, false, false, false, false, &backoff, t0 + Duration::from_millis(250)));
+        let alpha_matches = swapchain_target_matches(Some((target_ext, false)), target_ext, true);
+        assert!(!alpha_matches);
+        assert!(screen_should_attempt_hdr_recreate(alpha_matches, false, false, false, false, &backoff, t0 + Duration::from_millis(250)));
 
         // Once live swapchain matches both extent and transparency, retries and sleep clamping stop.
         let matched = swapchain_target_matches(Some((target_ext, true)), target_ext, true);
@@ -5612,7 +5593,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_completed_sdr_fallback_downgrades_hdr_peers() {
+    fn an_output_marked_as_fallen_back_downgrades_its_hdr_peers() {
         use scene::PostProcessing::DisplayHdr;
         let groups = vec![vec![1, 2]];
 
@@ -5620,18 +5601,14 @@ mod tests {
         let want = resolve_hdr_outputs(DisplayHdr, true, &[1, 2], &groups, |_| true, &HashSet::new());
         assert_eq!((want[&1], want[&2]), (true, true));
 
-        // Only when SDR fallback actually succeeds does next_hdr_fallback_state mark fallback = true
-        // and cause connected peer output 2 to downgrade to SDR.
+        // A recreate that ends in SDR marks output 1, and its peer output 2 goes to SDR with it.
         let (fb, tfb) = next_hdr_fallback_state(false, false, false, true, false);
         assert_eq!((fb, tfb), (true, false));
         let fallback_set = HashSet::from([1]);
         let want_after_sdr_fallback = resolve_hdr_outputs(DisplayHdr, true, &[1, 2], &groups, |_| true, &fallback_set);
         assert_eq!((want_after_sdr_fallback[&1], want_after_sdr_fallback[&2]), (false, false));
 
-        // Returning from transparent fallback to opaque:
-        // - If recreate fails transiently, fallback flags remain (true, true) -> peers do not flap to HDR.
-        // - When opaque recreate succeeds (HDR or SDR), next_hdr_fallback_state updates them cleanly.
-        assert_eq!(resolve_hdr_outputs(DisplayHdr, true, &[1, 2], &groups, |_| true, &fallback_set)[&2], false);
+        // Returning from transparent fallback to opaque.
         // Probing want_hdr while ignoring output 1's own transparent fallback sees HDR is desired:
         assert!(resolve_hdr_outputs(DisplayHdr, true, &[1, 2], &groups, |_| true, &HashSet::new())[&1]);
         // Successful opaque HDR recreate clears both flags:
