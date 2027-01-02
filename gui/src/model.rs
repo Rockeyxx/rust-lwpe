@@ -690,6 +690,17 @@ pub fn set_display_hdr(post_processing: &mut String, enabled: bool) {
     *post_processing = if enabled { "displayhdr" } else { "ultra" }.into();
 }
 
+pub fn display_hdr_status_hint(post_processing: &str, status: &Status) -> Option<&'static str> {
+    if post_processing != "displayhdr" || !status.running {
+        return None;
+    }
+    if status.hdr_supported && status.screens.iter().any(|s| s.hdr) {
+        Some("Active on HDR output")
+    } else {
+        Some("Using Ultra SDR fallback")
+    }
+}
+
 /// Wallpaper Engine's Texture resolution levels (`resolution` in `config.json`): settings value and name.
 pub const TEXTURE_RESOLUTION: [(&str, &str); 3] = [("full", "High Quality"), ("half", "High Performance"), ("auto", "Automatic")];
 
@@ -1789,6 +1800,26 @@ mod tests {
         set_display_hdr(&mut pp, false);
         assert_eq!(pp, "ultra");
         assert!(needs_restart(&d, &s));
+
+        let stopped = Status { running: false, hdr_supported: true, ..Default::default() };
+        assert_eq!(display_hdr_status_hint("displayhdr", &stopped), None);
+        let active = Status {
+            running: true,
+            hdr_supported: true,
+            screens: vec![ScreenStatus { hdr: true, hdr_supported: true, ..Default::default() }],
+            ..Default::default()
+        };
+        assert_eq!(display_hdr_status_hint("ultra", &active), None);
+        assert_eq!(display_hdr_status_hint("displayhdr", &active), Some("Active on HDR output"));
+        let fallback_no_hdr_out = Status {
+            running: true,
+            hdr_supported: true,
+            screens: vec![ScreenStatus { hdr: false, hdr_supported: false, ..Default::default() }],
+            ..Default::default()
+        };
+        assert_eq!(display_hdr_status_hint("displayhdr", &fallback_no_hdr_out), Some("Using Ultra SDR fallback"));
+        let fallback_no_cm = Status { running: true, hdr_supported: false, ..Default::default() };
+        assert_eq!(display_hdr_status_hint("displayhdr", &fallback_no_cm), Some("Using Ultra SDR fallback"));
     }
 
     #[test]

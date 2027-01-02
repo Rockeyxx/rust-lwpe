@@ -15,6 +15,7 @@ layout(location = 0) out vec2 v_uv;
 layout(location = 1) out vec4 v_col;
 layout(location = 2) out vec4 v_grade;
 layout(location = 3) out vec2 v_mode;
+layout(location = 4) out vec2 v_hdr;
 
 void main() {
     gl_Position = pc.mvp * vec4(pos, 1.0);
@@ -22,4 +23,5 @@ void main() {
     v_col = pc.col;
     v_grade = pc.uv;
     v_mode = pc.extra;
+    v_hdr = pc.sz;
 }

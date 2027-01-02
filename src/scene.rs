@@ -932,15 +932,6 @@ impl PostProcessing {
         }
     }
 
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Disabled => "disabled",
-            Self::Enabled => "enabled",
-            Self::Ultra => "ultra",
-            Self::DisplayHdr => "displayhdr",
-        }
-    }
-
     pub fn is_hdr(self) -> bool { matches!(self, Self::Ultra | Self::DisplayHdr) }
     pub fn is_display_hdr(self) -> bool { self == Self::DisplayHdr }
 }
@@ -2250,7 +2241,6 @@ mod tests {
         let hdr = json!({"bloom": true, "hdr": true});
         assert!(matches!(bloom(&hdr, PostProcessing::DisplayHdr), Some(Bloom::Hdr(_))));
         assert_eq!(PostProcessing::parse(Some(&json!("displayhdr"))), PostProcessing::DisplayHdr);
-        assert_eq!(PostProcessing::DisplayHdr.as_str(), "displayhdr");
         assert!(PostProcessing::DisplayHdr.is_hdr());
         assert!(PostProcessing::DisplayHdr.is_display_hdr());
         assert!(PostProcessing::Ultra.is_hdr());

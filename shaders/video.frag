@@ -8,6 +8,7 @@ layout(location = 0) in vec2 v_uv;
 layout(location = 1) in vec4 v_col;
 layout(location = 2) in vec4 v_grade;
 layout(location = 3) in vec2 v_mode;
+layout(location = 4) in vec2 v_hdr;
 layout(location = 0) out vec4 o;
 
 vec3 hsv2rgb(vec3 c) {
@@ -52,14 +53,33 @@ vec3 to_srgb(vec3 c) {
     return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, c));
 }
 
+const float HDR_MAX = 65504.0;
+
 vec3 clean_hdr(vec3 c) {
     c = mix(c, vec3(0.0), isnan(c));
-    return max(c, vec3(0.0));
+    c = mix(c, vec3(0.0), lessThanEqual(c, vec3(0.0)));
+    c = mix(c, vec3(HDR_MAX), greaterThan(c, vec3(HDR_MAX)));
+    return c;
 }
 
 vec3 srgb_to_linear(vec3 c) {
     c = clean_hdr(c);
     return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), c));
+}
+
+vec3 apply_grade(vec3 rgb, int mode) {
+    if ((mode & 1) != 0) {
+        rgb = mix(vec3(0.5), rgb, v_grade.y);
+        vec3 hsv = rgb2hsv(rgb);
+        hsv.z *= v_grade.x;
+        hsv.y *= v_grade.z;
+        hsv.x += v_grade.w;
+        rgb = hsv2rgb(hsv);
+    }
+    if (v_mode.x > 0.0) {
+        rgb = mix(rgb, lut(rgb), v_mode.x);
+    }
+    return rgb;
 }
 
 void main() {
@@ -85,11 +105,15 @@ void main() {
         vec2 d = 1.0 / vec2(textureSize(tex_y, 0));
         vec3 bloom = (texture(tex_uv, v_uv + d).rgb + texture(tex_uv, v_uv - d).rgb + texture(tex_uv, v_uv + vec2(d.x, -d.y)).rgb + texture(tex_uv, v_uv + vec2(-d.x, d.y)).rgb) * 0.25;
         if (display_hdr) {
-            vec3 albedo = min(clean_hdr(texture(tex_y, v_uv).rgb), vec3(1.0)) + clean_hdr(bloom);
-            float hdr_boost = 1.0;
-            float sdr_white_scale = 1.0;
+            // Grade and LUT act on the [0, 1] SDR base before adding and boosting HDR bloom highlights,
+            // so lut()'s [0, 1] clamp never clips HDR highlights above SDR white.
+            vec3 base = min(clean_hdr(texture(tex_y, v_uv).rgb), vec3(1.0));
+            base = min(clean_hdr(apply_grade(base, mode)), vec3(1.0));
+            vec3 albedo = base + clean_hdr(bloom);
+            float sdr_white_scale = v_hdr.x;
+            float hdr_boost = v_hdr.y;
             float hdr_factors = hdr_boost * smoothstep(1.0, 5.0, dot(vec3(0.299, 0.587, 0.114), albedo)) + sdr_white_scale;
-            rgb = srgb_to_linear(albedo) * hdr_factors;
+            rgb = clean_hdr(srgb_to_linear(albedo) * hdr_factors);
         } else {
             rgb = clamp(texture(tex_y, v_uv).rgb + bloom, 0.0, 1.0);
             if (graded) rgb = to_linear(rgb);
@@ -100,18 +124,11 @@ void main() {
         vec2 cbcr = (texture(tex_uv, v_uv).rg - vec2(128.0 / 255.0)) * (255.0 / 224.0);
         rgb = clamp(vec3(y + 1.5748 * cbcr.y, y - 0.187324 * cbcr.x - 0.468124 * cbcr.y, y + 1.8556 * cbcr.x), 0.0, 1.0);
     }
-    if ((mode & 1) != 0) {
-        rgb = mix(vec3(0.5), rgb, v_grade.y);
-        vec3 hsv = rgb2hsv(rgb);
-        hsv.z *= v_grade.x;
-        hsv.y *= v_grade.z;
-        hsv.x += v_grade.w;
-        rgb = hsv2rgb(hsv);
-    }
-    if (v_mode.x > 0.0) {
-        rgb = mix(rgb, lut(rgb), v_mode.x);
+    if (!display_hdr) {
+        rgb = apply_grade(rgb, mode);
     }
     if (hdr && graded && !display_hdr) rgb = to_srgb(rgb);
-    if (linear_output && !display_hdr && !hdr) rgb = srgb_to_linear(clamp(rgb, 0.0, 1.0));
+    if (linear_output && !display_hdr && !hdr) rgb = srgb_to_linear(clamp(rgb, 0.0, 1.0)) * v_hdr.x;
+    if (linear_output) rgb = clean_hdr(rgb);
     o = vec4(rgb, 1.0) * v_col;
 }

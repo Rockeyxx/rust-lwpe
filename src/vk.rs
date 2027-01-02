@@ -713,12 +713,25 @@ pub struct Swapchain {
     pub hdr: bool,
 }
 
+fn is_sdr_candidate(f: &vk::SurfaceFormatKHR) -> bool {
+    f.format != vk::Format::R16G16B16A16_SFLOAT
+}
+
 fn choose_surface_format(formats: &[vk::SurfaceFormatKHR], has_colorspace: bool, want_hdr: bool) -> Option<(vk::SurfaceFormatKHR, bool)> {
     let hdr = vk::SurfaceFormatKHR { format: vk::Format::R16G16B16A16_SFLOAT, color_space: vk::ColorSpaceKHR::EXTENDED_SRGB_LINEAR_EXT };
     if want_hdr && has_colorspace && formats.contains(&hdr) {
         return Some((hdr, true));
     }
-    formats.iter().find(|f| f.format == vk::Format::B8G8R8A8_UNORM).copied().or_else(|| formats.first().copied()).map(|f| (f, false))
+    let sdr_bgra = vk::SurfaceFormatKHR { format: vk::Format::B8G8R8A8_UNORM, color_space: vk::ColorSpaceKHR::SRGB_NONLINEAR };
+    formats
+        .iter()
+        .find(|&&f| f == sdr_bgra)
+        .or_else(|| formats.iter().find(|f| is_sdr_candidate(f) && f.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR))
+        .or_else(|| formats.iter().find(|f| f.format == vk::Format::B8G8R8A8_UNORM))
+        .or_else(|| formats.iter().find(|f| is_sdr_candidate(f)))
+        .or_else(|| formats.first())
+        .copied()
+        .map(|f| (f, false))
 }
 
 impl Swapchain {
@@ -802,6 +815,28 @@ mod tests {
         assert_eq!(choose_surface_format(&[sdr, hdr], false, true), Some((sdr, false)));
         assert_eq!(choose_surface_format(&[sdr], true, true), Some((sdr, false)));
         assert_eq!(choose_surface_format(&[sdr, hdr], true, false), Some((sdr, false)));
+    }
+
+    #[test]
+    fn sdr_surface_format_prefers_srgb_nonlinear_over_other_colorspaces() {
+        let bgra_linear = vk::SurfaceFormatKHR { format: vk::Format::B8G8R8A8_UNORM, color_space: vk::ColorSpaceKHR::BT709_LINEAR_EXT };
+        let bgra_p3 = vk::SurfaceFormatKHR { format: vk::Format::B8G8R8A8_UNORM, color_space: vk::ColorSpaceKHR::DISPLAY_P3_NONLINEAR_EXT };
+        let rgba_srgb = vk::SurfaceFormatKHR { format: vk::Format::R8G8B8A8_UNORM, color_space: vk::ColorSpaceKHR::SRGB_NONLINEAR };
+        let bgra_srgb = vk::SurfaceFormatKHR { format: vk::Format::B8G8R8A8_UNORM, color_space: vk::ColorSpaceKHR::SRGB_NONLINEAR };
+        let rgba_p3 = vk::SurfaceFormatKHR { format: vk::Format::R8G8B8A8_UNORM, color_space: vk::ColorSpaceKHR::DISPLAY_P3_NONLINEAR_EXT };
+        let fp16_srgb = vk::SurfaceFormatKHR { format: vk::Format::R16G16B16A16_SFLOAT, color_space: vk::ColorSpaceKHR::SRGB_NONLINEAR };
+        let fp16_hdr = vk::SurfaceFormatKHR { format: vk::Format::R16G16B16A16_SFLOAT, color_space: vk::ColorSpaceKHR::EXTENDED_SRGB_LINEAR_EXT };
+
+        // Prefer (B8G8R8A8_UNORM, SRGB_NONLINEAR) even when non-sRGB BGRA or sRGB RGBA appear earlier.
+        assert_eq!(choose_surface_format(&[bgra_linear, rgba_srgb, bgra_srgb], true, false), Some((bgra_srgb, false)));
+        // Exclude FP16 from SDR fallback even when FP16 advertises SRGB_NONLINEAR first.
+        assert_eq!(choose_surface_format(&[fp16_srgb, bgra_p3, rgba_srgb], true, false), Some((rgba_srgb, false)));
+        assert_eq!(choose_surface_format(&[fp16_hdr, rgba_p3], true, false), Some((rgba_p3, false)));
+        // Next prefer B8G8R8A8_UNORM if no SRGB_NONLINEAR exists.
+        assert_eq!(choose_surface_format(&[rgba_p3, bgra_p3], true, false), Some((bgra_p3, false)));
+        // Only fall back to FP16 when no non-FP16 format exists, still marking hdr = false.
+        assert_eq!(choose_surface_format(&[fp16_srgb], true, false), Some((fp16_srgb, false)));
+        assert_eq!(choose_surface_format(&[], true, false), None);
     }
 
     #[test]

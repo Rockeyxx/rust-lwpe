@@ -2108,6 +2108,9 @@ impl App {
                 if ui.checkbox(&mut enabled, "Display HDR").changed() {
                     model::set_display_hdr(&mut self.settings.post_processing, enabled);
                 }
+                if let Some(hint) = model::display_hdr_status_hint(&self.settings.post_processing, &self.status) {
+                    ui.label(egui::RichText::new(hint).small().weak());
+                }
                 info_tip(ui, "Outputs scRGB HDR through Wayland wp-color-management-v1 when supported. Otherwise it falls back automatically to Ultra SDR.");
             });
             ui.horizontal(|ui| {
