@@ -1279,7 +1279,7 @@ fn apply_meta_combos(m: &UnitMeta, bound: &BTreeMap<usize, u32>, active: &mut BT
         if gated_slots.contains(idx) {
             for c in combos {
                 if !c.is_empty() {
-                    active.remove(c);
+                    active.insert(c.clone(), 0);
                 }
             }
             continue;
