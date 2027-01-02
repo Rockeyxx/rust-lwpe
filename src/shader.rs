@@ -953,13 +953,15 @@ fn compile_shader_sources(
         def_tex.insert(*i, n.clone());
     }
     let reflect_on = active.get("REFLECTION").copied().unwrap_or(0) != 0;
-    let has_reflect_combo = v_exp.contains("REFLECTION") || f_exp.contains("REFLECTION");
+    let reflection_disabled = combos.iter().any(|(k, v)| k.eq_ignore_ascii_case("REFLECTION") && *v == 0);
+    let has_reflect_combo = uses_reflection_combo(&v_exp, &v_meta) || uses_reflection_combo(&f_exp, &f_meta);
+    let strip_reflection_targets = reflection_disabled || (has_reflect_combo && !reflect_on);
     // a default whose sampler the combos compiled out is never read: binding it would only allocate its target
     let mut default_textures: Vec<(usize, String)> = def_tex
         .into_iter()
         .filter(|(i, name)| {
             samplers.iter().any(|s| s.2 == format!("g_Texture{i}"))
-                && !(has_reflect_combo && !reflect_on && (name == "_rt_Reflection" || name == "_rt_MipMappedFrameBuffer"))
+                && !(strip_reflection_targets && (name == "_rt_Reflection" || name == "_rt_MipMappedFrameBuffer"))
         })
         .collect();
     default_textures.extend(raw_atlas.map(|b| (b as usize, RAW_ATLAS.to_string())));
@@ -1184,14 +1186,61 @@ fn strip_zero_sampler_combos(v_meta: &UnitMeta, f_meta: &UnitMeta, active: &mut 
     }
 }
 
+fn uses_reflection_combo(src: &str, meta: &UnitMeta) -> bool {
+    if meta.combos.iter().any(|(k, _)| k == "REFLECTION") {
+        return true;
+    }
+    let mut in_block = false;
+    for raw_line in src.lines() {
+        let mut clean = String::with_capacity(raw_line.len());
+        let bytes = raw_line.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if in_block {
+                if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    in_block = false;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+                break;
+            } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                in_block = true;
+                i += 2;
+            } else {
+                clean.push(bytes[i] as char);
+                i += 1;
+            }
+        }
+        let t = clean.trim_start();
+        if let Some(rest) = t.strip_prefix('#') {
+            let directive = rest.trim_start();
+            let expr = directive
+                .strip_prefix("ifdef")
+                .or_else(|| directive.strip_prefix("ifndef"))
+                .or_else(|| directive.strip_prefix("elif"))
+                .or_else(|| directive.strip_prefix("if"))
+                .filter(|r| r.starts_with(|c: char| c.is_whitespace() || c == '(' || c == '!'));
+            if let Some(expr) = expr
+                && expr.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').any(|tok| tok == "REFLECTION")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn sampler_req_ok(req: &Option<Vec<(String, i32)>>, req_any: bool, active: &BTreeMap<String, i32>) -> bool {
     match req {
         None => true,
+        Some(pairs) if pairs.is_empty() => true,
         Some(pairs) => {
             if req_any {
                 pairs.iter().any(|(k, want)| active.get(k).copied().unwrap_or(0) == *want)
             } else {
-                !pairs.is_empty() && pairs.iter().all(|(k, want)| active.get(k).copied().unwrap_or(0) == *want)
+                pairs.iter().all(|(k, want)| active.get(k).copied().unwrap_or(0) == *want)
             }
         }
     }
@@ -2768,6 +2817,52 @@ mod tests {
         assert_eq!(lit_only.get("ROUGHNESS_MAP"), Some(&1));
         assert_eq!(lit_only.get("EMISSIVE_MAP"), Some(&1));
         assert_eq!(lit_only.get("REFLECTION_MAP").copied().unwrap_or(0), 0);
+
+        // An empty `require: {}` list is satisfied and must not disable a bound sampler.
+        let empty_req = r#"uniform sampler2D g_Texture1; // {"combo":"CUSTOMMAP","require":{}}"#;
+        let em = parse_unit_meta(empty_req);
+        let mut active = BTreeMap::new();
+        apply_meta_combos(&em, &BTreeMap::from([(1, 0)]), &mut active);
+        assert_eq!(active.get("CUSTOMMAP"), Some(&1));
+        assert!(sampler_req_ok(&Some(vec![]), false, &BTreeMap::new()));
+        assert!(sampler_req_ok(&Some(vec![]), true, &BTreeMap::new()));
+    }
+
+    #[test]
+    fn reflection_target_filtering_ignores_comments_and_strips_when_disabled() {
+        let m_empty = UnitMeta::default();
+        assert!(!uses_reflection_combo("// REFLECTION in comment\n/* REFLECTION */\n#if REFLECTION_MAP\n#endif\n", &m_empty));
+        assert!(uses_reflection_combo("#if LIGHTING || REFLECTION\n#endif\n", &m_empty));
+        assert!(uses_reflection_combo("#ifdef REFLECTION\n#endif\n", &m_empty));
+        assert!(!uses_reflection_combo("#if 1 // REFLECTION\n#endif\n", &m_empty));
+
+        // Custom Workshop shader with no REFLECTION combo (only a comment mentioning REFLECTION)
+        // keeps _rt_MipMappedFrameBuffer when reflections are enabled, and strips it when disabled.
+        let dir = std::env::temp_dir().join(format!("rust_lwpe_refl_comment_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("shaders")).unwrap();
+        std::fs::write(
+            dir.join("shaders/custom_blur.vert"),
+            "attribute vec3 a_Position;\nattribute vec2 a_TexCoord;\nuniform mat4 g_ModelViewProjectionMatrix;\nvarying vec2 v_TexCoord;\nvoid main() {\n\tgl_Position = mul(vec4(a_Position, 1.0), g_ModelViewProjectionMatrix);\n\tv_TexCoord = a_TexCoord;\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("shaders/custom_blur.frag"),
+            "// sample mipmapped framebuffer (not a REFLECTION combo)\nvarying vec2 v_TexCoord;\nuniform sampler2D g_Texture0;\nuniform sampler2D g_Texture1; // {\"default\":\"_rt_MipMappedFrameBuffer\"}\nuniform float g_Texture1MipMapInfo;\nvoid main() {\n\tgl_FragColor = texSample2D(g_Texture0, v_TexCoord) + texSample2DLod(g_Texture1, v_TexCoord, g_Texture1MipMapInfo);\n}\n",
+        )
+        .unwrap();
+        let assets = Assets::open(&dir, None).unwrap();
+        let enabled = compile_shader(&assets, None, "custom_blur", &[], &[(0, 0)], 0, 0).expect("custom_blur enabled");
+        assert!(
+            enabled.default_textures.contains(&(1, "_rt_MipMappedFrameBuffer".into())),
+            "comment mentioning REFLECTION must not strip _rt_MipMappedFrameBuffer when enabled"
+        );
+        let disabled = compile_shader(&assets, None, "custom_blur", &[("REFLECTION".into(), 0)], &[(0, 0)], 0, 0).expect("custom_blur disabled");
+        assert!(
+            !disabled.default_textures.iter().any(|(_, n)| n == "_rt_MipMappedFrameBuffer"),
+            "explicit REFLECTION=0 must strip _rt_MipMappedFrameBuffer even without a REFLECTION combo"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2802,6 +2897,13 @@ mod tests {
                 assert!(c.default_textures.contains(&(3, "_rt_MipMappedFrameBuffer".into())), "{s} missing _rt_MipMappedFrameBuffer");
                 assert!(c.ubo_fields.iter().any(|f| f.name == "g_Texture3MipMapInfo" && f.ty == UniformTy::Float), "{s} missing g_Texture3MipMapInfo");
                 assert!(c.ubo_fields.iter().any(|f| f.name == "g_Screen" && f.ty == UniformTy::Vec3), "{s} missing g_Screen");
+            }
+            // Offscreen base pass with effects uses PRELIGHTING=1 and g_Alt* matrices for screen-space v_ScreenPos.
+            let pre = compile_shader(&a, None, s, &[("REFLECTION".into(), 1), ("PRELIGHTING".into(), 1)], &[(0, 0), (1, 0)], 0, 0)
+                .unwrap_or_else(|e| panic!("{s} REFLECTION=1 PRELIGHTING=1: {e}"));
+            assert!(pre.default_textures.contains(&(3, "_rt_MipMappedFrameBuffer".into())), "{s} PRELIGHTING missing _rt_MipMappedFrameBuffer");
+            for u in ["g_AltModelMatrix", "g_AltNormalModelMatrix", "g_AltViewProjectionMatrix", "g_Texture3MipMapInfo", "g_Screen"] {
+                assert!(pre.ubo_fields.iter().any(|f| f.name == u), "{s} PRELIGHTING missing {u}");
             }
             // Disabled reflections + LIGHTING=0 + HDR=1 with PBR masks bound must still compile cleanly with no reflection target.
             let off = compile_shader(&a, None, s, &[("REFLECTION".into(), 0), ("LIGHTING".into(), 0), ("HDR".into(), 1)], &[(0, 0), (1, 0), (2, 0b1111)], 0, 0)
