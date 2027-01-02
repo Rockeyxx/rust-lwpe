@@ -286,7 +286,7 @@ In the desktop app, the **Presets** row above a wallpaper's options saves, loads
 | Enabled (default) | standard bloom in scenes that use bloom |
 | Ultra | HDR bloom in scenes made for it, standard bloom in the others |
 
-**Display HDR** selects Wallpaper Engine's `"displayhdr"` post-processing mode. On a Wayland compositor with `wp-color-management-v1` and an HDR-capable Vulkan surface, it outputs scRGB HDR and preserves highlights above SDR white. Otherwise it uses Ultra's SDR output. Turning Display HDR off selects Ultra, matching Wallpaper Engine.
+**Display HDR** selects Wallpaper Engine's `"displayhdr"` post-processing mode. On a Wayland compositor with `wp-color-management-v1` and an HDR-capable Vulkan surface, it outputs HDR10 ST.2084 PQ (10-bit `A2B10G10R10`, with FP16 fallback when needed) with a 203-nit SDR reference white and preserves highlights above SDR white. Otherwise it uses Ultra's SDR output. Moving a standalone `--window` between an HDR monitor and an SDR monitor switches the swapchain and reloads playback. Turning Display HDR off selects Ultra, matching Wallpaper Engine.
 
 HDR bloom gives bright lights a wide glow without washing out the rest of the picture. Such a scene is drawn in 16-bit color, so it needs more video memory and GPU time. On an integrated GPU at 1080p, a scene made for 1080p went from 127 to 191 MB of video memory and one made for 8K from about 710 to 1160 MB. Scenes without HDR bloom look the same and use the same memory at Enabled and Ultra. With **Color** or an image filter on, Ultra applies them to linear light, as Wallpaper Engine does, so the same slider values look different than at Enabled.
 

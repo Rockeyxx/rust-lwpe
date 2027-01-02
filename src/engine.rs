@@ -203,6 +203,20 @@ fn hdr_stack_supported(wl_hdr: bool, vk_colorspace: bool) -> bool {
     wl_hdr && vk_colorspace
 }
 
+/// Preserves `hdr_fallback` across SDR recreates (e.g. resize or transparency change while downgraded);
+/// only an HDR request (or `hdr_changed` reset) updates it.
+fn next_hdr_fallback(prev_fallback: bool, want_hdr: bool, actual_hdr: bool) -> bool {
+    if want_hdr { !actual_hdr } else { prev_fallback }
+}
+
+/// Whether a screen's swapchain must be recreated to match `want_hdr`.
+fn screen_needs_hdr_recreate(want_hdr: bool, sc_hdr: bool, hdr_requested: bool, hdr_fallback: bool) -> bool {
+    if !want_hdr && !sc_hdr {
+        return false;
+    }
+    hdr_requested != want_hdr || (sc_hdr && !want_hdr) || (want_hdr && !sc_hdr && !hdr_fallback)
+}
+
 /// Computes the connected component of physical outputs reachable from `start` through shared display groups.
 fn output_hdr_component(start: u32, group_outputs: &[Vec<u32>]) -> Vec<u32> {
     let mut visited = HashSet::from([start]);
@@ -274,7 +288,14 @@ impl Screen {
 
     fn new_with_hdr(gpu: &Gpu, wl: &mut Wl, surface: Surface, vk_surface: vk::SurfaceKHR, (w, h): (u32, u32), want_hdr: bool) -> R<Self> {
         let init = (|| -> R<(Swapchain, vk::CommandBuffer, vk::Fence, vk::Semaphore, Vec<vk::Semaphore>)> {
-            let sc = Swapchain::new_with_options(gpu, vk_surface, w, h, false, want_hdr)?;
+            let sc = match Swapchain::new_with_options(gpu, vk_surface, w, h, false, want_hdr, vk::SwapchainKHR::null()) {
+                Ok(sc) => sc,
+                Err(e) if want_hdr => {
+                    eprintln!("rust-lwpe: HDR swapchain creation failed ({e}); falling back to SDR");
+                    Swapchain::new_with_options(gpu, vk_surface, w, h, false, false, vk::SwapchainKHR::null())?
+                }
+                Err(e) => return Err(e),
+            };
             let d = &gpu.device;
             unsafe {
                 let cb = d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(gpu.pool).command_buffer_count(1))?[0];
@@ -299,10 +320,21 @@ impl Screen {
 
     fn recreate_with_options(&mut self, gpu: &Gpu, (w, h): (u32, u32), want_transparent: bool, want_hdr: bool) -> R<()> {
         unsafe { gpu.device.device_wait_idle()? };
-        self.sc.destroy(gpu);
-        self.sc = Swapchain::new_with_options(gpu, self.vk_surface, w, h, want_transparent, want_hdr)?;
+        let new_sc = match Swapchain::new_with_options(gpu, self.vk_surface, w, h, want_transparent, want_hdr, self.sc.swapchain) {
+            Ok(sc) => {
+                self.sc.destroy(gpu);
+                sc
+            }
+            Err(e) if want_hdr => {
+                eprintln!("rust-lwpe: HDR swapchain creation failed ({e}); falling back to SDR");
+                self.sc.destroy(gpu);
+                Swapchain::new_with_options(gpu, self.vk_surface, w, h, want_transparent, false, vk::SwapchainKHR::null())?
+            }
+            Err(e) => return Err(e),
+        };
+        self.sc = new_sc;
         self.hdr_requested = want_hdr;
-        self.hdr_fallback = want_hdr && !self.sc.hdr;
+        self.hdr_fallback = next_hdr_fallback(self.hdr_fallback, want_hdr, self.sc.hdr);
         if self.rendered.len() != self.sc.images.len() {
             unsafe { self.rendered.drain(..).for_each(|s| gpu.device.destroy_semaphore(s, None)) };
             self.rendered = semaphores(gpu, self.sc.images.len())?;
@@ -310,7 +342,7 @@ impl Screen {
         Ok(())
     }
 
-    fn destroy(self, gpu: &Gpu, wl: &mut Wl) {
+    fn destroy(mut self, gpu: &Gpu, wl: &mut Wl) {
         let d = &gpu.device;
         unsafe {
             let _ = d.device_wait_idle();
@@ -1340,30 +1372,26 @@ impl Engine {
                 }
             }
         }
-        let want_hdr = self.want_hdr_for_output(output_id);
         let mut format_changed = false;
-        let mut fell_back = false;
+        let mut newly_fell_back = false;
         let Some(sc) = self.screens.get_mut(&output_id) else { return Ok(()) };
         if has_web && !has_non_web {
             self.wl.hide(&sc.surface);
             return Ok(());
         }
         let want_transparent = has_web && has_non_web;
-        let need_recreate = sc.sc.transparent != want_transparent
-            || (want_hdr && !sc.hdr_requested)
-            || (!want_hdr && sc.sc.hdr);
-        if need_recreate
+        if sc.sc.transparent != want_transparent
             && let Some(gpu) = self.gpu.as_ref()
         {
             let old_state = (sc.sc.format, sc.sc.hdr);
-            sc.recreate_with_options(gpu, (ext[0], ext[1]), want_transparent, want_hdr)?;
+            let old_fallback = sc.hdr_fallback;
+            let keep_hdr = sc.sc.hdr;
+            sc.recreate_with_options(gpu, (ext[0], ext[1]), want_transparent, keep_hdr)?;
             sc.dirty = true;
             format_changed = (sc.sc.format, sc.sc.hdr) != old_state;
-            fell_back = sc.hdr_fallback;
-        } else if !want_hdr && !sc.sc.hdr {
-            sc.hdr_requested = false;
+            newly_fell_back = !old_fallback && sc.hdr_fallback;
         }
-        if fell_back {
+        if newly_fell_back {
             self.sync_hdr_states()?;
         } else if format_changed {
             self.rebuild_group_renderers_for_output(output_id)?;
@@ -1641,7 +1669,11 @@ impl Engine {
     }
 
     fn sync_hdr_states(&mut self) -> R<()> {
-        let reset_fallback = std::mem::take(&mut self.wl.state.hdr_changed);
+        self.sync_hdr_states_inner(true)
+    }
+
+    fn sync_hdr_states_inner(&mut self, allow_reset_fallback: bool) -> R<()> {
+        let reset_fallback = allow_reset_fallback && std::mem::take(&mut self.wl.state.hdr_changed);
         if reset_fallback {
             for sc in self.screens.values_mut() {
                 sc.hdr_fallback = false;
@@ -1656,12 +1688,13 @@ impl Engine {
             let Some(sc) = self.screens.get_mut(&id) else { continue };
             if !want_hdr && !sc.sc.hdr {
                 sc.hdr_requested = false;
-            } else if sc.hdr_requested != want_hdr || (sc.sc.hdr && !want_hdr) {
+            } else if screen_needs_hdr_recreate(want_hdr, sc.sc.hdr, sc.hdr_requested, sc.hdr_fallback) {
                 let size = (sc.sc.extent.width, sc.sc.extent.height);
                 let transparent = sc.sc.transparent;
+                let old_fallback = sc.hdr_fallback;
                 sc.recreate_with_options(gpu, size, transparent, want_hdr)?;
                 sc.dirty = true;
-                if sc.hdr_fallback {
+                if sc.hdr_fallback && !old_fallback {
                     any_new_fallback = true;
                 }
             }
@@ -1698,6 +1731,25 @@ impl Engine {
             }
         }
         Ok(())
+    }
+
+    fn handle_hdr_surface_lost(&mut self, output_id: u32) -> R<()> {
+        let display_ptr = self.wl.display_ptr();
+        if let Some(sc) = self.screens.get_mut(&output_id) {
+            if !sc.hdr_fallback {
+                eprintln!("rust-lwpe: HDR surface lost on output {output_id}; falling back to SDR");
+                sc.hdr_fallback = true;
+            }
+            if let Some(gpu) = self.gpu.as_ref() {
+                unsafe { gpu.device.device_wait_idle()? };
+                sc.sc.destroy(gpu);
+                let new_vk_surface = gpu.surface(display_ptr, sc.surface.ptr())?;
+                gpu.destroy_surface(sc.vk_surface);
+                sc.vk_surface = new_vk_surface;
+            }
+            sc.dirty = true;
+        }
+        self.sync_hdr_states_inner(false)
     }
 
     fn new_group(&mut self, group: Group) -> R<GroupRun> {
@@ -3082,7 +3134,7 @@ impl Engine {
             let want = self.resolved_hdr_outputs();
             self.screens.iter().any(|(&id, sc)| {
                 let w = want.get(&id).copied().unwrap_or(false);
-                sc.hdr_requested != w || (sc.sc.hdr && !w)
+                screen_needs_hdr_recreate(w, sc.sc.hdr, sc.hdr_requested, sc.hdr_fallback)
             })
         };
         if need_hdr_sync {
@@ -3105,10 +3157,11 @@ impl Engine {
                 let want_hdr = want_resize.get(&id).copied().unwrap_or(false);
                 let Some(sc) = self.screens.get_mut(&id) else { continue };
                 let old_state = (sc.sc.format, sc.sc.hdr);
+                let old_fallback = sc.hdr_fallback;
                 let transparent = sc.sc.transparent;
                 sc.recreate_with_options(gpu, size, transparent, want_hdr)?;
                 sc.dirty = true;
-                if sc.hdr_fallback {
+                if sc.hdr_fallback && !old_fallback {
                     any_resize_fallback = true;
                 }
                 if (sc.sc.format, sc.sc.hdr) != old_state {
@@ -3385,12 +3438,18 @@ impl Engine {
         let anchor_out = self.region_output_id(self.groups[gi].group.members[0].0);
         let Some(anchor_id) = anchor_out else { return Ok(()) };
         let Some(anchor) = self.screens.get(&anchor_id) else { return Ok(()) };
+        let is_hdr = anchor.sc.hdr;
         let run = &mut self.groups[gi];
         let time = if test_time().is_some() { run.w.clock } else { run.w.start.elapsed().as_secs_f32() } * run.w.rate;
+        let mut hdr_surface_lost = false;
         unsafe {
             d.wait_for_fences(&[anchor.fence], true, u64::MAX)?;
             let i = match gpu.swap_fn.acquire_next_image(anchor.sc.swapchain, u64::MAX, anchor.acquired, vk::Fence::null()) {
                 Ok((i, _)) => i,
+                Err(vk::Result::ERROR_SURFACE_LOST_KHR) if is_hdr => {
+                    hdr_surface_lost = true;
+                    0
+                }
                 Err(e) => {
                     if e != vk::Result::ERROR_OUT_OF_DATE_KHR {
                         eprintln!("rust-lwpe: acquire failed: {e}");
@@ -3398,24 +3457,31 @@ impl Engine {
                     return Ok(());
                 }
             };
-            d.reset_fences(&[anchor.fence])?;
-            d.reset_command_buffer(anchor.cb, vk::CommandBufferResetFlags::empty())?;
-            d.begin_command_buffer(anchor.cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))?;
-            run.w.renderer.record(gpu, anchor.cb, anchor.sc.images[i as usize], anchor.sc.views[i as usize], anchor.sc.extent, time);
-            d.end_command_buffer(anchor.cb)?;
-            let waits = [anchor.acquired];
-            let stages = [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT];
-            let sigs = [anchor.rendered[i as usize]];
-            let cbs = [anchor.cb];
-            d.queue_submit(gpu.queue, &[vk::SubmitInfo::default().wait_semaphores(&waits).wait_dst_stage_mask(&stages).command_buffers(&cbs).signal_semaphores(&sigs)], anchor.fence)?;
-            self.wl.request_frame(&anchor.surface);
-            let scs = [anchor.sc.swapchain];
-            let idxs = [i];
-            match gpu.swap_fn.queue_present(gpu.queue, &vk::PresentInfoKHR::default().wait_semaphores(&sigs).swapchains(&scs).image_indices(&idxs)) {
-                Ok(_) | Err(vk::Result::ERROR_OUT_OF_DATE_KHR) | Err(vk::Result::SUBOPTIMAL_KHR) => {}
-                Err(e) => return Err(e.into()),
+            if !hdr_surface_lost {
+                d.reset_fences(&[anchor.fence])?;
+                d.reset_command_buffer(anchor.cb, vk::CommandBufferResetFlags::empty())?;
+                d.begin_command_buffer(anchor.cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))?;
+                run.w.renderer.record(gpu, anchor.cb, anchor.sc.images[i as usize], anchor.sc.views[i as usize], anchor.sc.extent, time);
+                d.end_command_buffer(anchor.cb)?;
+                let waits = [anchor.acquired];
+                let stages = [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT];
+                let sigs = [anchor.rendered[i as usize]];
+                let cbs = [anchor.cb];
+                d.queue_submit(gpu.queue, &[vk::SubmitInfo::default().wait_semaphores(&waits).wait_dst_stage_mask(&stages).command_buffers(&cbs).signal_semaphores(&sigs)], anchor.fence)?;
+                self.wl.request_frame(&anchor.surface);
+                let scs = [anchor.sc.swapchain];
+                let idxs = [i];
+                let present_res = gpu.swap_fn.queue_present(gpu.queue, &vk::PresentInfoKHR::default().wait_semaphores(&sigs).swapchains(&scs).image_indices(&idxs));
+                d.wait_for_fences(&[anchor.fence], true, u64::MAX)?;
+                match present_res {
+                    Ok(_) | Err(vk::Result::ERROR_OUT_OF_DATE_KHR) | Err(vk::Result::SUBOPTIMAL_KHR) => {}
+                    Err(vk::Result::ERROR_SURFACE_LOST_KHR) if is_hdr => hdr_surface_lost = true,
+                    Err(e) => return Err(e.into()),
+                }
             }
-            d.wait_for_fences(&[anchor.fence], true, u64::MAX)?;
+        }
+        if hdr_surface_lost {
+            return self.handle_hdr_surface_lost(anchor_id);
         }
         if let Some(sc) = self.screens.get_mut(&anchor_id) {
             sc.dirty = false;
@@ -3430,6 +3496,7 @@ impl Engine {
         if self.wl.is_hidden(&sc.surface) {
             return Ok(());
         }
+        let is_hdr = sc.sc.hdr;
         let out_regions: Vec<Region> = self.regions.iter().filter(|r| r.output_id == out_id).cloned().collect();
         let non_web_regions: Vec<&Region> = out_regions
             .iter()
@@ -3440,10 +3507,15 @@ impl Engine {
                 self.groups.iter().any(|g| g.pic_ready && g.picture.is_some() && g.group.members.iter().any(|m| m.0 == r.info.id))
             });
         let transparent = sc.sc.transparent;
+        let mut hdr_surface_lost = false;
         unsafe {
             d.wait_for_fences(&[sc.fence], true, u64::MAX)?;
             let i = match gpu.swap_fn.acquire_next_image(sc.sc.swapchain, u64::MAX, sc.acquired, vk::Fence::null()) {
                 Ok((i, _)) => i,
+                Err(vk::Result::ERROR_SURFACE_LOST_KHR) if is_hdr => {
+                    hdr_surface_lost = true;
+                    0
+                }
                 Err(e) => {
                     if e != vk::Result::ERROR_OUT_OF_DATE_KHR {
                         eprintln!("rust-lwpe: acquire failed: {e}");
@@ -3451,45 +3523,52 @@ impl Engine {
                     return Ok(());
                 }
             };
-            let dst = sc.sc.images[i as usize];
-            let dst_view = sc.sc.views[i as usize];
-            d.reset_fences(&[sc.fence])?;
-            d.reset_command_buffer(sc.cb, vk::CommandBufferResetFlags::empty())?;
-            d.begin_command_buffer(sc.cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))?;
-            crate::vk::barrier(d, sc.cb, dst, vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL, 1);
-            if transparent {
-                crate::vk::clear_dst_transparent(d, sc.cb, dst);
-                for r in &non_web_regions {
-                    let dst_rect = r.rect([sc.sc.extent.width, sc.sc.extent.height]);
-                    crate::vk::clear_dst_rect_black(d, sc.cb, dst_view, dst, dst_rect);
+            if !hdr_surface_lost {
+                let dst = sc.sc.images[i as usize];
+                let dst_view = sc.sc.views[i as usize];
+                d.reset_fences(&[sc.fence])?;
+                d.reset_command_buffer(sc.cb, vk::CommandBufferResetFlags::empty())?;
+                d.begin_command_buffer(sc.cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))?;
+                crate::vk::barrier(d, sc.cb, dst, vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL, 1);
+                if transparent {
+                    crate::vk::clear_dst_transparent(d, sc.cb, dst);
+                    for r in &non_web_regions {
+                        let dst_rect = r.rect([sc.sc.extent.width, sc.sc.extent.height]);
+                        crate::vk::clear_dst_rect_black(d, sc.cb, dst_view, dst, dst_rect);
+                    }
+                } else if !all_ready {
+                    crate::vk::clear_dst_black(d, sc.cb, dst);
                 }
-            } else if !all_ready {
-                crate::vk::clear_dst_black(d, sc.cb, dst);
+                for r in &non_web_regions {
+                    let Some(run) = self.groups.iter().find(|g| g.group.members.iter().any(|m| m.0 == r.info.id)) else { continue };
+                    let (Some(pic), true) = (run.picture.as_ref(), run.pic_ready) else { continue };
+                    let Some(mi) = run.group.members.iter().position(|m| m.0 == r.info.id) else { continue };
+                    let dst_rect = r.rect([sc.sc.extent.width, sc.sc.extent.height]);
+                    let src_rect = blit_src_rect(&run.group, mi, pic);
+                    let flip = run.flipped.contains(&r.info.id);
+                    crate::vk::blit_region(d, sc.cb, pic.image, src_rect, dst, dst_rect, flip);
+                }
+                crate::vk::barrier(d, sc.cb, dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::PRESENT_SRC_KHR, 1);
+                d.end_command_buffer(sc.cb)?;
+                let waits = [sc.acquired];
+                let stages = [vk::PipelineStageFlags::TRANSFER];
+                let sigs = [sc.rendered[i as usize]];
+                let cbs = [sc.cb];
+                d.queue_submit(gpu.queue, &[vk::SubmitInfo::default().wait_semaphores(&waits).wait_dst_stage_mask(&stages).command_buffers(&cbs).signal_semaphores(&sigs)], sc.fence)?;
+                self.wl.request_frame(&sc.surface);
+                let scs = [sc.sc.swapchain];
+                let idxs = [i];
+                let present_res = gpu.swap_fn.queue_present(gpu.queue, &vk::PresentInfoKHR::default().wait_semaphores(&sigs).swapchains(&scs).image_indices(&idxs));
+                d.wait_for_fences(&[sc.fence], true, u64::MAX)?;
+                match present_res {
+                    Ok(_) | Err(vk::Result::ERROR_OUT_OF_DATE_KHR) | Err(vk::Result::SUBOPTIMAL_KHR) => {}
+                    Err(vk::Result::ERROR_SURFACE_LOST_KHR) if is_hdr => hdr_surface_lost = true,
+                    Err(e) => return Err(e.into()),
+                }
             }
-            for r in &non_web_regions {
-                let Some(run) = self.groups.iter().find(|g| g.group.members.iter().any(|m| m.0 == r.info.id)) else { continue };
-                let (Some(pic), true) = (run.picture.as_ref(), run.pic_ready) else { continue };
-                let Some(mi) = run.group.members.iter().position(|m| m.0 == r.info.id) else { continue };
-                let dst_rect = r.rect([sc.sc.extent.width, sc.sc.extent.height]);
-                let src_rect = blit_src_rect(&run.group, mi, pic);
-                let flip = run.flipped.contains(&r.info.id);
-                crate::vk::blit_region(d, sc.cb, pic.image, src_rect, dst, dst_rect, flip);
-            }
-            crate::vk::barrier(d, sc.cb, dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::PRESENT_SRC_KHR, 1);
-            d.end_command_buffer(sc.cb)?;
-            let waits = [sc.acquired];
-            let stages = [vk::PipelineStageFlags::TRANSFER];
-            let sigs = [sc.rendered[i as usize]];
-            let cbs = [sc.cb];
-            d.queue_submit(gpu.queue, &[vk::SubmitInfo::default().wait_semaphores(&waits).wait_dst_stage_mask(&stages).command_buffers(&cbs).signal_semaphores(&sigs)], sc.fence)?;
-            self.wl.request_frame(&sc.surface);
-            let scs = [sc.sc.swapchain];
-            let idxs = [i];
-            match gpu.swap_fn.queue_present(gpu.queue, &vk::PresentInfoKHR::default().wait_semaphores(&sigs).swapchains(&scs).image_indices(&idxs)) {
-                Ok(_) | Err(vk::Result::ERROR_OUT_OF_DATE_KHR) | Err(vk::Result::SUBOPTIMAL_KHR) => {}
-                Err(e) => return Err(e.into()),
-            }
-            d.wait_for_fences(&[sc.fence], true, u64::MAX)?;
+        }
+        if hdr_surface_lost {
+            return self.handle_hdr_surface_lost(out_id);
         }
         if let Some(sc) = self.screens.get_mut(&out_id) {
             sc.dirty = false;
@@ -4785,5 +4864,47 @@ mod tests {
         let err: R<()> = Err("missing scene.json".into());
         assert!(!handle_reload_result(Path::new("/tmp/missing"), err, || cleaned = true));
         assert!(cleaned);
+    }
+
+    #[test]
+    fn hdr_fallback_persists_across_sdr_resize_and_transparency_recreates() {
+        // Initial HDR request falls back to SDR -> hdr_fallback becomes true.
+        let fb = next_hdr_fallback(false, true, false);
+        assert!(fb);
+
+        // Subsequent resize or transparency change while downgraded passes want_hdr = false:
+        // hdr_fallback MUST remain true so the screen does not retry HDR until hdr_changed resets it.
+        assert!(next_hdr_fallback(fb, false, false));
+
+        // After hdr_changed resets hdr_fallback = false, an HDR request that succeeds clears fallback.
+        assert!(!next_hdr_fallback(false, true, true));
+        // An HDR request that succeeds even from a prior fallback clears it.
+        assert!(!next_hdr_fallback(true, true, true));
+        // Staying SDR without a prior fallback keeps fallback false.
+        assert!(!next_hdr_fallback(false, false, false));
+    }
+
+    #[test]
+    fn hotplug_fallback_and_hdr_changed_retry_converge_connected_components() {
+        use scene::PostProcessing::DisplayHdr;
+
+        // Hotplugged output 2 joins existing HDR output 1 in a shared group and fell back at creation:
+        // screen 1 (sc_hdr = true) must downgrade to SDR while screen 2 stays SDR and keeps fallback.
+        let groups = vec![vec![1, 2]];
+        let fallback = HashSet::from([2]);
+        let want = resolve_hdr_outputs(DisplayHdr, true, &[1, 2], &groups, |_| true, &fallback);
+        assert_eq!((want[&1], want[&2]), (false, false));
+        assert!(screen_needs_hdr_recreate(want[&1], true, true, false));
+        assert!(!screen_needs_hdr_recreate(want[&2], false, true, true));
+
+        // After hdr_changed clears fallback on screen 2 (which still has hdr_requested = true, sc_hdr = false),
+        // screen_needs_hdr_recreate must trigger a retry so screen 2 does not stay stuck in SDR while screen 1 is HDR.
+        let want_retry = resolve_hdr_outputs(DisplayHdr, true, &[1, 2], &groups, |_| true, &HashSet::new());
+        assert_eq!((want_retry[&1], want_retry[&2]), (true, true));
+        assert!(screen_needs_hdr_recreate(want_retry[&2], false, true, false));
+
+        // If screen 2 falls back again, the second pass downgrades screen 1 back to SDR cleanly.
+        assert!(!screen_needs_hdr_recreate(true, false, true, true));
+        assert!(!screen_needs_hdr_recreate(true, true, true, false));
     }
 }

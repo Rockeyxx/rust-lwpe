@@ -918,7 +918,7 @@ pub enum PostProcessing {
     Enabled,
     /// HDR bloom in the scenes made for it.
     Ultra,
-    /// HDR bloom and an scRGB display output when the compositor supports it.
+    /// HDR bloom and an HDR10 PQ display output when the compositor supports it.
     DisplayHdr,
 }
 

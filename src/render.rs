@@ -1175,7 +1175,41 @@ fn srgb_to_linear_channel(c: f32) -> f32 {
     }
 }
 
-/// CPU mirror of WE `combine_hdr.frag` `#if DISPLAYHDR == 1` used in `shaders/video.frag`.
+/// Converts linear Rec.709 in 80-nit units to SMPTE ST.2084 PQ Rec.2020 `[0, 1]`,
+/// matching `shaders/video.frag::linear_scrgb_to_pq2020` (exact `0.0 -> 0.0`).
+fn linear_scrgb_to_pq2020(scrgb: [f32; 3]) -> [f32; 3] {
+    let s = scrgb.map(clean_hdr_channel);
+    let rec2020 = [
+        0.627404 * s[0] + 0.329282 * s[1] + 0.0433136 * s[2],
+        0.069097 * s[0] + 0.91954 * s[1] + 0.0113612 * s[2],
+        0.0163916 * s[0] + 0.0880132 * s[1] + 0.895595 * s[2],
+    ];
+    const M1: f32 = 2610.0 / 16384.0;
+    const M2: f32 = 2523.0 / 4096.0 * 128.0;
+    const C1: f32 = 3424.0 / 4096.0;
+    const C2: f32 = 2413.0 / 4096.0 * 32.0;
+    const C3: f32 = 2392.0 / 4096.0 * 32.0;
+    rec2020.map(|c| {
+        let y = (c * (80.0 / 10000.0)).clamp(0.0, 1.0);
+        if y <= 0.0 {
+            return 0.0;
+        }
+        let ym1 = y.powf(M1);
+        ((C1 + C2 * ym1) / (1.0 + C3 * ym1)).powf(M2)
+    })
+}
+
+#[cfg(test)]
+fn to_srgb_channel(c: f32) -> f32 {
+    let c = c.clamp(0.0, 1.0);
+    if c < 0.0031308 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+/// CPU mirror of WE `combine_hdr.frag` `#if DISPLAYHDR == 1` + PQ Rec.2020 output used in `shaders/video.frag`.
 #[cfg(test)]
 fn display_hdr_transfer(albedo: [f32; 3], bloom: [f32; 3], sdr_white_scale: f32, hdr_boost: f32) -> [f32; 3] {
     display_hdr_transfer_graded(albedo, bloom, sdr_white_scale, hdr_boost, None, None)
@@ -1193,15 +1227,70 @@ fn rgb2hsv_cpu(c: [f32; 3]) -> [f32; 3] {
 #[cfg(test)]
 fn hsv2rgb_cpu(c: [f32; 3]) -> [f32; 3] {
     let k = [1.0f32, 2.0 / 3.0, 1.0 / 3.0, 3.0];
-    let p = [0, 1, 2].map(|i| ((c[0] + k[i]).fract() * 6.0 - k[3]).abs());
+    let p = [0, 1, 2].map(|i| {
+        let x = c[0] + k[i];
+        ((x - x.floor()) * 6.0 - k[3]).abs()
+    });
     [0, 1, 2].map(|i| {
         let t = (p[i] - k[0]).clamp(0.0, 1.0);
         c[2] * (k[0] * (1.0 - c[1]) + t * c[1])
     })
 }
 
-/// CPU mirror of `shaders/video.frag` `display_hdr` path with optional color grading `[brightness, contrast, saturation, hue]`
-/// and LUT `[amount, lut_fn]` applied to the `[0, 1]` SDR base before adding and boosting HDR bloom highlights.
+#[cfg(test)]
+type LutMix = (f32, fn([f32; 3]) -> [f32; 3]);
+
+#[cfg(test)]
+fn apply_grade_cpu(
+    mut rgb: [f32; 3],
+    grade: Option<[f32; 4]>,
+    lut_mix: Option<LutMix>,
+) -> [f32; 3] {
+    if let Some([brightness, contrast, saturation, hue]) = grade {
+        rgb = rgb.map(|c| 0.5 * (1.0 - contrast) + c * contrast);
+        let mut hsv = rgb2hsv_cpu(rgb);
+        hsv[2] *= brightness;
+        hsv[1] *= saturation;
+        hsv[0] += hue;
+        rgb = hsv2rgb_cpu(hsv);
+    }
+    if let Some((amount, lut_fn)) = lut_mix
+        && amount > 0.0
+    {
+        let mapped = lut_fn(rgb.map(|c| c.clamp(0.0, 1.0)));
+        rgb = [0, 1, 2].map(|i| rgb[i] * (1.0 - amount) + mapped[i] * amount);
+    }
+    rgb
+}
+
+/// CPU mirror of `shaders/video.frag` `display_hdr` linear scRGB result (in 80-nit units) before PQ encoding.
+#[cfg(test)]
+fn display_hdr_linear_graded(
+    albedo: [f32; 3],
+    bloom: [f32; 3],
+    sdr_white_scale: f32,
+    hdr_boost: f32,
+    grade: Option<[f32; 4]>,
+    lut_mix: Option<LutMix>,
+) -> [f32; 3] {
+    let raw = albedo.map(clean_hdr_channel);
+    let mut base = raw.map(|c| c.min(1.0));
+    let excess = [0, 1, 2].map(|i| raw[i] - base[i]);
+    let graded = grade.is_some() || lut_mix.is_some_and(|(a, _)| a > 0.0);
+    if graded {
+        base = base.map(srgb_to_linear_channel);
+        base = apply_grade_cpu(base, grade, lut_mix);
+        base = base.map(|c| to_srgb_channel(clean_hdr_channel(c)));
+    }
+    let combined = [0, 1, 2].map(|i| base[i] + excess[i] + clean_hdr_channel(bloom[i]));
+    let luma = 0.299 * combined[0] + 0.587 * combined[1] + 0.114 * combined[2];
+    let t = ((luma - 1.0) / (5.0 - 1.0)).clamp(0.0, 1.0);
+    let smooth = t * t * (3.0 - 2.0 * t);
+    let hdr_factors = hdr_boost * smooth + sdr_white_scale;
+    combined.map(|c| clean_hdr_channel(srgb_to_linear_channel(c) * hdr_factors))
+}
+
+/// CPU mirror of `shaders/video.frag` `display_hdr` + PQ Rec.2020 output.
 #[cfg(test)]
 fn display_hdr_transfer_graded(
     albedo: [f32; 3],
@@ -1209,30 +1298,27 @@ fn display_hdr_transfer_graded(
     sdr_white_scale: f32,
     hdr_boost: f32,
     grade: Option<[f32; 4]>,
-    lut_mix: Option<(f32, fn([f32; 3]) -> [f32; 3])>,
+    lut_mix: Option<LutMix>,
 ) -> [f32; 3] {
-    let mut base = albedo.map(|c| clean_hdr_channel(c).min(1.0));
-    if let Some([brightness, contrast, saturation, hue]) = grade {
-        base = base.map(|c| 0.5 * (1.0 - contrast) + c * contrast);
-        let mut hsv = rgb2hsv_cpu(base);
-        hsv[2] *= brightness;
-        hsv[1] *= saturation;
-        hsv[0] += hue;
-        base = hsv2rgb_cpu(hsv);
+    linear_scrgb_to_pq2020(display_hdr_linear_graded(albedo, bloom, sdr_white_scale, hdr_boost, grade, lut_mix))
+}
+
+/// CPU mirror of `shaders/video.frag` Ultra SDR combine path (`hdr && !display_hdr`).
+#[cfg(test)]
+fn ultra_sdr_transfer_graded(
+    albedo: [f32; 3],
+    bloom: [f32; 3],
+    grade: Option<[f32; 4]>,
+    lut_mix: Option<LutMix>,
+) -> [f32; 3] {
+    let mut rgb = [0, 1, 2].map(|i| (albedo[i] + bloom[i]).clamp(0.0, 1.0));
+    let graded = grade.is_some() || lut_mix.is_some_and(|(a, _)| a > 0.0);
+    if graded {
+        rgb = rgb.map(srgb_to_linear_channel);
+        rgb = apply_grade_cpu(rgb, grade, lut_mix);
+        rgb = rgb.map(to_srgb_channel);
     }
-    if let Some((amount, lut_fn)) = lut_mix
-        && amount > 0.0
-    {
-        let mapped = lut_fn(base.map(|c| c.clamp(0.0, 1.0)));
-        base = [0, 1, 2].map(|i| base[i] * (1.0 - amount) + mapped[i] * amount);
-    }
-    base = base.map(|c| clean_hdr_channel(c).min(1.0));
-    let combined = [0, 1, 2].map(|i| base[i] + clean_hdr_channel(bloom[i]));
-    let luma = 0.299 * combined[0] + 0.587 * combined[1] + 0.114 * combined[2];
-    let t = ((luma - 1.0) / (5.0 - 1.0)).clamp(0.0, 1.0);
-    let smooth = t * t * (3.0 - 2.0 * t);
-    let hdr_factors = hdr_boost * smooth + sdr_white_scale;
-    combined.map(|c| clean_hdr_channel(srgb_to_linear_channel(c) * hdr_factors))
+    rgb
 }
 
 /// The HDR bloom targets: half the frame, then half again for every iteration while the short side has a pixel left.
@@ -1362,7 +1448,7 @@ struct LastView {
 pub struct Renderer {
     pub final_layout: vk::ImageLayout,
     format: vk::Format,
-    /// Whether the swapchain uses an HDR scRGB color space (`Swapchain::hdr`).
+    /// Whether the swapchain uses HDR10 ST.2084 PQ (`Swapchain::hdr`).
     swapchain_hdr: bool,
     /// Working format for SDR scenes, video textures, standard bloom, and non-wide effect FBOs.
     sdr_format: vk::Format,
@@ -5975,13 +6061,14 @@ fn fade_overlay_push(fade_color: [f32; 3], fade_alpha: f32) -> Option<Push> {
     fade_overlay_push_for_format(fade_color, fade_alpha, false, 1.0)
 }
 
-fn fade_overlay_push_for_format(fade_color: [f32; 3], fade_alpha: f32, linear_output: bool, sdr_white_scale: f32) -> Option<Push> {
+fn fade_overlay_push_for_format(fade_color: [f32; 3], fade_alpha: f32, swapchain_hdr: bool, sdr_white_scale: f32) -> Option<Push> {
     if !fade_alpha.is_finite() || fade_alpha <= 0.0 {
         return None;
     }
     let scale = if sdr_white_scale.is_finite() && sdr_white_scale > 0.0 { sdr_white_scale } else { 1.0 };
-    let rgb = if linear_output {
-        fade_color.map(|c| clean_hdr_channel(srgb_to_linear_channel(c) * scale))
+    let rgb = if swapchain_hdr {
+        let scrgb = fade_color.map(|c| clean_hdr_channel(srgb_to_linear_channel(c) * scale));
+        linear_scrgb_to_pq2020(scrgb)
     } else {
         fade_color
     };
@@ -9034,53 +9121,109 @@ mod tests {
     }
 
     #[test]
+    fn linear_scrgb_to_pq2020_matches_st2084_reference_points_and_preserves_white() {
+        // Exact 0 -> 0 black.
+        assert_eq!(super::linear_scrgb_to_pq2020([0.0, 0.0, 0.0]), [0.0, 0.0, 0.0]);
+        assert_eq!(super::linear_scrgb_to_pq2020([f32::NAN, -1.0, f32::NEG_INFINITY]), [0.0, 0.0, 0.0]);
+
+        // 203 cd/m² SDR white (203/80 = 2.5375) -> PQ ≈ 0.5807, neutral across all 3 channels.
+        let pq_203 = super::linear_scrgb_to_pq2020([203.0 / 80.0; 3]);
+        for c in pq_203 {
+            assert!((c - 0.5806888).abs() < 1e-4, "expected 203 nits -> PQ ~0.5807, got {c}");
+        }
+        assert!((pq_203[0] - pq_203[1]).abs() < 1e-5 && (pq_203[1] - pq_203[2]).abs() < 1e-5);
+
+        // 1000 cd/m² white (1000/80 = 12.5) -> PQ ≈ 0.7518.
+        let pq_1000 = super::linear_scrgb_to_pq2020([1000.0 / 80.0; 3]);
+        for c in pq_1000 {
+            assert!((c - 0.751827).abs() < 1e-4, "expected 1000 nits -> PQ ~0.7518, got {c}");
+        }
+
+        // 10000 cd/m² white and +inf saturate cleanly at 1.0.
+        let pq_10000 = super::linear_scrgb_to_pq2020([10000.0 / 80.0; 3]);
+        for c in pq_10000 {
+            assert!((c - 1.0).abs() < 1e-5, "expected 10000 nits -> PQ 1.0, got {c}");
+        }
+        assert_eq!(super::linear_scrgb_to_pq2020([f32::INFINITY; 3]), [1.0, 1.0, 1.0]);
+
+        // Rec.709 red primary maps strictly inside Rec.2020 gamut (R > G > B > 0).
+        let pq_red = super::linear_scrgb_to_pq2020([203.0 / 80.0, 0.0, 0.0]);
+        assert!(pq_red[0] > pq_red[1] && pq_red[1] > pq_red[2] && pq_red[2] > 0.0);
+    }
+
+    #[test]
     fn display_hdr_transfer_matches_we_white_scale_boost_and_sanitization() {
         let [sdr_white_scale, hdr_boost] = crate::wl::DEFAULT_HDR_PARAMS; // 203/80 = 2.5375, (1000-203)/80 = 9.9625
         let peak_scale = sdr_white_scale + hdr_boost; // 1000/80 = 12.5
 
-        // SDR mid-gray scales by sdr_white_scale.
-        let sdr = super::display_hdr_transfer([0.5, 0.5, 0.5], [0.0, 0.0, 0.0], sdr_white_scale, hdr_boost);
-        for c in sdr {
+        // SDR mid-gray linear scRGB scales by sdr_white_scale.
+        let sdr_lin = super::display_hdr_linear_graded([0.5, 0.5, 0.5], [0.0; 3], sdr_white_scale, hdr_boost, None, None);
+        for c in sdr_lin {
             assert!((c - 0.21404114 * sdr_white_scale).abs() < 1e-4);
         }
 
-        // SDR white (albedo = 1.0, bloom = 0.0) produces exact sdr_white_scale (203 / 80 = 2.5375); base > 1 clamps to 1.
-        let white = super::display_hdr_transfer([2.0, 2.0, 2.0], [0.0, 0.0, 0.0], sdr_white_scale, hdr_boost);
-        for c in white {
-            assert!((c - sdr_white_scale).abs() < 1e-5);
+        // SDR white (albedo = 1.0, bloom = 0.0) produces 203 nits -> PQ ≈ 0.5807.
+        let white_pq = super::display_hdr_transfer([1.0, 1.0, 1.0], [0.0; 3], sdr_white_scale, hdr_boost);
+        for c in white_pq {
+            assert!((c - 0.5806888).abs() < 1e-4, "expected SDR white PQ ~0.5807, got {c}");
         }
 
-        // Strong bloom lifts luma to >= 5.0 so hdr_factors reaches sdr_white_scale + hdr_boost (= max_lum / 80.0).
-        let highlight = super::display_hdr_transfer([1.0, 1.0, 1.0], [0.0, 7.0, 0.0], sdr_white_scale, hdr_boost);
-        assert!((highlight[0] - peak_scale).abs() < 1e-4, "expected peak scale {peak_scale}, got {}", highlight[0]);
-        assert!(highlight[1].is_finite() && highlight[1] > peak_scale && highlight[1] <= super::HDR_MAX);
+        // Bright >1.0 scene pixels preserve their excess above 1.0 (not clipped to SDR white).
+        let bright_lin = super::display_hdr_linear_graded([2.0, 2.0, 2.0], [0.0; 3], sdr_white_scale, hdr_boost, None, None);
+        let bright_pq = super::display_hdr_transfer([2.0, 2.0, 2.0], [0.0; 3], sdr_white_scale, hdr_boost);
+        for i in 0..3 {
+            assert!(bright_lin[i] > sdr_white_scale, "expected >1.0 scene pixel preserved above SDR white");
+            assert!(bright_pq[i] > white_pq[i] && bright_pq[i] <= 1.0);
+        }
 
-        // Non-finite inputs (NaN, -inf, +inf) stay finite and clamped within [0.0, HDR_MAX].
+        // Strong bloom lifts luma to >= 5.0 so hdr_factors reaches sdr_white_scale + hdr_boost (= 1000/80 = 12.5).
+        let highlight_lin = super::display_hdr_linear_graded([1.0, 1.0, 1.0], [0.0, 7.0, 0.0], sdr_white_scale, hdr_boost, None, None);
+        assert!((highlight_lin[0] - peak_scale).abs() < 1e-4, "expected peak scale {peak_scale}, got {}", highlight_lin[0]);
+        assert!(highlight_lin[1].is_finite() && highlight_lin[1] > peak_scale && highlight_lin[1] <= super::HDR_MAX);
+        let highlight_pq = super::display_hdr_transfer([1.0, 1.0, 1.0], [0.0, 7.0, 0.0], sdr_white_scale, hdr_boost);
+        assert!(highlight_pq.iter().all(|c| c.is_finite() && *c >= 0.75 && *c <= 1.0));
+
+        // Non-finite inputs (NaN, -inf, +inf) stay finite and clamped within [0.0, 1.0] PQ.
         let bad_base = super::display_hdr_transfer([f32::NAN, f32::NEG_INFINITY, f32::INFINITY], [0.0; 3], sdr_white_scale, hdr_boost);
-        assert_eq!(bad_base[0], 0.0);
-        assert_eq!(bad_base[1], 0.0);
-        assert!((bad_base[2] - sdr_white_scale).abs() < 1e-5);
+        assert!(bad_base.iter().all(|c| c.is_finite() && (0.0..=1.0).contains(c)));
+        assert!((bad_base[2] - 1.0).abs() < 1e-5);
 
         let inf_bloom = super::display_hdr_transfer([1.0; 3], [f32::INFINITY, f32::NEG_INFINITY, f32::NAN], sdr_white_scale, hdr_boost);
-        assert_eq!(inf_bloom[0], super::HDR_MAX);
-        assert!((inf_bloom[1] - peak_scale).abs() < 1e-4);
-        assert!((inf_bloom[2] - peak_scale).abs() < 1e-4);
-        assert!(inf_bloom.iter().all(|c| c.is_finite() && *c >= 0.0 && *c <= super::HDR_MAX));
+        assert!(inf_bloom.iter().all(|c| c.is_finite() && (0.0..=1.0).contains(c)));
+        assert!((inf_bloom[0] - 1.0).abs() < 1e-5);
     }
 
     #[test]
-    fn display_hdr_grading_and_lut_preserve_highlights_and_clamp_negatives() {
+    fn display_hdr_grading_matches_ultra_and_preserves_highlights_and_negative_hue() {
         let [sdr_white_scale, hdr_boost] = crate::wl::DEFAULT_HDR_PARAMS;
         let peak_scale = sdr_white_scale + hdr_boost;
 
-        // High contrast (> 1) on dark pixels produces negative intermediate values that must sanitize cleanly to 0.
+        // GLSL fract(-0.25) == 0.75, so negative hue in hsv2rgb_cpu must match hue + 1.0.
+        let neg = super::hsv2rgb_cpu([-0.25, 0.8, 0.9]);
+        let pos = super::hsv2rgb_cpu([0.75, 0.8, 0.9]);
+        for i in 0..3 {
+            assert!((neg[i] - pos[i]).abs() < 1e-5, "negative hue mismatch on ch {i}: {neg:?} vs {pos:?}");
+        }
+
+        // Ultra-vs-DisplayHDR grading parity on SDR pixels (including negative hue and LUT).
+        let invert_lut = |c: [f32; 3]| [1.0 - c[0], 1.0 - c[1], 1.0 - c[2]];
+        let grade = Some([1.15, 1.25, 1.1, -0.25]);
+        let lut = Some((0.4, invert_lut as fn([f32; 3]) -> [f32; 3]));
+        let sample = [0.6, 0.3, 0.2];
+        let ultra_srgb = super::ultra_sdr_transfer_graded(sample, [0.0; 3], grade, lut);
+        let dhdr_lin = super::display_hdr_linear_graded(sample, [0.0; 3], sdr_white_scale, hdr_boost, grade, lut);
+        for i in 0..3 {
+            let expected = super::srgb_to_linear_channel(ultra_srgb[i]) * sdr_white_scale;
+            assert!((dhdr_lin[i] - expected).abs() < 1e-4, "Ultra vs DisplayHDR parity failed on ch {i}: {dhdr_lin:?} vs {expected}");
+        }
+
+        // High contrast (> 1) on dark pixels produces negative intermediate values that sanitize cleanly to 0.
         let high_contrast = [1.0, 3.0, 1.0, 0.0];
         let dark = super::display_hdr_transfer_graded([0.1, 0.0, 0.2], [0.0; 3], sdr_white_scale, hdr_boost, Some(high_contrast), None);
         assert_eq!(dark, [0.0, 0.0, 0.0]);
 
-        // Full-strength LUT grades the [0, 1] SDR base without clipping HDR bloom highlights above SDR white.
-        let invert_lut = |c: [f32; 3]| [1.0 - c[0], 1.0 - c[1], 1.0 - c[2]];
-        let lut_hdr = super::display_hdr_transfer_graded(
+        // Full-strength LUT grades the [0, 1] SDR base without clipping HDR bloom or >1.0 highlights above SDR white.
+        let lut_hdr = super::display_hdr_linear_graded(
             [0.0, 0.0, 0.0],
             [0.0, 7.0, 0.0],
             sdr_white_scale,
@@ -9088,7 +9231,6 @@ mod tests {
             None,
             Some((1.0, invert_lut)),
         );
-        // Base [0,0,0] inverted by LUT -> [1,1,1]; bloom [0,7,0] lifts luma >= 5 -> red/blue reach peak_scale, green > peak_scale.
         assert!((lut_hdr[0] - peak_scale).abs() < 1e-4);
         assert!(lut_hdr[1] > peak_scale && lut_hdr[1] <= super::HDR_MAX);
         assert!((lut_hdr[2] - peak_scale).abs() < 1e-4);
@@ -9098,14 +9240,18 @@ mod tests {
     fn working_format_keeps_sdr_scenes_unorm_on_hdr_swapchain() {
         let sdr = vk::Format::B8G8R8A8_UNORM;
         let rgba = vk::Format::R8G8B8A8_UNORM;
+        let pq10 = vk::Format::A2B10G10R10_UNORM_PACK32;
         let fp16 = super::HDR_FORMAT;
 
         assert_eq!(super::working_sdr_format(sdr, false), sdr);
         assert_eq!(super::working_sdr_format(rgba, false), rgba);
+        assert_eq!(super::working_sdr_format(pq10, true), sdr);
         assert_eq!(super::working_sdr_format(fp16, true), sdr);
         // Non-HDR FP16 fallback swapchain keeps its own swapchain format when swapchain_hdr == false.
         assert_eq!(super::working_sdr_format(fp16, false), fp16);
 
+        assert_eq!(super::scene_working_format(pq10, true, false), sdr);
+        assert_eq!(super::scene_working_format(pq10, true, true), fp16);
         assert_eq!(super::scene_working_format(fp16, true, false), sdr);
         assert_eq!(super::scene_working_format(fp16, true, true), fp16);
         assert_eq!(super::scene_working_format(sdr, false, false), sdr);
@@ -9113,15 +9259,25 @@ mod tests {
     }
 
     #[test]
-    fn fade_overlay_push_linearizes_and_scales_for_hdr_swapchain() {
-        let tint = [0.5, 0.25, 0.0];
+    fn fade_overlay_push_encodes_pq2020_for_hdr_swapchain_and_keeps_black_exact() {
         let sdr_scale = crate::wl::DEFAULT_HDR_PARAMS[0];
+        let black = super::fade_overlay_push_for_format([0.0, 0.0, 0.0], 0.5, true, sdr_scale).unwrap();
+        assert_eq!(black.color, [0.0, 0.0, 0.0, 0.5]);
+
+        let white_hdr = super::fade_overlay_push_for_format([1.0, 1.0, 1.0], 0.75, true, sdr_scale).unwrap();
+        for c in &white_hdr.color[..3] {
+            assert!((c - 0.5806888).abs() < 1e-4, "expected 203-nit white fade PQ ~0.5807, got {c}");
+        }
+        assert_eq!(white_hdr.color[3], 0.75);
+
+        let tint = [0.5, 0.25, 0.0];
         let sdr = super::fade_overlay_push_for_format(tint, 0.4, false, sdr_scale).unwrap();
         let hdr = super::fade_overlay_push_for_format(tint, 0.4, true, sdr_scale).unwrap();
         assert_eq!(sdr.color, [0.5, 0.25, 0.0, 0.4]);
-        assert!((hdr.color[0] - super::srgb_to_linear_channel(0.5) * sdr_scale).abs() < 1e-5);
-        assert!((hdr.color[1] - super::srgb_to_linear_channel(0.25) * sdr_scale).abs() < 1e-5);
-        assert_eq!(hdr.color[2], 0.0);
+        let expected_pq = super::linear_scrgb_to_pq2020(tint.map(|c| super::srgb_to_linear_channel(c) * sdr_scale));
+        for i in 0..3 {
+            assert!((hdr.color[i] - expected_pq[i]).abs() < 1e-5);
+        }
         assert_eq!(hdr.color[3], 0.4);
     }
 

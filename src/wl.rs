@@ -61,45 +61,43 @@ impl LayerLevel {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct ColorCaps {
-    windows_scrgb: bool,
     parametric: bool,
-    ext_linear: bool,
-    srgb_primaries: bool,
+    primaries_bt2020: bool,
+    tf_st2084_pq: bool,
     done: bool,
 }
 
 impl ColorCaps {
     fn record_feature(&mut self, feature: cm_mgr::Feature) {
-        match feature {
-            cm_mgr::Feature::WindowsScrgb => self.windows_scrgb = true,
-            cm_mgr::Feature::Parametric => self.parametric = true,
-            _ => {}
+        if feature == cm_mgr::Feature::Parametric {
+            self.parametric = true;
         }
     }
 
     fn record_tf(&mut self, tf: cm_mgr::TransferFunction) {
-        if tf == cm_mgr::TransferFunction::ExtLinear {
-            self.ext_linear = true;
+        if tf == cm_mgr::TransferFunction::St2084Pq {
+            self.tf_st2084_pq = true;
         }
     }
 
     fn record_primaries(&mut self, primaries: cm_mgr::Primaries) {
-        if primaries == cm_mgr::Primaries::Srgb {
-            self.srgb_primaries = true;
+        if primaries == cm_mgr::Primaries::Bt2020 {
+            self.primaries_bt2020 = true;
         }
     }
 
     fn supports_hdr(self) -> bool {
-        self.done && (self.windows_scrgb || (self.parametric && self.ext_linear && self.srgb_primaries))
+        self.done && self.parametric && self.primaries_bt2020 && self.tf_st2084_pq
     }
 }
 
 pub const DEFAULT_HDR_MAX_LUM: f32 = 1000.0;
 pub const DEFAULT_SDR_WHITE_NITS: f32 = 203.0;
 pub const SCRGB_WHITE_NITS: f32 = 80.0;
+pub const PQ_MAX_NITS: f32 = 10_000.0;
 pub const DEFAULT_HDR_PARAMS: [f32; 2] = [
     DEFAULT_SDR_WHITE_NITS / SCRGB_WHITE_NITS,
-    (DEFAULT_HDR_MAX_LUM - DEFAULT_SDR_WHITE_NITS) / SCRGB_WHITE_NITS,
+    (DEFAULT_SDR_WHITE_NITS / SCRGB_WHITE_NITS) * (DEFAULT_HDR_MAX_LUM / DEFAULT_SDR_WHITE_NITS - 1.0),
 ];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -115,35 +113,39 @@ impl OutputColorInfo {
         let hdr_tf = matches!(
             self.tf_named,
             Some(v)
-                if v == cm_mgr::TransferFunction::ExtLinear as u32
-                    || v == cm_mgr::TransferFunction::St2084Pq as u32
+                if v == cm_mgr::TransferFunction::St2084Pq as u32
                     || v == cm_mgr::TransferFunction::Hlg as u32
-                    || v == cm_mgr::TransferFunction::ExtSrgb as u32
         );
-        let ref_lum = self.reference_lum.unwrap_or(0);
-        let lum_hdr = ref_lum > 0
-            && (self.max_lum.is_some_and(|m| m > ref_lum)
-                || self.target_max_lum.is_some_and(|m| m > ref_lum));
+        let max_nits = self
+            .target_max_lum
+            .filter(|&v| v > 0)
+            .or_else(|| self.max_lum.filter(|&v| v > 0))
+            .unwrap_or(0);
+        let ref_nits = self.reference_lum.unwrap_or(0);
+        let lum_hdr = max_nits > 250 && ref_nits > 0 && max_nits > ref_nits;
         hdr_tf || lum_hdr
     }
 
-    /// WE 2.9.74 Display HDR `(sdr_white_scale, hdr_boost)` (`g_RenderVar0.xy`) in Windows-scRGB units (`1.0 = 80 cd/m²`).
+    /// Display HDR `(sdr_white_scale, hdr_boost)` (`g_RenderVar0.xy`) in 80-nit linear units before PQ encoding.
+    /// Keeps `sdr_white_scale = 203/80` constant (protocol PQ reference white = 203 cd/m²) and derives boost from
+    /// the output's headroom ratio (`max_out / ref_out`) so compositors do not double-apply SDR brightness sliders.
     fn hdr_params(self) -> [f32; 2] {
-        let raw_max = self
+        let sdr_white_scale = DEFAULT_SDR_WHITE_NITS / SCRGB_WHITE_NITS;
+        let max_out = self
             .target_max_lum
             .filter(|&v| v > 0)
             .or_else(|| self.max_lum.filter(|&v| v > 0))
             .map(|v| v as f32)
-            .unwrap_or(DEFAULT_HDR_MAX_LUM);
-        let max_lum = raw_max.max(SCRGB_WHITE_NITS);
-        let sdr_white = self
+            .unwrap_or(DEFAULT_HDR_MAX_LUM)
+            .max(SCRGB_WHITE_NITS);
+        let ref_out = self
             .reference_lum
             .filter(|&v| v > 0)
             .map(|v| v as f32)
             .unwrap_or(DEFAULT_SDR_WHITE_NITS)
-            .clamp(SCRGB_WHITE_NITS, max_lum);
-        let sdr_white_scale = sdr_white / SCRGB_WHITE_NITS;
-        let hdr_boost = (max_lum - sdr_white).max(0.0) / SCRGB_WHITE_NITS;
+            .clamp(SCRGB_WHITE_NITS, max_out);
+        let headroom = (max_out / ref_out).clamp(1.0, PQ_MAX_NITS / DEFAULT_SDR_WHITE_NITS);
+        let hdr_boost = sdr_white_scale * (headroom - 1.0);
         [sdr_white_scale, hdr_boost]
     }
 }
@@ -1288,88 +1290,130 @@ mod tests {
     }
 
     #[test]
-    fn color_caps_require_done_and_scrgb_support() {
+    fn color_caps_require_done_and_hdr10_pq_support() {
         let mut caps = ColorCaps::default();
         assert!(!caps.supports_hdr());
 
         caps.record_feature(cm_mgr::Feature::Parametric);
-        caps.record_tf(cm_mgr::TransferFunction::ExtLinear);
-        caps.record_primaries(cm_mgr::Primaries::Srgb);
+        caps.record_tf(cm_mgr::TransferFunction::St2084Pq);
+        caps.record_primaries(cm_mgr::Primaries::Bt2020);
         // Not ready until compositor sends `done`.
         assert!(!caps.supports_hdr());
 
         caps.done = true;
         assert!(caps.supports_hdr());
 
-        caps.record_feature(cm_mgr::Feature::WindowsScrgb);
-        assert!(caps.supports_hdr());
+        // WindowsScrgb / ExtLinear / Srgb alone do not satisfy HDR10 PQ requirements.
+        let mut scrgb_only = ColorCaps::default();
+        scrgb_only.record_feature(cm_mgr::Feature::WindowsScrgb);
+        scrgb_only.record_feature(cm_mgr::Feature::Parametric);
+        scrgb_only.record_tf(cm_mgr::TransferFunction::ExtLinear);
+        scrgb_only.record_primaries(cm_mgr::Primaries::Srgb);
+        scrgb_only.done = true;
+        assert!(!scrgb_only.supports_hdr());
 
-        let missing_tf = ColorCaps { parametric: true, ext_linear: false, srgb_primaries: true, done: true, windows_scrgb: false };
+        let missing_parametric = ColorCaps { parametric: false, primaries_bt2020: true, tf_st2084_pq: true, done: true };
+        assert!(!missing_parametric.supports_hdr());
+
+        let missing_tf = ColorCaps { parametric: true, primaries_bt2020: true, tf_st2084_pq: false, done: true };
         assert!(!missing_tf.supports_hdr());
 
-        let missing_primaries = ColorCaps { parametric: true, ext_linear: true, srgb_primaries: false, done: true, windows_scrgb: false };
+        let missing_primaries = ColorCaps { parametric: true, primaries_bt2020: false, tf_st2084_pq: true, done: true };
         assert!(!missing_primaries.supports_hdr());
-
-        let scrgb_only = ColorCaps { windows_scrgb: true, done: true, ..Default::default() };
-        assert!(scrgb_only.supports_hdr());
     }
 
     #[test]
     fn output_color_info_detects_hdr_via_tf_or_luminance() {
         assert!(!OutputColorInfo::default().is_hdr());
 
-        let sdr = OutputColorInfo {
+        // KWin full-bright SDR and dimmed SDR monitors must never classify as HDR.
+        let kwin_full_sdr = OutputColorInfo {
             tf_named: Some(cm_mgr::TransferFunction::Gamma22 as u32),
-            max_lum: Some(203),
-            reference_lum: Some(203),
-            target_max_lum: Some(203),
+            max_lum: Some(200),
+            reference_lum: Some(200),
+            target_max_lum: None,
         };
-        assert!(!sdr.is_hdr());
+        assert!(!kwin_full_sdr.is_hdr());
 
-        for tf in [
-            cm_mgr::TransferFunction::ExtLinear,
-            cm_mgr::TransferFunction::St2084Pq,
-            cm_mgr::TransferFunction::Hlg,
-            cm_mgr::TransferFunction::ExtSrgb,
-        ] {
+        let kwin_dimmed_sdr = OutputColorInfo {
+            tf_named: Some(cm_mgr::TransferFunction::Gamma22 as u32),
+            max_lum: Some(200),
+            reference_lum: Some(100),
+            target_max_lum: None,
+        };
+        assert!(!kwin_dimmed_sdr.is_hdr());
+
+        let kwin_dimmed_srgb = OutputColorInfo {
+            tf_named: Some(cm_mgr::TransferFunction::Srgb as u32),
+            max_lum: Some(250),
+            reference_lum: Some(100),
+            target_max_lum: None,
+        };
+        assert!(!kwin_dimmed_srgb.is_hdr());
+
+        // Real HDR transfer functions (PQ and HLG).
+        for tf in [cm_mgr::TransferFunction::St2084Pq, cm_mgr::TransferFunction::Hlg] {
             let info = OutputColorInfo { tf_named: Some(tf as u32), ..Default::default() };
             assert!(info.is_hdr(), "expected HDR for {tf:?}");
         }
 
-        let peak_lum = OutputColorInfo { max_lum: Some(1000), reference_lum: Some(203), ..Default::default() };
-        assert!(peak_lum.is_hdr());
+        // ExtLinear without HDR luminance does not classify as HDR, while real HDR luminance does.
+        let ext_linear_only = OutputColorInfo { tf_named: Some(cm_mgr::TransferFunction::ExtLinear as u32), ..Default::default() };
+        assert!(!ext_linear_only.is_hdr());
+
+        let ext_linear_hdr = OutputColorInfo {
+            tf_named: Some(cm_mgr::TransferFunction::ExtLinear as u32),
+            max_lum: Some(400),
+            reference_lum: Some(203),
+            target_max_lum: None,
+        };
+        assert!(ext_linear_hdr.is_hdr());
 
         let target_lum = OutputColorInfo { target_max_lum: Some(600), reference_lum: Some(203), ..Default::default() };
         assert!(target_lum.is_hdr());
+
+        // Target display max luminance overrides container max_lum when capped at SDR.
+        let capped_sdr_target = OutputColorInfo {
+            max_lum: Some(1000),
+            target_max_lum: Some(200),
+            reference_lum: Some(100),
+            tf_named: Some(cm_mgr::TransferFunction::Gamma22 as u32),
+        };
+        assert!(!capped_sdr_target.is_hdr());
 
         let zero_ref = OutputColorInfo { max_lum: Some(1000), reference_lum: Some(0), ..Default::default() };
         assert!(!zero_ref.is_hdr());
     }
 
     #[test]
-    fn output_color_info_hdr_params_matches_we_scrgb_formula() {
+    fn output_color_info_hdr_params_uses_constant_pq_white_and_headroom_boost() {
         let [sdr, boost] = OutputColorInfo::default().hdr_params();
-        assert!((sdr - 203.0 / 80.0).abs() < 1e-5);
-        assert!((boost - (1000.0 - 203.0) / 80.0).abs() < 1e-5);
+        assert!((sdr - 2.5375).abs() < 1e-5);
+        assert!((boost - 9.9625).abs() < 1e-4);
         assert_eq!([sdr, boost], DEFAULT_HDR_PARAMS);
 
-        // Explicit luminances from compositor.
-        let explicit = OutputColorInfo { max_lum: Some(600), reference_lum: Some(240), ..Default::default() };
-        let [sdr, boost] = explicit.hdr_params();
-        assert!((sdr - 3.0).abs() < 1e-5);
-        assert!((boost - 4.5).abs() < 1e-5);
+        // Raised Plasma SDR brightness slider (300 nits on a 1000-nit display):
+        // sdr_white_scale stays constant 203/80 = 2.5375, headroom = 1000/300 -> boost = 5.920833 (peak 676.67 nits).
+        let plasma_300 = OutputColorInfo { max_lum: Some(1000), reference_lum: Some(300), ..Default::default() };
+        let [sdr, boost] = plasma_300.hdr_params();
+        assert!((sdr - 2.5375).abs() < 1e-5);
+        assert!((boost - 5.920833).abs() < 1e-4);
+        assert!(((sdr + boost) * SCRGB_WHITE_NITS - 676.6667).abs() < 1e-2);
 
         // Target display max luminance wins over PQ container nominal max_lum.
         let pq_display = OutputColorInfo { max_lum: Some(10_000), target_max_lum: Some(800), reference_lum: Some(200), ..Default::default() };
         let [sdr, boost] = pq_display.hdr_params();
-        assert!((sdr - 2.5).abs() < 1e-5);
-        assert!((boost - 7.5).abs() < 1e-5);
+        assert!((sdr - 2.5375).abs() < 1e-5);
+        assert!((boost - 2.5375 * 3.0).abs() < 1e-4);
 
-        // Zero values fall back to defaults; very low max_lum clamps to 80 nits and clamps sdr_white to max_lum.
+        // Zero values fall back to defaults; low max_lum clamps headroom to 1.0 (no boost); huge headroom caps at 10000 nits.
         let zeros = OutputColorInfo { max_lum: Some(0), reference_lum: Some(0), target_max_lum: Some(0), tf_named: None };
         assert_eq!(zeros.hdr_params(), DEFAULT_HDR_PARAMS);
         let low = OutputColorInfo { max_lum: Some(40), reference_lum: Some(300), ..Default::default() };
-        assert_eq!(low.hdr_params(), [1.0, 0.0]);
+        assert_eq!(low.hdr_params(), [203.0 / 80.0, 0.0]);
+        let extreme = OutputColorInfo { max_lum: Some(100_000), reference_lum: Some(80), ..Default::default() };
+        let [sdr, boost] = extreme.hdr_params();
+        assert!(((sdr + boost) * SCRGB_WHITE_NITS - PQ_MAX_NITS).abs() < 1e-2);
     }
 
     #[test]
