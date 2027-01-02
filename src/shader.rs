@@ -276,6 +276,33 @@ pub fn light_uniforms(lights: &[Light], maps: &ShadowMaps) -> Vec<(&'static str,
     out
 }
 
+fn canonical_include_key(path: &str) -> String {
+    let path = path.trim().replace('\\', "/");
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            "shaders" if parts.is_empty() => {}
+            _ => parts.push(part),
+        }
+    }
+    parts.join("/").to_ascii_lowercase()
+}
+
+fn texture_format_code(bound_slots: &[(usize, u32)], slot: usize, fallback: i32) -> i32 {
+    let Some(&(_, encoded)) = bound_slots.iter().find(|(s, _)| *s == slot) else {
+        return fallback;
+    };
+    if encoded >> 20 != 0 {
+        return ((encoded >> 20) as i32 - 1).clamp(0, 12);
+    }
+    if encoded <= 12 {
+        encoded as i32
+    } else {
+        fallback
+    }
+}
+
 /// The camera a directional light's shadow maps follow.
 #[derive(Clone, Copy, Debug)]
 pub struct ShadowCam {
@@ -842,7 +869,7 @@ fn compile_shader_sources(
     for slot in 2..TEXTURE_SLOTS {
         let key = format!("TEX{slot}FORMAT");
         if f_exp.contains(&key) || v_exp.contains(&key) {
-            active.entry(key).or_insert(0);
+            active.entry(key).or_insert(texture_format_code(bound_slots, slot as usize, 0));
         }
     }
 
@@ -941,11 +968,41 @@ fn expand_includes_seen(
         return src.to_string();
     }
     let mut out = String::with_capacity(src.len() + 256);
+    let mut guards: Vec<(bool, bool)> = Vec::new();
     for line in src.lines() {
         let t = line.trim_start();
+        if let Some(rest) = t.strip_prefix("#if") {
+            let cond = rest.trim();
+            let active = cond.parse::<i64>().is_ok_and(|n| n != 0)
+                || cond.eq_ignore_ascii_case("true")
+                || (!cond.is_empty() && cond != "0" && !cond.eq_ignore_ascii_case("false"));
+            guards.push((active, active));
+            continue;
+        }
+        if t.starts_with("#ifdef") || t.starts_with("#ifndef") {
+            let defined = t.strip_prefix("#ifdef").or_else(|| t.strip_prefix("#ifndef")).map(str::trim).unwrap_or("");
+            let is_not = t.starts_with("#ifndef");
+            let known = !defined.is_empty() && (defined.starts_with("LIGHTS_") || defined == "GLSL");
+            let active = if is_not { !known } else { known };
+            guards.push((active, active));
+            continue;
+        }
+        if t.starts_with("#else") {
+            if let Some((matched, _)) = guards.pop() {
+                guards.push((matched, !matched));
+            }
+            continue;
+        }
+        if t.starts_with("#endif") {
+            guards.pop();
+            continue;
+        }
+        if guards.iter().any(|(_, active)| !active) {
+            continue;
+        }
         if let Some(rest) = t.strip_prefix("#include") {
             let inc = rest.trim().trim_matches(|c| c == '"' || c == '<' || c == '>');
-            let key = inc.to_ascii_lowercase();
+            let key = canonical_include_key(inc);
             if !seen.insert(key) {
                 continue;
             }
@@ -1086,7 +1143,7 @@ fn apply_meta_combos(m: &UnitMeta, bound: &BTreeMap<usize, u32>, active: &mut BT
     }
     // as wallpaper64.exe does: component i is on when the bound texture's flags have bit 20 + i
     for (idx, combos) in &m.components {
-        let bits = bound.get(idx).copied().unwrap_or(0);
+        let bits = bound.get(idx).copied().unwrap_or(0) & 0x000f_ffff;
         for (i, c) in combos.iter().enumerate() {
             if i < 32 && bits >> i & 1 != 0 && !c.is_empty() {
                 active.entry(c.clone()).or_insert(1);
@@ -1935,6 +1992,27 @@ mod tests {
     fn we_assets() -> Option<Assets> {
         let g = crate::ctl::assets().filter(|p| p.join("shaders/common.h").exists())?;
         Assets::open(&g, Some(g.clone())).ok()
+    }
+
+    #[test]
+    fn expand_include_respects_guards_and_aliases() {
+        let dir = std::env::temp_dir().join(format!("rust_lwpe_include_test_{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("shaders")).unwrap();
+        std::fs::write(dir.join("shaders/Common.H"), "alias-ok\n").unwrap();
+        let a = Assets { pkg: None, scene_file: "scene.json".into(), dir: dir.clone(), global: None };
+        let src = "#if 0\n#include \"common.h\"\n#endif\n#include \"./shaders/Common.H\"\n#include \"SHADERS/common.h\"\n";
+        let expanded = expand_includes(&a, None, src, 0, [0; 9]);
+        assert!(!expanded.contains("alias-ok\nalias-ok"), "guarded and aliased includes are not duplicated");
+        assert_eq!(expanded.matches("alias-ok").count(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bound_texture_formats_default_to_known_formats_and_rgba_when_unknown() {
+        assert_eq!(texture_format_code(&[(2, 8), (7, 12)], 2, 0), 8);
+        assert_eq!(texture_format_code(&[(7, 12)], 7, 0), 12);
+        assert_eq!(texture_format_code(&[(2, 0)], 2, 0), 0);
+        assert_eq!(texture_format_code(&[], 2, 0), 0);
     }
 
     #[test]
