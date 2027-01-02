@@ -5139,9 +5139,6 @@ impl Renderer {
                 self.ssao_fb = Some(Texture::target(gpu, vk::Format::R16G16_SFLOAT, ao_w, ao_h, 1)?);
             }
         }
-        if let Some(v) = &mut self.volumes {
-            v.ensure_targets(gpu, extent)?;
-        }
         if want_normals && self.ssao_normals_fb.is_none() {
             self.ssao_normals_fb = Some(Texture::target(gpu, vk::Format::R8G8_UNORM, extent.width, extent.height, 1)?);
         }
@@ -5151,6 +5148,11 @@ impl Renderer {
             } else {
                 Texture::target(gpu, vk::Format::R8G8_UNORM, full.width, full.height, 1)?
             });
+        }
+        if let Some(Err(e)) = self.volumes.as_mut().map(|v| v.ensure_targets(gpu, extent)) {
+            eprintln!("rust-lwpe: no GPU memory for volumetric lighting, drawing without it: {e}");
+            unsafe { gpu.device.device_wait_idle()? };
+            self.volumes.take().into_iter().for_each(|v| v.destroy(gpu));
         }
         Ok(())
     }

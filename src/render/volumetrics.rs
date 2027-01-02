@@ -154,11 +154,12 @@ fn glows(l: &Light) -> bool {
 
 const RENDER_VARS: [&str; 5] = ["g_RenderVar0", "g_RenderVar1", "g_RenderVar2", "g_RenderVar3", "g_RenderVar4"];
 
-/// The `RENDER_VARS` of a light that glows. `tile`: its place in the shadow atlas.
-fn render_vars(l: &Light, tile: [f32; 4]) -> Vec<[f32; 4]> {
-    // `Light::color` holds the intensity already. Half floats end at 65504, and long before that the glow hides the scene.
-    let peak = l.color.into_iter().fold(f32::MIN_POSITIVE, f32::max);
-    let [r, g, b] = l.color.map(|c| c * (1e4 / peak).min(l.volume.scattering));
+/// The `RENDER_VARS` of one of `glowing` lights. `tile`: its place in the shadow atlas.
+fn render_vars(l: &Light, glowing: usize, tile: [f32; 4]) -> Vec<[f32; 4]> {
+    // `Light::color` holds the intensity already. The lights add up in half floats, which end at 65504; the glow hides the
+    // scene long before that.
+    let peak = l.color.into_iter().fold(f32::MIN_POSITIVE, |m, c| m.max(c.abs()));
+    let [r, g, b] = l.color.map(|c| c * (6e4 / glowing as f32 / peak).min(l.volume.scattering));
     if l.kind == LightKind::Directional {
         return vec![[r, g, b, l.volume.density], [l.volume.distance, l.shadow as u8 as f32, 0.0, 0.0]];
     }
@@ -174,7 +175,8 @@ fn render_vars(l: &Light, tile: [f32; 4]) -> Vec<[f32; 4]> {
         [l.radius * 0.99, inner.max(outer + 1e-4), outer, 1.0],
         [x, y, z, l.volume.density],
         forward,
-        [r, g, b, l.volume.exponent],
+        // pow(0, 0) is undefined, and the volume's edge has that 0
+        [r, g, b, l.volume.exponent.max(1e-4)],
     ]
 }
 
@@ -504,6 +506,7 @@ impl Volumes {
         }
         let unproject = view.vp.inverse().to_cols_array();
         let tiles = shader::shadow_tiles(lights);
+        let glowing = self.lights.iter().filter(|v| glows(&lights[v.light])).count();
         for v in &mut self.lights {
             let l = &lights[v.light];
             if !glows(l) {
@@ -512,7 +515,7 @@ impl Volumes {
             }
             let tile = |k: usize| maps.tile(k, tiles);
             let first = if l.shadow { shader::shadow_tile(lights, v.light) } else { 0 };
-            let vars = render_vars(l, tile(first));
+            let vars = render_vars(l, glowing, tile(first));
             for p in v.sides.iter().flatten().chain([&v.full]) {
                 p.put(ubo, "g_EffectModelMatrix", &unproject);
                 RENDER_VARS.iter().zip(&vars).for_each(|(name, x)| p.put(ubo, name, x));
@@ -750,14 +753,16 @@ mod tests {
         let (cos20, cos30) = (0.939_692_6, 0.866_025_4);
         let (place, color) = ([1.0, 2.0, -10.0, 0.3], [1.0, 0.5, 0.0, 7.0]);
         for spot in [light(LightKind::Spot), cookie()] {
-            near(render_vars(&set(Light { shadow: true, ..spot }), tile), &[tile, [3.96, cos20, cos30, 1.0], place, axis, color]);
+            near(render_vars(&set(Light { shadow: true, ..spot }), 1, tile), &[tile, [3.96, cos20, cos30, 1.0], place, axis, color]);
         }
         let ball = set(light(LightKind::Point));
-        near(render_vars(&ball, tile), &[[0.0, 0.0, 1.0, 1.0], [3.96, cos20, cos30, 1.0], place, shader::point_shadow_projection(&ball), color]);
-        near(render_vars(&set(light(LightKind::Directional)), tile), &[[1.0, 0.5, 0.0, 0.3], [90.0, 0.0, 0.0, 0.0]]);
-        // a color no half float holds keeps its hue
-        let [r, g, ..] = render_vars(&Light { color: [3e38, 1.5e38, 0.0], ..ball }, tile)[4];
-        assert!((r - 1e4).abs() < 1.0 && (g - 5e3).abs() < 1.0, "{r} {g}");
+        near(render_vars(&ball, 1, tile), &[[0.0, 0.0, 1.0, 1.0], [3.96, cos20, cos30, 1.0], place, shader::point_shadow_projection(&ball), color]);
+        near(render_vars(&set(light(LightKind::Directional)), 1, tile), &[[1.0, 0.5, 0.0, 0.3], [90.0, 0.0, 0.0, 0.0]]);
+        // a color no half float holds keeps its hue, and six such lights share the range
+        let [r, g, b, _] = render_vars(&Light { color: [-3e38, 1.5e38, 0.0], ..ball.clone() }, 6, tile)[4];
+        assert!((r + 1e4).abs() < 1.0 && (g - 5e3).abs() < 1.0 && b == 0.0, "{r} {g} {b}");
+        let flat = Light { volume: scene::Volume { exponent: 0.0, ..ball.volume }, ..ball };
+        assert!(render_vars(&flat, 1, tile)[4][3] > 0.0, "pow(0, 0) is undefined");
     }
 
     #[test]
