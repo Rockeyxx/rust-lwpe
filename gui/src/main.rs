@@ -3308,16 +3308,21 @@ esac
         let cli = dir.join("rust-lwpe");
         // Create the script in a short-lived child process so this test process never holds an
         // open writable fd to `cli` across another thread's `fork()`, preventing Linux `ETXTBSY`.
-        let status = Command::new("/bin/sh")
+        let out = Command::new("/bin/sh")
             .args(["-c", r#"printf '%s' "$2" > "$1" && chmod 755 "$1""#, "sh"])
             .arg(&cli)
             .arg(FAKE)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
+            .stderr(Stdio::piped())
+            .output()
             .unwrap();
-        assert!(status.success(), "fake_cli writer failed: {status}");
+        assert!(
+            out.status.success(),
+            "fake_cli writer failed ({}): {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
         (dir, cli)
     }
 
@@ -3876,6 +3881,12 @@ esac
 
     #[test]
     fn fake_cli_concurrent_creation_and_execution_never_hits_etxtbsy() {
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
         let handles: Vec<_> = (0..8)
             .map(|tid| {
@@ -3884,15 +3895,14 @@ esac
                     barrier.wait();
                     for iter in 0..8 {
                         let (dir, cli) = fake_cli(&format!("race_{tid}_{iter}"));
-                        let mut child = play_in_window_command(&cli, "1").spawn().unwrap_or_else(|e| {
-                            let _ = std::fs::remove_dir_all(&dir);
-                            panic!("thread {tid} iter {iter} spawn failed: {e}");
-                        });
+                        let _guard = TempDirGuard(dir.clone());
+                        let mut child = play_in_window_command(&cli, "1")
+                            .spawn()
+                            .unwrap_or_else(|e| panic!("thread {tid} iter {iter} spawn failed: {e}"));
                         let status = child.wait().unwrap();
                         assert!(status.success(), "thread {tid} iter {iter} status: {status}");
                         let log = std::fs::read_to_string(dir.join("log")).unwrap();
                         assert_eq!(log.trim(), "run 1 --window");
-                        let _ = std::fs::remove_dir_all(&dir);
                     }
                 })
             })
