@@ -1371,6 +1371,9 @@ fn status_lines(v: &Value) -> Vec<String> {
         if s["flip"] == true {
             flags.push("flipped");
         }
+        if s["hdr"] == true {
+            flags.push("HDR");
+        }
         let suffix = if flags.is_empty() { String::new() } else { format!(" ({})", flags.join(", ")) };
         out.push(format!("  {name} ({key}){split_note}: {what}{suffix}"));
     }
@@ -1705,6 +1708,7 @@ fn handle(eng: &mut Engine, s: UnixStream, assets: Option<&Path>, output: Option
             "vram_paused": eng.is_vram_paused(),
             "muted": eng.is_muted(),
             "recording": eng.is_recording(),
+            "hdr_supported": eng.hdr_supported(),
             "fps": fps,
             "layer": layer.as_str(),
             "pid": std::process::id(),
@@ -2049,10 +2053,29 @@ mod tests {
 
     #[test]
     fn post_processing_reads_we_levels_and_defaults_to_enabled() {
-        for (v, want) in [(json!("ultra"), PostProcessing::Ultra), (json!("disabled"), PostProcessing::Disabled), (json!("enabled"), PostProcessing::Enabled), (json!("nope"), PostProcessing::Enabled), (json!(3), PostProcessing::Enabled)] {
+        for (v, want) in [(json!("ultra"), PostProcessing::Ultra), (json!("displayhdr"), PostProcessing::DisplayHdr), (json!("disabled"), PostProcessing::Disabled), (json!("enabled"), PostProcessing::Enabled), (json!("nope"), PostProcessing::Enabled), (json!(3), PostProcessing::Enabled)] {
             assert_eq!(PostProcessing::parse(Some(&v)), want, "{v}");
         }
         assert_eq!(PostProcessing::parse(None), PostProcessing::Enabled);
+    }
+
+    #[test]
+    fn status_lines_marks_hdr_screens_only_when_active() {
+        let v = json!({
+            "playing": "42",
+            "output": "DP-1",
+            "layer": "background",
+            "rss_kb": 100,
+            "private_dirty_kb": 50,
+            "hdr_supported": true,
+            "screens": [
+                {"name": "DP-1", "key": "Acme A", "anchor": "DP-1", "playing": "42", "hdr": true},
+                {"name": "DP-2", "key": "Acme B", "anchor": "DP-2", "playing": "42", "hdr": false},
+            ]
+        });
+        let lines = status_lines(&v);
+        assert!(lines[1].contains("(HDR)"), "expected HDR flag in {:?}", lines[1]);
+        assert!(!lines[2].contains("HDR"), "unexpected HDR flag in {:?}", lines[2]);
     }
 
     #[test]

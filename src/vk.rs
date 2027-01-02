@@ -1,7 +1,7 @@
 //! Vulkan core: instance, integrated-GPU device, swapchain on a Wayland surface,
 //! and GPU-only texture upload (staging copy freed right after).
 
-use ash::{khr, vk};
+use ash::{ext, khr, vk};
 use serde_json::Value;
 use std::error::Error;
 
@@ -167,6 +167,7 @@ pub struct Gpu {
     pub pool: vk::CommandPool,
     pub surface_fn: khr::surface::Instance,
     pub swap_fn: khr::swapchain::Device,
+    hdr_metadata_fn: Option<ext::hdr_metadata::Device>,
     wl_fn: khr::wayland_surface::Instance,
     pub name: String,
     pub ubo_align: u64,
@@ -177,6 +178,7 @@ pub struct Gpu {
     pub msaa_sample_counts: vk::SampleCountFlags,
     /// Whether `VK_EXT_memory_budget` was advertised and enabled on this device.
     pub memory_budget: bool,
+    pub has_swapchain_colorspace: bool,
     vendor_id: u32,
     device_id: u32,
 }
@@ -187,7 +189,10 @@ impl Gpu {
         limit_loader();
         let entry = unsafe { ash::Entry::load()? };
         let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3);
-        let exts = [khr::surface::NAME.as_ptr(), khr::wayland_surface::NAME.as_ptr()];
+        let mut exts = vec![khr::surface::NAME.as_ptr(), khr::wayland_surface::NAME.as_ptr()];
+        let has_swapchain_colorspace = unsafe { entry.enumerate_instance_extension_properties(None) }
+            .is_ok_and(|xs| xs.iter().any(|x| x.extension_name_as_c_str().ok() == Some(vk::EXT_SWAPCHAIN_COLORSPACE_NAME)));
+        if has_swapchain_colorspace { exts.push(vk::EXT_SWAPCHAIN_COLORSPACE_NAME.as_ptr()); }
         let instance = unsafe {
             entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app).enabled_extension_names(&exts), None)?
         };
@@ -224,11 +229,18 @@ impl Gpu {
         let (_, pdev, qfi, name, ubo_align, max_aniso, msaa_sample_counts, vendor_id, device_id) = best.ok_or("no Vulkan 1.3 GPU can present to this Wayland surface")?;
         let prio = [1.0];
         let qinfo = [vk::DeviceQueueCreateInfo::default().queue_family_index(qfi).queue_priorities(&prio)];
-        let memory_budget = unsafe { instance.enumerate_device_extension_properties(pdev) }
-            .is_ok_and(|exts| exts.iter().any(|e| e.extension_name_as_c_str().ok() == Some(vk::EXT_MEMORY_BUDGET_NAME)));
+        let dev_exts = unsafe { instance.enumerate_device_extension_properties(pdev) }.unwrap_or_default();
+        let has_dev_ext = |name: &std::ffi::CStr| {
+            dev_exts.iter().any(|e| e.extension_name_as_c_str().ok() == Some(name))
+        };
+        let memory_budget = has_dev_ext(vk::EXT_MEMORY_BUDGET_NAME);
+        let has_hdr_metadata = has_dev_ext(ext::hdr_metadata::NAME);
         let mut dexts = vec![khr::swapchain::NAME.as_ptr()];
         if memory_budget {
             dexts.push(vk::EXT_MEMORY_BUDGET_NAME.as_ptr());
+        }
+        if has_hdr_metadata {
+            dexts.push(ext::hdr_metadata::NAME.as_ptr());
         }
         let mut f13 = vk::PhysicalDeviceVulkan13Features::default().dynamic_rendering(true).synchronization2(true);
         let device = unsafe {
@@ -247,8 +259,9 @@ impl Gpu {
             )?
         };
         let swap_fn = khr::swapchain::Device::new(&instance, &device);
+        let hdr_metadata_fn = has_hdr_metadata.then(|| ext::hdr_metadata::Device::new(&instance, &device));
         let swap_sampled = unsafe { surface_fn.get_physical_device_surface_capabilities(pdev, surface) }.is_ok_and(|c| c.supported_usage_flags.contains(vk::ImageUsageFlags::SAMPLED));
-        Ok((Gpu { _entry: entry, _instance: instance, pdev, device, queue, mem, pool, surface_fn, swap_fn, wl_fn, name, ubo_align, max_aniso, swap_sampled, msaa_sample_counts, memory_budget, vendor_id, device_id }, surface))
+        Ok((Gpu { _entry: entry, _instance: instance, pdev, device, queue, mem, pool, surface_fn, swap_fn, hdr_metadata_fn, wl_fn, name, ubo_align, max_aniso, swap_sampled, msaa_sample_counts, memory_budget, has_swapchain_colorspace, vendor_id, device_id }, surface))
     }
 
     /// Queries device-local VRAM usage and budget lazily without extra threads or subprocesses.
@@ -290,6 +303,15 @@ impl Gpu {
 
     pub fn destroy_surface(&self, surface: vk::SurfaceKHR) {
         unsafe { self.surface_fn.destroy_surface(surface, None) };
+    }
+
+    pub fn set_hdr_metadata(&self, swapchain: vk::SwapchainKHR, hdr_params: [f32; 2]) {
+        if let Some(hdr_fn) = &self.hdr_metadata_fn
+            && swapchain != vk::SwapchainKHR::null()
+        {
+            let meta = hdr_metadata_for_params(hdr_params);
+            unsafe { hdr_fn.set_hdr_metadata(&[swapchain], &[meta]) };
+        }
     }
 
     pub fn mem_type(&self, bits: u32, flags: vk::MemoryPropertyFlags) -> R<u32> {
@@ -699,6 +721,22 @@ pub fn resolve_image(
     barrier(d, cb, src, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, 1);
 }
 
+/// Builds `VkHdrMetadataEXT` for ITU-R BT.2020 HDR10 PQ output from `(sdr_white_scale, hdr_boost)`
+/// so Wayland compositors (KWin, Hyprland) do not assume a 10,000-nit mastering peak and dim SDR white.
+pub fn hdr_metadata_for_params(hdr_params: [f32; 2]) -> vk::HdrMetadataEXT<'static> {
+    let peak = (hdr_params[0] + hdr_params[1]) * 80.0;
+    let max_nits = if peak.is_nan() { 203.0 } else { peak.floor().clamp(203.0, 10000.0) };
+    vk::HdrMetadataEXT::default()
+        .display_primary_red(vk::XYColorEXT { x: 0.708, y: 0.292 })
+        .display_primary_green(vk::XYColorEXT { x: 0.170, y: 0.797 })
+        .display_primary_blue(vk::XYColorEXT { x: 0.131, y: 0.046 })
+        .white_point(vk::XYColorEXT { x: 0.3127, y: 0.3290 })
+        .max_luminance(max_nits)
+        .min_luminance(0.0)
+        .max_content_light_level(max_nits)
+        .max_frame_average_light_level(203.0_f32.min(max_nits))
+}
+
 pub struct Swapchain {
     pub swapchain: vk::SwapchainKHR,
     pub images: Vec<vk::Image>,
@@ -706,6 +744,45 @@ pub struct Swapchain {
     pub format: vk::Format,
     pub extent: vk::Extent2D,
     pub transparent: bool,
+    pub hdr: bool,
+}
+
+fn is_sdr_candidate(f: &vk::SurfaceFormatKHR) -> bool {
+    f.format != vk::Format::R16G16B16A16_SFLOAT
+        && f.color_space != vk::ColorSpaceKHR::HDR10_ST2084_EXT
+        && f.color_space != vk::ColorSpaceKHR::EXTENDED_SRGB_LINEAR_EXT
+}
+
+fn choose_surface_format(
+    formats: &[vk::SurfaceFormatKHR],
+    has_colorspace: bool,
+    want_transparent: bool,
+    want_hdr: bool,
+) -> Option<(vk::SurfaceFormatKHR, bool)> {
+    if want_hdr && has_colorspace {
+        let pq10 = vk::SurfaceFormatKHR { format: vk::Format::A2B10G10R10_UNORM_PACK32, color_space: vk::ColorSpaceKHR::HDR10_ST2084_EXT };
+        let pq16 = vk::SurfaceFormatKHR { format: vk::Format::R16G16B16A16_SFLOAT, color_space: vk::ColorSpaceKHR::HDR10_ST2084_EXT };
+        if !want_transparent {
+            if formats.contains(&pq10) {
+                return Some((pq10, true));
+            }
+            if formats.contains(&pq16) {
+                return Some((pq16, true));
+            }
+        } else if formats.contains(&pq16) {
+            return Some((pq16, true));
+        }
+    }
+    let sdr_bgra = vk::SurfaceFormatKHR { format: vk::Format::B8G8R8A8_UNORM, color_space: vk::ColorSpaceKHR::SRGB_NONLINEAR };
+    formats
+        .iter()
+        .find(|&&f| f == sdr_bgra)
+        .or_else(|| formats.iter().find(|f| is_sdr_candidate(f) && f.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR))
+        .or_else(|| formats.iter().find(|f| is_sdr_candidate(f) && f.format == vk::Format::B8G8R8A8_UNORM))
+        .or_else(|| formats.iter().find(|f| is_sdr_candidate(f)))
+        .or_else(|| formats.first())
+        .copied()
+        .map(|f| (f, false))
 }
 
 impl Swapchain {
@@ -714,15 +791,24 @@ impl Swapchain {
     }
 
     pub fn new_with_alpha(gpu: &Gpu, surface: vk::SurfaceKHR, width: u32, height: u32, want_transparent: bool) -> R<Self> {
+        Self::new_with_options(gpu, surface, width, height, want_transparent, false, vk::SwapchainKHR::null())
+    }
+
+    pub fn new_with_options(
+        gpu: &Gpu,
+        surface: vk::SurfaceKHR,
+        width: u32,
+        height: u32,
+        want_transparent: bool,
+        want_hdr: bool,
+        old_swapchain: vk::SwapchainKHR,
+    ) -> R<Self> {
         let d = &gpu.device;
         unsafe {
             let caps = gpu.surface_fn.get_physical_device_surface_capabilities(gpu.pdev, surface)?;
             let formats = gpu.surface_fn.get_physical_device_surface_formats(gpu.pdev, surface)?;
-            let format = formats
-                .iter()
-                .find(|f| f.format == vk::Format::B8G8R8A8_UNORM)
-                .copied()
-                .unwrap_or(formats[0]);
+            let transparent = want_transparent && caps.supported_composite_alpha.contains(vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED);
+            let (format, selected_hdr) = choose_surface_format(&formats, gpu.has_swapchain_colorspace, transparent, want_hdr).ok_or("surface has no formats")?;
             let extent = if caps.current_extent.width != u32::MAX {
                 caps.current_extent
             } else {
@@ -730,7 +816,6 @@ impl Swapchain {
             };
             // Two images: a wallpaper never needs triple buffering.
             let count = caps.min_image_count.max(2).min(if caps.max_image_count == 0 { u32::MAX } else { caps.max_image_count });
-            let transparent = want_transparent && caps.supported_composite_alpha.contains(vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED);
             let alpha = if transparent { vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED } else { vk::CompositeAlphaFlagsKHR::OPAQUE };
             let swapchain = gpu.swap_fn.create_swapchain(
                 &vk::SwapchainCreateInfoKHR::default()
@@ -749,29 +834,48 @@ impl Swapchain {
                     .pre_transform(vk::SurfaceTransformFlagsKHR::IDENTITY)
                     .composite_alpha(alpha)
                     .present_mode(vk::PresentModeKHR::FIFO)
-                    .clipped(true),
+                    .clipped(true)
+                    .old_swapchain(old_swapchain),
                 None,
             )?;
-            let images = gpu.swap_fn.get_swapchain_images(swapchain)?;
-            let views = images
-                .iter()
-                .map(|&image| {
-                    d.create_image_view(
-                        &vk::ImageViewCreateInfo::default().image(image).view_type(vk::ImageViewType::TYPE_2D).format(format.format).subresource_range(color_range(1)),
-                        None,
-                    )
-                })
-                .collect::<Result<_, _>>()?;
-            Ok(Swapchain { swapchain, images, views, format: format.format, extent, transparent })
+            let images = match gpu.swap_fn.get_swapchain_images(swapchain) {
+                Ok(imgs) => imgs,
+                Err(e) => {
+                    gpu.swap_fn.destroy_swapchain(swapchain, None);
+                    return Err(e.into());
+                }
+            };
+            let mut views = Vec::with_capacity(images.len());
+            for &image in &images {
+                match d.create_image_view(
+                    &vk::ImageViewCreateInfo::default().image(image).view_type(vk::ImageViewType::TYPE_2D).format(format.format).subresource_range(color_range(1)),
+                    None,
+                ) {
+                    Ok(v) => views.push(v),
+                    Err(e) => {
+                        for v in views {
+                            d.destroy_image_view(v, None);
+                        }
+                        gpu.swap_fn.destroy_swapchain(swapchain, None);
+                        return Err(e.into());
+                    }
+                }
+            }
+            Ok(Swapchain { swapchain, images, views, format: format.format, extent, transparent, hdr: selected_hdr })
         }
     }
 
-    pub fn destroy(&self, gpu: &Gpu) {
+    pub fn destroy(&mut self, gpu: &Gpu) {
         unsafe {
-            for &v in &self.views {
+            for v in self.views.drain(..) {
                 gpu.device.destroy_image_view(v, None);
             }
-            gpu.swap_fn.destroy_swapchain(self.swapchain, None);
+            self.images.clear();
+            if self.swapchain != vk::SwapchainKHR::null() {
+                gpu.swap_fn.destroy_swapchain(self.swapchain, None);
+                self.swapchain = vk::SwapchainKHR::null();
+            }
+            self.hdr = false;
         }
     }
 }
@@ -780,6 +884,85 @@ impl Swapchain {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn hdr_surface_format_prefers_pq10_opaque_and_fp16_transparent() {
+        let sdr = vk::SurfaceFormatKHR { format: vk::Format::B8G8R8A8_UNORM, color_space: vk::ColorSpaceKHR::SRGB_NONLINEAR };
+        let pq10 = vk::SurfaceFormatKHR { format: vk::Format::A2B10G10R10_UNORM_PACK32, color_space: vk::ColorSpaceKHR::HDR10_ST2084_EXT };
+        let pq16 = vk::SurfaceFormatKHR { format: vk::Format::R16G16B16A16_SFLOAT, color_space: vk::ColorSpaceKHR::HDR10_ST2084_EXT };
+        let scrgb = vk::SurfaceFormatKHR { format: vk::Format::R16G16B16A16_SFLOAT, color_space: vk::ColorSpaceKHR::EXTENDED_SRGB_LINEAR_EXT };
+
+        // Opaque HDR prefers 10-bit PQ, falls back to FP16 PQ, and ignores EXTENDED_SRGB_LINEAR_EXT.
+        assert_eq!(choose_surface_format(&[sdr, pq16, pq10], true, false, true), Some((pq10, true)));
+        assert_eq!(choose_surface_format(&[sdr, pq16], true, false, true), Some((pq16, true)));
+        assert_eq!(choose_surface_format(&[sdr, scrgb], true, false, true), Some((sdr, false)));
+        assert_eq!(choose_surface_format(&[sdr, pq10, pq16], false, false, true), Some((sdr, false)));
+        assert_eq!(choose_surface_format(&[sdr], true, false, true), Some((sdr, false)));
+        assert_eq!(choose_surface_format(&[sdr, pq10, pq16], true, false, false), Some((sdr, false)));
+
+        // Transparent HDR avoids 2-bit alpha A2B10G10R10: uses FP16 PQ when available, else SDR.
+        assert_eq!(choose_surface_format(&[sdr, pq10, pq16], true, true, true), Some((pq16, true)));
+        assert_eq!(choose_surface_format(&[sdr, pq10], true, true, true), Some((sdr, false)));
+    }
+
+    #[test]
+    fn hdr_metadata_for_params_computes_bt2020_primaries_and_clamps_luminance() {
+        let def = hdr_metadata_for_params([203.0 / 80.0, 9.9625]);
+        assert!((def.display_primary_red.x - 0.708).abs() < 1e-6);
+        assert!((def.display_primary_red.y - 0.292).abs() < 1e-6);
+        assert!((def.display_primary_green.x - 0.170).abs() < 1e-6);
+        assert!((def.display_primary_green.y - 0.797).abs() < 1e-6);
+        assert!((def.display_primary_blue.x - 0.131).abs() < 1e-6);
+        assert!((def.display_primary_blue.y - 0.046).abs() < 1e-6);
+        assert!((def.white_point.x - 0.3127).abs() < 1e-6);
+        assert!((def.white_point.y - 0.3290).abs() < 1e-6);
+        assert_eq!(def.max_luminance, 1000.0);
+        assert_eq!(def.min_luminance, 0.0);
+        assert_eq!(def.max_content_light_level, 1000.0);
+        assert_eq!(def.max_frame_average_light_level, 203.0);
+
+        let plasma_300 = hdr_metadata_for_params([203.0 / 80.0, 5.920833]);
+        assert_eq!(plasma_300.max_luminance, 676.0);
+        assert_eq!(plasma_300.max_content_light_level, 676.0);
+        assert_eq!(plasma_300.max_frame_average_light_level, 203.0);
+
+        let low = hdr_metadata_for_params([0.0, 0.0]);
+        assert_eq!(low.max_luminance, 203.0);
+        assert_eq!(low.max_content_light_level, 203.0);
+        assert_eq!(low.max_frame_average_light_level, 203.0);
+
+        let high = hdr_metadata_for_params([203.0 / 80.0, 200.0]);
+        assert_eq!(high.max_luminance, 10000.0);
+        assert_eq!(high.max_content_light_level, 10000.0);
+        assert_eq!(high.max_frame_average_light_level, 203.0);
+
+        let nan = hdr_metadata_for_params([f32::NAN, 1.0]);
+        assert_eq!(nan.max_luminance, 203.0);
+    }
+
+    #[test]
+    fn sdr_surface_format_prefers_srgb_nonlinear_over_other_colorspaces() {
+        let bgra_linear = vk::SurfaceFormatKHR { format: vk::Format::B8G8R8A8_UNORM, color_space: vk::ColorSpaceKHR::BT709_LINEAR_EXT };
+        let bgra_p3 = vk::SurfaceFormatKHR { format: vk::Format::B8G8R8A8_UNORM, color_space: vk::ColorSpaceKHR::DISPLAY_P3_NONLINEAR_EXT };
+        let bgra_pq = vk::SurfaceFormatKHR { format: vk::Format::B8G8R8A8_UNORM, color_space: vk::ColorSpaceKHR::HDR10_ST2084_EXT };
+        let rgba_srgb = vk::SurfaceFormatKHR { format: vk::Format::R8G8B8A8_UNORM, color_space: vk::ColorSpaceKHR::SRGB_NONLINEAR };
+        let bgra_srgb = vk::SurfaceFormatKHR { format: vk::Format::B8G8R8A8_UNORM, color_space: vk::ColorSpaceKHR::SRGB_NONLINEAR };
+        let rgba_p3 = vk::SurfaceFormatKHR { format: vk::Format::R8G8B8A8_UNORM, color_space: vk::ColorSpaceKHR::DISPLAY_P3_NONLINEAR_EXT };
+        let fp16_srgb = vk::SurfaceFormatKHR { format: vk::Format::R16G16B16A16_SFLOAT, color_space: vk::ColorSpaceKHR::SRGB_NONLINEAR };
+        let fp16_hdr = vk::SurfaceFormatKHR { format: vk::Format::R16G16B16A16_SFLOAT, color_space: vk::ColorSpaceKHR::EXTENDED_SRGB_LINEAR_EXT };
+        let pq10 = vk::SurfaceFormatKHR { format: vk::Format::A2B10G10R10_UNORM_PACK32, color_space: vk::ColorSpaceKHR::HDR10_ST2084_EXT };
+
+        // Prefer (B8G8R8A8_UNORM, SRGB_NONLINEAR) even when non-sRGB BGRA or sRGB RGBA appear earlier.
+        assert_eq!(choose_surface_format(&[bgra_linear, rgba_srgb, bgra_srgb], true, false, false), Some((bgra_srgb, false)));
+        // Exclude FP16 and HDR color spaces from SDR fallback even when listed first.
+        assert_eq!(choose_surface_format(&[fp16_srgb, pq10, bgra_pq, bgra_p3, rgba_srgb], true, false, false), Some((rgba_srgb, false)));
+        assert_eq!(choose_surface_format(&[fp16_hdr, pq10, bgra_pq, rgba_p3], true, false, false), Some((rgba_p3, false)));
+        // Next prefer SDR B8G8R8A8_UNORM if no SRGB_NONLINEAR exists (never BGRA+PQ).
+        assert_eq!(choose_surface_format(&[bgra_pq, rgba_p3, bgra_p3], true, false, false), Some((bgra_p3, false)));
+        // Only fall back to FP16 when no non-FP16 SDR format exists, still marking hdr = false.
+        assert_eq!(choose_surface_format(&[fp16_srgb], true, false, false), Some((fp16_srgb, false)));
+        assert_eq!(choose_surface_format(&[], true, false, false), None);
+    }
 
     #[test]
     fn msaa_parses_we_values_and_defaults_to_none() {

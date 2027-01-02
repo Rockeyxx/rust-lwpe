@@ -60,6 +60,8 @@ pub struct ScreenStatus {
     pub muted: bool,
     pub screen_muted: bool,
     pub flip: bool,
+    pub hdr: bool,
+    pub hdr_supported: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -68,6 +70,7 @@ pub struct Status {
     pub playing: Option<String>,
     pub rss_kb: u64,
     pub layer: String,
+    pub hdr_supported: bool,
     pub screen: Option<[f64; 2]>,
     pub screens: Vec<ScreenStatus>,
 }
@@ -299,6 +302,7 @@ pub fn parse_status(json: Option<&str>) -> Status {
         playing: v.get("playing").and_then(Value::as_str).map(str::to_string),
         rss_kb: v.get("rss_kb").and_then(Value::as_u64).unwrap_or(0),
         layer: v.get("layer").and_then(Value::as_str).unwrap_or("").to_string(),
+        hdr_supported: v.get("hdr_supported").and_then(Value::as_bool).unwrap_or(false),
         screen: size(v.get("screen")),
         screens: v
             .get("screens")
@@ -327,6 +331,8 @@ pub fn parse_status(json: Option<&str>) -> Status {
                     muted: s.get("muted").and_then(Value::as_bool).unwrap_or(false),
                     screen_muted: s.get("screen_muted").and_then(Value::as_bool).unwrap_or(false),
                     flip: s.get("flip").and_then(Value::as_bool).unwrap_or(false),
+                    hdr: s.get("hdr").and_then(Value::as_bool).unwrap_or(false),
+                    hdr_supported: s.get("hdr_supported").and_then(Value::as_bool).unwrap_or(false),
                 }
             })
             .collect(),
@@ -678,7 +684,22 @@ pub fn parse_media_blocklist_text(text: &str) -> Vec<String> {
 pub const PLAYBACK_KEYS: [&str; 6] = ["playback_focused", "playback_maximized", "playback_fullscreen", "playback_audio", "playback_battery", "playback_sleep"];
 
 /// Wallpaper Engine's Post-processing levels: settings value and name.
-pub const POST_PROCESSING: [(&str, &str); 3] = [("disabled", "Disabled"), ("enabled", "Enabled"), ("ultra", "Ultra")];
+pub const POST_PROCESSING: [(&str, &str); 4] = [("disabled", "Disabled"), ("enabled", "Enabled"), ("ultra", "Ultra"), ("displayhdr", "Ultra")];
+
+pub fn set_display_hdr(post_processing: &mut String, enabled: bool) {
+    *post_processing = if enabled { "displayhdr" } else { "ultra" }.into();
+}
+
+pub fn display_hdr_status_hint(post_processing: &str, status: &Status) -> Option<&'static str> {
+    if post_processing != "displayhdr" || !status.running {
+        return None;
+    }
+    if status.hdr_supported && status.screens.iter().any(|s| s.hdr) {
+        Some("Active on HDR output")
+    } else {
+        Some("Using Ultra SDR fallback")
+    }
+}
 
 /// Wallpaper Engine's Texture resolution levels (`resolution` in `config.json`): settings value and name.
 pub const TEXTURE_RESOLUTION: [(&str, &str); 3] = [("full", "High Quality"), ("half", "High Performance"), ("auto", "Automatic")];
@@ -1378,7 +1399,7 @@ mod tests {
             {"name":"DP-1","key":"Acme B","mode":"duplicate","of":"Acme A","anchor":"eDP-1","playing":"42","size":[2560,1080]},
             {"name":"DP-2","key":"Acme C","mode":"own","of":null,"anchor":"DP-2","playing":"42","size":[1280,1024]}]}"#));
         assert_eq!(s.screens.len(), 3);
-        assert_eq!(s.screens[1], ScreenStatus { name: "DP-1".into(), key: "Acme B".into(), physical_name: "DP-1".into(), physical_key: "Acme B".into(), split: None, region: None, mode: "duplicate".into(), of: "Acme A".into(), anchor: "eDP-1".into(), playing: Some("42".into()), size: Some([2560.0, 1080.0]), playlist: None, muted: false, screen_muted: false, flip: false });
+        assert_eq!(s.screens[1], ScreenStatus { name: "DP-1".into(), key: "Acme B".into(), physical_name: "DP-1".into(), physical_key: "Acme B".into(), split: None, region: None, mode: "duplicate".into(), of: "Acme A".into(), anchor: "eDP-1".into(), playing: Some("42".into()), size: Some([2560.0, 1080.0]), playlist: None, muted: false, screen_muted: false, flip: false, hdr: false, hdr_supported: false });
         assert_eq!(s.own_screens(), ["eDP-1", "DP-2"]);
         assert_eq!(s.own_playing("42"), ["eDP-1", "DP-2"]);
         assert!(s.own_playing("7").is_empty());
@@ -1386,6 +1407,10 @@ mod tests {
         assert_eq!(s.size_of(Some("DP-2")), Some([1280.0, 1024.0]));
         assert_eq!(s.size_of(None), Some([1920.0, 1080.0]));
         assert!(parse_status(Some(r#"{"playing":null}"#)).screens.is_empty());
+        let hdr = parse_status(Some(r#"{"hdr_supported":true,"screens":[{"name":"DP-1","key":"Acme A","mode":"own","anchor":"DP-1","hdr":true,"hdr_supported":true}]}"#));
+        assert!(hdr.hdr_supported);
+        assert!(hdr.screens[0].hdr);
+        assert!(hdr.screens[0].hdr_supported);
     }
 
     #[test]
@@ -1769,7 +1794,32 @@ mod tests {
         assert_eq!(s.to_json()["post_processing"], "ultra");
         assert_eq!(Settings::from_json(&s.to_json()), s);
         assert_eq!(Settings::from_json(&json!({"post_processing": "nope"})).post_processing, "enabled");
+        let mut pp = "enabled".to_string();
+        set_display_hdr(&mut pp, true);
+        assert_eq!(Settings::from_json(&json!({"post_processing": pp})).post_processing, "displayhdr");
+        set_display_hdr(&mut pp, false);
+        assert_eq!(pp, "ultra");
         assert!(needs_restart(&d, &s));
+
+        let stopped = Status { running: false, hdr_supported: true, ..Default::default() };
+        assert_eq!(display_hdr_status_hint("displayhdr", &stopped), None);
+        let active = Status {
+            running: true,
+            hdr_supported: true,
+            screens: vec![ScreenStatus { hdr: true, hdr_supported: true, ..Default::default() }],
+            ..Default::default()
+        };
+        assert_eq!(display_hdr_status_hint("ultra", &active), None);
+        assert_eq!(display_hdr_status_hint("displayhdr", &active), Some("Active on HDR output"));
+        let fallback_no_hdr_out = Status {
+            running: true,
+            hdr_supported: true,
+            screens: vec![ScreenStatus { hdr: false, hdr_supported: false, ..Default::default() }],
+            ..Default::default()
+        };
+        assert_eq!(display_hdr_status_hint("displayhdr", &fallback_no_hdr_out), Some("Using Ultra SDR fallback"));
+        let fallback_no_cm = Status { running: true, hdr_supported: false, ..Default::default() };
+        assert_eq!(display_hdr_status_hint("displayhdr", &fallback_no_cm), Some("Using Ultra SDR fallback"));
     }
 
     #[test]

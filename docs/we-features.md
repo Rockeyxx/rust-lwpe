@@ -2,7 +2,7 @@
 
 This list compares rust-lwpe with Wallpaper Engine 2.8.42 (its settings, its SceneScript API and the scenes in one Workshop library). It was last counted at v1.18.0.
 
-On `main` (after reflections): 58 features, 52 done, 3 partly done and 3 missing, so 92% is done and 8% is still to do. Most of the remaining gaps are optional 3D rendering effects.
+On `main` (after Batch 20): 58 features, 52 done, 4 partly done and 2 missing, so 93% is done and 7% is still to do. Most of the remaining gaps are optional 3D rendering effects.
 
 Each feature counts as 1 when it is done, as 0.5 when only part of it is done, and as 0 when it is missing. Not counted: Windows-only settings, the editor, browsing the Workshop (Steam does that), application wallpapers, Take screenshot and the wallpaper and lock screen image.
 
@@ -37,7 +37,7 @@ Each feature counts as 1 when it is done, as 0.5 when only part of it is done, a
 | Ambient occlusion (SSAO) | missing | |
 | Volumetric lighting | missing | |
 | Reflections | done | `_rt_MipMappedFrameBuffer` (full mip chain and `g_Texture*MipMapInfo`), `_rt_Reflection` planar mirror, `REFLECTION` combo and **Settings > Reflections** toggle; reflective skinned puppets with post-effects use scratch-space UVs, and reflections have not been compared with Wallpaper Engine yet |
-| HDR output to the screen | missing | |
+| HDR output to the screen | partly | HDR10 ST.2084 PQ swapchain output (`VK_COLOR_SPACE_HDR10_ST2084_EXT`, `A2B10G10R10_UNORM_PACK32` with FP16 fallback, `VK_EXT_hdr_metadata`), read-only `wp-color-management-v1` output queries, linear-light HDR fades and PQ-aware transitions, **Settings > Display HDR**, and automatic Ultra SDR fallback; end-to-end output on a live HDR Wayland compositor has not been verified yet |
 
 ## Wallpaper types and options
 

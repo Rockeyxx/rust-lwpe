@@ -9,9 +9,59 @@ layout(set = 0, binding = 1) uniform sampler2D u_next;
 
 layout(location = 0) in vec2 v_uv;
 layout(location = 2) in vec4 p;
+layout(location = 4) in vec2 v_hdr;
 layout(location = 0) out vec4 o;
 
 const float PI = 3.14159265;
+const float HDR_MAX = 65504.0;
+const float SDR_WHITE_NITS = 203.0;
+const float PQ_MAX_NITS = 10000.0;
+const float PQ_M1 = 2610.0 / 16384.0;
+const float PQ_M2 = 2523.0 / 4096.0 * 128.0;
+const float PQ_C1 = 3424.0 / 4096.0;
+const float PQ_C2 = 2413.0 / 4096.0 * 32.0;
+const float PQ_C3 = 2392.0 / 4096.0 * 32.0;
+
+// ITU-R BT.2087 linear Rec.709 <-> linear Rec.2020 (column-major).
+const mat3 REC709_TO_REC2020 = mat3(
+    vec3(0.6274040, 0.0690970, 0.0163916),
+    vec3(0.3292820, 0.9195400, 0.0880132),
+    vec3(0.0433136, 0.0113612, 0.8955950)
+);
+const mat3 REC2020_TO_REC709 = mat3(
+    vec3( 1.6604910, -0.1245505, -0.0181508),
+    vec3(-0.5876411,  1.1328999, -0.1005789),
+    vec3(-0.0728499, -0.0083494,  1.1187297)
+);
+
+vec3 clean_hdr(vec3 c) {
+    c = mix(c, vec3(0.0), isnan(c));
+    c = mix(c, vec3(0.0), lessThanEqual(c, vec3(0.0)));
+    c = mix(c, vec3(HDR_MAX), greaterThan(c, vec3(HDR_MAX)));
+    return c;
+}
+
+vec3 pq2020_to_ext_srgb(vec3 pq) {
+    vec3 x = clamp(clean_hdr(pq), 0.0, 1.0);
+    vec3 xp = pow(max(x, vec3(1e-30)), vec3(1.0 / PQ_M2));
+    vec3 num = max(xp - PQ_C1, vec3(0.0));
+    vec3 den = max(PQ_C2 - PQ_C3 * xp, vec3(1e-6));
+    vec3 ratio = num / den;
+    vec3 y = mix(vec3(0.0), pow(max(ratio, vec3(1e-30)), vec3(1.0 / PQ_M1)), greaterThan(ratio, vec3(0.0)));
+    y = mix(vec3(0.0), y, greaterThan(x, vec3(0.0)));
+    vec3 lin709 = clean_hdr(REC2020_TO_REC709 * (y * PQ_MAX_NITS)) / SDR_WHITE_NITS;
+    return mix(lin709 * 12.92, 1.055 * pow(max(lin709, vec3(0.0031308)), vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), lin709));
+}
+
+vec3 ext_srgb_to_pq2020(vec3 srgb) {
+    vec3 c = clean_hdr(srgb);
+    vec3 lin709 = mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), c));
+    vec3 nits2020 = clean_hdr(REC709_TO_REC2020 * (lin709 * SDR_WHITE_NITS));
+    vec3 y = clamp(nits2020 / PQ_MAX_NITS, 0.0, 1.0);
+    vec3 ym1 = pow(max(y, vec3(1e-30)), vec3(PQ_M1));
+    vec3 pq = pow((PQ_C1 + PQ_C2 * ym1) / (1.0 + PQ_C3 * ym1), vec3(PQ_M2));
+    return mix(vec3(0.0), pq, greaterThan(y, vec3(0.0)));
+}
 
 float hash12(vec2 q) {
     vec3 h = fract(vec3(q.xyx) * 0.1031);
@@ -48,8 +98,16 @@ float reveal(float n, float t, float w) {
     return smoothstep(n - w, n + w, mix(-w, 1.0 + w, t));
 }
 
-vec4 P(vec2 uv) { return texture(u_prev, uv); }
-vec4 N(vec2 uv) { return texture(u_next, uv); }
+vec4 P(vec2 uv) {
+    vec4 c = texture(u_prev, uv);
+    if (v_hdr.x > 0.5) c.rgb = pq2020_to_ext_srgb(c.rgb);
+    return c;
+}
+vec4 N(vec2 uv) {
+    vec4 c = texture(u_next, uv);
+    if (v_hdr.x > 0.5) c.rgb = pq2020_to_ext_srgb(c.rgb);
+    return c;
+}
 
 bool inside(vec2 uv) { return all(greaterThanEqual(uv, vec2(0.0))) && all(lessThanEqual(uv, vec2(1.0))); }
 
@@ -212,7 +270,8 @@ vec4 transition(int mode, vec2 uv, float t, float aspect, float seed) {
         vec4 c = t < 0.5 ? P(q) : N(q);
         float scan = 1.0 - 0.25 * a * step(0.5, fract(uv.y * float(textureSize(u_next, 0).y) * 0.5));
         float glow = 1.0 + 2.0 * smoothstep(0.3, 1.0, a);
-        return vec4(min(c.rgb * glow * scan, vec3(1.0)), c.a);
+        vec3 crt = c.rgb * glow * scan;
+        return vec4(v_hdr.x > 0.5 ? crt : min(crt, vec3(1.0)), c.a);
     }
     case 22: { // Radial wipe: a clock hand sweeps around from twelve o'clock
         vec2 d = (uv - 0.5) * vec2(aspect, 1.0) + vec2(1e-6, 0.0);
@@ -276,11 +335,14 @@ vec4 transition(int mode, vec2 uv, float t, float aspect, float seed) {
 void main() {
     float t = clamp(p.x, 0.0, 1.0);
     if (t <= 0.0) {
-        o = P(v_uv);
+        o = texture(u_prev, v_uv);
     } else if (t >= 1.0) {
-        o = N(v_uv);
+        o = texture(u_next, v_uv);
     } else {
         o = transition(int(p.y + 0.5), v_uv, t, max(p.z, 1e-3), p.w);
+        if (v_hdr.x > 0.5) {
+            o.rgb = ext_srgb_to_pq2020(o.rgb);
+        }
     }
     o.a = 1.0;
 }
