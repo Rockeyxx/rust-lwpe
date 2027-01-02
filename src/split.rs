@@ -443,6 +443,11 @@ pub struct Renumber {
     moved: Moved,
     /// The joined region whose wallpaper and mode stay.
     keep: usize,
+    /// During a grid shrink (`Moved::Resized`), `(surviving_dst, dropped_src)` pairs where `dst` followed
+    /// `src` (directly or through dropped regions) and therefore promotes `src`'s wallpaper, playlist, and mode.
+    promoted: Vec<(usize, usize)>,
+    /// During a grid shrink, maps each dropped region index to the surviving region index its followers re-point to.
+    dropped_target: Vec<(usize, usize)>,
 }
 
 impl Renumber {
@@ -450,12 +455,58 @@ impl Renumber {
     /// which key a region duplicates or extends.
     pub fn new(key: &str, output: &str, before: &Split, moved: Moved, follows: impl Fn(usize) -> Option<String>) -> Option<Self> {
         let regions = before.regions();
-        let mut new = Renumber { keys: owned_key_forms(key, output), regions, moved, keep: 0 };
+        let mut new = Renumber {
+            keys: owned_key_forms(key, output),
+            regions,
+            moved,
+            keep: 0,
+            promoted: Vec::new(),
+            dropped_target: Vec::new(),
+        };
         match moved {
             Moved::Kept => return None,
             Moved::Removed { count, .. } if regions <= 1 || count == 0 => return None,
             Moved::Resized { regions: next } if next <= 1 || regions <= 1 => return None,
-            Moved::Added { .. } | Moved::Resized { .. } => {}
+            Moved::Added { .. } => {}
+            Moved::Resized { regions: next } => {
+                if next < regions {
+                    for i in 0..next {
+                        let Some(first_of) = follows(i).and_then(|of| new.region(&of)) else { continue };
+                        if first_of < next {
+                            continue;
+                        }
+                        let mut chain = vec![first_of];
+                        let mut cur = first_of;
+                        let mut surviving_target = None;
+                        loop {
+                            match follows(cur).and_then(|of| new.region(&of)) {
+                                Some(n) if n < next => {
+                                    surviving_target = Some(n);
+                                    break;
+                                }
+                                Some(n) if !chain.contains(&n) => {
+                                    chain.push(n);
+                                    cur = n;
+                                }
+                                _ => break,
+                            }
+                        }
+                        let target = if let Some(s) = surviving_target {
+                            s
+                        } else if let Some(&(dst, _)) = new.promoted.iter().find(|&&(_, src)| src == cur) {
+                            dst
+                        } else {
+                            new.promoted.push((i, cur));
+                            i
+                        };
+                        for d in chain {
+                            if !new.dropped_target.iter().any(|&(k, _)| k == d) {
+                                new.dropped_target.push((d, target));
+                            }
+                        }
+                    }
+                }
+            }
             Moved::Removed { first, count } => {
                 let joined = first..first + count;
                 // One that shows another's wallpaper has none of its own to keep.
@@ -469,6 +520,11 @@ impl Renumber {
     /// The canonical key of the monitor being renumbered.
     pub fn monitor_key(&self) -> &str {
         &self.keys[0]
+    }
+
+    /// Surviving region keys that promoted a dropped source during a grid shrink.
+    pub fn promoted_keys(&self) -> impl Iterator<Item = String> + '_ {
+        self.promoted.iter().map(|&(dst, _)| self.key(dst))
     }
 
     /// Splitting an unsplit monitor into regions (`1 -> N`).
@@ -501,7 +557,15 @@ impl Renumber {
             Moved::Removed { first, count } if (first..first + count).contains(&index) => (index == self.keep).then_some(first),
             Moved::Removed { first, count } if index > first => Some(index + 1 - count),
             Moved::Added { region } if index > region => Some(index + 1),
-            Moved::Resized { regions } => (index < self.regions.min(regions)).then_some(index),
+            Moved::Resized { regions } => {
+                if let Some(&(dst, _)) = self.promoted.iter().find(|&&(_, src)| src == index) {
+                    return Some(dst);
+                }
+                if self.promoted.iter().any(|&(dst, _)| dst == index) {
+                    return None;
+                }
+                (index < self.regions.min(regions)).then_some(index)
+            }
             _ => Some(index),
         }
     }
@@ -515,11 +579,15 @@ impl Renumber {
         if self.joins_all() {
             return Some(self.keys[0].clone());
         }
-        let index = self.index(r);
-        Some(self.key(index.unwrap_or(match self.moved {
+        if let Some(index) = self.index(r) {
+            return Some(self.key(index));
+        }
+        Some(self.key(match self.moved {
             Moved::Removed { first, .. } => first,
+            Moved::Resized { regions } if r < self.regions.min(regions) => r,
+            Moved::Resized { .. } => self.dropped_target.iter().find(|&&(d, _)| d == r).map_or(0, |&(_, t)| t),
             _ => 0,
-        })))
+        }))
     }
 
     /// Takes each region's entry out with `remove` and returns them under their new keys.
@@ -583,6 +651,9 @@ impl Renumber {
         if self.joins_all() && !map.contains_key(&self.keys[0]) {
             map.insert(self.keys[0].clone(), json!({"mode": "own"}));
         }
+        for key in self.promoted_keys() {
+            map.entry(key).or_insert_with(|| json!({"mode": "own"}));
+        }
         for (key, entry) in map.iter_mut().filter_map(|(k, e)| Some((k, e.as_object_mut()?))) {
             let Some(of) = entry.get("of").and_then(Value::as_str).and_then(|of| self.rename(of)) else { continue };
             if of == *key {
@@ -622,6 +693,138 @@ pub fn owned_key_forms(key: &str, output: &str) -> Vec<String> {
     } else {
         vec![key.to_string(), format!("{key}{suffix}")]
     }
+}
+
+/// Returns the bare plain monitor key (without `" (<output>)"`) when `key` carries that connector suffix.
+pub fn plain_key_of<'a>(key: &'a str, output: &str) -> Option<&'a str> {
+    if output.is_empty() {
+        return None;
+    }
+    let suffix = format!(" ({output})");
+    key.strip_suffix(suffix.as_str()).filter(|p| !p.is_empty())
+}
+
+/// If `target` is `plain` or `plain#<1..=MAX_REGIONS>`, rewrites its monitor prefix to `replacement`.
+pub fn rewrite_plain_ref(target: &str, plain: &str, replacement: &str) -> Option<String> {
+    if target == plain {
+        return Some(replacement.to_string());
+    }
+    let rest = target.strip_prefix(plain)?.strip_prefix('#')?;
+    let n: usize = rest.parse().ok()?;
+    (1..=MAX_REGIONS).contains(&n).then(|| format!("{replacement}#{n}"))
+}
+
+/// Returns which connected twin in `twins` owns `key` (as either `<twin>` or `<twin>#<1..=MAX_REGIONS>`).
+pub fn owner_twin<'a>(key: &str, twins: &'a [String]) -> Option<&'a str> {
+    twins.iter().find_map(|twin| {
+        if key == twin {
+            return Some(twin.as_str());
+        }
+        let rest = key.strip_prefix(twin.as_str())?.strip_prefix('#')?;
+        let n: usize = rest.parse().ok()?;
+        (1..=MAX_REGIONS).contains(&n).then_some(twin.as_str())
+    })
+}
+
+/// Copies plain monitor (`plain` and, when `include_regions`, `plain#1..#MAX_REGIONS`) entries onto
+/// each connected twin key in `twins` that does not already have its own entry, then removes the plain keys.
+/// Returns whether `map` changed.
+pub fn materialize_plain_map<T: Clone>(map: &mut HashMap<String, T>, plain: &str, twins: &[String], include_regions: bool) -> bool {
+    if twins.is_empty() || twins.iter().all(|t| t == plain) {
+        return false;
+    }
+    let mut changed = false;
+    if let Some(val) = map.remove(plain) {
+        changed = true;
+        for twin in twins {
+            if twin != plain {
+                map.entry(twin.clone()).or_insert_with(|| val.clone());
+            }
+        }
+    }
+    if include_regions {
+        for n in 1..=MAX_REGIONS {
+            let plain_region = format!("{plain}#{n}");
+            if let Some(val) = map.remove(&plain_region) {
+                changed = true;
+                for twin in twins {
+                    if twin != plain {
+                        map.entry(format!("{twin}#{n}")).or_insert_with(|| val.clone());
+                    }
+                }
+            }
+        }
+    }
+    changed
+}
+
+fn rewrite_json_of(entry: &mut Value, plain: &str, replacement: &str) -> bool {
+    let Some(obj) = entry.as_object_mut() else { return false };
+    if let Some(of) = obj.get("of").and_then(Value::as_str)
+        && let Some(new_of) = rewrite_plain_ref(of, plain, replacement)
+    {
+        obj.insert("of".into(), json!(new_of));
+        return true;
+    }
+    false
+}
+
+/// Copies plain monitor (`plain` and `plain#1..#MAX_REGIONS`) display entries (including `"split"`)
+/// onto every connected twin in `twins` that does not already have its own entry or split, rewrites
+/// `"of"` references so each twin stays self-consistent and external followers do not dangle, and
+/// removes the materialized plain entries. Returns whether `displays` changed.
+pub fn materialize_plain_displays(displays: &mut Value, plain: &str, twins: &[String]) -> bool {
+    let Some(fallback_twin) = twins.iter().find(|t| t.as_str() != plain).map(String::as_str) else {
+        return false;
+    };
+    let Some(map) = displays.as_object_mut() else {
+        return false;
+    };
+    let mut changed = false;
+    if let Some(plain_entry) = map.remove(plain) {
+        changed = true;
+        let plain_split = plain_entry.get("split").and_then(Split::from_json);
+        for twin in twins {
+            if twin == plain {
+                continue;
+            }
+            if let Some(existing) = map.get_mut(twin).and_then(Value::as_object_mut) {
+                if existing.get("split").and_then(Split::from_json).is_none()
+                    && let Some(split) = &plain_split
+                {
+                    existing.insert("split".into(), split.to_json());
+                }
+            } else {
+                let mut copy = plain_entry.clone();
+                rewrite_json_of(&mut copy, plain, twin);
+                map.insert(twin.clone(), copy);
+            }
+        }
+    }
+    for n in 1..=MAX_REGIONS {
+        let plain_region = format!("{plain}#{n}");
+        if let Some(plain_entry) = map.remove(&plain_region) {
+            changed = true;
+            for twin in twins {
+                if twin == plain {
+                    continue;
+                }
+                let twin_region = format!("{twin}#{n}");
+                if !map.contains_key(&twin_region) {
+                    let mut copy = plain_entry.clone();
+                    rewrite_json_of(&mut copy, plain, twin);
+                    map.insert(twin_region, copy);
+                }
+            }
+        }
+    }
+    for (key, entry) in map.iter_mut() {
+        let replacement = owner_twin(key, twins).unwrap_or(fallback_twin);
+        if rewrite_json_of(entry, plain, replacement) {
+            changed = true;
+        }
+    }
+    changed
 }
 
 /// Reads the saved split for monitor `(key, output)` from `displays` JSON using the daemon's lookup order.
@@ -1103,5 +1306,100 @@ mod tests {
         assert_eq!(saved, HashMap::from([("M#1".into(), "a".into()), ("N#3".into(), "keep".into())]));
         r_on.displays(&mut d);
         assert_eq!(d, json!({"M#1": {"mode": "own"}, "N": {"mode": "duplicate", "of": "M#1"}}));
+    }
+
+    #[test]
+    fn grid_shrink_promotes_dropped_source_onto_surviving_follower() {
+        let g22 = Split::Grid { cols: 2, rows: 2 };
+        let g21 = Split::Grid { cols: 2, rows: 1 };
+        let (_, moved) = g22.edit(&Target::Monitor, &Edit::Set(g21)).unwrap();
+
+        // #1 duplicates #3 (dropped); #3 has wallpaper/playlist/mute. Shrinking promotes #3 onto #1.
+        let r = Renumber::new("M", "DP-1", &g22, moved, |i| (i == 0).then(|| "M#3".into())).unwrap();
+        let mut saved: HashMap<String, String> = [("M#1", "stale"), ("M#2", "w2"), ("M#3", "w3"), ("M#4", "w4")]
+            .into_iter()
+            .map(|(k, v)| (k.into(), v.into()))
+            .collect();
+        let mut playlists: HashMap<String, String> = [("M#3", "pl3")].into_iter().map(|(k, v)| (k.into(), v.into())).collect();
+        let mut muted: HashMap<String, bool> = [("M#3", true)].into_iter().map(|(k, v)| (k.into(), v)).collect();
+        let mut flips: HashMap<String, bool> = [("M#1", true)].into_iter().map(|(k, v)| (k.into(), v)).collect();
+        r.entries(&mut saved);
+        r.entries(&mut playlists);
+        r.entries(&mut muted);
+        r.entries(&mut flips);
+        assert_eq!(saved, HashMap::from([("M#1".into(), "w3".into()), ("M#2".into(), "w2".into())]));
+        assert_eq!(playlists, HashMap::from([("M#1".into(), "pl3".into())]));
+        assert_eq!(muted, HashMap::from([("M#1".into(), true)]));
+        assert!(flips.is_empty());
+
+        let mut d = json!({
+            "M": {"mode": "own", "split": g22.to_json()},
+            "M#1": {"mode": "duplicate", "of": "M#3", "flip": true},
+            "M#3": {"mode": "own", "muted": true},
+            "N": {"mode": "extend", "of": "M#3"}
+        });
+        r.displays(&mut d);
+        assert_eq!(d, json!({
+            "M": {"mode": "own", "split": g22.to_json()},
+            "M#1": {"mode": "own", "muted": true},
+            "N": {"mode": "extend", "of": "M#1"}
+        }));
+
+        // When #3 had no explicit displays entry (default Own), #1 still collapses to explicit Own without flip.
+        let mut d_implicit = json!({
+            "M#1": {"mode": "duplicate", "of": "M#3", "flip": true},
+        });
+        r.displays(&mut d_implicit);
+        assert_eq!(d_implicit, json!({"M#1": {"mode": "own"}}));
+
+        // When both #1 and #2 follow #3, #3 promotes to #1 and #2 stays a follower pointing to #1.
+        let r_both = Renumber::new("M", "DP-1", &g22, moved, |i| (i == 0 || i == 1).then(|| "M#3".into())).unwrap();
+        let mut d_both = json!({
+            "M#1": {"mode": "duplicate", "of": "M#3", "flip": true},
+            "M#2": {"mode": "extend", "of": "M#3"},
+            "M#3": {"mode": "own", "muted": true}
+        });
+        r_both.displays(&mut d_both);
+        assert_eq!(d_both, json!({
+            "M#1": {"mode": "own", "muted": true},
+            "M#2": {"mode": "extend", "of": "M#1"}
+        }));
+
+        // Chain #1 -> #3 -> #4 promotes #4 onto #1; #2 -> #4 while #1 is Own promotes #4 onto #2.
+        let r_chain = Renumber::new("M", "DP-1", &g22, moved, |i| match i {
+            0 => Some("M#3".into()),
+            2 => Some("M#4".into()),
+            _ => None,
+        })
+        .unwrap();
+        let mut s_chain: HashMap<String, String> = [("M#2", "w2"), ("M#4", "w4")].into_iter().map(|(k, v)| (k.into(), v.into())).collect();
+        r_chain.entries(&mut s_chain);
+        assert_eq!(s_chain, HashMap::from([("M#1".into(), "w4".into()), ("M#2".into(), "w2".into())]));
+        assert_eq!(r_chain.rename("M#3"), Some("M#1".into()));
+        assert_eq!(r_chain.rename("M#4"), Some("M#1".into()));
+    }
+
+    #[test]
+    fn materialize_plain_displays_copies_to_all_twins_and_rewrites_references() {
+        let grid = Split::Grid { cols: 2, rows: 1 };
+        let twins = vec!["Acme UW (DP-1)".to_string(), "Acme UW (DP-2)".to_string()];
+        let mut d = json!({
+            "Acme UW": {"mode": "own", "split": grid.to_json()},
+            "Acme UW#1": {"mode": "duplicate", "of": "Acme UW#2", "flip": true},
+            "Acme UW#2": {"mode": "own", "muted": true},
+            "Dell B": {"mode": "extend", "of": "Acme UW#2"}
+        });
+        assert!(materialize_plain_displays(&mut d, "Acme UW", &twins));
+        assert_eq!(d, json!({
+            "Acme UW (DP-1)": {"mode": "own", "split": grid.to_json()},
+            "Acme UW (DP-1)#1": {"mode": "duplicate", "of": "Acme UW (DP-1)#2", "flip": true},
+            "Acme UW (DP-1)#2": {"mode": "own", "muted": true},
+            "Acme UW (DP-2)": {"mode": "own", "split": grid.to_json()},
+            "Acme UW (DP-2)#1": {"mode": "duplicate", "of": "Acme UW (DP-2)#2", "flip": true},
+            "Acme UW (DP-2)#2": {"mode": "own", "muted": true},
+            "Dell B": {"mode": "extend", "of": "Acme UW (DP-1)#2"}
+        }));
+        // Second call is a no-op once plain keys are materialized.
+        assert!(!materialize_plain_displays(&mut d, "Acme UW", &twins));
     }
 }

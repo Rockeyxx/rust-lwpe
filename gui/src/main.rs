@@ -2826,7 +2826,7 @@ impl App {
             });
         }
         if let Some((target, edit)) = edit {
-            match model::edit_display_split(&mut self.settings.displays, s, &target, &edit) {
+            match model::edit_display_split(&mut self.settings.displays, s, &self.status.screens, &target, &edit) {
                 Ok(()) if self.status.running && self.pending.is_none() => cmds.push(split_args(&split_target(name, &target), &edit)),
                 Ok(()) => {}
                 Err(e) => self.message = e,
@@ -3927,7 +3927,7 @@ esac
 
         // Simulate adding a split line to DP-1#1 (shifting Acme UW#2 -> Acme UW#3) while screens is still the stale pre-edit snapshot.
         let s0 = app.status.screens[0].clone();
-        model::edit_display_split(&mut app.settings.displays, &s0, &Target::Region(0), &Edit::Add(Direction::Horizontal, 0.5)).unwrap();
+        model::edit_display_split(&mut app.settings.displays, &s0, &app.status.screens, &Target::Region(0), &Edit::Add(Direction::Horizontal, 0.5)).unwrap();
         assert_eq!(app.settings.displays["Acme B"]["of"], "Acme UW#3");
         let (_tx, rx) = std::sync::mpsc::channel();
         app.pending = Some(rx);

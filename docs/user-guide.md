@@ -240,7 +240,7 @@ rust-lwpe split DP-1#3 remove     # remove it again
 
 A position is a fraction (`0.05` to `0.95`) or a percentage (`5%` to `95%`) of the region that the line divides. `move` and `remove` act on the line that made the region you name, or on the monitor's first line if you name the monitor. To reach a line between those, give the sides that lead to it, `L` for left or top and `R` for right or bottom: `DP-1/R` is the line that divides the right side of `DP-1`. A cell of an equal grid can be divided too, and its lines moved.
 
-Regions are numbered from the first side of each line to the second, which is row by row in a grid. Adding or removing a line changes the numbers after it. Wallpapers, playlists, modes and mutes move along, so the other regions keep what they show. Joined regions keep the first one's wallpaper, unless that one showed another's. A monitor can have up to 16 regions, with up to 8 lines around each.
+Regions are numbered from the first side of each line to the second, which is row by row in a grid. Adding or removing a line changes the numbers after it. Wallpapers, playlists, modes and mutes move along, so the other regions keep what they show. Joined regions keep the first one's wallpaper, unless that one showed another's. Turning a split off or shrinking a grid clears the removed regions' saved wallpapers, playlists, and modes. A monitor can have up to 16 regions, with up to 8 lines around each.
 
 **Extend** works across regions as it does across monitors. For a web wallpaper, the regions have to be on one monitor and form a rectangle; a single browser helper then shows the page over all of them.
 

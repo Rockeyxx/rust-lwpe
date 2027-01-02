@@ -6,7 +6,7 @@ use crate::ctl::{Action, ApplicationRule, LoadTarget, RuleAction, Rules};
 use crate::playlist::{self, DayNightPeriod, DayNightSource, Playlist};
 use crate::script::SoundCmd;
 use crate::screens::{self, Group, Mode, Region, ScreenInfo};
-use crate::split::{Edit, Renumber, Split, Target};
+use crate::split::{self, Edit, Renumber, Split, Target};
 use crate::tex::TextureResolution;
 use crate::vk::{Gpu, Msaa, R, Swapchain, Texture, VramUsage};
 use crate::wl::{LayerLevel, Surface, Wl};
@@ -564,6 +564,8 @@ pub struct Engine {
 pub struct SplitChange {
     pub key: String,
     pub output: String,
+    /// Connected twin monitor keys sharing the same plain key (non-empty when `key` carries a connector suffix).
+    pub twins: Vec<String>,
     pub split: Split,
     /// How what is saved for its regions moves.
     pub renumber: Option<Renumber>,
@@ -716,12 +718,96 @@ fn group_is_muted(global: bool, anchor_muted: bool, member_mutes: &[bool]) -> bo
 }
 
 fn apply_split_map(splits: &mut HashMap<String, Split>, phys_key: &str, info: &ScreenInfo, split: Split) {
-    remove_aliases(splits, phys_key, info);
+    for alias in split::owned_key_forms(phys_key, &info.name) {
+        if alias != phys_key {
+            splits.remove(&alias);
+        }
+    }
     if split.is_active() {
         splits.insert(phys_key.to_string(), split);
     } else {
         splits.remove(phys_key);
     }
+}
+
+/// Copies plain monitor state (`plain` and `plain#1..#N`) onto each connected twin in `twins` that does
+/// not already have its own entry, rewrites `"of"` references so twins stay self-consistent and external
+/// followers do not dangle, and removes the plain entries. Returns whether `saved` or `playlists` changed.
+#[allow(clippy::too_many_arguments)]
+fn materialize_plain_state(
+    plain: &str,
+    twins: &[String],
+    splits: &mut HashMap<String, Split>,
+    saved: &mut HashMap<String, String>,
+    playlists: &mut HashMap<String, String>,
+    displays: &mut HashMap<String, Mode>,
+    flips: &mut HashMap<String, bool>,
+    muted_screens: &mut HashMap<String, bool>,
+    logon_done: &mut HashSet<(String, String)>,
+) -> bool {
+    let Some(fallback_twin) = twins.iter().find(|t| t.as_str() != plain).map(String::as_str) else {
+        return false;
+    };
+    split::materialize_plain_map(splits, plain, twins, false);
+    let saved_changed = split::materialize_plain_map(saved, plain, twins, true);
+    let pl_changed = split::materialize_plain_map(playlists, plain, twins, true);
+    split::materialize_plain_map(flips, plain, twins, true);
+    split::materialize_plain_map(muted_screens, plain, twins, true);
+
+    let rewrite_mode = |mode: &mut Mode, replacement: &str| {
+        if let Mode::Duplicate(of) | Mode::Extend(of) = mode
+            && let Some(new_of) = split::rewrite_plain_ref(of, plain, replacement)
+        {
+            *of = new_of;
+        }
+    };
+    if let Some(plain_mode) = displays.remove(plain) {
+        for twin in twins {
+            if twin != plain {
+                displays.entry(twin.clone()).or_insert_with(|| {
+                    let mut copy = plain_mode.clone();
+                    rewrite_mode(&mut copy, twin);
+                    copy
+                });
+            }
+        }
+    }
+    for n in 1..=split::MAX_REGIONS {
+        let plain_region = format!("{plain}#{n}");
+        if let Some(plain_mode) = displays.remove(&plain_region) {
+            for twin in twins {
+                if twin != plain {
+                    displays.entry(format!("{twin}#{n}")).or_insert_with(|| {
+                        let mut copy = plain_mode.clone();
+                        rewrite_mode(&mut copy, twin);
+                        copy
+                    });
+                }
+            }
+        }
+    }
+    for (key, mode) in displays.iter_mut() {
+        let replacement = split::owner_twin(key, twins).unwrap_or(fallback_twin);
+        rewrite_mode(mode, replacement);
+    }
+
+    let plain_logon: Vec<(String, String)> = logon_done
+        .iter()
+        .filter(|(k, _)| split::rewrite_plain_ref(k, plain, plain).is_some())
+        .cloned()
+        .collect();
+    for (k, list) in plain_logon {
+        logon_done.remove(&(k.clone(), list.clone()));
+        for twin in twins {
+            if twin != plain
+                && let Some(new_k) = split::rewrite_plain_ref(&k, plain, twin)
+            {
+                logon_done.insert((new_k, list.clone()));
+            }
+        }
+    }
+
+    saved_changed || pl_changed
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -744,6 +830,9 @@ fn renumber_state(
     if r.joins_all() && !displays.contains_key(r.monitor_key()) {
         displays.insert(r.monitor_key().to_string(), Mode::Own);
     }
+    for key in r.promoted_keys() {
+        displays.entry(key).or_insert(Mode::Own);
+    }
     for (key, mode) in displays.iter_mut() {
         if let Mode::Duplicate(of) | Mode::Extend(of) = mode
             && let Some(new) = r.rename(of)
@@ -763,16 +852,6 @@ fn renumber_state(
 /// A web wallpaper without helpers has nothing to render: `composite_output` draws its screens black.
 fn should_render_picture(has_picture: bool, has_wallpaper: bool, web: bool) -> bool {
     !web && (!has_picture || has_wallpaper)
-}
-
-fn remove_aliases<T>(map: &mut HashMap<String, T>, key: &str, s: &ScreenInfo) {
-    let plain = screens::plain_key(s);
-    let suffixed = format!("{plain} ({})", s.name);
-    for alias in [plain, suffixed] {
-        if alias != key {
-            map.remove(&alias);
-        }
-    }
 }
 
 fn effective_action(action: Action, manual_paused: bool, vram_paused: bool) -> Action {
@@ -2333,9 +2412,32 @@ impl Engine {
                 .and_then(|(name, at)| Some((phys.iter().position(|s| s.name == name)?, at)))
                 .ok_or_else(|| format!("screen {target} not connected (have {:?})", phys.iter().map(|s| s.name.as_str()).collect::<Vec<_>>()))?,
         };
-        let (info, key) = (&phys[idx], screens::keys(&phys).swap_remove(idx));
+        let phys_keys = screens::keys(&phys);
+        let (info, key) = (&phys[idx], phys_keys[idx].clone());
         let before = screens::lookup(&self.splits, &key, info).cloned().unwrap_or_default();
         let (split, moved) = before.edit(&at, edit).map_err(|e| format!("cannot split {target}: {e}"))?;
+        let (twins, materialized_state) = if let Some(plain) = split::plain_key_of(&key, &info.name) {
+            let twins: Vec<String> = phys
+                .iter()
+                .zip(&phys_keys)
+                .filter(|(s, k)| split::plain_key_of(k, &s.name) == Some(plain))
+                .map(|(_, k)| k.clone())
+                .collect();
+            let changed = materialize_plain_state(
+                plain,
+                &twins,
+                &mut self.splits,
+                &mut self.saved,
+                &mut self.playlists,
+                &mut self.displays,
+                &mut self.flips,
+                &mut self.muted_screens,
+                &mut self.logon_done,
+            );
+            (twins, changed)
+        } else {
+            (Vec::new(), false)
+        };
         let renumber = Renumber::new(&key, &info.name, &before, moved, |i| {
             let r = self.regions.iter().find(|r| r.output_id == info.id && r.index == i)?;
             match r.lookup_in(&self.displays)? {
@@ -2343,40 +2445,14 @@ impl Engine {
                 Mode::Duplicate(of) | Mode::Extend(of) => Some(of.clone()),
             }
         });
-        let mut state_changed = renumber.is_some();
+        let state_changed = materialized_state || renumber.is_some();
         if let Some(r) = &renumber {
             self.renumber_regions(info.id, r);
-        }
-        if !before.is_active() && split.is_active() {
-            let r1_key = format!("{key}#1");
-            for map in [&mut self.saved, &mut self.playlists] {
-                if !map.contains_key(&r1_key)
-                    && let Some(v) = screens::lookup(map, &key, info).cloned()
-                {
-                    map.insert(r1_key.clone(), v);
-                    state_changed = true;
-                }
-            }
-            if !self.muted_screens.contains_key(&r1_key)
-                && let Some(&v) = screens::lookup(&self.muted_screens, &key, info)
-            {
-                self.muted_screens.insert(r1_key.clone(), v);
-            }
-            if !self.displays.contains_key(&r1_key)
-                && let Some(v) = screens::lookup(&self.displays, &key, info).cloned()
-            {
-                self.displays.insert(r1_key.clone(), v);
-            }
-            if !self.flips.contains_key(&r1_key)
-                && let Some(&v) = screens::lookup(&self.flips, &key, info)
-            {
-                self.flips.insert(r1_key.clone(), v);
-            }
         }
         apply_split_map(&mut self.splits, &key, info, split.clone());
         let output = info.name.clone();
         self.regroup()?;
-        Ok(SplitChange { key, output, split, renumber, state_changed })
+        Ok(SplitChange { key, output, twins, split, renumber, state_changed })
     }
 
     /// Give the regions of `output` their new numbers. They keep their ids, so what they show plays on.
@@ -3860,6 +3936,15 @@ mod tests {
         apply_split_map(&mut splits, "Acme UW", &info, Split::unsplit());
         assert!(splits.is_empty());
 
+        // Defense-in-depth: editing a suffixed twin key via apply_split_map must not delete bare plain "Acme UW".
+        let mut twin_splits = HashMap::from([
+            ("Acme UW".to_string(), Split::Grid { cols: 2, rows: 1 }),
+            ("Acme UW (DP-1)".to_string(), Split::Grid { cols: 2, rows: 1 }),
+        ]);
+        apply_split_map(&mut twin_splits, "Acme UW (DP-1)", &info, Split::Grid { cols: 3, rows: 1 });
+        assert_eq!(twin_splits.get("Acme UW"), Some(&Split::Grid { cols: 2, rows: 1 }));
+        assert_eq!(twin_splits.get("Acme UW (DP-1)"), Some(&Split::Grid { cols: 3, rows: 1 }));
+
         assert!(should_render_picture(false, false, false));
         assert!(should_render_picture(true, true, false));
         assert!(!should_render_picture(true, false, false));
@@ -3939,6 +4024,100 @@ mod tests {
         assert!(f_shrink.is_empty());
         assert_eq!(m_shrink, HashMap::from([("Acme UW#2".into(), true)]));
         assert_eq!(rids, HashMap::from([((1, 0), 100), ((1, 1), 101)]));
+
+        // Grid shrink 2x2 -> 2x1 where #1 follows #3 promotes #3's wallpaper, playlist, mute, logon_done, and region_id onto #1.
+        let mut s_p = HashMap::from([("Acme UW#2".into(), "w2".into()), ("Acme UW#3".into(), "w3".into()), ("Acme UW#4".into(), "w4".into())]);
+        let mut pl_p = HashMap::from([("Acme UW#3".into(), "Night".into())]);
+        let mut d_p = HashMap::from([
+            ("Acme UW#1".into(), Mode::Duplicate("Acme UW#3".into())),
+            ("Acme UW#3".into(), Mode::Own),
+            ("Acme B".into(), Mode::Extend("Acme UW#3".into())),
+        ]);
+        let mut f_p = HashMap::from([("Acme UW#1".into(), true)]);
+        let mut m_p = HashMap::from([("Acme UW#3".into(), true)]);
+        let mut l_p = HashSet::from([("Acme UW#3".into(), "Night".into())]);
+        let mut rids_p = HashMap::from([((1, 0), 100), ((1, 1), 101), ((1, 2), 102), ((1, 3), 103)]);
+        let r_promote = Renumber::new("Acme UW", "DP-1", &grid22, crate::split::Moved::Resized { regions: 2 }, |i| (i == 0).then(|| "Acme UW#3".into())).unwrap();
+        renumber_state(1, &r_promote, &mut s_p, &mut pl_p, &mut d_p, &mut f_p, &mut m_p, &mut l_p, &mut rids_p);
+        assert_eq!(s_p, HashMap::from([("Acme UW#1".into(), "w3".into()), ("Acme UW#2".into(), "w2".into())]));
+        assert_eq!(pl_p, HashMap::from([("Acme UW#1".into(), "Night".into())]));
+        assert_eq!(d_p, HashMap::from([("Acme UW#1".into(), Mode::Own), ("Acme B".into(), Mode::Extend("Acme UW#1".into()))]));
+        assert!(f_p.is_empty());
+        assert_eq!(m_p, HashMap::from([("Acme UW#1".into(), true)]));
+        assert_eq!(l_p, HashSet::from([("Acme UW#1".into(), "Night".into())]));
+        assert_eq!(rids_p, HashMap::from([((1, 0), 102), ((1, 1), 101)]));
+    }
+
+    #[test]
+    fn twin_plain_split_materializes_on_dp1_off_and_add_line() {
+        let grid2 = Split::Grid { cols: 2, rows: 1 };
+        let dp1 = ScreenInfo { id: 1, name: "DP-1".into(), make: "Acme".into(), model: "UW".into(), pos: [0, 0], size: [3440, 1440] };
+        let twins = vec!["Acme UW (DP-1)".to_string(), "Acme UW (DP-2)".to_string()];
+
+        // Scenario 1: Plain "Acme UW" has 2x1 split; turn DP-1 Off.
+        let mut splits = HashMap::from([("Acme UW".into(), grid2.clone())]);
+        let mut saved = HashMap::from([("Acme UW#1".into(), "wp1".into()), ("Acme UW#2".into(), "wp2".into())]);
+        let mut playlists = HashMap::from([("Acme UW#1".into(), "pl1".into())]);
+        let mut displays = HashMap::from([("Acme UW#1".into(), Mode::Own), ("Acme UW#2".into(), Mode::Own)]);
+        let mut flips = HashMap::new();
+        let mut muted = HashMap::from([("Acme UW#1".into(), true)]);
+        let mut logon = HashSet::from([("Acme UW#1".into(), "pl1".into())]);
+        let mut rids = HashMap::from([((1, 0), 100), ((1, 1), 101), ((2, 0), 200), ((2, 1), 201)]);
+
+        assert!(materialize_plain_state("Acme UW", &twins, &mut splits, &mut saved, &mut playlists, &mut displays, &mut flips, &mut muted, &mut logon));
+        let (next, moved) = grid2.edit(&crate::split::Target::Monitor, &crate::split::Edit::Set(Split::unsplit())).unwrap();
+        let r_off = Renumber::new("Acme UW (DP-1)", "DP-1", &grid2, moved, |_| None).unwrap();
+        renumber_state(1, &r_off, &mut saved, &mut playlists, &mut displays, &mut flips, &mut muted, &mut logon, &mut rids);
+        apply_split_map(&mut splits, "Acme UW (DP-1)", &dp1, next);
+
+        assert_eq!(splits, HashMap::from([("Acme UW (DP-2)".into(), grid2.clone())]));
+        assert_eq!(saved.get("Acme UW (DP-1)").map(String::as_str), Some("wp1"));
+        assert_eq!(saved.get("Acme UW (DP-1)#1"), None);
+        assert_eq!(saved.get("Acme UW (DP-1)#2"), None);
+        assert_eq!(saved.get("Acme UW (DP-2)#1").map(String::as_str), Some("wp1"));
+        assert_eq!(saved.get("Acme UW (DP-2)#2").map(String::as_str), Some("wp2"));
+        assert_eq!(saved.get("Acme UW#1"), None);
+        assert_eq!(playlists.get("Acme UW (DP-1)").map(String::as_str), Some("pl1"));
+        assert_eq!(playlists.get("Acme UW (DP-2)#1").map(String::as_str), Some("pl1"));
+        assert_eq!(muted.get("Acme UW (DP-1)"), Some(&true));
+        assert_eq!(muted.get("Acme UW (DP-2)#1"), Some(&true));
+        assert!(logon.contains(&("Acme UW (DP-1)".into(), "pl1".into())));
+        assert!(logon.contains(&("Acme UW (DP-2)#1".into(), "pl1".into())));
+
+        // Scenario 2: Plain "Acme UW" has 2x1 split; add line at DP-1#1.
+        let mut splits2 = HashMap::from([("Acme UW".into(), grid2.clone())]);
+        let mut saved2 = HashMap::from([("Acme UW#1".into(), "wp1".into()), ("Acme UW#2".into(), "wp2".into())]);
+        let mut playlists2 = HashMap::from([("Acme UW#2".into(), "pl2".into())]);
+        let mut displays2 = HashMap::from([
+            ("Acme UW#1".into(), Mode::Duplicate("Acme UW#2".into())),
+            ("Acme UW#2".into(), Mode::Own),
+            ("Dell B".into(), Mode::Extend("Acme UW#2".into())),
+        ]);
+        let mut flips2 = HashMap::from([("Acme UW#1".into(), true)]);
+        let mut muted2 = HashMap::from([("Acme UW#2".into(), true)]);
+        let mut logon2 = HashSet::new();
+        let mut rids2 = HashMap::from([((1, 0), 100), ((1, 1), 101), ((2, 0), 200), ((2, 1), 201)]);
+
+        assert!(materialize_plain_state("Acme UW", &twins, &mut splits2, &mut saved2, &mut playlists2, &mut displays2, &mut flips2, &mut muted2, &mut logon2));
+        let (next2, moved2) = grid2.edit(&crate::split::Target::Region(0), &crate::split::Edit::Add(crate::split::Direction::Horizontal, 0.5)).unwrap();
+        let r_add = Renumber::new("Acme UW (DP-1)", "DP-1", &grid2, moved2, |_| None).unwrap();
+        renumber_state(1, &r_add, &mut saved2, &mut playlists2, &mut displays2, &mut flips2, &mut muted2, &mut logon2, &mut rids2);
+        apply_split_map(&mut splits2, "Acme UW (DP-1)", &dp1, next2.clone());
+
+        assert_eq!(splits2.get("Acme UW (DP-1)"), Some(&next2));
+        assert_eq!(splits2.get("Acme UW (DP-2)"), Some(&grid2));
+        assert!(!splits2.contains_key("Acme UW"));
+        assert_eq!(saved2.get("Acme UW (DP-1)#1").map(String::as_str), Some("wp1"));
+        assert_eq!(saved2.get("Acme UW (DP-1)#2"), None);
+        assert_eq!(saved2.get("Acme UW (DP-1)#3").map(String::as_str), Some("wp2"));
+        assert_eq!(saved2.get("Acme UW (DP-2)#1").map(String::as_str), Some("wp1"));
+        assert_eq!(saved2.get("Acme UW (DP-2)#2").map(String::as_str), Some("wp2"));
+        assert_eq!(saved2.get("Acme UW#2"), None);
+        assert_eq!(displays2.get("Acme UW (DP-1)#1"), Some(&Mode::Duplicate("Acme UW (DP-1)#3".into())));
+        assert_eq!(displays2.get("Acme UW (DP-2)#1"), Some(&Mode::Duplicate("Acme UW (DP-2)#2".into())));
+        assert_eq!(displays2.get("Dell B"), Some(&Mode::Extend("Acme UW (DP-1)#3".into())));
+        assert_eq!(playlists2.get("Acme UW (DP-1)#3").map(String::as_str), Some("pl2"));
+        assert_eq!(muted2.get("Acme UW (DP-1)#3"), Some(&true));
     }
 
     #[test]

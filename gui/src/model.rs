@@ -152,10 +152,32 @@ pub fn physical_name(s: &ScreenStatus) -> &str {
     if s.physical_name.is_empty() { &s.name } else { &s.physical_name }
 }
 
+/// Connected twin physical monitor keys sharing the same plain key as `s` (in `screens` order).
+pub fn twin_keys(screens: &[ScreenStatus], s: &ScreenStatus) -> Vec<String> {
+    let (key, name) = (physical_key(s), physical_name(s));
+    let Some(plain) = split::plain_key_of(key, name) else {
+        return vec![key.to_string()];
+    };
+    let mut out: Vec<String> = Vec::new();
+    for other in screens {
+        let (ok, on) = (physical_key(other), physical_name(other));
+        if split::plain_key_of(ok, on) == Some(plain) && !out.iter().any(|k| k == ok) {
+            out.push(ok.to_string());
+        }
+    }
+    if !out.iter().any(|k| k == key) {
+        out.insert(0, key.to_string());
+    }
+    out
+}
+
 /// Edits the split of the monitor that `s` is on, and moves its regions' entries to their new numbers as the daemon does.
-pub fn edit_display_split(displays: &mut Value, s: &ScreenStatus, target: &Target, edit: &Edit) -> Result<(), String> {
+pub fn edit_display_split(displays: &mut Value, s: &ScreenStatus, screens: &[ScreenStatus], target: &Target, edit: &Edit) -> Result<(), String> {
     let (key, name, before) = (physical_key(s), physical_name(s), display_split(displays, s));
     let (split, moved) = before.edit(target, edit)?;
+    if let Some(plain) = split::plain_key_of(key, name) {
+        split::materialize_plain_displays(displays, plain, &twin_keys(screens, s));
+    }
     let forms = split::lookup_key_forms(key, name);
     let follows = |i: usize| {
         forms
@@ -1428,12 +1450,12 @@ mod tests {
         assert_eq!(s.screens[0].region, Some(1));
         let mut d = Value::Null;
         assert_eq!(display_split(&d, &s.screens[0]), Split::Grid { cols: 2, rows: 1 });
-        edit_display_split(&mut d, &s.screens[0], &Target::Monitor, &Edit::Set(Split::Grid { cols: 3, rows: 1 })).unwrap();
+        edit_display_split(&mut d, &s.screens[0], &s.screens, &Target::Monitor, &Edit::Set(Split::Grid { cols: 3, rows: 1 })).unwrap();
         assert_eq!(d["Acme UW"], json!({"mode": "own", "split": {"cols": 3, "rows": 1}}));
         assert_eq!(display_split(&d, &s.screens[0]), Split::Grid { cols: 3, rows: 1 });
         set_display(&mut d, "Acme UW", "own", "");
         assert_eq!(d["Acme UW"], json!({"mode": "own", "split": {"cols": 3, "rows": 1}}));
-        edit_display_split(&mut d, &s.screens[0], &Target::Monitor, &Edit::Set(Split::unsplit())).unwrap();
+        edit_display_split(&mut d, &s.screens[0], &s.screens, &Target::Monitor, &Edit::Set(Split::unsplit())).unwrap();
         assert_eq!(d["Acme UW"], json!({"mode": "own"}));
         assert_eq!(display_split(&d, &s.screens[0]), Split::unsplit());
     }
@@ -1445,6 +1467,7 @@ mod tests {
             {"name": "DP-1#2", "key": "Acme UW#2", "physical_name": "DP-1", "physical_key": "Acme UW", "split": lines, "region": 2, "mode": "own", "anchor": "DP-1#2", "size": [1344, 540]}
         ]});
         let s = parse_status(Some(&status.to_string())).screens.remove(0);
+        let screens = std::slice::from_ref(&s);
         let mut d = json!({"Acme UW#2": {"mode": "own", "muted": true}, "Acme UW#3": {"mode": "duplicate", "of": "Acme UW#2"}});
         let split = display_split(&d, &s);
         assert_eq!(split.to_json(), lines);
@@ -1454,23 +1477,23 @@ mod tests {
         let size = monitor_size(&s).unwrap();
         assert!((size[0] - 1920.0).abs() < 1.0 && (size[1] - 1080.0).abs() < 1.0, "{size:?}");
 
-        edit_display_split(&mut d, &s, &Target::Path(vec![1]), &Edit::Move(0.25)).unwrap();
+        edit_display_split(&mut d, &s, screens, &Target::Path(vec![1]), &Edit::Move(0.25)).unwrap();
         assert_eq!(d["Acme UW"]["split"]["second"]["position"], 0.25);
-        edit_display_split(&mut d, &s, &Target::Region(0), &Edit::Add(Direction::Horizontal, 0.5)).unwrap();
+        edit_display_split(&mut d, &s, screens, &Target::Region(0), &Edit::Add(Direction::Horizontal, 0.5)).unwrap();
         assert_eq!(d["Acme UW#3"], json!({"mode": "own", "muted": true}));
         assert_eq!(d["Acme UW#4"], json!({"mode": "duplicate", "of": "Acme UW#3"}));
         assert!(d.get("Acme UW#2").is_none());
         set_display_muted(&mut d, "Acme UW", "own", "", true);
         assert_eq!(display_split(&d, &s).regions(), 4);
-        edit_display_split(&mut d, &s, &Target::Path(vec![1]), &Edit::Remove).unwrap();
+        edit_display_split(&mut d, &s, screens, &Target::Path(vec![1]), &Edit::Remove).unwrap();
         // #4 showed #3's wallpaper: joined, they are #3 as it was.
         assert_eq!(d["Acme UW#3"], json!({"mode": "own", "muted": true}));
         assert!(d.get("Acme UW#4").is_none());
         let before = d.clone();
-        assert!(edit_display_split(&mut d, &s, &Target::Region(7), &Edit::Remove).is_err());
+        assert!(edit_display_split(&mut d, &s, screens, &Target::Region(7), &Edit::Remove).is_err());
         assert_eq!(d, before);
         set_display_muted(&mut d, "Acme UW#1", "own", "", true);
-        edit_display_split(&mut d, &s, &Target::Monitor, &Edit::Set(Split::unsplit())).unwrap();
+        edit_display_split(&mut d, &s, screens, &Target::Monitor, &Edit::Set(Split::unsplit())).unwrap();
         assert_eq!(d["Acme UW"], json!({"mode": "own", "muted": true}));
         assert!(d.get("Acme UW#1").is_none() && d.get("Acme UW#3").is_none());
     }
@@ -1482,6 +1505,7 @@ mod tests {
             {"name": "DP-1#1", "key": "Acme UW#1", "physical_name": "DP-1", "physical_key": "Acme UW", "split": grid.to_json(), "region": 1, "mode": "duplicate", "of": "Acme UW#2", "anchor": "DP-1#2"}
         ]});
         let s = parse_status(Some(&status.to_string())).screens.remove(0);
+        let screens = std::slice::from_ref(&s);
 
         // #1 is stored under the alternate suffixed key form and follows #2; #2 is muted.
         let mut d = json!({
@@ -1489,7 +1513,7 @@ mod tests {
             "Acme UW (DP-1)#1": {"mode": "duplicate", "of": "Acme UW#2", "flip": true},
             "Acme UW#2": {"mode": "own", "muted": true}
         });
-        edit_display_split(&mut d, &s, &Target::Path(vec![]), &Edit::Remove).unwrap();
+        edit_display_split(&mut d, &s, screens, &Target::Path(vec![]), &Edit::Remove).unwrap();
         // Because #1 followed #2 (found via the alternate key form), #2's entry promotes to Acme UW.
         assert_eq!(d, json!({"Acme UW": {"mode": "own", "muted": true}}));
 
@@ -1500,7 +1524,7 @@ mod tests {
             "Acme UW#1": {"mode": "own", "of": "Acme UW#2"},
             "Acme UW#2": {"mode": "own", "muted": true}
         });
-        edit_display_split(&mut d_own, &s, &Target::Path(vec![]), &Edit::Remove).unwrap();
+        edit_display_split(&mut d_own, &s, screens, &Target::Path(vec![]), &Edit::Remove).unwrap();
         assert_eq!(d_own, json!({"Acme UW": {"mode": "own"}}));
     }
 
@@ -1521,27 +1545,62 @@ mod tests {
             "Acme UW (DP-1)": {"mode": "own", "split": grid.to_json()}
         });
         assert_eq!(display_split(&d, &s), grid);
-        edit_display_split(&mut d, &s, &Target::Monitor, &Edit::Set(Split::unsplit())).unwrap();
+        edit_display_split(&mut d, &s, std::slice::from_ref(&s), &Target::Monitor, &Edit::Set(Split::unsplit())).unwrap();
         assert_eq!(display_split(&d, &s), Split::unsplit());
         assert!(d["Acme UW (DP-1)"].get("split").is_none());
 
-        // Twin monitor ("Acme UW (DP-1)") must NOT clear bare "Acme UW" split shared with its twin.
-        let twin = ScreenStatus {
-            name: "DP-1".into(),
-            key: "Acme UW (DP-1)".into(),
+        // Twin monitors sharing plain "Acme UW" split: turning DP-1 Off materializes DP-2's split and keeps DP-1 Off.
+        let dp1 = ScreenStatus {
+            name: "DP-1#1".into(),
+            key: "Acme UW (DP-1)#1".into(),
             physical_name: "DP-1".into(),
             physical_key: "Acme UW (DP-1)".into(),
+            split: Some(grid.clone()),
+            region: Some(1),
             mode: "own".into(),
-            anchor: "DP-1".into(),
+            anchor: "DP-1#1".into(),
             ..Default::default()
         };
-        let mut d_twin = json!({
+        let dp2 = ScreenStatus {
+            name: "DP-2#1".into(),
+            key: "Acme UW (DP-2)#1".into(),
+            physical_name: "DP-2".into(),
+            physical_key: "Acme UW (DP-2)".into(),
+            split: Some(grid.clone()),
+            region: Some(1),
+            mode: "own".into(),
+            anchor: "DP-2#1".into(),
+            ..Default::default()
+        };
+        let twins = vec![dp1.clone(), dp2.clone()];
+        let mut d_off = json!({
             "Acme UW": {"mode": "own", "split": grid.to_json()},
-            "Acme UW (DP-1)": {"mode": "own", "split": grid.to_json()}
+            "Acme UW#1": {"mode": "duplicate", "of": "Acme UW#2", "flip": true},
+            "Acme UW#2": {"mode": "own", "muted": true}
         });
-        edit_display_split(&mut d_twin, &twin, &Target::Monitor, &Edit::Set(Split::Grid { cols: 3, rows: 1 })).unwrap();
-        assert_eq!(d_twin["Acme UW"]["split"], grid.to_json());
-        assert_eq!(d_twin["Acme UW (DP-1)"]["split"], Split::Grid { cols: 3, rows: 1 }.to_json());
+        edit_display_split(&mut d_off, &dp1, &twins, &Target::Monitor, &Edit::Set(Split::unsplit())).unwrap();
+        assert_eq!(display_split(&d_off, &dp1), Split::unsplit());
+        assert_eq!(display_split(&d_off, &dp2), grid);
+        // #1 followed #2 under plain key; after materialization, #2's mute promotes to DP-1 while DP-2 keeps its own entries.
+        assert_eq!(d_off["Acme UW (DP-1)"], json!({"mode": "own", "muted": true}));
+        assert_eq!(d_off["Acme UW (DP-2)"]["split"], grid.to_json());
+        assert_eq!(d_off["Acme UW (DP-2)#1"], json!({"mode": "duplicate", "of": "Acme UW (DP-2)#2", "flip": true}));
+        assert_eq!(d_off["Acme UW (DP-2)#2"], json!({"mode": "own", "muted": true}));
+        assert!(d_off.get("Acme UW").is_none());
+
+        // Twin plain split -> DP-1 add line at #1 shifts DP-1#2 -> DP-1#3 without touching DP-2.
+        let mut d_add = json!({
+            "Acme UW": {"mode": "own", "split": grid.to_json()},
+            "Acme UW#1": {"mode": "own"},
+            "Acme UW#2": {"mode": "own", "muted": true}
+        });
+        edit_display_split(&mut d_add, &dp1, &twins, &Target::Region(0), &Edit::Add(Direction::Horizontal, 0.5)).unwrap();
+        assert_eq!(display_split(&d_add, &dp1).regions(), 3);
+        assert_eq!(display_split(&d_add, &dp2), grid);
+        assert_eq!(d_add["Acme UW (DP-1)#3"], json!({"mode": "own", "muted": true}));
+        assert!(d_add.get("Acme UW (DP-1)#2").is_none());
+        assert_eq!(d_add["Acme UW (DP-2)#2"], json!({"mode": "own", "muted": true}));
+        assert!(d_add.get("Acme UW").is_none());
     }
 
     #[test]
