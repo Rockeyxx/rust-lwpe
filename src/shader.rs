@@ -289,15 +289,16 @@ fn canonical_include_key(path: &str) -> String {
     parts.join("/").to_ascii_lowercase()
 }
 
+pub fn encode_bound_slot(components: u32, fmt_code: i32) -> u32 {
+    (components & 0x000f_ffff) | (((fmt_code.clamp(0, 12) as u32) + 1) << 20)
+}
+
 fn texture_format_code(bound_slots: &[(usize, u32)], slot: usize, fallback: i32) -> i32 {
     let Some(&(_, encoded)) = bound_slots.iter().find(|(s, _)| *s == slot) else {
         return fallback;
     };
     if encoded >> 20 != 0 {
-        return ((encoded >> 20) as i32 - 1).clamp(0, 12);
-    }
-    if encoded <= 12 {
-        encoded as i32
+        ((encoded >> 20) as i32 - 1).clamp(0, 12)
     } else {
         fallback
     }
@@ -953,9 +954,11 @@ fn read_shader(a: &Assets, effect_dir: Option<&str>, name: &str, ext: &str) -> R
 
 fn expand_includes(a: &Assets, effect_dir: Option<&str>, src: &str, depth: usize, lights: [usize; 9]) -> String {
     let mut seen = std::collections::HashSet::new();
-    expand_includes_seen(a, effect_dir, src, depth, lights, &mut seen)
+    let mut stack = std::collections::HashSet::new();
+    expand_includes_seen(a, effect_dir, src, depth, lights, &mut seen, &mut stack, 0)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn expand_includes_seen(
     a: &Assets,
     effect_dir: Option<&str>,
@@ -963,55 +966,35 @@ fn expand_includes_seen(
     depth: usize,
     lights: [usize; 9],
     seen: &mut std::collections::HashSet<String>,
+    stack: &mut std::collections::HashSet<String>,
+    outer_cond_depth: usize,
 ) -> String {
     if depth >= 16 {
         return src.to_string();
     }
     let mut out = String::with_capacity(src.len() + 256);
-    let mut guards: Vec<(bool, bool)> = Vec::new();
+    let mut cond_depth = outer_cond_depth;
     for line in src.lines() {
         let t = line.trim_start();
-        if let Some(rest) = t.strip_prefix("#if") {
-            let cond = rest.trim();
-            let active = cond.parse::<i64>().is_ok_and(|n| n != 0)
-                || cond.eq_ignore_ascii_case("true")
-                || (!cond.is_empty() && cond != "0" && !cond.eq_ignore_ascii_case("false"));
-            guards.push((active, active));
-            continue;
-        }
-        if t.starts_with("#ifdef") || t.starts_with("#ifndef") {
-            let defined = t.strip_prefix("#ifdef").or_else(|| t.strip_prefix("#ifndef")).map(str::trim).unwrap_or("");
-            let is_not = t.starts_with("#ifndef");
-            let known = !defined.is_empty() && (defined.starts_with("LIGHTS_") || defined == "GLSL");
-            let active = if is_not { !known } else { known };
-            guards.push((active, active));
-            continue;
-        }
-        if t.starts_with("#else") {
-            if let Some((matched, _)) = guards.pop() {
-                guards.push((matched, !matched));
-            }
-            continue;
-        }
-        if t.starts_with("#endif") {
-            guards.pop();
-            continue;
-        }
-        if guards.iter().any(|(_, active)| !active) {
-            continue;
-        }
         if let Some(rest) = t.strip_prefix("#include") {
             let inc = rest.trim().trim_matches(|c| c == '"' || c == '<' || c == '>');
             let key = canonical_include_key(inc);
-            if !seen.insert(key) {
+            if seen.contains(&key) || stack.contains(&key) {
                 continue;
             }
+            let clean = inc.trim().replace('\\', "/");
+            let clean = clean.trim_start_matches("./");
             let body = a
-                .read_in(effect_dir, &format!("shaders/{inc}"))
-                .or_else(|| a.read_in(effect_dir, inc))
+                .read_in(effect_dir, &format!("shaders/{clean}"))
+                .or_else(|| a.read_in(effect_dir, clean))
                 .map(|b| String::from_utf8_lossy(&b).trim_start_matches('\u{feff}').replace("\r\n", "\n"));
             if let Some(content) = body {
-                out.push_str(&expand_includes_seen(a, effect_dir, &content, depth + 1, lights, seen));
+                if cond_depth == 0 {
+                    seen.insert(key.clone());
+                }
+                stack.insert(key.clone());
+                out.push_str(&expand_includes_seen(a, effect_dir, &content, depth + 1, lights, seen, stack, cond_depth));
+                stack.remove(&key);
                 out.push('\n');
                 continue;
             }
@@ -1020,6 +1003,10 @@ fn expand_includes_seen(
                 out.push_str(&lighting_v1(lights));
                 continue;
             }
+        } else if t.starts_with("#if") {
+            cond_depth += 1;
+        } else if t.starts_with("#endif") {
+            cond_depth = cond_depth.saturating_sub(1);
         }
         out.push_str(line);
         out.push('\n');
@@ -2000,18 +1987,19 @@ mod tests {
         std::fs::create_dir_all(dir.join("shaders")).unwrap();
         std::fs::write(dir.join("shaders/Common.H"), "alias-ok\n").unwrap();
         let a = Assets { pkg: None, scene_file: "scene.json".into(), dir: dir.clone(), global: None };
-        let src = "#if 0\n#include \"common.h\"\n#endif\n#include \"./shaders/Common.H\"\n#include \"SHADERS/common.h\"\n";
+        let src = "#if 0\n#include \"Common.H\"\n#endif\n#include \"./shaders/Common.H\"\n#include \"SHADERS/common.h\"\n";
         let expanded = expand_includes(&a, None, src, 0, [0; 9]);
-        assert!(!expanded.contains("alias-ok\nalias-ok"), "guarded and aliased includes are not duplicated");
-        assert_eq!(expanded.matches("alias-ok").count(), 1);
+        assert!(expanded.contains("#if 0") && expanded.contains("#endif"), "preprocessor guards stay intact for glslc -E");
+        assert_eq!(expanded.matches("alias-ok").count(), 2, "guarded branch does not suppress later top-level include, while duplicate alias is skipped");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn bound_texture_formats_default_to_known_formats_and_rgba_when_unknown() {
-        assert_eq!(texture_format_code(&[(2, 8), (7, 12)], 2, 0), 8);
-        assert_eq!(texture_format_code(&[(7, 12)], 7, 0), 12);
-        assert_eq!(texture_format_code(&[(2, 0)], 2, 0), 0);
+        let slots = [(2, encode_bound_slot(0b1111, 8)), (7, encode_bound_slot(0, 12)), (3, 4)];
+        assert_eq!(texture_format_code(&slots, 2, 0), 8);
+        assert_eq!(texture_format_code(&slots, 7, 0), 12);
+        assert_eq!(texture_format_code(&slots, 3, 0), 0, "raw component bits without encoded format keep fallback");
         assert_eq!(texture_format_code(&[], 2, 0), 0);
     }
 

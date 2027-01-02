@@ -2690,7 +2690,7 @@ impl Renderer {
                 });
                 let encoded = if let Some(TexRef::Asset(t)) = r {
                     let texture = &self.texs[t];
-                    (texture.components & 0x000f_ffff) | (((texture.fmt_code as u32).clamp(0, 12) + 1) << 20)
+                    shader::encode_bound_slot(texture.components, texture.fmt_code)
                 } else {
                     0
                 };
@@ -4174,7 +4174,7 @@ impl Renderer {
                 {
                     slots[si] = Some(TexRef::Asset(ti));
                     let texture = &self.texs[ti];
-                    bound_slots.push((si, (texture.components & 0x000f_ffff) | (((texture.fmt_code as u32).clamp(0, 12) + 1) << 20)));
+                    bound_slots.push((si, shader::encode_bound_slot(texture.components, texture.fmt_code)));
                 }
             }
             let fmt0 = self.texs[tex].fmt_code;

@@ -310,14 +310,15 @@ pub fn start(bindings: &[HotkeyBinding], socket: PathBuf) -> Hotkeys {
 }
 
 fn adopt_legacy_app_entry() -> std::io::Result<()> {
-    use std::io::{Error, ErrorKind};
+    use std::io::{Error, ErrorKind, Read, Write};
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let data = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .unwrap_or_else(|| {
             std::env::var_os("HOME")
                 .map(PathBuf::from)
-                .unwrap_or_else(|| std::env::temp_dir())
+                .unwrap_or_else(std::env::temp_dir)
                 .join(".local/share")
         });
     let file = data.join("applications").join(format!("{APP_ID}.desktop"));
@@ -336,8 +337,10 @@ fn adopt_legacy_app_entry() -> std::io::Result<()> {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
     }
-    let cur = std::fs::read_to_string(&file).map_err(|e| Error::new(e.kind(), "desktop entry is not UTF-8"))?;
-    if cur.lines().any(|l| l == "X-Rust-Lwpe-Managed=true") || !legacy_entry_belongs_to_rust_lwpe(&cur) {
+    let f = std::fs::File::open(&file)?;
+    let mut cur = String::new();
+    f.take(8193).read_to_string(&mut cur)?;
+    if cur.len() > 8192 || cur.lines().any(|l| l == "X-Rust-Lwpe-Managed=true") || !legacy_entry_belongs_to_rust_lwpe(&cur) {
         return Ok(());
     }
     let mut marked = cur;
@@ -345,8 +348,15 @@ fn adopt_legacy_app_entry() -> std::io::Result<()> {
         marked.push('\n');
     }
     marked.push_str("X-Rust-Lwpe-Managed=true\n");
-    let tmp = dir.join(format!("{}.desktop.{}.tmp", APP_ID, std::process::id()));
-    std::fs::write(&tmp, marked)?;
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dir.join(format!(".{APP_ID}.desktop.adopt.{}.{seq}.tmp", std::process::id()));
+    let mut out = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    if let Err(e) = out.write_all(marked.as_bytes()).and_then(|()| out.sync_all()) {
+        drop(out);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    drop(out);
     if let Err(e) = std::fs::rename(&tmp, &file) {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
