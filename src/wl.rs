@@ -6,6 +6,14 @@ use std::error::Error;
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{wl_callback, wl_compositor, wl_output, wl_pointer, wl_region, wl_registry, wl_seat, wl_surface};
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
+use wayland_protocols::wp::color_management::v1::client::{
+    wp_color_management_output_v1 as cm_out,
+    wp_color_management_surface_v1 as cm_surf,
+    wp_color_manager_v1 as cm_mgr,
+    wp_image_description_creator_params_v1 as cm_params,
+    wp_image_description_info_v1 as img_info,
+    wp_image_description_v1 as img_desc,
+};
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 use wayland_protocols::xdg::xdg_output::zv1::client::{zxdg_output_manager_v1 as xmgr, zxdg_output_v1 as xout};
 use wayland_protocols_plasma::dpms::client::{org_kde_kwin_dpms as kdpms, org_kde_kwin_dpms_manager as kdpms_mgr};
@@ -53,6 +61,144 @@ impl LayerLevel {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ColorCaps {
+    windows_scrgb: bool,
+    parametric: bool,
+    ext_linear: bool,
+    srgb_primaries: bool,
+    done: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScrgbMode {
+    WindowsScrgb,
+    Parametric,
+}
+
+impl ColorCaps {
+    fn record_feature(&mut self, feature: cm_mgr::Feature) {
+        match feature {
+            cm_mgr::Feature::WindowsScrgb => self.windows_scrgb = true,
+            cm_mgr::Feature::Parametric => self.parametric = true,
+            _ => {}
+        }
+    }
+
+    fn record_tf(&mut self, tf: cm_mgr::TransferFunction) {
+        if tf == cm_mgr::TransferFunction::ExtLinear {
+            self.ext_linear = true;
+        }
+    }
+
+    fn record_primaries(&mut self, primaries: cm_mgr::Primaries) {
+        if primaries == cm_mgr::Primaries::Srgb {
+            self.srgb_primaries = true;
+        }
+    }
+
+    fn scrgb_mode(self) -> Option<ScrgbMode> {
+        if !self.done {
+            return None;
+        }
+        if self.windows_scrgb {
+            Some(ScrgbMode::WindowsScrgb)
+        } else if self.parametric && self.ext_linear && self.srgb_primaries {
+            Some(ScrgbMode::Parametric)
+        } else {
+            None
+        }
+    }
+
+    fn supports_hdr(self) -> bool {
+        self.scrgb_mode().is_some()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct OutputColorInfo {
+    tf_named: Option<u32>,
+    max_lum: Option<u32>,
+    reference_lum: Option<u32>,
+    target_max_lum: Option<u32>,
+}
+
+impl OutputColorInfo {
+    fn is_hdr(self) -> bool {
+        let hdr_tf = matches!(
+            self.tf_named,
+            Some(v)
+                if v == cm_mgr::TransferFunction::ExtLinear as u32
+                    || v == cm_mgr::TransferFunction::St2084Pq as u32
+                    || v == cm_mgr::TransferFunction::Hlg as u32
+                    || v == cm_mgr::TransferFunction::ExtSrgb as u32
+        );
+        let ref_lum = self.reference_lum.unwrap_or(0);
+        let lum_hdr = ref_lum > 0
+            && (self.max_lum.is_some_and(|m| m > ref_lum)
+                || self.target_max_lum.is_some_and(|m| m > ref_lum));
+        hdr_tf || lum_hdr
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ImageDescResult {
+    #[default]
+    Pending,
+    Ready,
+    Failed,
+}
+
+fn next_image_desc_result(current: ImageDescResult, event_ready: bool) -> ImageDescResult {
+    match current {
+        ImageDescResult::Pending => {
+            if event_ready {
+                ImageDescResult::Ready
+            } else {
+                ImageDescResult::Failed
+            }
+        }
+        other => other,
+    }
+}
+
+struct CmOutputState {
+    proxy: cm_out::WpColorManagementOutputV1,
+    pending_desc: Option<(u64, img_desc::WpImageDescriptionV1)>,
+    pending_info: OutputColorInfo,
+    query_gen: u64,
+    hdr_supported: bool,
+    needs_query: bool,
+}
+
+impl CmOutputState {
+    fn new(proxy: cm_out::WpColorManagementOutputV1) -> Self {
+        Self { proxy, pending_desc: None, pending_info: OutputColorInfo::default(), query_gen: 0, hdr_supported: false, needs_query: true }
+    }
+
+    fn destroy(mut self) {
+        if let Some((_, desc)) = self.pending_desc.take() {
+            desc.destroy();
+        }
+        self.proxy.destroy();
+    }
+}
+
+struct CmSurfaceState {
+    proxy: cm_surf::WpColorManagementSurfaceV1,
+    active: bool,
+}
+
+impl CmSurfaceState {
+    fn destroy(self) {
+        self.proxy.destroy();
+    }
+}
+
+struct DescTarget;
+struct OutputDescId(u32, u64);
+struct InfoOutputId(u32, u64);
+
 struct DpmsState {
     proxy: kdpms::OrgKdeKwinDpms,
     supported: bool,
@@ -72,6 +218,9 @@ pub struct Output {
     hidden: bool,
     pub asleep: bool,
     dpms: Option<DpmsState>,
+    cm: Option<CmOutputState>,
+    cm_surface: Option<CmSurfaceState>,
+    surface_wl: Option<wl_surface::WlSurface>,
 }
 
 pub const WINDOW_ID: u32 = 0;
@@ -97,6 +246,8 @@ pub struct WindowState {
     pub configured: Option<(u32, u32)>,
     pub frame_done: bool,
     pub closed: bool,
+    cm_surface: Option<CmSurfaceState>,
+    surface_wl: Option<wl_surface::WlSurface>,
 }
 
 impl WindowState {
@@ -107,6 +258,8 @@ impl WindowState {
             configured: None,
             frame_done: true,
             closed: false,
+            cm_surface: None,
+            surface_wl: None,
         }
     }
 }
@@ -145,6 +298,10 @@ pub struct State {
     ignore_outputs: bool,
     xdg: Option<xmgr::ZxdgOutputManagerV1>,
     dpms: Option<kdpms_mgr::OrgKdeKwinDpmsManager>,
+    cm_mgr: Option<cm_mgr::WpColorManagerV1>,
+    cm_caps: ColorCaps,
+    pending_surface_desc: ImageDescResult,
+    pub hdr_changed: bool,
     pub window: Option<WindowState>,
     pub changed: bool,
     toplevels: Vec<Toplevel>,
@@ -189,6 +346,50 @@ impl State {
 
     pub fn asleep(&self, id: u32) -> bool {
         self.outputs.get(&id).is_some_and(|o| !o.closed && o.asleep)
+    }
+
+    pub fn supports_hdr(&self) -> bool {
+        self.cm_mgr.is_some() && self.cm_caps.supports_hdr()
+    }
+
+    pub fn output_supports_hdr(&self, id: u32) -> bool {
+        if id == WINDOW_ID {
+            return self.supports_hdr();
+        }
+        self.supports_hdr()
+            && self.outputs.get(&id).is_some_and(|o| !o.closed && o.cm.as_ref().is_some_and(|c| c.hdr_supported))
+    }
+
+    fn has_pending_color_queries(&self) -> bool {
+        self.outputs.values().any(|o| !o.closed && o.cm.as_ref().is_some_and(|c| c.pending_desc.is_some()))
+    }
+
+    fn start_output_color_query(&mut self, id: u32, qh: &QueueHandle<State>) {
+        let Some(o) = self.outputs.get_mut(&id) else { return };
+        if o.closed {
+            return;
+        }
+        let Some(cm) = o.cm.as_mut() else { return };
+        if let Some((_, desc)) = cm.pending_desc.take() {
+            desc.destroy();
+        }
+        cm.query_gen = cm.query_gen.wrapping_add(1);
+        cm.pending_info = OutputColorInfo::default();
+        cm.needs_query = false;
+        let desc = cm.proxy.get_image_description(qh, OutputDescId(id, cm.query_gen));
+        cm.pending_desc = Some((cm.query_gen, desc));
+    }
+
+    fn start_pending_output_color_queries(&mut self, qh: &QueueHandle<State>) {
+        let ids: Vec<u32> = self
+            .outputs
+            .iter()
+            .filter(|(_, o)| !o.closed && o.cm.as_ref().is_some_and(|c| c.needs_query))
+            .map(|(&id, _)| id)
+            .collect();
+        for id in ids {
+            self.start_output_color_query(id, qh);
+        }
     }
 
     pub fn ready(&self) -> Vec<ScreenInfo> {
@@ -273,12 +474,15 @@ pub struct Wl {
 
 impl Drop for Wl {
     fn drop(&mut self) {
+        if let Some(cm) = self.state.cm_mgr.take() {
+            cm.destroy();
+        }
         if self.state.window.is_none()
             && let Some(wm) = self.wm_base.take()
         {
             wm.destroy();
-            let _ = self.conn.flush();
         }
+        let _ = self.conn.flush();
     }
 }
 
@@ -291,17 +495,40 @@ impl Wl {
         let shell: shell::ZwlrLayerShellV1 = globals.bind(&qh, 1..=4, ())?;
         let xdg: Option<xmgr::ZxdgOutputManagerV1> = globals.bind(&qh, 1..=3, ()).ok();
         let dpms: Option<kdpms_mgr::OrgKdeKwinDpmsManager> = globals.bind(&qh, 1..=1, ()).ok();
+        let cm_mgr: Option<cm_mgr::WpColorManagerV1> = globals.bind(&qh, 1..=1, ()).ok();
         let tops: Option<tops::ZwlrForeignToplevelManagerV1> = globals.bind(&qh, 1..=3, ()).ok();
         let _pwins: Option<pwins::OrgKdePlasmaWindowManagement> = if tops.is_none() { globals.bind(&qh, 1..=16, ()).ok() } else { None };
         let _seat: Option<wl_seat::WlSeat> = globals.bind(&qh, 1..=5, ()).ok();
-        let mut state = State { outputs: HashMap::new(), ignore_outputs: false, xdg, dpms, window: None, changed: true, toplevels: vec![], plasma: vec![], wl_pointer: None, pointer: None, pointer_on: None, pointer_down: false, pointer_moved: false };
+        let mut state = State {
+            outputs: HashMap::new(),
+            ignore_outputs: false,
+            xdg,
+            dpms,
+            cm_mgr,
+            cm_caps: ColorCaps::default(),
+            pending_surface_desc: ImageDescResult::Pending,
+            hdr_changed: false,
+            window: None,
+            changed: true,
+            toplevels: vec![],
+            plasma: vec![],
+            wl_pointer: None,
+            pointer: None,
+            pointer_on: None,
+            pointer_down: false,
+            pointer_moved: false,
+        };
         for g in globals.contents().clone_list() {
             if g.interface == "wl_output" && g.version >= 4 {
                 add_output(&mut state, globals.registry(), g.name, &qh);
             }
         }
         queue.roundtrip(&mut state)?;
+        state.start_pending_output_color_queries(&qh);
         queue.roundtrip(&mut state)?;
+        if state.has_pending_color_queries() {
+            let _ = queue.roundtrip(&mut state);
+        }
         Ok(Wl { conn, queue, state, compositor, shell: Some(shell), wm_base: None, level })
     }
 
@@ -311,10 +538,132 @@ impl Wl {
         let qh = queue.handle();
         let compositor: wl_compositor::WlCompositor = globals.bind(&qh, 4..=6, ())?;
         let wm_base: xdg_wm_base::XdgWmBase = globals.bind(&qh, 1..=6, ())?;
+        let cm_mgr: Option<cm_mgr::WpColorManagerV1> = globals.bind(&qh, 1..=1, ()).ok();
         let _seat: Option<wl_seat::WlSeat> = globals.bind(&qh, 1..=5, ()).ok();
-        let mut state = State { outputs: HashMap::new(), ignore_outputs: true, xdg: None, dpms: None, window: None, changed: false, toplevels: vec![], plasma: vec![], wl_pointer: None, pointer: None, pointer_on: None, pointer_down: false, pointer_moved: false };
+        let mut state = State {
+            outputs: HashMap::new(),
+            ignore_outputs: true,
+            xdg: None,
+            dpms: None,
+            cm_mgr,
+            cm_caps: ColorCaps::default(),
+            pending_surface_desc: ImageDescResult::Pending,
+            hdr_changed: false,
+            window: None,
+            changed: false,
+            toplevels: vec![],
+            plasma: vec![],
+            wl_pointer: None,
+            pointer: None,
+            pointer_on: None,
+            pointer_down: false,
+            pointer_moved: false,
+        };
         queue.roundtrip(&mut state)?;
         Ok(Wl { conn, queue, state, compositor, shell: None, wm_base: Some(wm_base), level: LayerLevel::Background })
+    }
+
+    pub fn supports_hdr(&self) -> bool {
+        self.state.supports_hdr()
+    }
+
+    pub fn output_supports_hdr(&self, id: u32) -> bool {
+        self.state.output_supports_hdr(id)
+    }
+
+    pub fn set_surface_hdr(&mut self, id: u32, enable: bool) -> bool {
+        if !enable {
+            let cm_surf = if id == WINDOW_ID {
+                self.state.window.as_mut().and_then(|w| w.cm_surface.as_mut())
+            } else {
+                self.state.outputs.get_mut(&id).and_then(|o| o.cm_surface.as_mut())
+            };
+            if let Some(cs) = cm_surf
+                && cs.active
+            {
+                cs.proxy.unset_image_description();
+                cs.active = false;
+                let _ = self.conn.flush();
+            }
+            return true;
+        }
+        let Some(scrgb_mode) = self.state.cm_caps.scrgb_mode() else { return false };
+        let Some(mgr) = self.state.cm_mgr.clone() else { return false };
+        if id != WINDOW_ID && !self.state.output_supports_hdr(id) {
+            return false;
+        }
+        let qh = self.queue.handle();
+        let already_active = if id == WINDOW_ID {
+            let Some(w) = self.state.window.as_mut() else { return false };
+            if w.closed {
+                return false;
+            }
+            if w.cm_surface.is_none() {
+                let Some(wl) = w.surface_wl.as_ref() else { return false };
+                w.cm_surface = Some(CmSurfaceState { proxy: mgr.get_surface(wl, &qh, ()), active: false });
+            }
+            w.cm_surface.as_ref().is_some_and(|cs| cs.active)
+        } else {
+            let Some(o) = self.state.outputs.get_mut(&id) else { return false };
+            if o.closed {
+                return false;
+            }
+            if o.cm_surface.is_none() {
+                let Some(wl) = o.surface_wl.as_ref() else { return false };
+                o.cm_surface = Some(CmSurfaceState { proxy: mgr.get_surface(wl, &qh, ()), active: false });
+            }
+            o.cm_surface.as_ref().is_some_and(|cs| cs.active)
+        };
+        if already_active {
+            return true;
+        }
+        self.state.pending_surface_desc = ImageDescResult::Pending;
+        let desc = match scrgb_mode {
+            ScrgbMode::WindowsScrgb => mgr.create_windows_scrgb(&qh, DescTarget),
+            ScrgbMode::Parametric => {
+                let creator = mgr.create_parametric_creator(&qh, ());
+                creator.set_tf_named(cm_mgr::TransferFunction::ExtLinear);
+                creator.set_primaries_named(cm_mgr::Primaries::Srgb);
+                creator.create(&qh, DescTarget)
+            }
+        };
+        for _ in 0..3 {
+            if self.state.pending_surface_desc != ImageDescResult::Pending {
+                break;
+            }
+            if self.queue.roundtrip(&mut self.state).is_err() {
+                desc.destroy();
+                return false;
+            }
+        }
+        if self.state.pending_surface_desc != ImageDescResult::Ready {
+            desc.destroy();
+            return false;
+        }
+        let applied = if id == WINDOW_ID {
+            if let Some(w) = self.state.window.as_mut()
+                && !w.closed
+                && let Some(cs) = w.cm_surface.as_mut()
+            {
+                cs.proxy.set_image_description(&desc, cm_mgr::RenderIntent::Perceptual);
+                cs.active = true;
+                true
+            } else {
+                false
+            }
+        } else if let Some(o) = self.state.outputs.get_mut(&id)
+            && !o.closed
+            && let Some(cs) = o.cm_surface.as_mut()
+        {
+            cs.proxy.set_image_description(&desc, cm_mgr::RenderIntent::Perceptual);
+            cs.active = true;
+            true
+        } else {
+            false
+        };
+        desc.destroy();
+        let _ = self.conn.flush();
+        applied
     }
 
     /// The output named `name`, else the first screen.
@@ -342,6 +691,7 @@ impl Wl {
         let Some(o) = self.state.outputs.get_mut(&id) else { return Ok(None) };
         (o.configured, o.frame_done, o.hidden) = (None, true, false);
         let wl = self.compositor.create_surface(&qh, id);
+        o.surface_wl = Some(wl.clone());
         let region = self.compositor.create_region(&qh, ());
         wl.set_input_region(Some(&region));
         region.destroy();
@@ -370,6 +720,9 @@ impl Wl {
         let qh = self.queue.handle();
         self.state.window = Some(WindowState::new(size));
         let wl = self.compositor.create_surface(&qh, WindowId);
+        if let Some(w) = self.state.window.as_mut() {
+            w.surface_wl = Some(wl.clone());
+        }
         let xdg_surface = wm_base.get_xdg_surface(&wl, &qh, WindowId);
         let toplevel = xdg_surface.get_toplevel(&qh, WindowId);
         toplevel.set_title(title.to_string());
@@ -396,8 +749,22 @@ impl Wl {
 
     pub fn destroy(&mut self, s: Surface) {
         match s.role {
-            SurfaceRole::Layer(layer) => layer.destroy(),
+            SurfaceRole::Layer(layer) => {
+                if let Some(o) = self.state.outputs.get_mut(&s.id) {
+                    if let Some(cs) = o.cm_surface.take() {
+                        cs.destroy();
+                    }
+                    o.surface_wl = None;
+                }
+                layer.destroy();
+            }
             SurfaceRole::Window { toplevel, xdg_surface } => {
+                if let Some(w) = self.state.window.as_mut() {
+                    if let Some(cs) = w.cm_surface.take() {
+                        cs.destroy();
+                    }
+                    w.surface_wl = None;
+                }
                 toplevel.destroy();
                 xdg_surface.destroy();
                 self.state.window = None;
@@ -534,14 +901,34 @@ fn add_output(s: &mut State, reg: &wl_registry::WlRegistry, name: u32, qh: &Queu
         m.get_xdg_output(&wl, qh, name);
     }
     let dpms = s.dpms.as_ref().map(|m| DpmsState { proxy: m.get(&wl, qh, name), supported: false, pending_asleep: false });
+    let cm = s.cm_mgr.as_ref().map(|m| {
+        let mut c = CmOutputState::new(m.get_output(&wl, qh, name));
+        if s.cm_caps.done {
+            c.query_gen = 1;
+            c.needs_query = false;
+            let desc = c.proxy.get_image_description(qh, OutputDescId(name, c.query_gen));
+            c.pending_desc = Some((c.query_gen, desc));
+        }
+        c
+    });
     let info = ScreenInfo { id: name, name: String::new(), make: String::new(), model: String::new(), pos: [0, 0], size: [0, 0] };
-    s.outputs.insert(name, Output { wl, info, got: [false; 3], mode: [0, 0], ready: false, configured: None, frame_done: true, closed: false, hidden: false, asleep: false, dpms });
+    s.outputs.insert(name, Output { wl, info, got: [false; 3], mode: [0, 0], ready: false, configured: None, frame_done: true, closed: false, hidden: false, asleep: false, dpms, cm, cm_surface: None, surface_wl: None });
 }
 
-fn close_output(o: &mut Output, changed: &mut bool) {
+fn close_output(o: &mut Output, changed: &mut bool, hdr_changed: &mut bool) {
     if let Some(d) = o.dpms.take() {
         d.proxy.release();
     }
+    if let Some(cm) = o.cm.take() {
+        if cm.hdr_supported {
+            *hdr_changed = true;
+        }
+        cm.destroy();
+    }
+    if let Some(cs) = o.cm_surface.take() {
+        cs.destroy();
+    }
+    o.surface_wl = None;
     o.asleep = false;
     o.closed = true;
     *changed = true;
@@ -553,7 +940,7 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
             wl_registry::Event::Global { name, interface, version } if !s.ignore_outputs && interface == "wl_output" && version >= 4 => add_output(s, reg, name, qh),
             wl_registry::Event::GlobalRemove { name } => {
                 if let Some(o) = s.outputs.get_mut(&name) {
-                    close_output(o, &mut s.changed);
+                    close_output(o, &mut s.changed, &mut s.hdr_changed);
                 }
             }
             _ => {}
@@ -609,7 +996,7 @@ impl Dispatch<lsurf::ZwlrLayerSurfaceV1, u32> for State {
                 l.ack_configure(serial);
                 o.configured = Some((width, height));
             }
-            lsurf::Event::Closed => close_output(o, &mut s.changed),
+            lsurf::Event::Closed => close_output(o, &mut s.changed, &mut s.hdr_changed),
             _ => {}
         }
     }
@@ -773,6 +1160,112 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
     }
 }
 
+impl Dispatch<cm_mgr::WpColorManagerV1, ()> for State {
+    fn event(s: &mut Self, _: &cm_mgr::WpColorManagerV1, e: cm_mgr::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        match e {
+            cm_mgr::Event::SupportedFeature { feature: WEnum::Value(f) } => s.cm_caps.record_feature(f),
+            cm_mgr::Event::SupportedTfNamed { tf: WEnum::Value(tf) } => s.cm_caps.record_tf(tf),
+            cm_mgr::Event::SupportedPrimariesNamed { primaries: WEnum::Value(p) } => s.cm_caps.record_primaries(p),
+            cm_mgr::Event::Done => s.cm_caps.done = true,
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<cm_out::WpColorManagementOutputV1, u32> for State {
+    fn event(s: &mut Self, _: &cm_out::WpColorManagementOutputV1, e: cm_out::Event, id: &u32, _: &Connection, qh: &QueueHandle<Self>) {
+        if let cm_out::Event::ImageDescriptionChanged = e {
+            s.start_output_color_query(*id, qh);
+        }
+    }
+}
+
+impl Dispatch<img_desc::WpImageDescriptionV1, DescTarget> for State {
+    fn event(s: &mut Self, _: &img_desc::WpImageDescriptionV1, e: img_desc::Event, _: &DescTarget, _: &Connection, _: &QueueHandle<Self>) {
+        match e {
+            img_desc::Event::Ready { .. } | img_desc::Event::Ready2 { .. } => {
+                s.pending_surface_desc = next_image_desc_result(s.pending_surface_desc, true);
+            }
+            img_desc::Event::Failed { .. } => {
+                s.pending_surface_desc = next_image_desc_result(s.pending_surface_desc, false);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<img_desc::WpImageDescriptionV1, OutputDescId> for State {
+    fn event(s: &mut Self, desc: &img_desc::WpImageDescriptionV1, e: img_desc::Event, data: &OutputDescId, _: &Connection, qh: &QueueHandle<Self>) {
+        let OutputDescId(id, query_gen) = *data;
+        match e {
+            img_desc::Event::Ready { .. } | img_desc::Event::Ready2 { .. } => {
+                let current = s
+                    .outputs
+                    .get(&id)
+                    .and_then(|o| o.cm.as_ref())
+                    .is_some_and(|cm| cm.query_gen == query_gen && !o_closed(&s.outputs, id));
+                if current {
+                    desc.get_information(qh, InfoOutputId(id, query_gen));
+                } else {
+                    desc.destroy();
+                }
+            }
+            img_desc::Event::Failed { .. } => {
+                desc.destroy();
+                if let Some(o) = s.outputs.get_mut(&id)
+                    && let Some(cm) = o.cm.as_mut()
+                    && cm.query_gen == query_gen
+                {
+                    let _ = cm.pending_desc.take();
+                    if cm.hdr_supported {
+                        cm.hdr_supported = false;
+                        s.hdr_changed = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn o_closed(outputs: &HashMap<u32, Output>, id: u32) -> bool {
+    outputs.get(&id).is_none_or(|o| o.closed)
+}
+
+impl Dispatch<img_info::WpImageDescriptionInfoV1, InfoOutputId> for State {
+    fn event(s: &mut Self, _: &img_info::WpImageDescriptionInfoV1, e: img_info::Event, data: &InfoOutputId, _: &Connection, _: &QueueHandle<Self>) {
+        let InfoOutputId(id, query_gen) = *data;
+        let Some(o) = s.outputs.get_mut(&id) else { return };
+        let Some(cm) = o.cm.as_mut() else { return };
+        if cm.query_gen != query_gen {
+            return;
+        }
+        match e {
+            img_info::Event::TfNamed { tf: WEnum::Value(tf) } => cm.pending_info.tf_named = Some(tf as u32),
+            img_info::Event::Luminances { max_lum, reference_lum, .. } => {
+                cm.pending_info.max_lum = Some(max_lum);
+                cm.pending_info.reference_lum = Some(reference_lum);
+            }
+            img_info::Event::TargetLuminance { max_lum, .. } => cm.pending_info.target_max_lum = Some(max_lum),
+            img_info::Event::Done => {
+                let hdr = cm.pending_info.is_hdr();
+                if hdr != cm.hdr_supported {
+                    cm.hdr_supported = hdr;
+                    s.hdr_changed = true;
+                }
+                if let Some((g, desc)) = cm.pending_desc.take()
+                    && g == query_gen
+                {
+                    desc.destroy();
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+wayland_client::delegate_noop!(State: ignore cm_surf::WpColorManagementSurfaceV1);
+wayland_client::delegate_noop!(State: ignore cm_params::WpImageDescriptionCreatorParamsV1);
 wayland_client::delegate_noop!(State: ignore wl_region::WlRegion);
 wayland_client::delegate_noop!(State: ignore shell::ZwlrLayerShellV1);
 
@@ -874,5 +1367,74 @@ mod tests {
         assert_eq!(resolve_configure_size((1280, 720), 0, 600), (1280, 600));
         assert_eq!(resolve_configure_size((1280, 720), -50, 900), (1280, 900));
         assert_eq!(resolve_configure_size((1280, 720), 10, 20_000), (MIN_WINDOW_SIZE, MAX_WINDOW_SIZE));
+    }
+
+    #[test]
+    fn color_caps_require_done_and_prefer_windows_scrgb() {
+        let mut caps = ColorCaps::default();
+        assert_eq!(caps.scrgb_mode(), None);
+        assert!(!caps.supports_hdr());
+
+        caps.record_feature(cm_mgr::Feature::Parametric);
+        caps.record_tf(cm_mgr::TransferFunction::ExtLinear);
+        caps.record_primaries(cm_mgr::Primaries::Srgb);
+        // Not ready until compositor sends `done`.
+        assert_eq!(caps.scrgb_mode(), None);
+
+        caps.done = true;
+        assert_eq!(caps.scrgb_mode(), Some(ScrgbMode::Parametric));
+        assert!(caps.supports_hdr());
+
+        caps.record_feature(cm_mgr::Feature::WindowsScrgb);
+        assert_eq!(caps.scrgb_mode(), Some(ScrgbMode::WindowsScrgb));
+
+        let missing_tf = ColorCaps { parametric: true, ext_linear: false, srgb_primaries: true, done: true, windows_scrgb: false };
+        assert_eq!(missing_tf.scrgb_mode(), None);
+
+        let missing_primaries = ColorCaps { parametric: true, ext_linear: true, srgb_primaries: false, done: true, windows_scrgb: false };
+        assert_eq!(missing_primaries.scrgb_mode(), None);
+
+        let scrgb_only = ColorCaps { windows_scrgb: true, done: true, ..Default::default() };
+        assert_eq!(scrgb_only.scrgb_mode(), Some(ScrgbMode::WindowsScrgb));
+    }
+
+    #[test]
+    fn output_color_info_detects_hdr_via_tf_or_luminance() {
+        assert!(!OutputColorInfo::default().is_hdr());
+
+        let sdr = OutputColorInfo {
+            tf_named: Some(cm_mgr::TransferFunction::Gamma22 as u32),
+            max_lum: Some(203),
+            reference_lum: Some(203),
+            target_max_lum: Some(203),
+        };
+        assert!(!sdr.is_hdr());
+
+        for tf in [
+            cm_mgr::TransferFunction::ExtLinear,
+            cm_mgr::TransferFunction::St2084Pq,
+            cm_mgr::TransferFunction::Hlg,
+            cm_mgr::TransferFunction::ExtSrgb,
+        ] {
+            let info = OutputColorInfo { tf_named: Some(tf as u32), ..Default::default() };
+            assert!(info.is_hdr(), "expected HDR for {tf:?}");
+        }
+
+        let peak_lum = OutputColorInfo { max_lum: Some(1000), reference_lum: Some(203), ..Default::default() };
+        assert!(peak_lum.is_hdr());
+
+        let target_lum = OutputColorInfo { target_max_lum: Some(600), reference_lum: Some(203), ..Default::default() };
+        assert!(target_lum.is_hdr());
+
+        let zero_ref = OutputColorInfo { max_lum: Some(1000), reference_lum: Some(0), ..Default::default() };
+        assert!(!zero_ref.is_hdr());
+    }
+
+    #[test]
+    fn image_desc_result_locks_first_terminal_event() {
+        assert_eq!(next_image_desc_result(ImageDescResult::Pending, true), ImageDescResult::Ready);
+        assert_eq!(next_image_desc_result(ImageDescResult::Pending, false), ImageDescResult::Failed);
+        assert_eq!(next_image_desc_result(ImageDescResult::Ready, false), ImageDescResult::Ready);
+        assert_eq!(next_image_desc_result(ImageDescResult::Failed, true), ImageDescResult::Failed);
     }
 }

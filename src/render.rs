@@ -1142,6 +1142,34 @@ fn bloom_sizes(full: vk::Extent2D) -> [(u32, u32); 3] {
 const HDR_FORMAT: vk::Format = vk::Format::R16G16B16A16_SFLOAT;
 const HDR_LEVELS: u32 = 8;
 
+/// Exact IEC 61966-2-1 sRGB -> linear transfer matching `shaders/video.frag`, clamping negative and NaN values to 0.
+fn srgb_to_linear_channel(c: f32) -> f32 {
+    if !c.is_finite() || c <= 0.0 {
+        return if c == f32::INFINITY { f32::INFINITY } else { 0.0 };
+    }
+    if c < 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// CPU mirror of WE `combine_hdr.frag` `#if DISPLAYHDR == 1` used in `shaders/video.frag`.
+#[cfg(test)]
+fn display_hdr_transfer(base: [f32; 3], bloom: [f32; 3], hdr_boost: f32, sdr_white_scale: f32) -> [f32; 3] {
+    let clean = |c: f32| if c.is_nan() || c <= 0.0 { 0.0 } else { c };
+    let albedo = [
+        clean(base[0]).min(1.0) + clean(bloom[0]),
+        clean(base[1]).min(1.0) + clean(bloom[1]),
+        clean(base[2]).min(1.0) + clean(bloom[2]),
+    ];
+    let luma = 0.299 * albedo[0] + 0.587 * albedo[1] + 0.114 * albedo[2];
+    let t = ((luma - 1.0) / (5.0 - 1.0)).clamp(0.0, 1.0);
+    let smooth = t * t * (3.0 - 2.0 * t);
+    let hdr_factors = hdr_boost * smooth + sdr_white_scale;
+    albedo.map(|c| srgb_to_linear_channel(c) * hdr_factors)
+}
+
 /// The HDR bloom targets: half the frame, then half again for every iteration while the short side has a pixel left.
 fn hdr_bloom_sizes(full: vk::Extent2D, iterations: u32) -> Vec<(u32, u32)> {
     let levels = full.width.min(full.height).max(2).ilog2().min(HDR_LEVELS);
@@ -2209,13 +2237,15 @@ impl Renderer {
     }
 
     fn post(&self) -> bool {
-        self.video.is_none() && (self.hdr.is_some() || self.grade.color.is_some() || self.lut.is_some())
+        self.video.is_none() && (self.hdr.is_some() || self.format == HDR_FORMAT || self.grade.color.is_some() || self.lut.is_some())
     }
 
     /// `source` is what video.frag reads: 0 a video, 2 the scene, 32 an HDR scene and its bloom.
     fn grade_push(&self, source: u8) -> ([f32; 4], [f32; 2]) {
         let amount = self.lut.and(self.grade.lut.as_ref()).map_or(0.0, |l| l.1);
-        (self.grade.color.unwrap_or([1.0, 1.0, 1.0, 0.0]), [amount, (self.grade.color.is_some() as u8 | source) as f32])
+        let linear_output = (self.format == HDR_FORMAT) as u8 * 64;
+        let display_hdr = (self.format == HDR_FORMAT && self.hdr.is_some()) as u8 * 128;
+        (self.grade.color.unwrap_or([1.0, 1.0, 1.0, 0.0]), [amount, (self.grade.color.is_some() as u8 | source | linear_output | display_hdr) as f32])
     }
 
     fn write_set(&self, gpu: &Gpu, set: vk::DescriptorSet, binding: u32, view: vk::ImageView) {
@@ -3713,7 +3743,7 @@ impl Renderer {
         if self.fade_set == vk::DescriptorSet::null() {
             return;
         }
-        let Some(push) = fade_overlay_push(self.fade_color, self.fade_alpha) else {
+        let Some(push) = fade_overlay_push_for_format(self.fade_color, self.fade_alpha, self.format == HDR_FORMAT) else {
             return;
         };
         unsafe {
@@ -5028,10 +5058,11 @@ impl Renderer {
         let persp = self.persp_view(out_sz, place_n, flip, px, shake);
         let _ = self.ensure_targets(gpu, full, extent);
         let msaa_active = self.msaa_samples != vk::SampleCountFlags::TYPE_1;
-        if (self.hdr.is_some() && (self.scene_fb.is_none() || self.bloom_rts.is_empty() || self.post_set == vk::DescriptorSet::null()))
+        if (self.post() && (self.scene_fb.is_none() || self.post_set == vk::DescriptorSet::null()))
+            || (self.hdr.is_some() && self.bloom_rts.is_empty())
             || (msaa_active && self.msaa_color_fb.is_none())
         {
-            // out of memory or a failed load: the 16-bit or multisampled pipelines can't draw on the screen image itself
+            // out of memory or a failed load: the 16-bit, post, or multisampled pipelines can't draw on the screen image itself
             return gvk::barrier(&gpu.device, cb, swap_image, vk::ImageLayout::UNDEFINED, to, 1);
         }
         let strip = self.strip(gpu, full, rect);
@@ -5848,14 +5879,24 @@ fn filter_cursor_hits(
 }
 
 /// Push constants for the translucent fullscreen camera-fade overlay (`video.frag` mode 2 with `dummy` white texture).
+#[cfg(test)]
 fn fade_overlay_push(fade_color: [f32; 3], fade_alpha: f32) -> Option<Push> {
+    fade_overlay_push_for_format(fade_color, fade_alpha, false)
+}
+
+fn fade_overlay_push_for_format(fade_color: [f32; 3], fade_alpha: f32, linear_output: bool) -> Option<Push> {
     if !fade_alpha.is_finite() || fade_alpha <= 0.0 {
         return None;
     }
+    let rgb = if linear_output {
+        fade_color.map(srgb_to_linear_channel)
+    } else {
+        fade_color
+    };
     Some(Push {
         mvp: Mat4::IDENTITY.to_cols_array(),
         uv: [0.0; 4],
-        color: [fade_color[0], fade_color[1], fade_color[2], fade_alpha.clamp(0.0, 1.0)],
+        color: [rgb[0], rgb[1], rgb[2], fade_alpha.clamp(0.0, 1.0)],
         size: [1.0, 1.0],
         extra: [0.0, 2.0],
     })
@@ -8885,6 +8926,55 @@ mod tests {
         assert_eq!(p.extra, [0.0, 2.0]);
         assert!((p.color[0] - 0.7).abs() < 1e-5 && (p.color[1] - 0.35).abs() < 1e-5 && (p.color[2] - 0.175).abs() < 1e-5 && (p.color[3] - 0.5).abs() < 1e-5);
         assert_eq!(super::fade_overlay_push(tint, 2.0).unwrap().color[3], 1.0);
+    }
+
+    #[test]
+    fn srgb_to_linear_matches_iec_curve_and_clamps_invalid_values() {
+        assert_eq!(super::srgb_to_linear_channel(0.0), 0.0);
+        assert_eq!(super::srgb_to_linear_channel(-0.5), 0.0);
+        assert_eq!(super::srgb_to_linear_channel(f32::NAN), 0.0);
+        assert!((super::srgb_to_linear_channel(0.04045) - (0.04045 / 12.92)).abs() < 1e-6);
+        assert!((super::srgb_to_linear_channel(0.5) - 0.21404114).abs() < 1e-5);
+        assert!((super::srgb_to_linear_channel(1.0) - 1.0).abs() < 1e-6);
+        assert!(super::srgb_to_linear_channel(2.0) > 1.0);
+    }
+
+    #[test]
+    fn display_hdr_transfer_preserves_sdr_and_boosts_bloom_highlights() {
+        let sdr = super::display_hdr_transfer([0.5, 0.5, 0.5], [0.0, 0.0, 0.0], 1.0, 1.0);
+        for c in sdr {
+            assert!((c - 0.21404114).abs() < 1e-5);
+        }
+
+        // Base color clamps to 1.0 before bloom is added; at luma 1.0 smoothstep is 0.0.
+        let white = super::display_hdr_transfer([2.0, 2.0, 2.0], [0.0, 0.0, 0.0], 1.0, 1.0);
+        for c in white {
+            assert!((c - 1.0).abs() < 1e-5);
+        }
+
+        // Strong bloom pushes luma into (1.0, 5.0), boosting output above SDR white.
+        let bright = super::display_hdr_transfer([1.0, 1.0, 1.0], [2.0, 2.0, 2.0], 1.0, 1.0);
+        // albedo = 3.0 -> t = 0.5 -> smoothstep = 0.5 -> hdr_factors = 1.5
+        let expected = super::srgb_to_linear_channel(3.0) * 1.5;
+        for c in bright {
+            assert!((c - expected).abs() < 1e-4);
+            assert!(c > 10.0);
+        }
+
+        let bad = super::display_hdr_transfer([f32::NAN, -1.0, 0.0], [0.0, 0.0, 0.0], 1.0, 1.0);
+        assert_eq!(bad, [0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn fade_overlay_push_linearizes_for_hdr_swapchain() {
+        let tint = [0.5, 0.25, 0.0];
+        let sdr = super::fade_overlay_push_for_format(tint, 0.4, false).unwrap();
+        let hdr = super::fade_overlay_push_for_format(tint, 0.4, true).unwrap();
+        assert_eq!(sdr.color, [0.5, 0.25, 0.0, 0.4]);
+        assert!((hdr.color[0] - super::srgb_to_linear_channel(0.5)).abs() < 1e-6);
+        assert!((hdr.color[1] - super::srgb_to_linear_channel(0.25)).abs() < 1e-6);
+        assert_eq!(hdr.color[2], 0.0);
+        assert_eq!(hdr.color[3], 0.4);
     }
 
     #[test]

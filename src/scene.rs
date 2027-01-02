@@ -918,6 +918,8 @@ pub enum PostProcessing {
     Enabled,
     /// HDR bloom in the scenes made for it.
     Ultra,
+    /// HDR bloom and an scRGB display output when the compositor supports it.
+    DisplayHdr,
 }
 
 impl PostProcessing {
@@ -925,9 +927,22 @@ impl PostProcessing {
         match v.and_then(Value::as_str) {
             Some("disabled") => Self::Disabled,
             Some("ultra") => Self::Ultra,
+            Some("displayhdr") => Self::DisplayHdr,
             _ => Self::Enabled,
         }
     }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Disabled => "disabled",
+            Self::Enabled => "enabled",
+            Self::Ultra => "ultra",
+            Self::DisplayHdr => "displayhdr",
+        }
+    }
+
+    pub fn is_hdr(self) -> bool { matches!(self, Self::Ultra | Self::DisplayHdr) }
+    pub fn is_display_hdr(self) -> bool { self == Self::DisplayHdr }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1259,7 +1274,7 @@ fn bloom(g: &Value, level: PostProcessing) -> Option<Bloom> {
     }
     let tint = vec(g.get("bloomtint"), [1.0; 3]);
     let v = |k: &str, d: f32| f(g.get(k), d);
-    Some(if level == PostProcessing::Ultra && b(g.get("hdr"), false) {
+    Some(if level.is_hdr() && b(g.get("hdr"), false) {
         Bloom::Hdr(HdrBloom { strength: v("bloomhdrstrength", 2.0), threshold: v("bloomhdrthreshold", 1.0), feather: v("bloomhdrfeather", 0.1), scatter: v("bloomhdrscatter", 1.619), iterations: v("bloomhdriterations", 8.0) as u32, tint })
     } else {
         Bloom::Standard { strength: v("bloomstrength", 2.0), threshold: v("bloomthreshold", 0.65), tint }
@@ -2232,6 +2247,14 @@ mod tests {
         assert_eq!(on(&json!({"bloom": true})), Some(Bloom::Standard { strength: 2.0, threshold: 0.65, tint: [1.0; 3] }));
         assert_eq!(on(&json!({"bloom": false, "bloomstrength": 10.0})), None);
         assert_eq!(on(&Value::Null), None);
+        let hdr = json!({"bloom": true, "hdr": true});
+        assert!(matches!(bloom(&hdr, PostProcessing::DisplayHdr), Some(Bloom::Hdr(_))));
+        assert_eq!(PostProcessing::parse(Some(&json!("displayhdr"))), PostProcessing::DisplayHdr);
+        assert_eq!(PostProcessing::DisplayHdr.as_str(), "displayhdr");
+        assert!(PostProcessing::DisplayHdr.is_hdr());
+        assert!(PostProcessing::DisplayHdr.is_display_hdr());
+        assert!(PostProcessing::Ultra.is_hdr());
+        assert!(!PostProcessing::Ultra.is_display_hdr());
     }
 
     #[test]

@@ -189,6 +189,7 @@ struct Screen {
     surface: Surface,
     vk_surface: vk::SurfaceKHR,
     sc: Swapchain,
+    hdr_requested: bool,
     cb: vk::CommandBuffer,
     fence: vk::Fence,
     acquired: vk::Semaphore,
@@ -196,10 +197,53 @@ struct Screen {
     dirty: bool,
 }
 
+fn create_swapchain_with_hdr(
+    gpu: &Gpu,
+    wl: &mut Wl,
+    vk_surface: vk::SurfaceKHR,
+    surface_id: u32,
+    (w, h): (u32, u32),
+    want_transparent: bool,
+    want_hdr: bool,
+) -> R<Swapchain> {
+    let mut sc = Swapchain::new_with_options(gpu, vk_surface, w, h, want_transparent, want_hdr)?;
+    if sc.hdr {
+        if !wl.set_surface_hdr(surface_id, true) {
+            eprintln!("rust-lwpe: compositor rejected HDR color description on surface {surface_id}; falling back to SDR");
+            sc.destroy(gpu);
+            sc = Swapchain::new_with_options(gpu, vk_surface, w, h, want_transparent, false)?;
+            wl.set_surface_hdr(surface_id, false);
+        }
+    } else {
+        wl.set_surface_hdr(surface_id, false);
+    }
+    Ok(sc)
+}
+
+fn want_output_hdr(
+    post_processing: scene::PostProcessing,
+    window_mode: bool,
+    wl_supports_hdr: bool,
+    output_hdr: bool,
+    mut group_outputs_hdr: impl Iterator<Item = bool>,
+) -> bool {
+    if !post_processing.is_display_hdr() {
+        return false;
+    }
+    if window_mode {
+        return wl_supports_hdr;
+    }
+    output_hdr && group_outputs_hdr.all(|h| h)
+}
+
 impl Screen {
     fn new(gpu: &Gpu, wl: &mut Wl, surface: Surface, vk_surface: vk::SurfaceKHR, (w, h): (u32, u32)) -> R<Self> {
+        Self::new_with_hdr(gpu, wl, surface, vk_surface, (w, h), false)
+    }
+
+    fn new_with_hdr(gpu: &Gpu, wl: &mut Wl, surface: Surface, vk_surface: vk::SurfaceKHR, (w, h): (u32, u32), want_hdr: bool) -> R<Self> {
         let init = (|| -> R<(Swapchain, vk::CommandBuffer, vk::Fence, vk::Semaphore, Vec<vk::Semaphore>)> {
-            let sc = Swapchain::new(gpu, vk_surface, w, h)?;
+            let sc = create_swapchain_with_hdr(gpu, wl, vk_surface, surface.id, (w, h), false, want_hdr)?;
             let d = &gpu.device;
             unsafe {
                 let cb = d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(gpu.pool).command_buffer_count(1))?[0];
@@ -210,7 +254,7 @@ impl Screen {
             }
         })();
         match init {
-            Ok((sc, cb, fence, acquired, rendered)) => Ok(Screen { surface, vk_surface, sc, cb, fence, acquired, rendered, dirty: true }),
+            Ok((sc, cb, fence, acquired, rendered)) => Ok(Screen { surface, vk_surface, sc, hdr_requested: want_hdr, cb, fence, acquired, rendered, dirty: true }),
             Err(e) => {
                 gpu.destroy_surface(vk_surface);
                 wl.destroy(surface);
@@ -219,14 +263,11 @@ impl Screen {
         }
     }
 
-    fn recreate(&mut self, gpu: &Gpu, (w, h): (u32, u32)) -> R<()> {
-        self.recreate_with_alpha(gpu, (w, h), self.sc.transparent)
-    }
-
-    fn recreate_with_alpha(&mut self, gpu: &Gpu, (w, h): (u32, u32), want_transparent: bool) -> R<()> {
+    fn recreate_with_options(&mut self, gpu: &Gpu, wl: &mut Wl, (w, h): (u32, u32), want_transparent: bool, want_hdr: bool) -> R<()> {
         unsafe { gpu.device.device_wait_idle()? };
         self.sc.destroy(gpu);
-        self.sc = Swapchain::new_with_alpha(gpu, self.vk_surface, w, h, want_transparent)?;
+        self.sc = create_swapchain_with_hdr(gpu, wl, self.vk_surface, self.surface.id, (w, h), want_transparent, want_hdr)?;
+        self.hdr_requested = want_hdr;
         if self.rendered.len() != self.sc.images.len() {
             unsafe { self.rendered.drain(..).for_each(|s| gpu.device.destroy_semaphore(s, None)) };
             self.rendered = semaphores(gpu, self.sc.images.len())?;
@@ -1264,18 +1305,26 @@ impl Engine {
                 }
             }
         }
+        let want_hdr = self.want_hdr_for_output(output_id);
+        let mut format_changed = false;
         let Some(sc) = self.screens.get_mut(&output_id) else { return Ok(()) };
         if has_web && !has_non_web {
             self.wl.hide(&sc.surface);
             return Ok(());
         }
         let want_transparent = has_web && has_non_web;
-        if sc.sc.transparent != want_transparent
+        if (sc.sc.transparent != want_transparent || sc.hdr_requested != want_hdr || (sc.sc.hdr && !want_hdr))
             && let Some(gpu) = self.gpu.as_ref()
         {
-            sc.recreate_with_alpha(gpu, (ext[0], ext[1]), want_transparent)?;
+            let old_format = sc.sc.format;
+            sc.recreate_with_options(gpu, &mut self.wl, (ext[0], ext[1]), want_transparent, want_hdr)?;
             sc.dirty = true;
+            format_changed = sc.sc.format != old_format;
         }
+        if format_changed {
+            self.rebuild_group_renderers_for_output(output_id)?;
+        }
+        let Some(sc) = self.screens.get(&output_id) else { return Ok(()) };
         self.wl.show(&sc.surface)?;
         if want_transparent {
             self.wl.set_opaque_rects(&sc.surface, Some(&non_web_rects));
@@ -1344,7 +1393,8 @@ impl Engine {
                 }
             };
             let gpu = self.gpu.as_ref().unwrap();
-            self.screens.insert(info.id, Screen::new(gpu, &mut self.wl, surface, vk_surface, size)?);
+            let want_hdr = self.want_hdr_for_output(info.id);
+            self.screens.insert(info.id, Screen::new_with_hdr(gpu, &mut self.wl, surface, vk_surface, size, want_hdr)?);
             eprintln!("rust-lwpe: screen {} ({}) {}x{} at {:?}", info.name, screens::plain_key(&info), size.0, size.1, info.pos);
         }
         self.regroup()
@@ -1428,6 +1478,114 @@ impl Engine {
         let out_ids: Vec<u32> = self.screens.keys().copied().collect();
         for out_id in out_ids {
             self.sync_output_mouse(out_id);
+        }
+        self.sync_hdr_states()?;
+        Ok(())
+    }
+
+    pub fn hdr_supported(&self) -> bool {
+        self.wl.supports_hdr()
+    }
+
+    fn want_hdr_for_output(&self, output_id: u32) -> bool {
+        let mut peer_hdr = Vec::new();
+        for g in &self.groups {
+            let outs = member_outputs(&g.group, &self.regions);
+            if outs.contains(&output_id) {
+                for peer in outs {
+                    if peer != output_id {
+                        peer_hdr.push(self.wl.output_supports_hdr(peer));
+                    }
+                }
+            }
+        }
+        want_output_hdr(
+            self.post_processing,
+            self.window_mode,
+            self.wl.supports_hdr(),
+            self.wl.output_supports_hdr(output_id),
+            peer_hdr.into_iter(),
+        )
+    }
+
+    fn rebuild_group_renderer(&mut self, gi: usize, format: vk::Format) -> R<()> {
+        let gpu = self.gpu.as_ref().ok_or("no gpu")?;
+        if self.groups[gi].w.renderer.format() == format {
+            return Ok(());
+        }
+        let fresh = match self.spare.iter().position(|r| r.format() == format) {
+            Some(i) => self.spare.swap_remove(i),
+            None => Renderer::new(gpu, format)?,
+        };
+        let mut old = std::mem::replace(&mut self.groups[gi].w.renderer, fresh);
+        let new_r = &mut self.groups[gi].w.renderer;
+        new_r.scaling = old.scaling;
+        new_r.edge = old.edge;
+        new_r.align = old.align;
+        new_r.grade = old.grade.clone();
+        new_r.texture_resolution = old.texture_resolution;
+        new_r.msaa = old.msaa;
+        new_r.shadow_quality = old.shadow_quality;
+        new_r.shadow_pcss = old.shadow_pcss;
+        new_r.audio_input = old.audio_input.clone();
+        old.unload(gpu);
+        self.spare.push(old);
+        if let Some(t) = self.groups[gi].picture.take() {
+            unsafe { gpu.device.device_wait_idle()? };
+            crate::render::destroy_tex(gpu, t);
+            self.groups[gi].pic_ready = false;
+        }
+        self.fit_picture(gi)?;
+        let exhausted = self.is_vram_paused();
+        let stopped = self.groups[gi].w.shown.stopped;
+        if !exhausted
+            && !stopped
+            && let Some((dir, assets)) = self.groups[gi].w.shown.loaded.clone()
+        {
+            let preset = self.groups[gi].w.shown.preset_overrides.clone();
+            self.load_group(gi, &dir, assets.as_deref(), preset.as_ref())?;
+        }
+        self.groups[gi].w.dirty = true;
+        self.mark_group_outputs_dirty(gi);
+        Ok(())
+    }
+
+    fn rebuild_group_renderers_for_output(&mut self, output_id: u32) -> R<()> {
+        let Some(format) = self.screens.get(&output_id).map(|s| s.sc.format) else { return Ok(()) };
+        let affected: Vec<usize> = self
+            .groups
+            .iter()
+            .enumerate()
+            .filter(|(_, g)| self.region_output_id(g.group.members[0].0) == Some(output_id) && g.w.renderer.format() != format)
+            .map(|(i, _)| i)
+            .collect();
+        for gi in affected {
+            self.rebuild_group_renderer(gi, format)?;
+        }
+        Ok(())
+    }
+
+    fn sync_hdr_states(&mut self) -> R<()> {
+        self.wl.state.hdr_changed = false;
+        let Some(gpu) = self.gpu.as_ref() else { return Ok(()) };
+        let out_ids: Vec<u32> = self.screens.keys().copied().collect();
+        let mut format_changed = Vec::new();
+        for id in out_ids {
+            let want_hdr = self.want_hdr_for_output(id);
+            let Some(sc) = self.screens.get_mut(&id) else { continue };
+            if sc.hdr_requested != want_hdr || (sc.sc.hdr && !want_hdr) {
+                let old_format = sc.sc.format;
+                let size = (sc.sc.extent.width, sc.sc.extent.height);
+                let transparent = sc.sc.transparent;
+                sc.recreate_with_options(gpu, &mut self.wl, size, transparent, want_hdr)?;
+                sc.dirty = true;
+                if sc.sc.format != old_format {
+                    format_changed.push(id);
+                }
+            }
+        }
+        for id in format_changed {
+            self.rebuild_group_renderers_for_output(id)?;
         }
         Ok(())
     }
@@ -1528,6 +1686,9 @@ impl Engine {
     /// Play what screens.json says on every group that shows nothing yet.
     pub fn restore_all(&mut self, assets: Option<&Path>) {
         self.assets = assets.map(Path::to_owned);
+        if let Err(e) = self.sync_hdr_states() {
+            eprintln!("rust-lwpe: could not sync HDR state: {e}");
+        }
         for gi in 0..self.groups.len() {
             if self.groups[gi].w.shown.current.is_none() && self.groups[gi].playlist.is_none() {
                 self.restore(gi, true);
@@ -2552,6 +2713,7 @@ impl Engine {
     pub fn load(&mut self, name: Option<&str>, dir: &Path, global_assets: Option<&Path>) -> R<String> {
         self.dismiss_profile()?;
         self.assets = global_assets.map(Path::to_owned);
+        self.sync_hdr_states()?;
         let gi = self.target(name)?;
         self.groups[gi].w.video_loop = true;
         self.load_group(gi, dir, global_assets, None)?;
@@ -2642,6 +2804,8 @@ impl Engine {
                     "muted": g.is_some_and(|g| self.group_muted(g)),
                     "screen_muted": screen_muted,
                     "flip": g.is_some_and(|g| g.flipped.contains(&r.info.id)),
+                    "hdr": self.screens.get(&r.output_id).is_some_and(|s| s.sc.hdr),
+                    "hdr_supported": self.wl.output_supports_hdr(r.output_id),
                     "size": r.info.size,
                     "position": r.info.pos,
                 });
@@ -2796,18 +2960,43 @@ impl Engine {
         if self.wl.window_closed() {
             return Ok(Duration::ZERO);
         }
-        let Some(gpu) = self.gpu.as_ref() else { return Ok(Duration::from_millis(250)) };
+        if self.gpu.is_none() {
+            return Ok(Duration::from_millis(250));
+        }
+        if self.wl.state.hdr_changed
+            || self.screens.iter().any(|(&id, sc)| {
+                let want = self.want_hdr_for_output(id);
+                sc.hdr_requested != want || (sc.sc.hdr && !want)
+            })
+        {
+            self.sync_hdr_states()?;
+        }
+        let to_resize: Vec<(u32, (u32, u32))> = self
+            .screens
+            .iter()
+            .filter_map(|(&id, sc)| {
+                let size = self.wl.configured(&sc.surface)?;
+                ([size.0, size.1] != sc.extent() && size.0 > 0 && size.1 > 0).then_some((id, size))
+            })
+            .collect();
         let mut resized_outputs = Vec::new();
-        for (&id, sc) in self.screens.iter_mut() {
-            if let Some(size) = self.wl.configured(&sc.surface)
-                && [size.0, size.1] != sc.extent()
-                && size.0 > 0
-                && size.1 > 0
-            {
-                sc.recreate(gpu, size)?;
+        let mut format_changed = Vec::new();
+        if let Some(gpu) = self.gpu.as_ref() {
+            for (id, size) in to_resize {
+                let want_hdr = self.want_hdr_for_output(id);
+                let Some(sc) = self.screens.get_mut(&id) else { continue };
+                let old_format = sc.sc.format;
+                let transparent = sc.sc.transparent;
+                sc.recreate_with_options(gpu, &mut self.wl, size, transparent, want_hdr)?;
                 sc.dirty = true;
+                if sc.sc.format != old_format {
+                    format_changed.push(id);
+                }
                 resized_outputs.push(id);
             }
+        }
+        for id in format_changed {
+            self.rebuild_group_renderers_for_output(id)?;
         }
         if !resized_outputs.is_empty() {
             let affected: Vec<usize> = self
@@ -4430,5 +4619,21 @@ mod tests {
         assert!(frozen.is_empty());
         assert!(!sibling_alive, "sibling helper leaked");
         assert!(!gk_stopped, "sibling descendant stayed frozen (SIGSTOP)");
+    }
+
+    #[test]
+    fn want_output_hdr_respects_setting_window_mode_and_mixed_groups() {
+        use scene::PostProcessing::{DisplayHdr, Enabled, Ultra};
+        assert!(!want_output_hdr(Enabled, false, true, true, [true].into_iter()));
+        assert!(!want_output_hdr(Ultra, false, true, true, [true].into_iter()));
+        assert!(!want_output_hdr(Ultra, true, true, false, [].into_iter()));
+
+        assert!(want_output_hdr(DisplayHdr, true, true, false, [].into_iter()));
+        assert!(!want_output_hdr(DisplayHdr, true, false, true, [].into_iter()));
+
+        assert!(want_output_hdr(DisplayHdr, false, true, true, [].into_iter()));
+        assert!(!want_output_hdr(DisplayHdr, false, true, false, [].into_iter()));
+        assert!(want_output_hdr(DisplayHdr, false, true, true, [true, true].into_iter()));
+        assert!(!want_output_hdr(DisplayHdr, false, true, true, [true, false].into_iter()));
     }
 }

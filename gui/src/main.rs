@@ -2090,16 +2090,25 @@ impl App {
             ui.horizontal(|ui| {
                 let l = ui.label("Post-processing");
                 let cur = &mut self.settings.post_processing;
-                egui::ComboBox::from_id_salt("post_processing")
-                    .selected_text(model::POST_PROCESSING.iter().find(|p| p.0 == cur.as_str()).map_or("Enabled", |p| p.1))
-                    .show_ui(ui, |ui| {
-                        for (v, n) in model::POST_PROCESSING {
-                            ui.selectable_value(cur, v.to_string(), n);
-                        }
-                    })
-                    .response
-                    .labelled_by(l.id);
+                ui.add_enabled_ui(cur != "displayhdr", |ui| {
+                    egui::ComboBox::from_id_salt("post_processing")
+                        .selected_text(if cur == "displayhdr" { "Ultra" } else { model::POST_PROCESSING.iter().find(|p| p.0 == cur.as_str()).map_or("Enabled", |p| p.1) })
+                        .show_ui(ui, |ui| {
+                            for (v, n) in model::POST_PROCESSING.iter().filter(|p| p.0 != "displayhdr") {
+                                ui.selectable_value(cur, (*v).to_string(), *n);
+                            }
+                        })
+                        .response
+                        .labelled_by(l.id);
+                });
                 info_tip(ui, "Ultra adds a glow around bright lights (HDR bloom) in wallpapers made for it, and uses more memory and GPU. Disabled turns all bloom off.");
+            });
+            ui.horizontal(|ui| {
+                let mut enabled = self.settings.post_processing == "displayhdr";
+                if ui.checkbox(&mut enabled, "Display HDR").changed() {
+                    model::set_display_hdr(&mut self.settings.post_processing, enabled);
+                }
+                info_tip(ui, "Outputs scRGB HDR through Wayland wp-color-management-v1 when supported. Otherwise it falls back automatically to Ultra SDR.");
             });
             ui.horizontal(|ui| {
                 let l = ui.label("Texture resolution");
