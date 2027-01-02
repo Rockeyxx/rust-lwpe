@@ -745,30 +745,19 @@ fn materialize_plain_state(
     muted_screens: &mut HashMap<String, bool>,
     logon_done: &mut HashSet<(String, String)>,
 ) -> bool {
-    let Some(fallback_twin) = twins.iter().find(|t| t.as_str() != plain).map(String::as_str) else {
+    if !twins.iter().any(|t| t.as_str() != plain) {
         return false;
-    };
+    }
     split::materialize_plain_map(splits, plain, twins, false);
     let saved_changed = split::materialize_plain_map(saved, plain, twins, true);
     let pl_changed = split::materialize_plain_map(playlists, plain, twins, true);
     split::materialize_plain_map(flips, plain, twins, true);
     split::materialize_plain_map(muted_screens, plain, twins, true);
 
-    let rewrite_mode = |mode: &mut Mode, replacement: &str| {
-        if let Mode::Duplicate(of) | Mode::Extend(of) = mode
-            && let Some(new_of) = split::rewrite_plain_ref(of, plain, replacement)
-        {
-            *of = new_of;
-        }
-    };
     if let Some(plain_mode) = displays.remove(plain) {
         for twin in twins {
             if twin != plain {
-                displays.entry(twin.clone()).or_insert_with(|| {
-                    let mut copy = plain_mode.clone();
-                    rewrite_mode(&mut copy, twin);
-                    copy
-                });
+                displays.entry(twin.clone()).or_insert_with(|| plain_mode.clone());
             }
         }
     }
@@ -777,18 +766,17 @@ fn materialize_plain_state(
         if let Some(plain_mode) = displays.remove(&plain_region) {
             for twin in twins {
                 if twin != plain {
-                    displays.entry(format!("{twin}#{n}")).or_insert_with(|| {
-                        let mut copy = plain_mode.clone();
-                        rewrite_mode(&mut copy, twin);
-                        copy
-                    });
+                    displays.entry(format!("{twin}#{n}")).or_insert_with(|| plain_mode.clone());
                 }
             }
         }
     }
     for (key, mode) in displays.iter_mut() {
-        let replacement = split::owner_twin(key, twins).unwrap_or(fallback_twin);
-        rewrite_mode(mode, replacement);
+        if let Mode::Duplicate(of) | Mode::Extend(of) = mode
+            && let Some(new_of) = split::rewrite_plain_ref_for_key(of, key, plain, twins)
+        {
+            *of = new_of;
+        }
     }
 
     let plain_logon: Vec<(String, String)> = logon_done
@@ -4118,6 +4106,25 @@ mod tests {
         assert_eq!(displays2.get("Dell B"), Some(&Mode::Extend("Acme UW (DP-1)#3".into())));
         assert_eq!(playlists2.get("Acme UW (DP-1)#3").map(String::as_str), Some("pl2"));
         assert_eq!(muted2.get("Acme UW (DP-1)#3"), Some(&true));
+
+        // Scenario 3: Hand-edited twin entry pointing at the plain key retargets to the other twin instead of self-linking.
+        let mut splits3 = HashMap::new();
+        let mut saved3 = HashMap::new();
+        let mut playlists3 = HashMap::new();
+        let mut displays3 = HashMap::from([
+            ("Acme UW (DP-2)".into(), Mode::Duplicate("Acme UW".into())),
+            ("Acme UW (DP-1)".into(), Mode::Extend("Acme UW#2".into())),
+            ("Acme UW (DP-2)#1".into(), Mode::Duplicate("Acme UW#1".into())),
+            ("Acme UW (DP-1)#1".into(), Mode::Duplicate("Acme UW#2".into())),
+        ]);
+        let mut flips3 = HashMap::new();
+        let mut muted3 = HashMap::new();
+        let mut logon3 = HashSet::new();
+        materialize_plain_state("Acme UW", &twins, &mut splits3, &mut saved3, &mut playlists3, &mut displays3, &mut flips3, &mut muted3, &mut logon3);
+        assert_eq!(displays3.get("Acme UW (DP-2)"), Some(&Mode::Duplicate("Acme UW (DP-1)".into())));
+        assert_eq!(displays3.get("Acme UW (DP-1)"), Some(&Mode::Extend("Acme UW (DP-2)#2".into())));
+        assert_eq!(displays3.get("Acme UW (DP-2)#1"), Some(&Mode::Duplicate("Acme UW (DP-1)#1".into())));
+        assert_eq!(displays3.get("Acme UW (DP-1)#1"), Some(&Mode::Duplicate("Acme UW (DP-1)#2".into())));
     }
 
     #[test]

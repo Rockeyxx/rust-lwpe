@@ -1944,6 +1944,49 @@ mod tests {
     }
 
     #[test]
+    fn twin_split_displays_merges_mixed_plain_and_existing_twin_entries_and_reparses() {
+        let grid = Split::Grid { cols: 2, rows: 1 };
+        let twins = vec!["Acme UW (DP-1)".to_string(), "Acme UW (DP-2)".to_string()];
+        let mut d = json!({
+            "Acme UW": {"muted": true, "split": grid.to_json()},
+            "Acme UW#1": {"mode": "duplicate", "of": "Acme UW#2", "flip": true, "muted": true},
+            "Acme UW#2": {"mode": "own"},
+            "Acme UW (DP-2)": {"mode": "own"},
+            "Acme UW (DP-2)#1": {"mode": "duplicate", "of": "Acme UW (DP-2)#2"}
+        });
+        let (next, moved) = grid.edit(&crate::split::Target::Region(0), &Edit::Add(crate::split::Direction::Horizontal, 0.5)).unwrap();
+        let r = crate::split::Renumber::new("Acme UW (DP-1)", "DP-1", &grid, moved, |_| None);
+        let ch = SplitChange { key: "Acme UW (DP-1)".into(), output: "DP-1".into(), twins, split: next.clone(), renumber: r, state_changed: true };
+        split_displays(&mut d, &ch);
+
+        // DP-2 and DP-2#1 inherit muted, flip, and split in JSON.
+        assert_eq!(d["Acme UW (DP-2)"], json!({"mode": "own", "muted": true, "split": grid.to_json()}));
+        assert_eq!(d["Acme UW (DP-2)#1"], json!({"mode": "duplicate", "of": "Acme UW (DP-2)#2", "flip": true, "muted": true}));
+        assert_eq!(d["Acme UW (DP-2)#2"], json!({"mode": "own"}));
+        assert!(d.get("Acme UW").is_none() && d.get("Acme UW#1").is_none() && d.get("Acme UW#2").is_none());
+
+        // All inherited fields survive re-parse (simulating daemon restart).
+        assert_eq!(
+            crate::screens::parse_splits(&d),
+            HashMap::from([("Acme UW (DP-1)".into(), next), ("Acme UW (DP-2)".into(), grid)])
+        );
+        let parsed_displays = crate::screens::parse_displays(&d);
+        assert_eq!(parsed_displays.get("Acme UW (DP-2)"), Some(&crate::screens::Mode::Own));
+        assert_eq!(
+            parsed_displays.get("Acme UW (DP-2)#1"),
+            Some(&crate::screens::Mode::Duplicate("Acme UW (DP-2)#2".into()))
+        );
+        let parsed_flips = crate::screens::parse_flips(&d);
+        assert_eq!(parsed_flips.get("Acme UW (DP-2)#1"), Some(&true));
+        assert_eq!(parsed_flips.get("Acme UW (DP-1)#1"), Some(&true));
+        let parsed_muted = crate::screens::parse_muted(&d);
+        assert_eq!(parsed_muted.get("Acme UW (DP-2)"), Some(&true));
+        assert_eq!(parsed_muted.get("Acme UW (DP-2)#1"), Some(&true));
+        assert_eq!(parsed_muted.get("Acme UW (DP-1)"), Some(&true));
+        assert_eq!(parsed_muted.get("Acme UW (DP-1)#1"), Some(&true));
+    }
+
+    #[test]
     fn status_names_the_playlist_a_screen_follows() {
         let v = json!({"playing": "42", "output": null, "layer": "background", "rss_kb": 1, "private_dirty_kb": 2, "screens": [
             {"name": "eDP-1", "key": "Acme A", "anchor": "eDP-1", "playing": "42", "playlist": "Night mix"},

@@ -758,10 +758,35 @@ pub fn materialize_plain_map<T: Clone>(map: &mut HashMap<String, T>, plain: &str
     changed
 }
 
-fn rewrite_json_of(entry: &mut Value, plain: &str, replacement: &str) -> bool {
+/// Rewrites a plain `"of"` reference (`plain` or `plain#k`) for an entry at `entry_key`.
+/// Uses `entry_key`'s owning twin for distinct intra-monitor region links (`twin#a` -> `twin#b`),
+/// another connected twin when targeting the owning twin would self-reference (same key, or
+/// whole-monitor entry/target on the same twin), and the first connected twin for non-twin entries.
+pub fn rewrite_plain_ref_for_key(target: &str, entry_key: &str, plain: &str, twins: &[String]) -> Option<String> {
+    let fallback = twins.iter().find(|t| t.as_str() != plain).map(String::as_str)?;
+    let replacement = match owner_twin(entry_key, twins) {
+        Some(owner) => {
+            let candidate = rewrite_plain_ref(target, plain, owner)?;
+            let self_ref = candidate == entry_key || entry_key == owner || candidate == owner;
+            if self_ref {
+                twins
+                    .iter()
+                    .find(|t| t.as_str() != owner && t.as_str() != plain)
+                    .map(String::as_str)
+                    .unwrap_or(owner)
+            } else {
+                return Some(candidate);
+            }
+        }
+        None => fallback,
+    };
+    rewrite_plain_ref(target, plain, replacement)
+}
+
+fn rewrite_json_of(entry: &mut Value, entry_key: &str, plain: &str, twins: &[String]) -> bool {
     let Some(obj) = entry.as_object_mut() else { return false };
     if let Some(of) = obj.get("of").and_then(Value::as_str)
-        && let Some(new_of) = rewrite_plain_ref(of, plain, replacement)
+        && let Some(new_of) = rewrite_plain_ref_for_key(of, entry_key, plain, twins)
     {
         obj.insert("of".into(), json!(new_of));
         return true;
@@ -769,35 +794,80 @@ fn rewrite_json_of(entry: &mut Value, plain: &str, replacement: &str) -> bool {
     false
 }
 
-/// Copies plain monitor (`plain` and `plain#1..#MAX_REGIONS`) display entries (including `"split"`)
-/// onto every connected twin in `twins` that does not already have its own entry or split, rewrites
-/// `"of"` references so each twin stays self-consistent and external followers do not dangle, and
-/// removes the materialized plain entries. Returns whether `displays` changed.
+fn valid_display_mode(obj: &serde_json::Map<String, Value>) -> Option<&str> {
+    match obj.get("mode").and_then(Value::as_str)? {
+        "own" => Some("own"),
+        mode @ ("duplicate" | "extend") if obj.get("of").and_then(Value::as_str).is_some() => Some(mode),
+        _ => None,
+    }
+}
+
+fn merge_plain_display_entry(
+    existing: &mut serde_json::Map<String, Value>,
+    plain_obj: &serde_json::Map<String, Value>,
+    entry_key: &str,
+    plain: &str,
+    twins: &[String],
+    include_split: bool,
+) {
+    if include_split
+        && existing.get("split").and_then(Split::from_json).is_none()
+        && let Some(split) = plain_obj.get("split").and_then(Split::from_json)
+    {
+        existing.insert("split".into(), split.to_json());
+    }
+    if valid_display_mode(existing).is_none()
+        && let Some(mode) = valid_display_mode(plain_obj)
+    {
+        existing.insert("mode".into(), json!(mode));
+        if mode == "own" {
+            existing.remove("of");
+        } else if let Some(of) = plain_obj.get("of").and_then(Value::as_str) {
+            let rewritten = rewrite_plain_ref_for_key(of, entry_key, plain, twins).unwrap_or_else(|| of.to_string());
+            existing.insert("of".into(), json!(rewritten));
+        }
+    }
+    let plain_flip = plain_obj.get("mode").and_then(Value::as_str) == Some("duplicate")
+        && plain_obj.get("flip").and_then(Value::as_bool) == Some(true);
+    if valid_display_mode(existing) == Some("duplicate")
+        && existing.get("flip").and_then(Value::as_bool) != Some(true)
+        && plain_flip
+    {
+        existing.insert("flip".into(), json!(true));
+    }
+    if existing.get("muted").and_then(Value::as_bool) != Some(true)
+        && plain_obj.get("muted").and_then(Value::as_bool) == Some(true)
+    {
+        existing.insert("muted".into(), json!(true));
+    }
+}
+
+/// Copies or merges plain monitor (`plain` and `plain#1..#MAX_REGIONS`) display entries (including
+/// `"split"`, `"mode"`/`"of"`, `"flip"`, and `"muted"`) onto every connected twin in `twins`,
+/// rewrites `"of"` references so each twin stays self-consistent and external followers do not
+/// dangle, and removes the materialized plain entries. Returns whether `displays` changed.
 pub fn materialize_plain_displays(displays: &mut Value, plain: &str, twins: &[String]) -> bool {
-    let Some(fallback_twin) = twins.iter().find(|t| t.as_str() != plain).map(String::as_str) else {
+    if !twins.iter().any(|t| t.as_str() != plain) {
         return false;
-    };
+    }
     let Some(map) = displays.as_object_mut() else {
         return false;
     };
     let mut changed = false;
     if let Some(plain_entry) = map.remove(plain) {
         changed = true;
-        let plain_split = plain_entry.get("split").and_then(Split::from_json);
-        for twin in twins {
-            if twin == plain {
-                continue;
-            }
-            if let Some(existing) = map.get_mut(twin).and_then(Value::as_object_mut) {
-                if existing.get("split").and_then(Split::from_json).is_none()
-                    && let Some(split) = &plain_split
-                {
-                    existing.insert("split".into(), split.to_json());
+        if let Some(plain_obj) = plain_entry.as_object() {
+            for twin in twins {
+                if twin == plain {
+                    continue;
                 }
-            } else {
-                let mut copy = plain_entry.clone();
-                rewrite_json_of(&mut copy, plain, twin);
-                map.insert(twin.clone(), copy);
+                if let Some(existing) = map.get_mut(twin).and_then(Value::as_object_mut) {
+                    merge_plain_display_entry(existing, plain_obj, twin, plain, twins, true);
+                } else {
+                    let mut copy = plain_entry.clone();
+                    rewrite_json_of(&mut copy, twin, plain, twins);
+                    map.insert(twin.clone(), copy);
+                }
             }
         }
     }
@@ -805,22 +875,25 @@ pub fn materialize_plain_displays(displays: &mut Value, plain: &str, twins: &[St
         let plain_region = format!("{plain}#{n}");
         if let Some(plain_entry) = map.remove(&plain_region) {
             changed = true;
-            for twin in twins {
-                if twin == plain {
-                    continue;
-                }
-                let twin_region = format!("{twin}#{n}");
-                if !map.contains_key(&twin_region) {
-                    let mut copy = plain_entry.clone();
-                    rewrite_json_of(&mut copy, plain, twin);
-                    map.insert(twin_region, copy);
+            if let Some(plain_obj) = plain_entry.as_object() {
+                for twin in twins {
+                    if twin == plain {
+                        continue;
+                    }
+                    let twin_region = format!("{twin}#{n}");
+                    if let Some(existing) = map.get_mut(&twin_region).and_then(Value::as_object_mut) {
+                        merge_plain_display_entry(existing, plain_obj, &twin_region, plain, twins, false);
+                    } else {
+                        let mut copy = plain_entry.clone();
+                        rewrite_json_of(&mut copy, &twin_region, plain, twins);
+                        map.insert(twin_region, copy);
+                    }
                 }
             }
         }
     }
     for (key, entry) in map.iter_mut() {
-        let replacement = owner_twin(key, twins).unwrap_or(fallback_twin);
-        if rewrite_json_of(entry, plain, replacement) {
+        if rewrite_json_of(entry, key, plain, twins) {
             changed = true;
         }
     }
@@ -1400,6 +1473,53 @@ mod tests {
             "Dell B": {"mode": "extend", "of": "Acme UW (DP-1)#2"}
         }));
         // Second call is a no-op once plain keys are materialized.
+        assert!(!materialize_plain_displays(&mut d, "Acme UW", &twins));
+    }
+
+    #[test]
+    fn materialize_plain_displays_merges_absent_fields_into_existing_twin_entries() {
+        let grid = Split::Grid { cols: 2, rows: 1 };
+        let twins = vec!["Acme UW (DP-1)".to_string(), "Acme UW (DP-2)".to_string()];
+        let mut d = json!({
+            "Acme UW": {"muted": true, "split": grid.to_json()},
+            "Acme UW#1": {"mode": "duplicate", "of": "Acme UW#2", "flip": true, "muted": true},
+            "Acme UW#2": {"mode": "duplicate", "of": "Acme UW#1", "flip": true},
+            "Acme UW#3": {"mode": "duplicate", "of": "Acme UW#2", "flip": true, "muted": true},
+            "Acme UW (DP-2)": {"mode": "own"},
+            "Acme UW (DP-2)#1": {"mode": "duplicate", "of": "Acme UW (DP-2)#2"},
+            "Acme UW (DP-2)#2": {"muted": true},
+            "Acme UW (DP-2)#3": {"mode": "own"}
+        });
+        assert!(materialize_plain_displays(&mut d, "Acme UW", &twins));
+        assert_eq!(d["Acme UW (DP-1)"], json!({"muted": true, "split": grid.to_json()}));
+        assert_eq!(d["Acme UW (DP-1)#1"], json!({"mode": "duplicate", "of": "Acme UW (DP-1)#2", "flip": true, "muted": true}));
+        assert_eq!(d["Acme UW (DP-2)"], json!({"mode": "own", "muted": true, "split": grid.to_json()}));
+        assert_eq!(d["Acme UW (DP-2)#1"], json!({"mode": "duplicate", "of": "Acme UW (DP-2)#2", "flip": true, "muted": true}));
+        assert_eq!(d["Acme UW (DP-2)#2"], json!({"mode": "duplicate", "of": "Acme UW (DP-2)#1", "flip": true, "muted": true}));
+        // Own mode on existing twin#3 inherits muted, never flip.
+        assert_eq!(d["Acme UW (DP-2)#3"], json!({"mode": "own", "muted": true}));
+        assert!(d.get("Acme UW").is_none() && d.get("Acme UW#1").is_none() && d.get("Acme UW#2").is_none() && d.get("Acme UW#3").is_none());
+        assert!(!materialize_plain_displays(&mut d, "Acme UW", &twins));
+    }
+
+    #[test]
+    fn materialize_plain_displays_avoids_self_referencing_twin_rewrites() {
+        let twins = vec!["Acme UW (DP-1)".to_string(), "Acme UW (DP-2)".to_string()];
+        let mut d = json!({
+            "Acme UW (DP-1)": {"mode": "extend", "of": "Acme UW#2"},
+            "Acme UW (DP-2)": {"mode": "duplicate", "of": "Acme UW", "flip": true},
+            "Acme UW (DP-1)#1": {"mode": "duplicate", "of": "Acme UW#2"},
+            "Acme UW (DP-2)#1": {"mode": "duplicate", "of": "Acme UW#1"},
+            "Acme UW (DP-2)#2": {"mode": "extend", "of": "Acme UW"}
+        });
+        assert!(materialize_plain_displays(&mut d, "Acme UW", &twins));
+        assert_eq!(d["Acme UW (DP-1)"], json!({"mode": "extend", "of": "Acme UW (DP-2)#2"}));
+        assert_eq!(d["Acme UW (DP-2)"], json!({"mode": "duplicate", "of": "Acme UW (DP-1)", "flip": true}));
+        // Distinct intra-monitor region link stays on the owning twin.
+        assert_eq!(d["Acme UW (DP-1)#1"], json!({"mode": "duplicate", "of": "Acme UW (DP-1)#2"}));
+        // Same-region or whole-monitor self-reference retargets to the other twin.
+        assert_eq!(d["Acme UW (DP-2)#1"], json!({"mode": "duplicate", "of": "Acme UW (DP-1)#1"}));
+        assert_eq!(d["Acme UW (DP-2)#2"], json!({"mode": "extend", "of": "Acme UW (DP-1)"}));
         assert!(!materialize_plain_displays(&mut d, "Acme UW", &twins));
     }
 }
