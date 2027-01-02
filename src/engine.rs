@@ -2097,7 +2097,6 @@ impl Engine {
         let out_ids: Vec<u32> = self.screens.keys().copied().collect();
         let want = self.resolved_hdr_outputs();
         let mut any_new_fallback = false;
-        let mut recreated_outputs = HashSet::new();
         for &id in &out_ids {
             let want_hdr = want.get(&id).copied().unwrap_or(false);
             let hdr_params = self.wl.output_hdr_params(id);
@@ -2116,7 +2115,7 @@ impl Engine {
                 let old_fallback = sc.hdr_fallback;
                 if sc.try_recreate_with_options(gpu, id, size, transparent, want_hdr, hdr_params)? {
                     sc.dirty = true;
-                    recreated_outputs.insert(id);
+                    self.recreated_outputs.insert(id);
                     if sc.hdr_fallback && !old_fallback {
                         any_new_fallback = true;
                     }
@@ -2141,7 +2140,7 @@ impl Engine {
                         let transparent = sc.transparent;
                         if sc.try_recreate_with_options(gpu, id, size, transparent, false, hdr_params)? {
                             sc.dirty = true;
-                            recreated_outputs.insert(id);
+                            self.recreated_outputs.insert(id);
                         }
                     } else if sc.swapchain_matches_target() && !sc.is_hdr() {
                         sc.hdr_requested = false;
@@ -2166,7 +2165,7 @@ impl Engine {
                 self.rebuild_group_renderer(gi, format, swapchain_hdr)?;
             }
         }
-        self.refit_groups_on(&recreated_outputs)
+        Ok(())
     }
 
     fn handle_hdr_surface_lost(&mut self, output_id: u32) -> R<()> {
@@ -3621,7 +3620,6 @@ impl Engine {
                 ([size.0, size.1] != sc.extent() && size.0 > 0 && size.1 > 0).then_some((id, size))
             })
             .collect();
-        let mut resized_outputs = std::mem::take(&mut self.recreated_outputs);
         let mut format_changed = Vec::new();
         let mut any_resize_fallback = false;
         let want_resize = if to_resize.is_empty() { HashMap::new() } else { self.resolved_hdr_outputs() };
@@ -3636,7 +3634,7 @@ impl Engine {
                 sc.recreate_backoff.reset();
                 if sc.try_recreate_with_options(gpu, id, size, transparent, want_hdr, hdr_params)? {
                     sc.dirty = true;
-                    resized_outputs.insert(id);
+                    self.recreated_outputs.insert(id);
                     if sc.swapchain_state() != old_state {
                         format_changed.push(id);
                     }
@@ -3653,7 +3651,8 @@ impl Engine {
                 self.rebuild_group_renderers_for_output(id)?;
             }
         }
-        self.refit_groups_on(&resized_outputs)?;
+        let recreated = std::mem::take(&mut self.recreated_outputs);
+        self.refit_groups_on(&recreated)?;
         if std::mem::take(&mut self.wl.state.pointer_moved)
             && let (Some(on), Some(p)) = (self.wl.state.pointer_on, self.wl.state.pointer)
             && let Some(sc) = self.screens.get(&on)
