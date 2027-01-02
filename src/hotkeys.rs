@@ -382,7 +382,10 @@ fn legacy_entry_belongs_to_rust_lwpe(entry: &str) -> bool {
             let Some(prog) = exec.strip_suffix(" daemon") else { return false };
             let prog = prog.trim().trim_matches('"');
             let base = prog.rsplit('/').next().unwrap_or(prog).to_ascii_lowercase();
-            base == "rust-lwpe" || base.starts_with("rust-lwpe.") || base.starts_with("rustlwpe")
+            base == "rust-lwpe"
+                || base.starts_with("rust-lwpe.")
+                || (base.starts_with("rust-lwpe-") && base.ends_with(".appimage"))
+                || base.starts_with("rustlwpe")
         })
 }
 
@@ -749,6 +752,9 @@ mod tests {
         ));
         assert!(legacy_entry_belongs_to_rust_lwpe(
             "[Desktop Entry]\nType=Application\nName=rust-lwpe\nComment=Wallpaper Engine daemon\nExec=\"/home/my user/Desktop/AppImage/rustlwpe.appimage\" daemon\nNoDisplay=true\n"
+        ));
+        assert!(legacy_entry_belongs_to_rust_lwpe(
+            "[Desktop Entry]\nType=Application\nName=rust-lwpe\nComment=Wallpaper Engine daemon\nExec=\"/home/u/rust-lwpe-x86_64.AppImage\" daemon\nNoDisplay=true\n"
         ));
         // User-customized GUI or custom launcher entries must never be overwritten.
         assert!(!legacy_entry_belongs_to_rust_lwpe(

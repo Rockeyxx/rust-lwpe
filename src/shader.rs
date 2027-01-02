@@ -980,7 +980,7 @@ fn expand_includes(a: &Assets, effect_dir: Option<&str>, src: &str, depth: usize
 
 fn strip_comments_for_pp(line: &str, in_block: &mut bool) -> String {
     let bytes = line.as_bytes();
-    let mut out = String::with_capacity(line.len());
+    let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
         if *in_block {
@@ -996,11 +996,11 @@ fn strip_comments_for_pp(line: &str, in_block: &mut bool) -> String {
             *in_block = true;
             i += 2;
         } else {
-            out.push(bytes[i] as char);
+            out.push(bytes[i]);
             i += 1;
         }
     }
-    out
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 #[allow(clippy::too_many_arguments)]

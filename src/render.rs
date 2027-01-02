@@ -3641,6 +3641,7 @@ impl Renderer {
                             if at_end {
                                 v.seek = 0.0;
                                 v.elapsed = 0.0;
+                                v.needs_frame = true;
                                 reopen.insert(vi, 0.0);
                             }
                             v.paused = false;
