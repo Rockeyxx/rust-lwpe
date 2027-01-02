@@ -9,7 +9,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
-const CACHE_VER: u32 = 5;
+const CACHE_VER: u32 = 6;
 
 /// Texture bindings a pass has: `g_Texture0` to `g_Texture9`.
 const TEXTURE_SLOTS: u32 = 10;
@@ -818,6 +818,16 @@ void main() {
 }
 ";
 
+/// Apply Wallpaper Engine's Reflections setting (`reflection` in `config.json`, `wallpaper64.exe` `0x1402712d7`):
+/// when disabled, force `REFLECTION = 0` and strip `REFLECTION_MAP` so reflective shaders skip sampling
+/// `_rt_MipMappedFrameBuffer` / `_rt_Reflection` and incur zero extra VRAM or passes.
+pub fn apply_reflection_setting(combos: &mut BTreeMap<String, i32>, enabled: bool) {
+    if !enabled {
+        combos.insert("REFLECTION".into(), 0);
+        combos.remove("REFLECTION_MAP");
+    }
+}
+
 pub fn compile_shader(
     assets: &Assets,
     effect_dir: Option<&str>,
@@ -888,6 +898,9 @@ fn compile_shader_sources(
     let bound: BTreeMap<usize, u32> = bound_slots.iter().copied().collect();
     let v_meta = parse_unit_meta(&v_exp);
     let f_meta = parse_unit_meta(&f_exp);
+    for (k, v) in v_meta.combos.iter().chain(&f_meta.combos) {
+        active.entry(k.clone()).or_insert(*v);
+    }
     apply_meta_combos(&v_meta, &bound, &mut active);
     apply_meta_combos(&f_meta, &bound, &mut active);
     strip_zero_sampler_combos(&v_meta, &f_meta, &mut active);
@@ -939,8 +952,16 @@ fn compile_shader_sources(
     for (i, n) in v_meta.default_tex.iter().chain(&f_meta.default_tex) {
         def_tex.insert(*i, n.clone());
     }
+    let reflect_on = active.get("REFLECTION").copied().unwrap_or(0) != 0;
+    let has_reflect_combo = v_exp.contains("REFLECTION") || f_exp.contains("REFLECTION");
     // a default whose sampler the combos compiled out is never read: binding it would only allocate its target
-    let mut default_textures: Vec<(usize, String)> = def_tex.into_iter().filter(|(i, _)| samplers.iter().any(|s| s.2 == format!("g_Texture{i}"))).collect();
+    let mut default_textures: Vec<(usize, String)> = def_tex
+        .into_iter()
+        .filter(|(i, name)| {
+            samplers.iter().any(|s| s.2 == format!("g_Texture{i}"))
+                && !(has_reflect_combo && !reflect_on && (name == "_rt_Reflection" || name == "_rt_MipMappedFrameBuffer"))
+        })
+        .collect();
     default_textures.extend(raw_atlas.map(|b| (b as usize, RAW_ATLAS.to_string())));
 
     let compiled = CompiledShader { vert_spv, frag_spv, ubo_fields, ubo_size, params, default_textures, attrs };
@@ -1163,36 +1184,56 @@ fn strip_zero_sampler_combos(v_meta: &UnitMeta, f_meta: &UnitMeta, active: &mut 
     }
 }
 
+fn sampler_req_ok(req: &Option<Vec<(String, i32)>>, req_any: bool, active: &BTreeMap<String, i32>) -> bool {
+    match req {
+        None => true,
+        Some(pairs) => {
+            if req_any {
+                pairs.iter().any(|(k, want)| active.get(k).copied().unwrap_or(0) == *want)
+            } else {
+                !pairs.is_empty() && pairs.iter().all(|(k, want)| active.get(k).copied().unwrap_or(0) == *want)
+            }
+        }
+    }
+}
+
 fn apply_meta_combos(m: &UnitMeta, bound: &BTreeMap<usize, u32>, active: &mut BTreeMap<String, i32>) {
     for (k, v) in &m.combos {
         active.entry(k.clone()).or_insert(*v);
     }
+    let mut gated_slots = BTreeSet::new();
     for (idx, combo, def_num, req, req_any) in &m.sampler_combos {
+        let req_ok = sampler_req_ok(req, *req_any, active);
+        if !req_ok {
+            gated_slots.insert(*idx);
+            active.insert(combo.clone(), 0);
+            continue;
+        }
         if bound.contains_key(idx) {
             active.entry(combo.clone()).or_insert(1);
             continue;
         }
-        let req_ok = match req {
-            None => def_num.is_some(),
-            Some(pairs) => {
-                if *req_any {
-                    pairs.iter().any(|(k, want)| active.get(k).copied().unwrap_or(0) == *want)
-                } else {
-                    !pairs.is_empty() && pairs.iter().all(|(k, want)| active.get(k).copied().unwrap_or(0) == *want)
-                }
-            }
-        };
-        if req_ok {
-            if let Some(v) = def_num {
-                active.entry(combo.clone()).or_insert(*v);
-            }
+        if let Some(v) = def_num {
+            active.entry(combo.clone()).or_insert(*v);
         }
     }
     // as wallpaper64.exe does: component i is on when the bound texture's flags have bit 20 + i
+    let reflect_off = active.get("REFLECTION") == Some(&0);
     for (idx, combos) in &m.components {
+        if gated_slots.contains(idx) {
+            for c in combos {
+                if !c.is_empty() {
+                    active.insert(c.clone(), 0);
+                }
+            }
+            continue;
+        }
         let bits = bound.get(idx).copied().unwrap_or(0) & 0x000f_ffff;
         for (i, c) in combos.iter().enumerate() {
             if i < 32 && bits >> i & 1 != 0 && !c.is_empty() {
+                if reflect_off && c == "REFLECTION_MAP" {
+                    continue;
+                }
                 active.entry(c.clone()).or_insert(1);
             }
         }
@@ -1473,6 +1514,8 @@ const VK_GLSL_PREAMBLE: &str = "\
 #define texSample2DLod textureLod
 #define texSample3D texture
 #define texSample2DCompare lwpe_cmp
+#define DECLARE_SAMPLER2D_PARAMETER(name) sampler2D name
+#define MAKE_SAMPLER2D_ARGUMENT(name) name
 #define gl_VertexID gl_VertexIndex
 #define gl_InstanceID gl_InstanceIndex
 #define mediump
@@ -1575,6 +1618,7 @@ fn emit_stage(
         out.push_str("};\n");
     }
 
+    let mut emitted_varyings: BTreeSet<&str> = BTreeSet::new();
     let mut body = String::with_capacity(pp.len());
     for line in pp.lines() {
         let t = line.trim();
@@ -1595,6 +1639,7 @@ fn emit_stage(
         if let Some(r) = t.strip_prefix("varying ") {
             if let Some((_, name, _)) = parse_decl_sig(r) {
                 if let Some(v) = varyings.iter().find(|v| v.name == name) {
+                    emitted_varyings.insert(v.name.as_str());
                     let dir = if is_vert { "out" } else { "in" };
                     if v.count > 0 {
                         body.push_str(&format!("layout(location = {}) {dir} {} {}[{}];\n", v.loc, v.ty, v.name, v.count));
@@ -1628,6 +1673,19 @@ fn emit_stage(
         }
         body.push_str(line);
         body.push('\n');
+    }
+    if is_vert {
+        // Some WE vertex shaders (e.g. chroma4.vert with LIGHTING=0, REFLECTION=0, NORMALMAP=1)
+        // omit a varying declaration that the fragment stage expects and vertex main() writes.
+        for v in varyings {
+            if !emitted_varyings.contains(v.name.as_str()) {
+                if v.count > 0 {
+                    out.push_str(&format!("layout(location = {}) out {} {}[{}];\n", v.loc, v.ty, v.name, v.count));
+                } else {
+                    out.push_str(&format!("layout(location = {}) out {} {};\n", v.loc, v.ty, v.name));
+                }
+            }
+        }
     }
     if !is_vert {
         let written: BTreeSet<String> = varyings
@@ -2676,6 +2734,91 @@ mod tests {
         assert_eq!(combos(0b1000), [1, 0, 0, 0, 1]);
         assert_eq!(combos(0b0011), [1, 1, 1, 0, 0]);
         assert_eq!(combos(0), [1, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn reflection_setting_strips_reflection_and_gates_pbr_maps() {
+        let mut combos = BTreeMap::from([
+            ("REFLECTION".to_string(), 1),
+            ("REFLECTION_MAP".to_string(), 1),
+            ("LIGHTING".to_string(), 0),
+        ]);
+        apply_reflection_setting(&mut combos, true);
+        assert_eq!(combos.get("REFLECTION"), Some(&1));
+        assert_eq!(combos.get("REFLECTION_MAP"), Some(&1));
+
+        apply_reflection_setting(&mut combos, false);
+        assert_eq!(combos.get("REFLECTION"), Some(&0));
+        assert_eq!(combos.get("REFLECTION_MAP"), None);
+
+        // When both LIGHTING and REFLECTION are 0, PBRMASKS and its components stay off even with a bound mask.
+        let src = r#"uniform sampler2D g_Texture2; // {"combo":"PBRMASKS","mode":"opacitymask","components":[{"combo":"METALLIC_MAP"},{"combo":"ROUGHNESS_MAP"},{"combo":"REFLECTION_MAP"},{"combo":"EMISSIVE_MAP"}],"requireany":true,"require":{"LIGHTING":1,"REFLECTION":1}}"#;
+        let m = parse_unit_meta(src);
+        let mut off = BTreeMap::from([("LIGHTING".to_string(), 0), ("REFLECTION".to_string(), 0), ("PBRMASKS".to_string(), 1), ("EMISSIVE_MAP".to_string(), 1)]);
+        apply_meta_combos(&m, &BTreeMap::from([(0, 0), (2, 0b1111)]), &mut off);
+        for k in ["PBRMASKS", "METALLIC_MAP", "ROUGHNESS_MAP", "REFLECTION_MAP", "EMISSIVE_MAP"] {
+            assert_eq!(off.get(k).copied().unwrap_or(0), 0, "{k} should be gated off");
+        }
+
+        // When LIGHTING is 1 and REFLECTION is 0, non-reflection PBR maps stay enabled while REFLECTION_MAP stays off.
+        let mut lit_only = BTreeMap::from([("LIGHTING".to_string(), 1), ("REFLECTION".to_string(), 0)]);
+        apply_meta_combos(&m, &BTreeMap::from([(0, 0), (2, 0b1111)]), &mut lit_only);
+        assert_eq!(lit_only.get("PBRMASKS"), Some(&1));
+        assert_eq!(lit_only.get("METALLIC_MAP"), Some(&1));
+        assert_eq!(lit_only.get("ROUGHNESS_MAP"), Some(&1));
+        assert_eq!(lit_only.get("EMISSIVE_MAP"), Some(&1));
+        assert_eq!(lit_only.get("REFLECTION_MAP").copied().unwrap_or(0), 0);
+    }
+
+    #[test]
+    fn reflection_shaders_compile_with_and_without_reflection() {
+        let Some(a) = we_assets() else { return };
+        let modern_model = ["generic4", "generic3", "billboard4", "chroma4", "foliage4", "fur4"];
+        for s in modern_model {
+            for (lighting, normalmap, hdr) in [(1, 0, 0), (1, 1, 1), (0, 0, 0), (0, 1, 1)] {
+                let mut combos = vec![("REFLECTION".into(), 1), ("LIGHTING".into(), lighting), ("HDR".into(), hdr)];
+                let mut bound = vec![(0usize, 0u32), (2, 0b1111)];
+                if normalmap == 1 {
+                    bound.push((1, 0));
+                } else {
+                    combos.push(("NORMALMAP".into(), 0));
+                }
+                let c = compile_shader(&a, None, s, &combos, &bound, 0, 0)
+                    .unwrap_or_else(|e| panic!("{s} REFLECTION=1 L={lighting} N={normalmap} HDR={hdr}: {e}"));
+                assert!(c.default_textures.contains(&(3, "_rt_MipMappedFrameBuffer".into())), "{s} missing _rt_MipMappedFrameBuffer");
+                assert!(c.ubo_fields.iter().any(|f| f.name == "g_Texture3MipMapInfo" && f.ty == UniformTy::Float), "{s} missing g_Texture3MipMapInfo");
+                assert!(c.ubo_fields.iter().any(|f| f.name == "g_Screen" && f.ty == UniformTy::Vec3), "{s} missing g_Screen");
+            }
+            let off = compile_shader(&a, None, s, &[("REFLECTION".into(), 0), ("LIGHTING".into(), 0)], &[(0, 0), (1, 0), (2, 0b1111)], 0, 0)
+                .unwrap_or_else(|e| panic!("{s} REFLECTION=0: {e}"));
+            assert!(!off.default_textures.iter().any(|(_, n)| n == "_rt_MipMappedFrameBuffer"), "{s} kept _rt_MipMappedFrameBuffer when REFLECTION=0");
+        }
+
+        for s in ["genericimage4", "genericimage3", "genericimage2"] {
+            for (lighting, hdr) in [(0, 0), (1, 1)] {
+                let combos = [("REFLECTION".into(), 1), ("LIGHTING".into(), lighting), ("HDR".into(), hdr)];
+                let c = compile_shader(&a, None, s, &combos, &[(0, 0), (1, 0), (2, 0b1111)], 0, 0)
+                    .unwrap_or_else(|e| panic!("{s} REFLECTION=1 L={lighting} HDR={hdr}: {e}"));
+                assert!(c.default_textures.contains(&(3, "_rt_MipMappedFrameBuffer".into())), "{s} missing _rt_MipMappedFrameBuffer");
+                assert!(c.ubo_fields.iter().any(|f| f.name == "g_Texture3MipMapInfo" && f.ty == UniformTy::Float), "{s} missing g_Texture3MipMapInfo");
+                assert!(c.ubo_fields.iter().any(|f| f.name == "g_Screen" && f.ty == UniformTy::Vec3), "{s} missing g_Screen");
+            }
+            // Disabled reflections + LIGHTING=0 + HDR=1 with PBR masks bound must still compile cleanly with no reflection target.
+            let off = compile_shader(&a, None, s, &[("REFLECTION".into(), 0), ("LIGHTING".into(), 0), ("HDR".into(), 1)], &[(0, 0), (1, 0), (2, 0b1111)], 0, 0)
+                .unwrap_or_else(|e| panic!("{s} REFLECTION=0 L=0 HDR=1: {e}"));
+            assert!(!off.default_textures.iter().any(|(_, n)| n == "_rt_MipMappedFrameBuffer"), "{s} kept _rt_MipMappedFrameBuffer when REFLECTION=0");
+        }
+
+        // Legacy generic2 uses _rt_Reflection on slot 2 only when REFLECTION=1.
+        for normalmap in [0, 1] {
+            let bound: Vec<(usize, u32)> = if normalmap == 1 { vec![(0, 0), (1, 0)] } else { vec![(0, 0)] };
+            let c = compile_shader(&a, None, "generic2", &[("REFLECTION".into(), 1)], &bound, 0, 0)
+                .unwrap_or_else(|e| panic!("generic2 REFLECTION=1 N={normalmap}: {e}"));
+            assert!(c.default_textures.contains(&(2, "_rt_Reflection".into())), "generic2 missing _rt_Reflection");
+        }
+        let g2_off = compile_shader(&a, None, "generic2", &[("REFLECTION".into(), 0)], &[(0, 0)], 0, 0)
+            .expect("generic2 REFLECTION=0");
+        assert!(!g2_off.default_textures.iter().any(|(_, n)| n == "_rt_Reflection"), "generic2 kept _rt_Reflection when REFLECTION=0");
     }
 
     #[test]

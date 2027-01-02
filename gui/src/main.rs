@@ -2120,6 +2120,10 @@ impl App {
                 info_tip(ui, "Percentage-closer soft shadows that blur shadow edges by distance from the caster. Active only when Shadows is set to High or Ultra.");
             });
             ui.horizontal(|ui| {
+                ui.checkbox(&mut self.settings.reflection, "Reflections");
+                info_tip(ui, "Draws screen-space and mirror reflections on scene materials that enable them. Turning this off skips reflection targets and uses no extra GPU memory.");
+            });
+            ui.horizontal(|ui| {
                 let l = ui.label("Process priority");
                 let cur = &mut self.settings.process_priority;
                 egui::ComboBox::from_id_salt("process_priority")

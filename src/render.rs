@@ -240,15 +240,54 @@ struct GpuTex {
     sampler: usize,
 }
 
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum TexRef {
     Asset(usize),
     FullFb,
+    MipMappedFb,
+    Reflection,
     Scratch(u32, u32, usize),
     Named(String, u32, u32, vk::Format),
     ShadowAtlas,
     /// The atlas as plain depth values, which PCSS searches for blockers.
     ShadowAtlasRaw,
+}
+
+fn builtin_render_target_ref(name: &str) -> Option<TexRef> {
+    match name {
+        "_rt_FullFrameBuffer" => Some(TexRef::FullFb),
+        "_rt_MipMappedFrameBuffer" => Some(TexRef::MipMappedFb),
+        "_rt_Reflection" => Some(TexRef::Reflection),
+        "_rt_shadowAtlas" => Some(TexRef::ShadowAtlas),
+        shader::RAW_ATLAS => Some(TexRef::ShadowAtlasRaw),
+        _ => None,
+    }
+}
+
+fn mip_map_info(levels: u32) -> f32 {
+    levels.saturating_sub(1) as f32
+}
+
+fn screen_uniform(w: u32, h: u32) -> [f32; 3] {
+    let wf = w.max(1) as f32;
+    let hf = h.max(1) as f32;
+    [wf, hf, wf / hf]
+}
+
+fn reflection_blit_offsets(rect: vk::Rect2D, dst_w: u32, dst_h: u32) -> ([vk::Offset3D; 2], [vk::Offset3D; 2]) {
+    let src = [
+        vk::Offset3D { x: rect.offset.x, y: rect.offset.y, z: 0 },
+        vk::Offset3D {
+            x: rect.offset.x + rect.extent.width.max(1) as i32,
+            y: rect.offset.y + rect.extent.height.max(1) as i32,
+            z: 1,
+        },
+    ];
+    let dst = [
+        vk::Offset3D { x: 0, y: dst_h.max(1) as i32, z: 0 },
+        vk::Offset3D { x: dst_w.max(1) as i32, y: 0, z: 1 },
+    ];
+    (src, dst)
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -485,6 +524,7 @@ struct ShaderPass {
     ubo_init: Vec<u8>,
     dyn_f: DynUbo,
     res_fields: Vec<(usize, Option<UboField>)>,
+    mipmap_fields: Vec<(usize, UboField)>,
     tex0_anim: bool,
 }
 
@@ -542,6 +582,8 @@ struct LitParticlePass {
     ubo_off: usize,
     ubo_size: usize,
     needs_full_fb: bool,
+    needs_mipmapped_fb: bool,
+    needs_reflection_fb: bool,
     depth_cull: Option<(bool, bool, bool)>,
     f_mvp: Option<UboField>,
     f_model: Option<UboField>,
@@ -554,6 +596,7 @@ struct LitParticlePass {
     f_shadow_proj: Option<UboField>,
     f_time: Option<UboField>,
     f_screen: Option<UboField>,
+    mipmap_fields: Vec<(usize, UboField)>,
     light_fields: [Option<UboField>; 14],
     is_sprite: bool,
 }
@@ -1192,6 +1235,8 @@ pub struct Renderer {
     draws: Vec<Draw>,
     scene_fb: Option<Texture>,
     full_fb: Option<Texture>,
+    mipmapped_fb: Option<Texture>,
+    reflection_fb: Option<Texture>,
     depth_fb: Option<Texture>,
     msaa_color_fb: Option<Texture>,
     shadow: Option<Shadows>,
@@ -1203,6 +1248,8 @@ pub struct Renderer {
     target_extent: (vk::Extent2D, vk::Extent2D),
     target_gen: u64,
     needs_full_fb: bool,
+    needs_mipmapped_fb: bool,
+    needs_reflection_fb: bool,
     needs_depth: bool,
     clear: [f32; 3],
     clear_enabled: bool,
@@ -1218,6 +1265,8 @@ pub struct Renderer {
     /// WE's Shadows and Soft shadows (PCSS) settings; like `msaa`, `load` reads them.
     pub shadow_quality: ShadowQuality,
     pub shadow_pcss: bool,
+    /// WE's Reflections setting (`reflection` in `config.json`); `load` reads it.
+    pub reflection: bool,
     pub audio_input: AudioInputSettings,
     recording: bool,
     audio_wanted: bool,
@@ -1457,6 +1506,8 @@ impl Renderer {
                 draws: vec![],
                 scene_fb: None,
                 full_fb: None,
+                mipmapped_fb: None,
+                reflection_fb: None,
                 depth_fb: None,
                 msaa_color_fb: None,
                 shadow: None,
@@ -1467,6 +1518,8 @@ impl Renderer {
                 target_extent: Default::default(),
                 target_gen: 0,
                 needs_full_fb: false,
+                needs_mipmapped_fb: false,
+                needs_reflection_fb: false,
                 needs_depth: false,
                 clear: [0.0; 3],
                 clear_enabled: true,
@@ -1481,6 +1534,7 @@ impl Renderer {
                 msaa: Msaa::default(),
                 shadow_quality: ShadowQuality::default(),
                 shadow_pcss: false,
+                reflection: true,
                 audio_input: AudioInputSettings::default(),
                 recording: true,
                 audio_wanted: false,
@@ -1844,6 +1898,8 @@ impl Renderer {
         self.uses_pointer = false;
         self.last_view = None;
         self.needs_full_fb = false;
+        self.needs_mipmapped_fb = false;
+        self.needs_reflection_fb = false;
         self.needs_depth = false;
         self.last_time = 0.0;
         self.animated |= !sc.scripts.is_empty();
@@ -2626,9 +2682,14 @@ impl Renderer {
         let mut pp_write = 0usize;
         let mut as_input: Option<TexRef> = if let Some(t0) = tex0 {
             Some(TexRef::Asset(t0))
-        } else if img.material.textures.first().map(String::as_str) == Some("_rt_FullFrameBuffer") {
-            self.needs_full_fb = true;
-            Some(TexRef::FullFb)
+        } else if let Some(rt) = img.material.textures.first().and_then(|n| builtin_render_target_ref(n)) {
+            match rt {
+                TexRef::FullFb => self.needs_full_fb = true,
+                TexRef::MipMappedFb => self.needs_mipmapped_fb = true,
+                TexRef::Reflection => self.needs_reflection_fb = true,
+                _ => {}
+            }
+            Some(rt)
         } else {
             None
         };
@@ -2727,13 +2788,17 @@ impl Renderer {
                 // model shaders light by default: LIGHTING is 1 in their [COMBO] line, which materials leave out
                 combos.entry("LIGHTING".into()).or_insert(1);
             }
+            shader::apply_reflection_setting(&mut combos, self.reflection);
             let lit = combos.get("LIGHTING").is_some_and(|&v| v != 0);
+            let reflective = combos.get("REFLECTION").is_some_and(|&v| v != 0);
             if lit {
                 // as wallpaper64.exe does: the light counts, and a head-on view vector for 2D quads
                 if !is_mesh {
                     combos.insert("SCENE_ORTHO".into(), 1);
                 }
                 add_light_combos(&self.lights, &self.shadow_maps, &mut combos);
+            } else if reflective && !is_mesh {
+                combos.insert("SCENE_ORTHO".into(), 1);
             }
             let skinned = k == 0 && puppet_data.is_some();
             if skinned {
@@ -2814,10 +2879,19 @@ impl Renderer {
                 }
             }
             for s in slots.iter().flatten() {
-                if matches!(s, TexRef::FullFb) {
-                    // any pass reading the framebuffer sees the scene as it was before this layer
-                    self.needs_full_fb = true;
-                    snapshot_before = true;
+                match s {
+                    TexRef::FullFb => {
+                        // any pass reading the framebuffer sees the scene as it was before this layer
+                        self.needs_full_fb = true;
+                        snapshot_before = true;
+                    }
+                    TexRef::MipMappedFb => {
+                        self.needs_mipmapped_fb = true;
+                    }
+                    TexRef::Reflection => {
+                        self.needs_reflection_fb = true;
+                    }
+                    _ => {}
                 }
             }
 
@@ -2850,6 +2924,8 @@ impl Renderer {
             for (idx, tr) in slots.iter().enumerate() {
                 if let Some(TexRef::Asset(ti)) = tr {
                     sh.write_f32(&mut ubo_init, &format!("g_Texture{idx}Resolution"), &self.texs[*ti].res);
+                    let levels = self.texs[*ti].images.first().map_or(1, |img| img.levels);
+                    sh.write_f32(&mut ubo_init, &format!("g_Texture{idx}MipMapInfo"), &[mip_map_info(levels)]);
                 }
             }
             if let Some(TexRef::Asset(t0)) = slots[0] {
@@ -2977,7 +3053,7 @@ impl Renderer {
                 pointer_last: find_f("g_PointerPositionLast"),
                 pointer_state: find_f("g_PointerState"),
                 parallax: find_f("g_ParallaxPosition"),
-                model: find_f("g_ModelMatrix").filter(|_| lit || is_mesh),
+                model: find_f("g_ModelMatrix").filter(|_| lit || reflective || is_mesh),
                 eye: find_f("g_EyePosition").filter(|_| is_mesh || (img.perspective && matches!(dst, PassDst::Scene))),
                 normal: find_f("g_NormalModelMatrix").filter(|_| is_mesh || (img.perspective && matches!(dst, PassDst::Scene))),
                 view_up: find_f("g_ViewUp").filter(|_| is_mesh || (img.perspective && matches!(dst, PassDst::Scene))),
@@ -2989,6 +3065,7 @@ impl Renderer {
             }
             self.uses_pointer |= dyn_f.pointer.is_some() || dyn_f.pointer_last.is_some() || dyn_f.pointer_state.is_some();
             let res_fields: Vec<_> = (0..FX_SLOTS).filter_map(|i| find_f(&format!("g_Texture{i}Resolution")).map(|f| (i, Some(f)))).collect();
+            let mipmap_fields: Vec<_> = (0..FX_SLOTS).filter_map(|i| find_f(&format!("g_Texture{i}MipMapInfo")).map(|f| (i, f))).collect();
             let fx_fields: Vec<_> = sh
                 .params
                 .iter()
@@ -3043,6 +3120,7 @@ impl Renderer {
                 ubo_init,
                 dyn_f,
                 res_fields,
+                mipmap_fields,
                 tex0_anim,
             });
 
@@ -3178,14 +3256,8 @@ impl Renderer {
         if name == "previous" || name == self_a || name == self_b {
             return effect_input.clone().or_else(|| as_input.clone());
         }
-        if name == "_rt_FullFrameBuffer" || name == "_rt_MipMappedFrameBuffer" {
-            return Some(TexRef::FullFb);
-        }
-        if name == "_rt_shadowAtlas" {
-            return Some(TexRef::ShadowAtlas);
-        }
-        if name == shader::RAW_ATLAS {
-            return Some(TexRef::ShadowAtlasRaw);
+        if let Some(rt) = builtin_render_target_ref(name) {
+            return Some(rt);
         }
         if name == "_alias_lightCookie" {
             let cookie = light_cookie(&self.lights)?.to_string();
@@ -3412,6 +3484,9 @@ impl Renderer {
         self.draws_by_id.clear();
         self.lights.clear();
         self.clear_enabled = true;
+        self.needs_full_fb = false;
+        self.needs_mipmapped_fb = false;
+        self.needs_reflection_fb = false;
         self.scene_fb_layout = vk::ImageLayout::UNDEFINED;
         self.disable_propagation.clear();
         self.last_time = 0.0;
@@ -3987,6 +4062,12 @@ impl Renderer {
         if let Some(t) = self.full_fb.take() {
             destroy_tex(gpu, t);
         }
+        if let Some(t) = self.mipmapped_fb.take() {
+            destroy_tex(gpu, t);
+        }
+        if let Some(t) = self.reflection_fb.take() {
+            destroy_tex(gpu, t);
+        }
         if let Some(t) = self.depth_fb.take() {
             destroy_tex(gpu, t);
         }
@@ -4014,9 +4095,16 @@ impl Renderer {
     fn ensure_targets(&mut self, gpu: &Gpu, full: vk::Extent2D, extent: vk::Extent2D) -> R<()> {
         let msaa = self.msaa_samples != vk::SampleCountFlags::TYPE_1;
         // Bloom reads the scene from the screen image; only a driver that can't sample it costs a full-size copy.
-        let scene_fb = !self.clear_enabled || self.needs_full_fb || self.post() || (self.bloom.is_some() && !gpu.swap_sampled);
+        let scene_fb = !self.clear_enabled
+            || self.needs_full_fb
+            || self.needs_mipmapped_fb
+            || self.needs_reflection_fb
+            || self.post()
+            || (self.bloom.is_some() && !gpu.swap_sampled);
         if self.target_extent == (full, extent)
             && (!self.needs_full_fb || self.full_fb.is_some())
+            && (!self.needs_mipmapped_fb || self.mipmapped_fb.is_some())
+            && (!self.needs_reflection_fb || self.reflection_fb.is_some())
             && (!self.needs_depth || self.depth_fb.is_some())
             && (!scene_fb || self.scene_fb.is_some())
             && (!msaa || self.msaa_color_fb.is_some())
@@ -4062,6 +4150,13 @@ impl Renderer {
         }
         if self.needs_full_fb && self.full_fb.is_none() {
             self.full_fb = Some(Texture::target(gpu, self.scene_format, extent.width, extent.height, 1)?);
+        }
+        if self.needs_mipmapped_fb && self.mipmapped_fb.is_none() {
+            let levels = mip_count(extent.width, extent.height);
+            self.mipmapped_fb = Some(Texture::target(gpu, self.scene_format, extent.width, extent.height, levels)?);
+        }
+        if self.needs_reflection_fb && self.reflection_fb.is_none() {
+            self.reflection_fb = Some(Texture::target(gpu, self.scene_format, extent.width, extent.height, 1)?);
         }
         if msaa && self.msaa_color_fb.is_none() {
             self.msaa_color_fb = Some(Texture::target_msaa(gpu, self.scene_format, full.width, full.height, self.msaa_samples)?);
@@ -4187,7 +4282,9 @@ impl Renderer {
                 _ => 0,
             };
             let shader_name = particle_shader_name(&mat.shader, template.renderer);
-            let combos = particle_lit_combos(mat, &self.lights, &self.shadow_maps, self.hdr.is_some());
+            let mut combo_map: BTreeMap<String, i32> = particle_lit_combos(mat, &self.lights, &self.shadow_maps, self.hdr.is_some()).into_iter().collect();
+            shader::apply_reflection_setting(&mut combo_map, self.reflection);
+            let combos: Vec<_> = combo_map.into_iter().collect();
             match shader::compile_particle_shader(assets, shader_name, &combos, &bound_slots, fmt0, fmt1) {
                 Ok(sh) if sh.ubo_size as u64 > gpu.max_ubo_range() => {
                     self.notes.push(format!(
@@ -4198,17 +4295,20 @@ impl Renderer {
                 }
                 Ok(sh) => {
                     let mut needs_full_fb = false;
+                    let mut needs_mipmapped_fb = false;
+                    let mut needs_reflection_fb = false;
                     for (di, dn) in &sh.default_textures {
                         if *di >= FX_SLOTS || (slots[*di].is_some() && dn != shader::RAW_ATLAS) {
                             continue;
                         }
-                        if dn == "_rt_FullFrameBuffer" || dn == "_rt_MipMappedFrameBuffer" {
-                            slots[*di] = Some(TexRef::FullFb);
-                            needs_full_fb = true;
-                        } else if dn == "_rt_shadowAtlas" {
-                            slots[*di] = Some(TexRef::ShadowAtlas);
-                        } else if dn == shader::RAW_ATLAS {
-                            slots[*di] = Some(TexRef::ShadowAtlasRaw);
+                        if let Some(rt) = builtin_render_target_ref(dn) {
+                            match rt {
+                                TexRef::FullFb => needs_full_fb = true,
+                                TexRef::MipMappedFb => needs_mipmapped_fb = true,
+                                TexRef::Reflection => needs_reflection_fb = true,
+                                _ => {}
+                            }
+                            slots[*di] = Some(rt);
                         } else if dn == "_alias_lightCookie" {
                             if let Some(cookie) = light_cookie(&self.lights).map(str::to_string)
                                 && let Some(ci) = self.texture(gpu, assets, cache, &cookie).or_else(|| self.texture(gpu, assets, cache, scene::DEFAULT_COOKIE))
@@ -4226,6 +4326,8 @@ impl Renderer {
                             Ok(sets) => {
                                 let desc_set = sets[0];
                                 self.needs_full_fb |= needs_full_fb;
+                                self.needs_mipmapped_fb |= needs_mipmapped_fb;
+                                self.needs_reflection_fb |= needs_reflection_fb;
                                 self.needs_depth |= mat.depth_test || mat.depth_write;
                                 let align = gpu.ubo_align as usize;
                                 let aligned = sh.ubo_size.next_multiple_of(align);
@@ -4236,10 +4338,13 @@ impl Renderer {
                                 for (si, tr) in slots.iter().enumerate() {
                                     if let Some(TexRef::Asset(ti)) = tr {
                                         sh.write_f32(&mut ubo_init, &format!("g_Texture{si}Resolution"), &self.texs[*ti].res);
+                                        let levels = self.texs[*ti].images.first().map_or(1, |img| img.levels);
+                                        sh.write_f32(&mut ubo_init, &format!("g_Texture{si}MipMapInfo"), &[mip_map_info(levels)]);
                                     }
                                 }
                                 ubo_bytes[ubo_off..ubo_off + sh.ubo_size].copy_from_slice(&ubo_init);
                                 let find_f = |n: &str| sh.ubo_fields.iter().find(|f| f.name == n).cloned();
+                                let mipmap_fields: Vec<_> = (0..FX_SLOTS).filter_map(|i| find_f(&format!("g_Texture{i}MipMapInfo")).map(|f| (i, f))).collect();
                                 Some(Box::new(LitParticlePass {
                                     pipeline,
                                     desc_set,
@@ -4248,6 +4353,8 @@ impl Renderer {
                                     ubo_off,
                                     ubo_size: sh.ubo_size,
                                     needs_full_fb,
+                                    needs_mipmapped_fb,
+                                    needs_reflection_fb,
                                     depth_cull,
                                     f_mvp: find_f("g_ModelViewProjectionMatrix"),
                                     f_model: find_f("g_ModelMatrix"),
@@ -4260,6 +4367,7 @@ impl Renderer {
                                     f_shadow_proj: find_f("g_LFeature_ShadowProjection"),
                                     f_time: find_f("g_Time"),
                                     f_screen: find_f("g_Screen"),
+                                    mipmap_fields,
                                     light_fields: LIGHT_UNIFORMS.map(find_f),
                                     is_sprite: matches!(template.renderer, particles::Renderer::Sprite),
                                 }))
@@ -4919,6 +5027,9 @@ impl Renderer {
                 shadow_proj = proj.iter().flat_map(Mat4::to_cols_array).collect();
             }
             begin_scene(d, &mut scene_cleared, &mut in_scene_rp, &mut msaa_dirty);
+            let mut mipmapped_dirty = true;
+            let mut reflection_dirty = true;
+            let screen_u = screen_uniform(extent.width, extent.height);
             let parallax_pos = match self.parallax {
                 Some(_) => [0, 1].map(|i| (self.parallax_cam[i] / self.scene_size[i]).clamp(0.0, 1.0)),
                 None => [0.5, 0.5],
@@ -4943,6 +5054,8 @@ impl Renderer {
                                     TexRef::Scratch(w, h, i) => Some(&self.pp_targets[&res_dim(*w, *h)][*i]),
                                     TexRef::Named(n, w, h, f) => self.named_targets.get(&(n.clone(), res_dim(*w, *h).0, res_dim(*w, *h).1, *f)),
                                     TexRef::FullFb => self.full_fb.as_ref(),
+                                    TexRef::MipMappedFb => self.mipmapped_fb.as_ref(),
+                                    TexRef::Reflection => self.reflection_fb.as_ref(),
                                     TexRef::ShadowAtlas | TexRef::ShadowAtlasRaw => None,
                                     TexRef::Asset(i) => self.texs[*i].images.first(),
                                 };
@@ -4969,6 +5082,27 @@ impl Renderer {
                                 _ => None,
                             };
 
+                            let uses_mipmapped_fb = p.slots.iter().any(|s| matches!(s, Some(TexRef::MipMappedFb)));
+                            let uses_reflection_fb = p.slots.iter().any(|s| matches!(s, Some(TexRef::Reflection)));
+                            if uses_mipmapped_fb
+                                && mipmapped_dirty
+                                && let Some(mip_fb) = &self.mipmapped_fb
+                            {
+                                end_scene(d, &mut in_scene_rp);
+                                resolve_scene(d, &mut msaa_dirty, &mut scene_dst_layout);
+                                snapshot_mipmapped_fb(d, cb, scene_img, mip_fb, rect);
+                                mipmapped_dirty = false;
+                            }
+                            if uses_reflection_fb
+                                && reflection_dirty
+                                && let Some(refl_fb) = &self.reflection_fb
+                            {
+                                end_scene(d, &mut in_scene_rp);
+                                resolve_scene(d, &mut msaa_dirty, &mut scene_dst_layout);
+                                snapshot_reflection_fb(d, cb, scene_img, refl_fb, rect);
+                                reflection_dirty = false;
+                            }
+
                             if p.desc_gen != self.target_gen || anim_frame.is_some() {
                                 let mut writes = [vk::DescriptorImageInfo::default(); FX_SLOTS];
                                 for s in 0..FX_SLOTS {
@@ -4979,6 +5113,8 @@ impl Renderer {
                                             (t.images[img_i].view, self.samplers[t.sampler])
                                         }
                                         Some(TexRef::FullFb) => (self.full_fb.as_ref().map_or(self.dummy.view, |t| t.view), self.samplers[2]),
+                                        Some(TexRef::MipMappedFb) => (self.mipmapped_fb.as_ref().map_or(self.dummy.view, |t| t.view), self.samplers[2]),
+                                        Some(TexRef::Reflection) => (self.reflection_fb.as_ref().map_or(self.dummy.view, |t| t.view), self.samplers[2]),
                                         Some(TexRef::ShadowAtlas) => self.shadow.as_ref().map_or((self.dummy.view, self.samplers[2]), |s| (s.atlas.view, s.sampler)),
                                         // unfiltered: a depth between two surfaces is neither
                                         Some(TexRef::ShadowAtlasRaw) => (self.shadow.as_ref().map_or(self.dummy.view, |s| s.atlas.view), self.samplers[3]),
@@ -5060,11 +5196,11 @@ impl Renderer {
                                 }
                                 wr(dst_slice, &p.dyn_f.texel, &[1.0 / dst_ext.width as f32, 1.0 / dst_ext.height as f32]);
                                 wr(dst_slice, &p.dyn_f.texel_half, &[0.5 / dst_ext.width as f32, 0.5 / dst_ext.height as f32]);
-                                wr(dst_slice, &p.dyn_f.screen, &[px[0], px[1], px[0] / px[1]]);
+                                wr(dst_slice, &p.dyn_f.screen, &screen_u);
                                 for (si, fld) in &p.res_fields {
                                     if let Some(fld) = fld {
                                         let r = match &p.slots[*si] {
-                                            Some(TexRef::FullFb) => [px[0], px[1], px[0], px[1]],
+                                            Some(TexRef::FullFb) | Some(TexRef::MipMappedFb) | Some(TexRef::Reflection) => [px[0], px[1], px[0], px[1]],
                                             Some(TexRef::Scratch(w, h, _)) | Some(TexRef::Named(_, w, h, _)) => {
                                                 let (rw, rh) = res_dim(*w, *h);
                                                 [rw as f32, rh as f32, rw as f32, rh as f32]
@@ -5073,6 +5209,23 @@ impl Renderer {
                                         };
                                         write_field_slice(dst_slice, fld, &r);
                                     }
+                                }
+                                for (si, fld) in &p.mipmap_fields {
+                                    let levels = match &p.slots[*si] {
+                                        Some(TexRef::Asset(ti)) => {
+                                            let t = &self.texs[*ti];
+                                            let img_i = if *si == 0 { anim_frame.map_or(0, |fr| (fr.2 as usize).min(t.images.len() - 1)) } else { 0 };
+                                            t.images.get(img_i).map_or(1, |img| img.levels)
+                                        }
+                                        Some(TexRef::MipMappedFb) => self.mipmapped_fb.as_ref().map_or(1, |t| t.levels),
+                                        Some(TexRef::Scratch(w, h, idx)) => self.pp_targets.get(&res_dim(*w, *h)).map_or(1, |pair| pair[*idx].levels),
+                                        Some(TexRef::Named(n, w, h, f)) => {
+                                            let (rw, rh) = res_dim(*w, *h);
+                                            self.named_targets.get(&(n.clone(), rw, rh, *f)).map_or(1, |t| t.levels)
+                                        }
+                                        Some(TexRef::FullFb) | Some(TexRef::Reflection) | Some(TexRef::ShadowAtlas) | Some(TexRef::ShadowAtlasRaw) | None => 1,
+                                    };
+                                    write_field_slice(dst_slice, fld, &[mip_map_info(levels)]);
                                 }
                                 if let Some(fr) = anim_frame {
                                     wr(dst_slice, &p.dyn_f.tex0_trans, &[fr.0[0], fr.0[1]]);
@@ -5187,7 +5340,14 @@ impl Renderer {
                             }
 
                             match &p.dst {
-                                PassDst::Scene => {}
+                                PassDst::Scene => {
+                                    if !uses_mipmapped_fb {
+                                        mipmapped_dirty = true;
+                                    }
+                                    if !uses_reflection_fb {
+                                        reflection_dirty = true;
+                                    }
+                                }
                                 PassDst::Scratch(w, h, idx) => {
                                     let (rw, rh) = res_dim(*w, *h);
                                     end_offscreen(d, cb, self.pp_targets[&(rw, rh)][*idx].image);
@@ -5211,6 +5371,24 @@ impl Renderer {
                                 resolve_scene(d, &mut msaa_dirty, &mut scene_dst_layout);
                                 gvk::copy_image(d, cb, scene_img, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, full_fb.image, vk::ImageLayout::UNDEFINED, rect);
                             }
+                            if lp.needs_mipmapped_fb
+                                && mipmapped_dirty
+                                && let Some(mip_fb) = &self.mipmapped_fb
+                            {
+                                end_scene(d, &mut in_scene_rp);
+                                resolve_scene(d, &mut msaa_dirty, &mut scene_dst_layout);
+                                snapshot_mipmapped_fb(d, cb, scene_img, mip_fb, rect);
+                                mipmapped_dirty = false;
+                            }
+                            if lp.needs_reflection_fb
+                                && reflection_dirty
+                                && let Some(refl_fb) = &self.reflection_fb
+                            {
+                                end_scene(d, &mut in_scene_rp);
+                                resolve_scene(d, &mut msaa_dirty, &mut scene_dst_layout);
+                                snapshot_reflection_fb(d, cb, scene_img, refl_fb, rect);
+                                reflection_dirty = false;
+                            }
                             if lp.desc_gen != self.target_gen {
                                 let mut writes = [vk::DescriptorImageInfo::default(); FX_SLOTS];
                                 for s in 0..FX_SLOTS {
@@ -5220,6 +5398,8 @@ impl Renderer {
                                             (t.images[0].view, self.samplers[t.sampler])
                                         }
                                         Some(TexRef::FullFb) => (self.full_fb.as_ref().map_or(self.dummy.view, |t| t.view), self.samplers[2]),
+                                        Some(TexRef::MipMappedFb) => (self.mipmapped_fb.as_ref().map_or(self.dummy.view, |t| t.view), self.samplers[2]),
+                                        Some(TexRef::Reflection) => (self.reflection_fb.as_ref().map_or(self.dummy.view, |t| t.view), self.samplers[2]),
                                         Some(TexRef::ShadowAtlas) => self.shadow.as_ref().map_or((self.dummy.view, self.samplers[2]), |s| (s.atlas.view, s.sampler)),
                                         // unfiltered: a depth between two surfaces is neither
                                         Some(TexRef::ShadowAtlasRaw) => (self.shadow.as_ref().map_or(self.dummy.view, |s| s.atlas.view), self.samplers[3]),
@@ -5253,7 +5433,15 @@ impl Renderer {
                                 wr(dst_slice, &lp.f_color_scale, &[hdr_bright, hdr_bright, hdr_bright, 1.0]);
                                 wr(dst_slice, &lp.f_shadow_proj, &shadow_proj);
                                 wr(dst_slice, &lp.f_time, &[time]);
-                                wr(dst_slice, &lp.f_screen, &[px[0], px[1], px[0] / px[1].max(1.0)]);
+                                wr(dst_slice, &lp.f_screen, &screen_u);
+                                for (si, fld) in &lp.mipmap_fields {
+                                    let levels = match &lp.slots[*si] {
+                                        Some(TexRef::Asset(ti)) => self.texs[*ti].images.first().map_or(1, |img| img.levels),
+                                        Some(TexRef::MipMappedFb) => self.mipmapped_fb.as_ref().map_or(1, |t| t.levels),
+                                        _ => 1,
+                                    };
+                                    write_field_slice(dst_slice, fld, &[mip_map_info(levels)]);
+                                }
                             }
                             let depth_fb = use_depth.then_some(self.depth_fb.as_ref());
                             if lp.depth_cull.is_some() {
@@ -5300,6 +5488,12 @@ impl Renderer {
                             d.cmd_draw(cb, 6, *count, 0, 0);
                             if lp.depth_cull.is_some() {
                                 d.cmd_end_rendering(cb);
+                            }
+                            if !lp.needs_mipmapped_fb {
+                                mipmapped_dirty = true;
+                            }
+                            if !lp.needs_reflection_fb {
+                                reflection_dirty = true;
                             }
                             continue;
                         }
@@ -5349,6 +5543,8 @@ impl Renderer {
                             d.cmd_bind_vertex_buffers(cb, 0, &[*buf], &[0]);
                             d.cmd_draw(cb, 6, *count, 0, 0);
                         }
+                        mipmapped_dirty = true;
+                        reflection_dirty = true;
                     }
                 }
             }
@@ -5581,6 +5777,71 @@ unsafe fn gen_mips(d: &ash::Device, cb: vk::CommandBuffer, t: &Texture) {
         level(l - 1, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
         level(l, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
     }
+}
+
+/// Copies `rect` from `scene_img` (`COLOR_ATTACHMENT_OPTIMAL`) into mip 0 of `dst` and generates
+/// its full mip chain via linear `vkCmdBlitImage`, leaving `scene_img` in `COLOR_ATTACHMENT_OPTIMAL`
+/// and every mip of `dst` in `SHADER_READ_ONLY_OPTIMAL`.
+unsafe fn snapshot_mipmapped_fb(d: &ash::Device, cb: vk::CommandBuffer, scene_img: vk::Image, dst: &Texture, rect: vk::Rect2D) {
+    let level = |l: u32, from, to| {
+        let b = [vk::ImageMemoryBarrier2::default()
+            .image(dst.image)
+            .old_layout(from)
+            .new_layout(to)
+            .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+            .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+            .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+            .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)
+            .subresource_range(gvk::color_range(1).base_mip_level(l))];
+        unsafe { d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(&b)) };
+    };
+    let sub = |l| vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).mip_level(l).layer_count(1);
+    let size = |l: u32| vk::Offset3D { x: (dst.width >> l).max(1) as i32, y: (dst.height >> l).max(1) as i32, z: 1 };
+
+    gvk::barrier(d, cb, scene_img, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, 1);
+    level(0, vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+    let region = [vk::ImageCopy::default()
+        .src_subresource(sub(0))
+        .dst_subresource(sub(0))
+        .src_offset(vk::Offset3D { x: rect.offset.x, y: rect.offset.y, z: 0 })
+        .extent(vk::Extent3D {
+            width: rect.extent.width.min(dst.width).max(1),
+            height: rect.extent.height.min(dst.height).max(1),
+            depth: 1,
+        })];
+    unsafe { d.cmd_copy_image(cb, scene_img, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, dst.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &region) };
+    gvk::barrier(d, cb, scene_img, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, 1);
+
+    for l in 1..dst.levels {
+        level(l - 1, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
+        level(l, vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+        let blit = [vk::ImageBlit::default()
+            .src_subresource(sub(l - 1))
+            .src_offsets([vk::Offset3D::default(), size(l - 1)])
+            .dst_subresource(sub(l))
+            .dst_offsets([vk::Offset3D::default(), size(l)])];
+        unsafe { d.cmd_blit_image(cb, dst.image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, dst.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &blit, vk::Filter::LINEAR) };
+        level(l - 1, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+    }
+    level(dst.levels.saturating_sub(1), vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+}
+
+/// Blits `rect` from `scene_img` (`COLOR_ATTACHMENT_OPTIMAL`) vertically mirrored into `dst`
+/// (`_rt_Reflection` for legacy `generic2.frag`), leaving `scene_img` in `COLOR_ATTACHMENT_OPTIMAL`
+/// and `dst` in `SHADER_READ_ONLY_OPTIMAL`.
+unsafe fn snapshot_reflection_fb(d: &ash::Device, cb: vk::CommandBuffer, scene_img: vk::Image, dst: &Texture, rect: vk::Rect2D) {
+    let sub = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
+    let (src_offsets, dst_offsets) = reflection_blit_offsets(rect, dst.width, dst.height);
+    gvk::barrier(d, cb, scene_img, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, 1);
+    gvk::barrier(d, cb, dst.image, vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL, 1);
+    let blit = [vk::ImageBlit::default()
+        .src_subresource(sub)
+        .src_offsets(src_offsets)
+        .dst_subresource(sub)
+        .dst_offsets(dst_offsets)];
+    unsafe { d.cmd_blit_image(cb, scene_img, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, dst.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &blit, vk::Filter::LINEAR) };
+    gvk::barrier(d, cb, dst.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, 1);
+    gvk::barrier(d, cb, scene_img, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, 1);
 }
 
 unsafe fn end_offscreen(d: &ash::Device, cb: vk::CommandBuffer, img: vk::Image) {
@@ -6750,7 +7011,7 @@ fn check_mip_sizes(fmt: vk::Format, mips: &[tex::Mip]) -> R<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{light_cookie, bone_slots, clear_stray_bones, ortho_depth, ortho_eye, layer_view, pass_transform, flat_view, is_tipped, turned_persp, turned_scene_camera, PerspView, ViewTurn, caster_push, skinned_caster_push, submesh_material, scene_model_budget, ModelBudget, tex_frame, BoneSlots, CasterPush, SkinnedCasterPush, SHADOW_IMAGE_FRAG, SHADOW_IMAGE_VERT, SHADOW_SKINNED_VERT, SKINNED_ATTRIBUTES, custom_view_proj_3d, proj_3d, event_to_parent, image_model, is_morph_slot, keep_full_texture_path, layer_brightness, layer_color, layer_local_persp, layer_writes, normal_matrix, particle_cursor_local, particle_is_lit, particle_lighting_view, particle_lit_combos, particle_mvp, particle_shader_name, pass0_blend, passthrough_blend, persp_front_face, persp_mvp_shaken, resolve_shape_quad_points, scene_auto_projection, add_light_combos, caster_bias, shadow_lights, shadow_scissor, shadow_views, ShadowView, shape_quad_verts, texture_uv_and_res, write_particle_static_uniforms, Align, FX_SLOTS, bloom_sizes, hdr_bloom_sizes, hdr_passes, hdr_threshold, front_face, model_view_proj, model_view_proj_3d, scene_camera, shake_offset, shake_offset_3d, anchor_offset, scene_insets, EffectFailed, PosTex, Scaling, image_rect, cover, edge_blits, strip_layout, frame_uv, is_render_target, mip_count, scene_scratch, PassDst, TexRef, rgba_mips, screen_footprint, Cursor, cursor_events, cursor_world, layer_local, parallax_offset, parallax_step, persp_mvp, place, pointer_uv, refit, retry_without_failing_effects, write_field_slice};
+    use super::{builtin_render_target_ref, mip_map_info, reflection_blit_offsets, screen_uniform, light_cookie, bone_slots, clear_stray_bones, ortho_depth, ortho_eye, layer_view, pass_transform, flat_view, is_tipped, turned_persp, turned_scene_camera, PerspView, ViewTurn, caster_push, skinned_caster_push, submesh_material, scene_model_budget, ModelBudget, tex_frame, BoneSlots, CasterPush, SkinnedCasterPush, SHADOW_IMAGE_FRAG, SHADOW_IMAGE_VERT, SHADOW_SKINNED_VERT, SKINNED_ATTRIBUTES, custom_view_proj_3d, proj_3d, event_to_parent, image_model, is_morph_slot, keep_full_texture_path, layer_brightness, layer_color, layer_local_persp, layer_writes, normal_matrix, particle_cursor_local, particle_is_lit, particle_lighting_view, particle_lit_combos, particle_mvp, particle_shader_name, pass0_blend, passthrough_blend, persp_front_face, persp_mvp_shaken, resolve_shape_quad_points, scene_auto_projection, add_light_combos, caster_bias, shadow_lights, shadow_scissor, shadow_views, ShadowView, shape_quad_verts, texture_uv_and_res, write_particle_static_uniforms, Align, FX_SLOTS, bloom_sizes, hdr_bloom_sizes, hdr_passes, hdr_threshold, front_face, model_view_proj, model_view_proj_3d, scene_camera, shake_offset, shake_offset_3d, anchor_offset, scene_insets, EffectFailed, PosTex, Scaling, image_rect, cover, edge_blits, strip_layout, frame_uv, is_render_target, mip_count, scene_scratch, PassDst, TexRef, rgba_mips, screen_footprint, Cursor, cursor_events, cursor_world, layer_local, parallax_offset, parallax_step, persp_mvp, place, pointer_uv, refit, retry_without_failing_effects, write_field_slice};
     use crate::particles;
     use crate::scene::{self, Assets, Blend, HdrBloom, Light, LightKind, ShadowQuality};
     use std::collections::BTreeMap;
@@ -7242,6 +7503,36 @@ mod tests {
         assert_eq!(rgba_mips(5, 3, &[9; 60]).iter().map(|l| l.len() / 4).collect::<Vec<_>>(), vec![15, 2, 1]);
         assert_eq!(mip_count(2781, 1308), 12);
         assert_eq!(mip_count(1, 1), 1);
+    }
+
+    #[test]
+    fn mip_map_info_and_screen_uniform_and_reflection_tex_routing() {
+        assert_eq!(mip_count(1920, 1080), 11);
+        assert_eq!(mip_map_info(mip_count(1920, 1080)), 10.0);
+        assert_eq!(mip_map_info(1), 0.0);
+        assert_eq!(mip_map_info(0), 0.0);
+
+        assert_eq!(builtin_render_target_ref("_rt_FullFrameBuffer"), Some(TexRef::FullFb));
+        assert_eq!(builtin_render_target_ref("_rt_MipMappedFrameBuffer"), Some(TexRef::MipMappedFb));
+        assert_eq!(builtin_render_target_ref("_rt_Reflection"), Some(TexRef::Reflection));
+        assert_eq!(builtin_render_target_ref("_rt_shadowAtlas"), Some(TexRef::ShadowAtlas));
+        assert_eq!(builtin_render_target_ref(shader::RAW_ATLAS), Some(TexRef::ShadowAtlasRaw));
+        assert_eq!(builtin_render_target_ref("_rt_QuarterCompoBuffer1"), None);
+
+        let s = screen_uniform(1920, 1080);
+        assert_eq!(s[0], 1920.0);
+        assert_eq!(s[1], 1080.0);
+        assert!((s[2] - 1920.0 / 1080.0).abs() < 1e-6);
+        let degen = screen_uniform(0, 0);
+        assert!(degen.iter().all(|v| v.is_finite() && *v > 0.0), "{degen:?}");
+
+        let rect = vk::Rect2D {
+            offset: vk::Offset2D { x: 10, y: 20 },
+            extent: vk::Extent2D { width: 1280, height: 720 },
+        };
+        let (src, dst) = reflection_blit_offsets(rect, 1280, 720);
+        assert_eq!((src[0].x, src[0].y, src[1].x, src[1].y), (10, 20, 1290, 740));
+        assert_eq!((dst[0].x, dst[0].y, dst[1].x, dst[1].y), (0, 720, 1280, 0));
     }
 
     #[test]
