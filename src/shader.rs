@@ -276,6 +276,45 @@ pub fn light_uniforms(lights: &[Light], maps: &ShadowMaps) -> Vec<(&'static str,
     out
 }
 
+fn canonical_include_key(path: &str) -> String {
+    let path = path.trim().replace('\\', "/").to_ascii_lowercase();
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            "shaders" if parts.is_empty() => {}
+            _ => parts.push(part),
+        }
+    }
+    parts.join("/")
+}
+
+fn include_guard_macro(key: &str) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in key.as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x100_0000_01b3);
+    }
+    format!("__LWPE_INC_{h:016x}")
+}
+
+pub fn encode_bound_slot(components: u32, fmt_code: i32) -> u32 {
+    let code = if (0..=12).contains(&fmt_code) { fmt_code as u32 } else { 0 };
+    (components & 0x000f_ffff) | ((code + 1) << 20)
+}
+
+fn texture_format_code(bound_slots: &[(usize, u32)], slot: usize, fallback: i32) -> i32 {
+    let Some(&(_, encoded)) = bound_slots.iter().find(|(s, _)| *s == slot) else {
+        return fallback;
+    };
+    if encoded >> 20 != 0 {
+        let code = (encoded >> 20) as i32 - 1;
+        if (0..=12).contains(&code) { code } else { fallback }
+    } else {
+        fallback
+    }
+}
+
 /// The camera a directional light's shadow maps follow.
 #[derive(Clone, Copy, Debug)]
 pub struct ShadowCam {
@@ -842,7 +881,7 @@ fn compile_shader_sources(
     for slot in 2..TEXTURE_SLOTS {
         let key = format!("TEX{slot}FORMAT");
         if f_exp.contains(&key) || v_exp.contains(&key) {
-            active.entry(key).or_insert(0);
+            active.entry(key).or_insert(texture_format_code(bound_slots, slot as usize, 0));
         }
     }
 
@@ -924,11 +963,47 @@ fn read_shader(a: &Assets, effect_dir: Option<&str>, name: &str, ext: &str) -> R
     Err(format!("shader not found: shaders/{clean}.{ext}"))
 }
 
-fn expand_includes(a: &Assets, effect_dir: Option<&str>, src: &str, depth: usize, lights: [usize; 9]) -> String {
-    let mut seen = std::collections::HashSet::new();
-    expand_includes_seen(a, effect_dir, src, depth, lights, &mut seen)
+const MAX_INCLUDE_EXPANSIONS: usize = 256;
+const MAX_EXPANDED_BYTES: usize = 2 * 1024 * 1024;
+
+struct IncludeBudget {
+    expansions: usize,
+    bytes: usize,
 }
 
+fn expand_includes(a: &Assets, effect_dir: Option<&str>, src: &str, depth: usize, lights: [usize; 9]) -> String {
+    let mut seen = std::collections::HashSet::new();
+    let mut stack = std::collections::HashSet::new();
+    let mut budget = IncludeBudget { expansions: 0, bytes: src.len() };
+    expand_includes_seen(a, effect_dir, src, depth, lights, &mut seen, &mut stack, &mut budget, 0)
+}
+
+fn strip_comments_for_pp(line: &str, in_block: &mut bool) -> String {
+    let bytes = line.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if *in_block {
+            if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                *in_block = false;
+                i += 2;
+            } else {
+                i += 1;
+            }
+        } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            break;
+        } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            *in_block = true;
+            i += 2;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[allow(clippy::too_many_arguments)]
 fn expand_includes_seen(
     a: &Assets,
     effect_dir: Option<&str>,
@@ -936,26 +1011,51 @@ fn expand_includes_seen(
     depth: usize,
     lights: [usize; 9],
     seen: &mut std::collections::HashSet<String>,
+    stack: &mut std::collections::HashSet<String>,
+    budget: &mut IncludeBudget,
+    outer_cond_depth: usize,
 ) -> String {
     if depth >= 16 {
         return src.to_string();
     }
     let mut out = String::with_capacity(src.len() + 256);
+    let mut cond_depth = outer_cond_depth;
+    let mut in_block_comment = false;
     for line in src.lines() {
-        let t = line.trim_start();
+        let code = strip_comments_for_pp(line, &mut in_block_comment);
+        let t = code.trim_start();
         if let Some(rest) = t.strip_prefix("#include") {
             let inc = rest.trim().trim_matches(|c| c == '"' || c == '<' || c == '>');
-            let key = inc.to_ascii_lowercase();
-            if !seen.insert(key) {
+            let key = canonical_include_key(inc);
+            if seen.contains(&key) || stack.contains(&key) {
                 continue;
             }
+            if budget.expansions >= MAX_INCLUDE_EXPANSIONS || budget.bytes >= MAX_EXPANDED_BYTES {
+                continue;
+            }
+            let clean = inc.trim().replace('\\', "/");
+            let clean = clean.trim_start_matches("./");
             let body = a
-                .read_in(effect_dir, &format!("shaders/{inc}"))
-                .or_else(|| a.read_in(effect_dir, inc))
+                .read_in(effect_dir, &format!("shaders/{clean}"))
+                .or_else(|| a.read_in(effect_dir, clean))
                 .map(|b| String::from_utf8_lossy(&b).trim_start_matches('\u{feff}').replace("\r\n", "\n"));
             if let Some(content) = body {
-                out.push_str(&expand_includes_seen(a, effect_dir, &content, depth + 1, lights, seen));
+                budget.expansions += 1;
+                budget.bytes = budget.bytes.saturating_add(content.len());
+                if cond_depth == 0 {
+                    seen.insert(key.clone());
+                }
+                let guard = include_guard_macro(&key);
+                stack.insert(key.clone());
+                let expanded = expand_includes_seen(a, effect_dir, &content, depth + 1, lights, seen, stack, budget, cond_depth);
+                stack.remove(&key);
+                out.push_str("#ifndef ");
+                out.push_str(&guard);
+                out.push_str("\n#define ");
+                out.push_str(&guard);
                 out.push('\n');
+                out.push_str(&expanded);
+                out.push_str("\n#endif\n");
                 continue;
             }
         } else if let Some(req) = t.strip_prefix("#require") {
@@ -963,6 +1063,10 @@ fn expand_includes_seen(
                 out.push_str(&lighting_v1(lights));
                 continue;
             }
+        } else if t.starts_with("#if") {
+            cond_depth += 1;
+        } else if t.starts_with("#endif") {
+            cond_depth = cond_depth.saturating_sub(1);
         }
         out.push_str(line);
         out.push('\n');
@@ -1086,7 +1190,7 @@ fn apply_meta_combos(m: &UnitMeta, bound: &BTreeMap<usize, u32>, active: &mut BT
     }
     // as wallpaper64.exe does: component i is on when the bound texture's flags have bit 20 + i
     for (idx, combos) in &m.components {
-        let bits = bound.get(idx).copied().unwrap_or(0);
+        let bits = bound.get(idx).copied().unwrap_or(0) & 0x000f_ffff;
         for (i, c) in combos.iter().enumerate() {
             if i < 32 && bits >> i & 1 != 0 && !c.is_empty() {
                 active.entry(c.clone()).or_insert(1);
@@ -1935,6 +2039,55 @@ mod tests {
     fn we_assets() -> Option<Assets> {
         let g = crate::ctl::assets().filter(|p| p.join("shaders/common.h").exists())?;
         Assets::open(&g, Some(g.clone())).ok()
+    }
+
+    #[test]
+    fn expand_include_respects_guards_aliases_and_expansion_budget() {
+        let dir = std::env::temp_dir().join(format!("rust_lwpe_include_test_{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("shaders")).unwrap();
+        std::fs::write(dir.join("shaders/Common.H"), "float common_helper() { return 1.0; }\n").unwrap();
+        let a = Assets { pkg: None, scene_file: "scene.json".into(), dir: dir.clone(), global: None };
+        assert_eq!(canonical_include_key("SHADERS/common.h"), "common.h");
+        assert_eq!(canonical_include_key("./shaders/Common.H"), "common.h");
+        let src = "/* #if COMMENTED */\n#if 0\n#include \"Common.H\"\n#endif\n#include \"./shaders/Common.H\"\n#include \"SHADERS/common.h\"\n";
+        let expanded = expand_includes(&a, None, src, 0, [0; 9]);
+        assert!(!expanded.contains("#include"), "uppercase SHADERS/ alias must be deduplicated, not left raw: {expanded}");
+        assert!(expanded.contains("#if 0") && expanded.contains("#endif"), "preprocessor guards stay intact for glslc -E");
+        assert!(expanded.contains("__LWPE_INC_"), "expanded includes carry synthetic include guards");
+        assert_eq!(expanded.matches("common_helper").count(), 2, "inactive guarded branch does not suppress top-level include, while duplicate alias is skipped");
+
+        // Two active conditional branches including the same unguarded header preprocess cleanly without redefinition.
+        let both_active = "#if 1\n#include \"Common.H\"\n#endif\n#if 1\n#include \"Common.H\"\n#endif\nvoid main() {}\n";
+        let exp_both = expand_includes(&a, None, both_active, 0, [0; 9]);
+        let pp = preprocess_stage(&exp_both, &BTreeMap::from([("GLSL".into(), 1)])).unwrap();
+        assert_eq!(pp.matches("common_helper").count(), 1, "synthetic #ifndef guard prevents duplicate definitions across active #if branches");
+
+        // Hostile DAG under #if 1 is bounded by MAX_INCLUDE_EXPANSIONS.
+        std::fs::write(dir.join("shaders/dag_b.h"), "int x = 1;\n").unwrap();
+        let mut dag_a = String::from("#if 1\n");
+        for _ in 0..20 {
+            dag_a.push_str("#include \"dag_b.h\"\n");
+        }
+        dag_a.push_str("#endif\n");
+        std::fs::write(dir.join("shaders/dag_a.h"), &dag_a).unwrap();
+        let mut hostile = String::from("#if 1\n");
+        for _ in 0..20 {
+            hostile.push_str("#include \"dag_a.h\"\n");
+        }
+        hostile.push_str("#endif\n");
+        let bounded = expand_includes(&a, None, &hostile, 0, [0; 9]);
+        assert!(bounded.matches("int x = 1;").count() <= MAX_INCLUDE_EXPANSIONS);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bound_texture_formats_default_to_known_formats_and_rgba_when_unknown() {
+        let slots = [(2, encode_bound_slot(0b1111, 8)), (7, encode_bound_slot(0, 12)), (3, 4), (4, encode_bound_slot(1, 99))];
+        assert_eq!(texture_format_code(&slots, 2, 0), 8);
+        assert_eq!(texture_format_code(&slots, 7, 0), 12);
+        assert_eq!(texture_format_code(&slots, 3, 0), 0, "raw component bits without encoded format keep fallback");
+        assert_eq!(texture_format_code(&slots, 4, 0), 0, "out-of-range format code falls back to RGBA8888 (0), not BC7 (12)");
+        assert_eq!(texture_format_code(&[], 2, 0), 0);
     }
 
     #[test]

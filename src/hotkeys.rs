@@ -110,6 +110,14 @@ fn action(id: &str) -> Option<Action> {
 
 /// What the desktop shows for a hotkey: Wallpaper Engine's name for it, and its target.
 fn description(id: &str, workshop: Option<&Path>) -> String {
+    let clean_description = |text: &str| text.chars().filter(|&c| {
+        !c.is_control()
+            && !matches!(c,
+                '\u{200e}' | '\u{200f}' | '\u{061c}' |
+                '\u{202a}'..='\u{202e}' |
+                '\u{2066}'..='\u{2069}'
+            )
+    }).take(MAX_TITLE_CHARS).collect::<String>();
     match id {
         "pause" => "Pause wallpapers".into(),
         "stop" => "Stop wallpapers".into(),
@@ -120,11 +128,11 @@ fn description(id: &str, workshop: Option<&Path>) -> String {
         "settings" => "Settings".into(),
         _ => match id.split_once(':') {
             Some(("wallpaper", id)) => {
-                let title: String = ctl::wallpaper_title(workshop, id).chars().filter(|c| !c.is_control()).take(MAX_TITLE_CHARS).collect();
+                let title = clean_description(&ctl::wallpaper_title(workshop, id));
                 format!("Choose wallpaper: {title}")
             }
             Some((kind, name)) => {
-                let clean: String = name.chars().filter(|c| !c.is_control()).take(MAX_TITLE_CHARS).collect();
+                let clean = clean_description(name);
                 format!("Choose {kind}: {clean}")
             }
             None => id.into(),
@@ -289,6 +297,7 @@ pub fn start(bindings: &[HotkeyBinding], socket: PathBuf) -> Hotkeys {
             }
             std::thread::park();
         }
+        let _ = adopt_legacy_app_entry();
         let entry_is_new = ctl::refresh_app_entry().unwrap_or(false);
         let served = Connection::session().and_then(|conn| Service { conn, socket, bindings, owner: String::new(), entry_is_new }.run(&shared));
         if let Err(e) = served
@@ -298,6 +307,86 @@ pub fn start(bindings: &[HotkeyBinding], socket: PathBuf) -> Hotkeys {
         }
     });
     Hotkeys(thread.ok().map(|t| (flags, t)))
+}
+
+fn adopt_legacy_app_entry() -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind, Read, Write};
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let data = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .map(|h| h.join(".local/share"))
+        });
+    let Some(data) = data else { return Ok(()) };
+    let file = data.join("applications").join(format!("{APP_ID}.desktop"));
+    let dir = file.parent().ok_or_else(|| Error::new(ErrorKind::InvalidInput, "desktop entry path has no parent"))?;
+    match std::fs::symlink_metadata(dir) {
+        Ok(m) if m.file_type().is_symlink() => return Err(Error::new(ErrorKind::PermissionDenied, "refusing symlinked applications directory")),
+        Ok(m) if !m.is_dir() => return Err(Error::new(ErrorKind::PermissionDenied, "applications path is not a directory")),
+        Ok(_) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    }
+    match std::fs::symlink_metadata(&file) {
+        Ok(m) if m.file_type().is_symlink() => return Err(Error::new(ErrorKind::PermissionDenied, "refusing symlinked desktop entry")),
+        Ok(m) if !m.file_type().is_file() => return Err(Error::new(ErrorKind::PermissionDenied, "desktop entry path is not a regular file")),
+        Ok(_) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    }
+    let f = std::fs::File::open(&file)?;
+    let mut cur = String::new();
+    f.take(8193).read_to_string(&mut cur)?;
+    if cur.len() > 8192 || cur.lines().any(|l| l == "X-Rust-Lwpe-Managed=true") || !legacy_entry_belongs_to_rust_lwpe(&cur) {
+        return Ok(());
+    }
+    let mut marked = cur;
+    if !marked.ends_with('\n') {
+        marked.push('\n');
+    }
+    marked.push_str("X-Rust-Lwpe-Managed=true\n");
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dir.join(format!(".{APP_ID}.desktop.adopt.{}.{seq}.tmp", std::process::id()));
+    let mut out = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    if let Err(e) = out.write_all(marked.as_bytes()).and_then(|()| out.sync_all()) {
+        drop(out);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    drop(out);
+    if let Err(e) = std::fs::rename(&tmp, &file) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Only adopt an exact unmarked legacy daemon entry (matching `ctl::autostart_entry`'s 6 lines,
+/// allowing only a different executable path in `Exec=... daemon` such as a moved AppImage).
+/// Any user-customized entry (icons, extra keys, non-hidden, GUI launcher, extra sections) is preserved untouched.
+fn legacy_entry_belongs_to_rust_lwpe(entry: &str) -> bool {
+    let lines: Vec<&str> = entry.lines().collect();
+    if lines.len() != 6 {
+        return false;
+    }
+    lines[0] == "[Desktop Entry]"
+        && lines[1] == "Type=Application"
+        && lines[2] == "Name=rust-lwpe"
+        && lines[3] == "Comment=Wallpaper Engine daemon"
+        && lines[5] == "NoDisplay=true"
+        && lines[4].strip_prefix("Exec=").is_some_and(|exec| {
+            let Some(prog) = exec.strip_suffix(" daemon") else { return false };
+            let prog = prog.trim().trim_matches('"');
+            let base = prog.rsplit('/').next().unwrap_or(prog).to_ascii_lowercase();
+            base == "rust-lwpe"
+                || base.starts_with("rust-lwpe.")
+                || (base.starts_with("rust-lwpe-") && base.ends_with(".appimage"))
+                || base.starts_with("rustlwpe")
+        })
 }
 
 struct Service {
@@ -325,22 +414,70 @@ impl Service {
             self.conn.add_match(&rule)?;
         }
         let mut wait_for_portal = false;
+        let mut tried_start = false;
         while !flags.stopped() {
             if wait_for_portal {
-                // The portal died; wait for a new portal owner to appear rather than spinning or failing.
-                if self.next(flags, None)?.is_some() {
+                // The portal died or is starting late; wait for a new portal owner to appear.
+                let waited = self.next(flags, None)?;
+                if waited.is_some() {
                     continue;
                 }
                 if flags.stopped() {
                     break;
                 }
+                if !self.owner.is_empty() {
+                    wait_for_portal = false;
+                    tried_start = false;
+                }
             }
-            let registered = self.register(flags);
             let named = Message::call(BUS, BUS_PATH, BUS, "GetNameOwner", vec![Value::Str(PORTAL.into())]);
-            let owner = self.conn.call_while(&named, CALL_TIMEOUT, || !flags.stopped())?;
+            let owner = match self.conn.call_while(&named, CALL_TIMEOUT, || !flags.stopped()) {
+                Ok(owner) => owner,
+                Err(_) if flags.stopped() => break,
+                Err(e) if e.to_string().contains("org.freedesktop.DBus.Error.NameHasNoOwner") => {
+                    self.owner.clear();
+                    if !tried_start {
+                        tried_start = true;
+                        let start = Message::call(BUS, BUS_PATH, BUS, "StartServiceByName", vec![Value::Str(PORTAL.into()), Value::U32(0)]);
+                        match self.conn.call_while(&start, CALL_TIMEOUT, || !flags.stopped()) {
+                            Ok(_) => continue,
+                            Err(_) if flags.stopped() => break,
+                            Err(se) => {
+                                eprintln!("rust-lwpe: global hotkeys waiting for {PORTAL} ({se})");
+                                wait_for_portal = true;
+                                continue;
+                            }
+                        }
+                    }
+                    wait_for_portal = true;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
             self.owner = owner.first().and_then(Value::as_str).unwrap_or_default().into();
             // Discard any NameOwnerChanged queued before GetNameOwner so service startup never double-registers.
             self.conn.retain_pending(|m| new_owner(m).is_none());
+            if self.owner.is_empty() {
+                wait_for_portal = true;
+                continue;
+            }
+            let registered = self.register(flags);
+            // If the portal restarted while Register was in flight, re-acquire its new owner and re-register.
+            let mut restarted = false;
+            self.conn.retain_pending(|m| {
+                if let Some(next_owner) = new_owner(m) {
+                    if next_owner != self.owner {
+                        self.owner = next_owner.into();
+                        restarted = true;
+                    }
+                    return false;
+                }
+                true
+            });
+            if restarted {
+                wait_for_portal = self.owner.is_empty();
+                continue;
+            }
             let session = match (self.create_session(flags), registered) {
                 (Ok(Some(session)), _) => session,
                 (Ok(None), _) => {
@@ -409,7 +546,11 @@ impl Service {
         options.push(("handle_token", Value::Str(token())));
         args.push(Value::dict(options));
         // The answer can come before the call returns; the connection keeps it for `next`.
-        let reply = self.conn.call_while(&Message::call(PORTAL, PORTAL_PATH, SHORTCUTS, member, args), CALL_TIMEOUT, || !flags.stopped())?;
+        let reply = match self.conn.call_while(&Message::call(PORTAL, PORTAL_PATH, SHORTCUTS, member, args), CALL_TIMEOUT, || !flags.stopped()) {
+            Ok(reply) => reply,
+            Err(_) if flags.stopped() => return Ok(None),
+            Err(e) => return Err(e),
+        };
         let [Value::Path(handle)] = reply.as_slice() else { return Err(format!("{member} returned no request").into()) };
         let deadline = timeout.map(|t| std::time::Instant::now() + t);
         while let Some(event) = self.next(flags, deadline)? {
@@ -598,6 +739,32 @@ mod tests {
     }
 
     #[test]
+    fn descriptions_strip_bidi_controls_before_truncation() {
+        let name = "A\u{202E}B\u{2066}C\u{2069}D\u{200F}E\u{200E}F\u{061C}";
+        let got = description(&format!("playlist:{name}"), None);
+        assert_eq!(got, format!("Choose playlist: {}", "ABCDEF"));
+    }
+
+    #[test]
+    fn legacy_desktop_adoption_only_accepts_exact_daemon_templates() {
+        assert!(legacy_entry_belongs_to_rust_lwpe(
+            "[Desktop Entry]\nType=Application\nName=rust-lwpe\nComment=Wallpaper Engine daemon\nExec=\"/usr/bin/rust-lwpe\" daemon\nNoDisplay=true\n"
+        ));
+        assert!(legacy_entry_belongs_to_rust_lwpe(
+            "[Desktop Entry]\nType=Application\nName=rust-lwpe\nComment=Wallpaper Engine daemon\nExec=\"/home/my user/Desktop/AppImage/rustlwpe.appimage\" daemon\nNoDisplay=true\n"
+        ));
+        assert!(legacy_entry_belongs_to_rust_lwpe(
+            "[Desktop Entry]\nType=Application\nName=rust-lwpe\nComment=Wallpaper Engine daemon\nExec=\"/home/u/rust-lwpe-x86_64.AppImage\" daemon\nNoDisplay=true\n"
+        ));
+        // User-customized GUI or custom launcher entries must never be overwritten.
+        assert!(!legacy_entry_belongs_to_rust_lwpe(
+            "[Desktop Entry]\nType=Application\nName=rust-lwpe\nIcon=rust-lwpe\nExec=\"/opt/rust-lwpe-gui\" --hidden\nNoDisplay=false\n"
+        ));
+        assert!(!legacy_entry_belongs_to_rust_lwpe("[Desktop Entry]\nExec=/usr/bin/firefox\n"));
+        assert!(!legacy_entry_belongs_to_rust_lwpe("[Desktop Entry]\nName=rust-lwpe\nExec=/bin/true\n"));
+    }
+
+    #[test]
     fn events_are_read_from_the_portals_signals_only() {
         assert_eq!(event(&activated("/s/1", "pause")), Some(Event::Activated("/s/1".into(), "pause".into())));
         let mut released = activated("/s/1", "pause");
@@ -645,13 +812,13 @@ mod tests {
 
     /// Play the portal up to `BindShortcuts`, which is returned unanswered.
     fn open_session(bus: &mut Connection, session: &str) -> Message {
+        let named = expect(bus, "GetNameOwner");
+        bus.send(&named.reply(vec![s(OWNER)])).unwrap();
         let register = expect(bus, "Register");
         assert_eq!(register.interface.as_deref(), Some(REGISTRY));
         assert_eq!(register.body, [s(APP_ID), Value::dict([])]);
         // An older portal has no registry.
         bus.send(&register.reply_error("org.freedesktop.DBus.Error.UnknownInterface", "no")).unwrap();
-        let named = expect(bus, "GetNameOwner");
-        bus.send(&named.reply(vec![s(OWNER)])).unwrap();
         let create = expect(bus, "CreateSession");
         assert!(create.body[0].get("session_handle_token").is_some());
         respond(bus, &create, 0, Value::dict([("session_handle", s(session))]));
@@ -750,12 +917,40 @@ mod tests {
     }
 
     #[test]
-    fn a_desktop_without_the_portal_is_one_error() {
+    fn a_late_portal_startup_attempts_activation_then_binds_when_owner_appears() {
+        let (mut bus, flags, thread) = serve("/nonexistent".into(), vec![binding("next", "CTRL+n")]);
+        let named = expect(&mut bus, "GetNameOwner");
+        bus.send(&named.reply_error("org.freedesktop.DBus.Error.NameHasNoOwner", "no portal")).unwrap();
+        let start = expect(&mut bus, "StartServiceByName");
+        assert_eq!(start.body, [s(PORTAL), Value::U32(0)]);
+        bus.send(&start.reply_error("org.freedesktop.DBus.Error.ServiceUnknown", "not activatable yet")).unwrap();
+        bus.send(&owner_changed(PORTAL, OWNER)).unwrap();
+        let bind = open_session(&mut bus, "/session/a");
+        respond(&mut bus, &bind, 0, Value::dict([("shortcuts", bind.body[1].clone())]));
+        flags.stop.store(true, Ordering::Release);
+        assert_eq!(expect(&mut bus, "Close").path.as_deref(), Some("/session/a"));
+        assert!(thread.join().unwrap().is_ok());
+    }
+
+    #[test]
+    fn auto_activatable_portal_starts_immediately_on_first_lookup() {
+        let (mut bus, flags, thread) = serve("/nonexistent".into(), vec![binding("next", "CTRL+n")]);
+        let named = expect(&mut bus, "GetNameOwner");
+        bus.send(&named.reply_error("org.freedesktop.DBus.Error.NameHasNoOwner", "not started")).unwrap();
+        let start = expect(&mut bus, "StartServiceByName");
+        bus.send(&start.reply(vec![Value::U32(1)])).unwrap();
+        let bind = open_session(&mut bus, "/session/s");
+        respond(&mut bus, &bind, 0, Value::dict([("shortcuts", bind.body[1].clone())]));
+        flags.stop.store(true, Ordering::Release);
+        assert_eq!(expect(&mut bus, "Close").path.as_deref(), Some("/session/s"));
+        assert!(thread.join().unwrap().is_ok());
+    }
+
+    #[test]
+    fn fatal_get_name_owner_error_propagates_instead_of_waiting() {
         let (mut bus, _flags, thread) = serve("/nonexistent".into(), vec![binding("next", "CTRL+n")]);
-        for member in ["Register", "GetNameOwner"] {
-            let call = expect(&mut bus, member);
-            bus.send(&call.reply_error("org.freedesktop.DBus.Error.ServiceUnknown", "no portal")).unwrap();
-        }
-        assert_eq!(thread.join().unwrap().unwrap_err(), "org.freedesktop.DBus.Error.ServiceUnknown: no portal");
+        let named = expect(&mut bus, "GetNameOwner");
+        bus.send(&named.reply_error("org.freedesktop.DBus.Error.AccessDenied", "denied")).unwrap();
+        assert_eq!(thread.join().unwrap().unwrap_err(), "org.freedesktop.DBus.Error.AccessDenied: denied");
     }
 }

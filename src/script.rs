@@ -104,6 +104,9 @@ const MAX_DUPLICATED_LAYERS: usize = 256;
 const MAX_PARTICLE_EMIT: u32 = 10_000;
 /// Maximum queued `IEffect.executeMaterialFunction` calls per tick.
 const MAX_MAT_FN_CALLS: usize = 64;
+const MAX_LAYER_PROPS: usize = 1024;
+const MAX_LIGHTS: usize = 256;
+const MAX_MAT_STATES: usize = 4096;
 
 /// A layer created by `thisScene.duplicateLayer(layer)`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -546,9 +549,13 @@ globalThis.__getMatState = function(objId, fxIdx, passIdx, init) {
 };
 globalThis.__takeMatStates = function() {
   if (globalThis.__matStateDirty.size === 0) return null;
-  const out = [...globalThis.__matStateDirty].map(m => [m.objId, m.fxIdx, m.passIdx, m.blending, m.colorwrite, m.depthtest, m.depthwrite, m.cullmode]);
-  globalThis.__matStateDirty.clear();
-  return JSON.stringify(out);
+  const out = [];
+  for (const m of globalThis.__matStateDirty) {
+    if (out.length >= 4096) break;
+    out.push([m.objId, m.fxIdx, m.passIdx, m.blending, m.colorwrite, m.depthtest, m.depthwrite, m.cullmode]);
+    globalThis.__matStateDirty.delete(m);
+  }
+  return out.length > 0 ? JSON.stringify(out) : null;
 };
 // IMaterial or IParticleSystemInstance: those values as properties. `bound` is the property getAnimation() means without a name.
 globalThis.__fxObject = function(objId, fxIdx, passIdx, vals, bound, matState) {
@@ -1823,6 +1830,10 @@ globalThis.__takeLights = function() {
       }
     }
     if (changed) {
+      if (out.length >= 256) {
+        globalThis.__lightDirty.add(id);
+        continue;
+      }
       l.__lightSnap = snap;
       globalThis.__lightDirty.delete(id);
       const pv = l.__props.vals;
@@ -1882,13 +1893,15 @@ globalThis.__giveProps = function(id, kind, vals) {
 };
 globalThis.__takeProps = function() {
   if (globalThis.__changedProps.size === 0) return null;
-  const out = [...globalThis.__changedProps].map(p => {
+  const out = [];
+  for (const p of globalThis.__changedProps) {
+    if (out.length >= 1024) break;
     const d = [...p.dirty];
     p.dirty.clear();
-    return [p.id, p.kind, p.vals, d];
-  });
-  globalThis.__changedProps.clear();
-  return JSON.stringify(out);
+    globalThis.__changedProps.delete(p);
+    out.push([p.id, p.kind, p.vals, d]);
+  }
+  return out.length > 0 ? JSON.stringify(out) : null;
 };
 globalThis.__particleEmits = new Map();
 globalThis.__setupParticle = function(id, vals) {
@@ -3703,7 +3716,7 @@ fn take_layer_props(json: &str, out: &mut ScriptPatch) {
     ];
     const SOUND_CORE_KEYS: &[&str] = &["playbackmode", "mintime", "maxtime"];
     const SOUND_SPATIAL_KEYS: &[&str] = &["attenuation", "mindistance"];
-    for (id, kind, v, dirty) in serde_json::from_str::<Vec<(i64, String, Value, Vec<String>)>>(json).unwrap_or_default() {
+    for (id, kind, v, dirty) in serde_json::from_str::<Vec<(i64, String, Value, Vec<String>)>>(json).unwrap_or_default().into_iter().take(MAX_LAYER_PROPS) {
         let bounded = |n: Option<&Value>, lo: f32, hi: f32| n.and_then(Value::as_f64).map_or(lo, |n| if n.is_finite() { (n as f32).clamp(lo, hi) } else { lo });
         let num = |k: &str, lo: f32, hi: f32| bounded(v.get(k), lo, hi);
         let on = |k: &str| v.get(k).and_then(Value::as_bool).unwrap_or(false);
@@ -3836,7 +3849,7 @@ fn take_scene_props(json: &str, out: &mut ScriptPatch) {
 fn take_lights(json: &str, out: &mut ScriptPatch) {
     use serde_json::Value;
     let Ok(arr) = serde_json::from_str::<Vec<Value>>(json) else { return };
-    for v in arr {
+    for v in arr.into_iter().take(MAX_LIGHTS) {
         let Some(id) = v.get("id").and_then(Value::as_i64) else { continue };
         let f1 = |k: &str, lo: f32, hi: f32, d: f32| {
             v.get(k).and_then(Value::as_f64).map(|n| n as f32).filter(|n| n.is_finite()).unwrap_or(d).clamp(lo, hi)
@@ -3888,7 +3901,7 @@ fn take_mat_states(json: &str, out: &mut ScriptPatch) {
         "inversemultiply", "modulatedadditive",
     ];
     for (obj_id, fx_idx, pass_idx, blending, colorwrite, depthtest, depthwrite, cullmode) in
-        serde_json::from_str::<Vec<(i64, i64, usize, String, String, String, String, String)>>(json).unwrap_or_default()
+        serde_json::from_str::<Vec<(i64, i64, usize, String, String, String, String, String)>>(json).unwrap_or_default().into_iter().take(MAX_MAT_STATES)
     {
         let blending = if BLENDS.contains(&blending.as_str()) { blending } else { "normal".to_string() };
         let cullmode = if cullmode == "nocull" { "nocull" } else { "normal" }.to_string();
@@ -5228,6 +5241,33 @@ mod tests {
     #[test]
     fn unused_script_val_helper() {
         assert!(matches!(ScriptVal::Str, ScriptVal::Str));
+    }
+
+    #[test]
+    fn take_layer_props_take_lights_take_mat_states_are_capped() {
+        let mut patch = ScriptPatch::default();
+        let props = (0..MAX_LAYER_PROPS + 32)
+            .map(|id| format!(r#"[{id},"sprite",{{"size":1}},[{}]]"#, "\"size\""))
+            .collect::<Vec<_>>()
+            .join(",");
+        take_layer_props(&format!("[{props}]"), &mut patch);
+        assert_eq!(patch.sprites.len(), MAX_LAYER_PROPS);
+
+        patch = ScriptPatch::default();
+        let lights = (0..MAX_LIGHTS + 32)
+            .map(|id| format!(r#"{{"id":{id}}}"#))
+            .collect::<Vec<_>>()
+            .join(",");
+        take_lights(&format!("[{lights}]"), &mut patch);
+        assert_eq!(patch.lights.len(), MAX_LIGHTS);
+
+        patch = ScriptPatch::default();
+        let states = (0..MAX_MAT_STATES + 32)
+            .map(|id| format!(r#"[{id},0,0,"normal","enabled","enabled","enabled","normal"]"#))
+            .collect::<Vec<_>>()
+            .join(",");
+        take_mat_states(&format!("[{states}]"), &mut patch);
+        assert_eq!(patch.material_states.len(), MAX_MAT_STATES);
     }
 
     #[test]

@@ -2688,7 +2688,13 @@ impl Renderer {
                 let r = slot_names.get(&i).filter(|_| i < FX_SLOTS).and_then(|n| {
                     self.resolve_tex_ref(gpu, assets, cache, n, &self_comp_a, &self_comp_b, &fbos, dim, &effect_input, &as_input, is_morph_slot(&sp.mat.shader, i))
                 });
-                bound_slots.push((i, if let Some(TexRef::Asset(t)) = r { self.texs[t].components } else { 0 }));
+                let encoded = if let Some(TexRef::Asset(t)) = r {
+                    let texture = &self.texs[t];
+                    shader::encode_bound_slot(texture.components, texture.fmt_code)
+                } else {
+                    0
+                };
+                bound_slots.push((i, encoded));
             }
 
             let slot0_ref = slot_names.get(&0).and_then(|n| {
@@ -3635,6 +3641,7 @@ impl Renderer {
                             if at_end {
                                 v.seek = 0.0;
                                 v.elapsed = 0.0;
+                                v.needs_frame = true;
                                 reopen.insert(vi, 0.0);
                             }
                             v.paused = false;
@@ -3655,11 +3662,14 @@ impl Renderer {
                         }
                         VideoCmd::Seek(t) => {
                             let pos = if v.duration > 0.0 { t.clamp(0.0, v.duration) } else { t.max(0.0) };
+                            let same_pos = (pos - v.elapsed).abs() <= 1e-4 && v.rate <= 0.0 && !v.needs_frame;
                             v.seek = pos;
                             v.elapsed = pos;
                             v.ended_fired = false;
-                            v.needs_frame |= v.rate > 0.0;
-                            reopen.insert(vi, pos);
+                            if !same_pos {
+                                v.needs_frame = true;
+                                reopen.insert(vi, pos);
+                            }
                         }
                         VideoCmd::Rate(r) => {
                             let nr = r.clamp(0.0, 100.0);
@@ -3680,7 +3690,7 @@ impl Renderer {
             }
             for (vi, pos) in reopen {
                 let v = &mut self.video_texs[vi];
-                if !v.source.is_empty() && v.rate > 0.0 {
+                if video_reopen_allowed(&v.source) {
                     let args = video::texture_args_with_rate(&v.source, v.size, v.fps, pos, v.rate, v.cached);
                     if let Ok(p) = VideoPlayer::open_texture(&args, v.size, v.fps) {
                         v.st.player = p;
@@ -4161,13 +4171,14 @@ impl Renderer {
         let lit = if particle_is_lit(mat) {
             let mut slots: [Option<TexRef>; FX_SLOTS] = std::array::from_fn(|_| None);
             slots[0] = Some(TexRef::Asset(tex));
-            let mut bound_slots = vec![(0usize, self.texs[tex].components)];
+            let mut bound_slots = vec![(0usize, shader::encode_bound_slot(self.texs[tex].components, self.texs[tex].fmt_code))];
             for (si, tname) in mat.textures.iter().enumerate().skip(1).take(FX_SLOTS - 1) {
                 if !tname.is_empty()
                     && let Some(ti) = self.texture(gpu, assets, cache, tname)
                 {
                     slots[si] = Some(TexRef::Asset(ti));
-                    bound_slots.push((si, self.texs[ti].components));
+                    let texture = &self.texs[ti];
+                    bound_slots.push((si, shader::encode_bound_slot(texture.components, texture.fmt_code)));
                 }
             }
             let fmt0 = self.texs[tex].fmt_code;
@@ -5484,6 +5495,10 @@ fn apply_anim_patch(al: &mut mdl::AnimLayer, ap: &AnimPatch, scene_time: f32) {
     }
 }
 
+fn video_reopen_allowed(source: &str) -> bool {
+    !source.is_empty()
+}
+
 /// Collect cursor-hit layer IDs top-to-bottom, stopping propagation behind any visible hit layer with `disablepropagation`.
 fn filter_cursor_hits(
     draw_ids: &[i64],
@@ -5494,13 +5509,18 @@ fn filter_cursor_hits(
 ) -> Vec<i64> {
     let mut hits = Vec::new();
     for &id in draw_ids.iter().rev() {
+        let want = takes(id);
+        let stop = disable_prop.contains(&id);
+        if !want && !stop {
+            continue;
+        }
         if !hits_box(id) {
             continue;
         }
-        if takes(id) && !hits.contains(&id) {
+        if want && !hits.contains(&id) {
             hits.push(id);
         }
-        if disable_prop.contains(&id) && is_visible(id) {
+        if stop && is_visible(id) {
             break;
         }
     }
@@ -8420,6 +8440,28 @@ mod tests {
         // If layer 2 does not cover the cursor, layer 1 still gets the hit.
         let miss = super::filter_cursor_hits(&[1, 2], &block, |_| true, |id| id == 1, |_| true);
         assert_eq!(miss, vec![1]);
+    }
+
+    #[test]
+    fn filter_cursor_hits_skips_geometry_for_noninteractive_layers() {
+        let block = std::collections::HashSet::new();
+        let hits = super::filter_cursor_hits(
+            &[1, 2],
+            &block,
+            |_| false,
+            |_| panic!("noninteractive layers without disable-propagation must not call hit-box geometry"),
+            |_| true,
+        );
+        assert!(hits.is_empty());
+    }
+
+    #[test]
+    fn rate_zero_video_reopen_args_avoid_zero_rate_and_check_source() {
+        assert!(super::video_reopen_allowed("video.mp4"));
+        assert!(!super::video_reopen_allowed(""));
+        let args = crate::video::texture_args_with_rate("video.mp4", [320, 180], 30.0, 2.5, 0.0, false);
+        assert!(args.windows(2).any(|w| w == ["-ss", "2.5"]));
+        assert!(!args.iter().any(|a| a.contains("setpts")), "rate 0 reopen must not emit setpts=PTS/0: {args:?}");
     }
 
     #[test]
