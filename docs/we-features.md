@@ -2,7 +2,7 @@
 
 This list compares rust-lwpe with Wallpaper Engine 2.8.42 (its settings, its SceneScript API and the scenes in one Workshop library). It was last counted at v1.18.0.
 
-On `main` (v1.18.0): 58 features, 51 done, 3 partly done and 4 missing, so 91% is done and 9% is still to do. Most of the remaining gaps are optional 3D rendering effects.
+On `main` (after reflections): 58 features, 52 done, 3 partly done and 3 missing, so 92% is done and 8% is still to do. Most of the remaining gaps are optional 3D rendering effects.
 
 Each feature counts as 1 when it is done, as 0.5 when only part of it is done, and as 0 when it is missing. Not counted: Windows-only settings, the editor, browsing the Workshop (Steam does that), application wallpapers, Take screenshot and the wallpaper and lock screen image.
 
@@ -36,7 +36,7 @@ Each feature counts as 1 when it is done, as 0.5 when only part of it is done, a
 | Soft shadows (PCSS) | done | five shadow quality levels (`disabled`, `low`, `medium`, `high`, `ultra`) and optional `pcss` percentage-closer soft shadows at High and Ultra (Settings > Shadows and Soft shadows (PCSS)); falls back to the fixed shadow filter when a custom shader uses all ten texture slots or a toon shading gradient |
 | Ambient occlusion (SSAO) | missing | |
 | Volumetric lighting | missing | |
-| Reflections | missing | |
+| Reflections | done | `_rt_MipMappedFrameBuffer` (full mip chain and `g_Texture*MipMapInfo`), `_rt_Reflection` planar mirror, `REFLECTION` combo and **Settings > Reflections** toggle; reflective skinned puppets with post-effects use scratch-space UVs, and reflections have not been compared with Wallpaper Engine yet |
 | HDR output to the screen | missing | |
 
 ## Wallpaper types and options

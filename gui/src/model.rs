@@ -555,6 +555,7 @@ pub struct Settings {
     pub msaa: String,
     pub shadows: String,
     pub pcss: bool,
+    pub reflection: bool,
     pub process_priority: String,
     pub media_blocklist: Vec<String>,
     pub audio_input_device: String,
@@ -705,7 +706,7 @@ pub fn parse_pactl_sources(output: &str) -> Vec<String> {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { fix_for_kde: false, override_wallpaper: true, fps: 30.0, output: String::new(), discrete_gpu: false, pause_vram: false, show_tray_icon: true, wallpaper_engine: String::new(), muted: true, audio_output_device: None, playback: ["play", "pause", "stop", "mute", "play", "stop"].map(String::from), playback_screens: "each".into(), application_rules: Vec::new(), post_processing: "enabled".into(), resolution: "full".into(), msaa: "none".into(), shadows: "medium".into(), pcss: false, process_priority: "normal".into(), media_blocklist: Vec::new(), audio_input_device: AUDIO_INPUT_DEFAULT_DEVICE.into(), audio_input_volume: AUDIO_INPUT_DEFAULT_VOLUME, audio_input_threshold: AUDIO_INPUT_DEFAULT_THRESHOLD, displays: Value::Null, hotkeys: Vec::new(), keys: Default::default() }
+        Self { fix_for_kde: false, override_wallpaper: true, fps: 30.0, output: String::new(), discrete_gpu: false, pause_vram: false, show_tray_icon: true, wallpaper_engine: String::new(), muted: true, audio_output_device: None, playback: ["play", "pause", "stop", "mute", "play", "stop"].map(String::from), playback_screens: "each".into(), application_rules: Vec::new(), post_processing: "enabled".into(), resolution: "full".into(), msaa: "none".into(), shadows: "medium".into(), pcss: false, reflection: true, process_priority: "normal".into(), media_blocklist: Vec::new(), audio_input_device: AUDIO_INPUT_DEFAULT_DEVICE.into(), audio_input_volume: AUDIO_INPUT_DEFAULT_VOLUME, audio_input_threshold: AUDIO_INPUT_DEFAULT_THRESHOLD, displays: Value::Null, hotkeys: Vec::new(), keys: Default::default() }
     }
 }
 
@@ -730,6 +731,7 @@ impl Settings {
             msaa: v.get("msaa").and_then(Value::as_str).filter(|m| MSAA.iter().any(|l| l.0 == *m)).unwrap_or(&d.msaa).to_string(),
             shadows: v.get("shadows").and_then(Value::as_str).filter(|s| SHADOW_QUALITY.iter().any(|l| l.0 == *s)).unwrap_or(&d.shadows).to_string(),
             pcss: v.get("pcss").and_then(Value::as_bool).unwrap_or(d.pcss),
+            reflection: v.get("reflection").and_then(Value::as_bool).unwrap_or(d.reflection),
             process_priority: v.get("process_priority").and_then(Value::as_str).filter(|p| PROCESS_PRIORITY.iter().any(|l| l.0 == *p)).unwrap_or(&d.process_priority).to_string(),
             media_blocklist: parse_media_blocklist_json(v.get("media_blocklist")),
             audio_input_device: sanitize_audio_input_device(v.get("audioinputdevice").and_then(Value::as_str)),
@@ -789,6 +791,7 @@ impl Settings {
             "msaa": self.msaa,
             "shadows": self.shadows,
             "pcss": self.pcss,
+            "reflection": self.reflection,
             "process_priority": self.process_priority,
             "media_blocklist": normalize_media_blocklist(self.media_blocklist.iter().map(String::as_str)),
             "audioinputdevice": sanitize_audio_input_device(Some(&self.audio_input_device)),
@@ -1648,6 +1651,22 @@ malformed line without tabs
         }
         assert!(!Settings::from_json(&json!({"pcss": "yes"})).pcss);
         assert!(!needs_restart(&d, &Settings::from_json(&json!({"shadows": "medium", "pcss": false}))));
+    }
+
+    #[test]
+    fn reflection_round_trips_and_restarts_the_daemon() {
+        let d = Settings::default();
+        assert!(d.reflection);
+        assert_eq!(d.to_json()["reflection"], true);
+        let s = Settings { reflection: false, ..d.clone() };
+        assert_eq!(s.to_json()["reflection"], false);
+        assert_eq!(Settings::from_json(&s.to_json()), s);
+        assert!(Settings::from_json(&json!({})).reflection);
+        assert!(Settings::from_json(&json!({"reflection": "no"})).reflection);
+        assert!(!Settings::from_json(&json!({"reflection": false})).reflection);
+        assert!(needs_restart(&d, &s));
+        assert!(needs_restart(&s, &d));
+        assert!(!needs_restart(&d, &Settings::from_json(&json!({"reflection": true}))));
     }
 
     #[test]
