@@ -315,22 +315,9 @@ fn ortho_depth_linearize_params() -> [f32; 4] {
     [0.0, 1.0 / (2.0 * ORTHO_Z), 1.0, 0.0]
 }
 
-/// Where the depth prepass reads the alpha that cuts out an `alphatocoverage` surface, or `None` when it cannot repeat
-/// the cut. `Some(None)`: the shader takes that alpha for a tint mask (`TINTMASKALPHA`) and draws every pixel.
-fn prepass_cut_out(alpha_test: bool, tint_mask: bool, opacity: f32, tex_coord: Option<(u32, bool)>) -> Option<Option<(u32, bool)>> {
-    match (alpha_test && opacity >= 1.0, tint_mask) {
-        (false, _) => None,
-        (true, true) => Some(None),
-        (true, false) => tex_coord.map(Some),
-    }
-}
-
-/// Whether a pass draws into the depth prepass: depth-tested and written surfaces whose every covered pixel is solid,
-/// or cut out the way `compile_depth_prepass_frag` repeats.
-fn in_depth_prepass(depth_cull: Option<(bool, bool, bool)>, blend: Blend, cut_out: bool, sh: &CompiledShader) -> bool {
-    depth_cull.is_some_and(|(test, write, _)| test && write)
-        && (cut_out || (blend == Blend::Opaque && !sh.frag_discards))
-        && !sh.frag_writes_depth
+/// Whether a pass draws into the depth prepass: depth-tested and written surfaces whose pixels are solid or cut out.
+fn in_depth_prepass(depth_cull: Option<(bool, bool, bool)>, blend: Blend, alpha_test: bool) -> bool {
+    depth_cull.is_some_and(|(test, write, _)| test && write) && (alpha_test || blend == Blend::Opaque)
 }
 
 fn mip_map_info(levels: u32) -> f32 {
@@ -673,9 +660,19 @@ struct RectQuad {
 struct PrepassSource {
     vert_spv: Vec<u8>,
     world_normal: Option<(u32, bool)>,
-    alpha_test: Option<(u32, bool)>,
+    /// The material's shader, when it decides which pixels are drawn and how deep they are.
+    own: Option<OwnFragment>,
     verts: VertexLayout,
     cull: bool,
+}
+
+struct OwnFragment {
+    dir: Option<String>,
+    shader: String,
+    combos: Vec<(String, i32)>,
+    bound_slots: Vec<(usize, u32)>,
+    formats: [i32; 2],
+    alpha_test: bool,
 }
 
 struct ShaderPass {
@@ -2306,16 +2303,22 @@ impl Renderer {
 
     /// Builds the prepass pipelines once every layer is known, if one of them reads scene depth. True when something
     /// draws into the prepass.
-    fn build_depth_prepass(&mut self, gpu: &Gpu) -> bool {
-        let write_normals = self.depth_prepass_writes_normals;
+    fn build_depth_prepass(&mut self, gpu: &Gpu, assets: &Assets) -> bool {
+        let normals = self.depth_prepass_writes_normals;
         let mut draws = std::mem::take(&mut self.draws);
         let mut any = false;
         for p in draws.iter_mut().filter_map(|d| if let Draw::ImageLayer { passes, .. } = d { Some(passes) } else { None }).flatten() {
             let Some(src) = p.prepass.take().filter(|_| self.needs_full_depth) else { continue };
-            let frag = (write_normals || src.alpha_test.is_some()).then(|| shader::compile_depth_prepass_frag(write_normals, src.world_normal, src.alpha_test)).transpose();
+            let frag = match &src.own {
+                Some(o) => {
+                    let out = shader::PrepassOut { normals, alpha_test: o.alpha_test };
+                    shader::compile_prepass_shader(assets, o.dir.as_deref(), &o.shader, &o.combos, &o.bound_slots, o.formats[0], o.formats[1], out).map(|c| Some(c.frag_spv))
+                }
+                None => normals.then(|| shader::compile_depth_prepass_frag(src.world_normal)).transpose(),
+            };
             let pipe = frag
                 .map_err(Into::into)
-                .and_then(|f| self.depth_prepass_pipeline(gpu, &src.vert_spv, f.as_deref(), src.verts, src.cull, write_normals, self.msaa_samples));
+                .and_then(|f| self.depth_prepass_pipeline(gpu, &src.vert_spv, f.as_deref(), src.verts, src.cull, normals, self.msaa_samples));
             match pipe {
                 Ok(pipe) => {
                     p.depth_prepass_pipe = pipe;
@@ -2591,7 +2594,6 @@ impl Renderer {
         self.needs_full_depth = false;
         self.forward_reads_full_depth = false;
         self.needs_ssao = false;
-        self.depth_prepass_writes_normals = !sc.ortho && self.ssao.uses_normals();
         self.last_time = 0.0;
         self.animated |= !sc.scripts.is_empty();
         self.scripts = scripts;
@@ -2712,14 +2714,17 @@ impl Renderer {
         }
 
         // Shared 3D depth prepass & SSAO fullscreen utility passes (zero allocations when unused).
+        self.needs_ssao &= self.ssao.enabled() && !self.ortho;
+        self.needs_full_depth = self.needs_ssao || self.forward_reads_full_depth;
+        self.depth_prepass_writes_normals = self.needs_ssao && self.ssao.uses_normals();
         // Without a surface to stop the view every depth is the far plane, which the blank texture stands for.
-        if !self.build_depth_prepass(gpu) {
+        if !self.build_depth_prepass(gpu, assets) {
             self.needs_ssao = false;
             self.needs_full_depth = false;
             self.forward_reads_full_depth = false;
         }
         let msaa_active = self.msaa_samples != vk::SampleCountFlags::TYPE_1;
-        if self.needs_ssao && self.ssao.enabled() && !self.ortho {
+        if self.needs_ssao {
             let ssao_combos = [("SSAOQUALITY".to_string(), self.ssao.combo_value())];
             let blur_combos = [("SSAOBLUR".to_string(), 1)];
             let bound = if self.ssao.uses_normals() { &[(0usize, 0u32), (1, 0)][..] } else { &[(0usize, 0u32)][..] };
@@ -2760,8 +2765,6 @@ impl Renderer {
                     }
                 }
             }
-        } else {
-            self.needs_ssao = false;
         }
         if self.needs_full_depth {
             match shader::compile_stock_pass(assets, "depthresolve", &[], &[(0, 0)], msaa_active)
@@ -3598,7 +3601,6 @@ impl Renderer {
                 // only defined in HDR scenes: some shaders test it with #ifdef
                 combos.insert("HDR".into(), 1);
             }
-            let tint_mask = combos.get("TINTMASKALPHA").is_some_and(|&v| v != 0);
             let combo_vec: Vec<_> = combos.into_iter().collect();
 
             if skinned
@@ -3668,14 +3670,10 @@ impl Renderer {
                         self.needs_reflection_fb = true;
                     }
                     TexRef::FullDepth => {
-                        self.needs_full_depth = true;
                         self.forward_reads_full_depth = true;
-                        self.needs_depth = true;
                     }
                     TexRef::Ssao => {
                         self.needs_ssao = true;
-                        self.needs_full_depth = true;
-                        self.needs_depth = true;
                     }
                     _ => {}
                 }
@@ -3706,18 +3704,20 @@ impl Renderer {
             let mut ubo_init = vec![0u8; sh.ubo_size];
 
             write_static_uniforms(&sh, &mut ubo_init, sc, &self.lights, &self.shadow_maps, img, sp.passthrough_final, &sp.mat.constants, &sp.constants);
-            let opacity = sh
-                .ubo_fields
-                .iter()
-                .find(|f| f.name == "g_TintAlpha")
-                .and_then(|f| ubo_init[f.offset..].first_chunk())
-                .map_or(1.0, |b| f32::from_ne_bytes(*b));
-            let cut_out = prepass_cut_out(sp.mat.alpha_test, tint_mask, opacity, sh.tex_coord_varying);
-            let prepass = (!offscreen && in_depth_prepass(depth_cull, sp.mat.blend, cut_out.is_some(), &sh)).then(|| {
+            let alpha_test = sp.mat.alpha_test;
+            let prepass = (!offscreen && in_depth_prepass(depth_cull, sp.mat.blend, alpha_test)).then(|| {
+                let own = alpha_test || sh.frag_discards || sh.frag_writes_depth;
                 Box::new(PrepassSource {
                     vert_spv: sh.vert_spv.clone(),
                     world_normal: sh.world_normal_varying,
-                    alpha_test: cut_out.flatten(),
+                    own: own.then(|| OwnFragment {
+                        dir: sp.dir.clone(),
+                        shader: sp.mat.shader.clone(),
+                        combos: combo_vec.clone(),
+                        bound_slots: bound_slots.clone(),
+                        formats: [fmt0, fmt1],
+                        alpha_test,
+                    }),
                     verts,
                     cull: depth_cull.is_some_and(|(_, _, c)| c),
                 })
@@ -4948,7 +4948,7 @@ impl Renderer {
         let letterboxed = rect.offset != vk::Offset2D::default() || rect.extent != full;
         let want_full_depth = self.needs_full_depth && (msaa || letterboxed || self.forward_reads_full_depth);
         let want_ssao = self.needs_ssao && self.ssao_pass.is_some() && self.ssao_blur_pass.is_some();
-        let want_normals = self.needs_full_depth && self.depth_prepass_writes_normals && (want_ssao || self.forward_reads_full_depth);
+        let want_normals = self.needs_full_depth && self.depth_prepass_writes_normals;
         let want_normals_msaa = want_normals && (msaa || letterboxed);
         // Bloom reads the scene from the screen image; only a driver that can't sample it costs a full-size copy.
         let scene_fb = !self.clear_enabled
@@ -5240,9 +5240,8 @@ impl Renderer {
                                 self.needs_full_fb |= needs_full_fb;
                                 self.needs_mipmapped_fb |= needs_mipmapped_fb;
                                 self.needs_reflection_fb |= needs_reflection_fb;
-                                self.needs_full_depth |= needs_full_depth;
                                 self.forward_reads_full_depth |= needs_full_depth;
-                                self.needs_depth |= mat.depth_test || mat.depth_write || needs_full_depth;
+                                self.needs_depth |= mat.depth_test || mat.depth_write;
                                 let align = gpu.ubo_align as usize;
                                 let aligned = sh.ubo_size.next_multiple_of(align);
                                 let ubo_off = ubo_bytes.len();
@@ -5998,7 +5997,7 @@ impl Renderer {
             let mut ssao_ran = false;
             let want_full_depth = self.needs_full_depth && (msaa_active || letterboxed || self.forward_reads_full_depth);
             let want_ssao = self.needs_ssao && self.ssao_pass.is_some() && self.ssao_blur_pass.is_some();
-            let want_normals = self.needs_full_depth && self.depth_prepass_writes_normals && (want_ssao || self.forward_reads_full_depth);
+            let want_normals = self.needs_full_depth && self.depth_prepass_writes_normals;
             let want_normals_msaa = want_normals && (msaa_active || letterboxed);
             let prepass_normals = if want_normals_msaa {
                 self.ssao_normals_msaa_fb.as_ref().map(|t| (t.image, t.rt_view))
@@ -7300,7 +7299,6 @@ fn write_field_slice(buf: &mut [u8], f: &UboField, vals: &[f32]) {
         default_textures: vec![],
         attrs: vec![],
         world_normal_varying: None,
-        tex_coord_varying: None,
         frag_writes_depth: false,
         frag_discards: false,
     };
@@ -8472,7 +8470,7 @@ fn check_mip_sizes(fmt: vk::Format, mips: &[tex::Mip]) -> R<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{builtin_render_target_ref, capture_old_layout, in_depth_prepass, prepass_cut_out, CompiledShader, depth_linearize_params, mip_map_info, ortho_depth_linearize_params, reflection_blit_offsets, reflective_ortho_vp, screen_uniform, should_use_prelighting, ssao_extent_and_texel, ssao_proj_params, ORTHO_Z, SnapshotTracker, light_cookie, bone_slots, clear_stray_bones, ortho_depth, ortho_eye, layer_view, pass_transform, flat_view, is_tipped, turned_persp, turned_scene_camera, PerspView, ViewTurn, caster_push, skinned_caster_push, submesh_material, scene_model_budget, ModelBudget, tex_frame, BoneSlots, CasterPush, SkinnedCasterPush, SHADOW_IMAGE_FRAG, SHADOW_IMAGE_VERT, SHADOW_SKINNED_VERT, SKINNED_ATTRIBUTES, custom_view_proj_3d, proj_3d, event_to_parent, image_model, is_morph_slot, keep_full_texture_path, layer_brightness, layer_color, layer_local_persp, layer_writes, normal_matrix, particle_cursor_local, particle_is_lit, particle_lighting_view, particle_lit_combos, particle_mvp, particle_shader_name, pass0_blend, passthrough_blend, persp_front_face, persp_mvp_shaken, resolve_shape_quad_points, scene_auto_projection, add_light_combos, caster_bias, shadow_lights, shadow_scissor, shadow_views, ShadowView, shape_quad_verts, texture_uv_and_res, write_particle_static_uniforms, Align, FX_SLOTS, bloom_sizes, hdr_bloom_sizes, hdr_passes, hdr_threshold, front_face, model_view_proj, model_view_proj_3d, scene_camera, shake_offset, shake_offset_3d, anchor_offset, scene_insets, EffectFailed, PosTex, Scaling, image_rect, cover, edge_blits, strip_layout, frame_uv, is_render_target, mip_count, scene_scratch, PassDst, TexRef, rgba_mips, screen_footprint, Cursor, cursor_events, cursor_world, layer_local, parallax_offset, parallax_step, persp_mvp, place, pointer_uv, refit, retry_without_failing_effects, write_field_slice};
+    use super::{builtin_render_target_ref, capture_old_layout, in_depth_prepass, depth_linearize_params, mip_map_info, ortho_depth_linearize_params, reflection_blit_offsets, reflective_ortho_vp, screen_uniform, should_use_prelighting, ssao_extent_and_texel, ssao_proj_params, ORTHO_Z, SnapshotTracker, light_cookie, bone_slots, clear_stray_bones, ortho_depth, ortho_eye, layer_view, pass_transform, flat_view, is_tipped, turned_persp, turned_scene_camera, PerspView, ViewTurn, caster_push, skinned_caster_push, submesh_material, scene_model_budget, ModelBudget, tex_frame, BoneSlots, CasterPush, SkinnedCasterPush, SHADOW_IMAGE_FRAG, SHADOW_IMAGE_VERT, SHADOW_SKINNED_VERT, SKINNED_ATTRIBUTES, custom_view_proj_3d, proj_3d, event_to_parent, image_model, is_morph_slot, keep_full_texture_path, layer_brightness, layer_color, layer_local_persp, layer_writes, normal_matrix, particle_cursor_local, particle_is_lit, particle_lighting_view, particle_lit_combos, particle_mvp, particle_shader_name, pass0_blend, passthrough_blend, persp_front_face, persp_mvp_shaken, resolve_shape_quad_points, scene_auto_projection, add_light_combos, caster_bias, shadow_lights, shadow_scissor, shadow_views, ShadowView, shape_quad_verts, texture_uv_and_res, write_particle_static_uniforms, Align, FX_SLOTS, bloom_sizes, hdr_bloom_sizes, hdr_passes, hdr_threshold, front_face, model_view_proj, model_view_proj_3d, scene_camera, shake_offset, shake_offset_3d, anchor_offset, scene_insets, EffectFailed, PosTex, Scaling, image_rect, cover, edge_blits, strip_layout, frame_uv, is_render_target, mip_count, scene_scratch, PassDst, TexRef, rgba_mips, screen_footprint, Cursor, cursor_events, cursor_world, layer_local, parallax_offset, parallax_step, persp_mvp, place, pointer_uv, refit, retry_without_failing_effects, write_field_slice};
     use crate::particles;
     use crate::scene::{self, Assets, Blend, HdrBloom, Light, LightKind, ShadowQuality, SsaoQuality};
     use std::collections::BTreeMap;
@@ -10612,9 +10610,9 @@ mod tests {
         assert!((olin_eval(1.0) - 2.0 * ORTHO_Z).abs() < 1e-3);
 
         // SSAO ray reconstruction in ssao.frag (GLSL=1) maps Vulkan top-down UV back to exact right-handed view space,
-        // both unflipped and horizontally flipped (cloned display).
-        for flip_x in [1.0f32, -1.0] {
-            let p = Mat4::from_scale(Vec3::new(flip_x, 1.0, 1.0)) * proj;
+        // both unflipped and horizontally flipped (cloned display), and off-centre as a cropped picture is.
+        for (flip_x, shift) in [(1.0f32, 0.0f32), (-1.0, 0.0), (1.0, 0.3), (-1.0, -0.2)] {
+            let p = Mat4::from_translation(Vec3::new(shift, -shift, 0.0)) * Mat4::from_scale(Vec3::new(flip_x, 1.0, 1.0)) * proj;
             let rv0 = ssao_proj_params(p);
             let uv_to_view = [2.0 / rv0[0], 2.0 / rv0[1]];
             for v in [Vec3::new(0.0, 0.0, -10.0), Vec3::new(3.5, 2.2, -15.0), Vec3::new(-4.0, -1.8, -20.0)] {
@@ -10630,40 +10628,12 @@ mod tests {
 
     #[test]
     fn only_solid_or_cut_out_surfaces_enter_the_depth_prepass() {
-        let sh = |frag_writes_depth, frag_discards| CompiledShader {
-            vert_spv: vec![],
-            frag_spv: vec![],
-            ubo_fields: vec![],
-            ubo_size: 0,
-            params: vec![],
-            default_textures: vec![],
-            attrs: vec![],
-            world_normal_varying: None,
-            tex_coord_varying: None,
-            frag_writes_depth,
-            frag_discards,
-        };
-        let plain = sh(false, false);
         let solid = Some((true, true, true));
-        assert!(in_depth_prepass(solid, Blend::Opaque, false, &plain));
-        assert!(in_depth_prepass(solid, Blend::Translucent, true, &plain), "alphatocoverage is cut out");
-        assert!(in_depth_prepass(solid, Blend::Opaque, true, &sh(false, true)), "the prepass repeats the alpha test");
-        assert!(!in_depth_prepass(solid, Blend::Translucent, false, &plain));
-        assert!(!in_depth_prepass(solid, Blend::Additive, false, &plain));
-        assert!(!in_depth_prepass(solid, Blend::Opaque, false, &sh(false, true)), "its holes would count as solid");
-        assert!(!in_depth_prepass(solid, Blend::Opaque, false, &sh(true, false)));
+        assert!(in_depth_prepass(solid, Blend::Opaque, false));
+        assert!(in_depth_prepass(solid, Blend::Translucent, true), "alphatocoverage is cut out");
+        assert!(!in_depth_prepass(solid, Blend::Translucent, false) && !in_depth_prepass(solid, Blend::Additive, false));
         for depth_cull in [None, Some((true, false, true)), Some((false, true, true))] {
-            assert!(!in_depth_prepass(depth_cull, Blend::Opaque, false, &plain), "{depth_cull:?}");
+            assert!(!in_depth_prepass(depth_cull, Blend::Opaque, false), "{depth_cull:?}");
         }
-    }
-
-    #[test]
-    fn the_prepass_repeats_only_the_cut_out_it_can() {
-        let uv = Some((1, false));
-        assert_eq!(prepass_cut_out(true, false, 1.0, uv), Some(uv));
-        assert_eq!(prepass_cut_out(true, true, 1.0, uv), Some(None), "a tint mask in alpha cuts no holes");
-        assert_eq!(prepass_cut_out(true, false, 0.4, uv), None, "a see-through surface");
-        assert_eq!(prepass_cut_out(true, false, 1.0, None), None);
-        assert_eq!(prepass_cut_out(false, false, 1.0, uv), None);
     }
 }
