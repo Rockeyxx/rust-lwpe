@@ -315,9 +315,47 @@ fn ortho_depth_linearize_params() -> [f32; 4] {
     [0.0, 1.0 / (2.0 * ORTHO_Z), 1.0, 0.0]
 }
 
+fn combos_soft_blend(combos: &[(String, i32)]) -> bool {
+    combos.iter().any(|(k, v)| k.eq_ignore_ascii_case("SOFTBLENDING") && *v != 0)
+}
+
 fn material_uses_full_depth(m: &Material) -> bool {
-    m.textures.iter().any(|t| t == shader::FULL_DEPTH_TEX)
-        || m.combos.iter().any(|(k, v)| k.eq_ignore_ascii_case("SOFTBLENDING") && *v != 0)
+    m.textures.iter().any(|t| t == shader::FULL_DEPTH_TEX) || combos_soft_blend(&m.combos)
+}
+
+/// Whether anything in a layer reads `_rt_FullDepthBuffer`, so the prepass has to fill it. Our particles draw without
+/// soft blending, and only a texture they name themselves counts.
+fn layer_uses_full_depth(l: &Layer, assets: &Assets, user_props: &HashMap<String, Value>) -> bool {
+    let fx = |effects: &[scene::EffectSpec]| {
+        effects.iter().flat_map(|e| &e.passes).any(|p| {
+            material_uses_full_depth(&p.material)
+                || combos_soft_blend(&p.combos)
+                || p.textures.iter().chain(&p.binds).any(|(_, t)| t == shader::FULL_DEPTH_TEX)
+        })
+    };
+    match l {
+        Layer::Image(im) => {
+            material_uses_full_depth(&im.material)
+                || fx(&im.effects)
+                || match &im.model {
+                    Some(scene::Model { mesh: ModelMesh::File(path), .. }) => assets
+                        .read(path)
+                        .and_then(|b| mdl::inspect(&b).ok())
+                        .is_some_and(|i| i.materials.iter().any(|p| scene::material(assets, p, user_props).is_some_and(|m| material_uses_full_depth(&m)))),
+                    _ => false,
+                }
+        }
+        Layer::Text(tx) => fx(&tx.effects),
+        Layer::Particles(p) => p.material.as_ref().is_some_and(|m| m.textures.iter().any(|t| t == shader::FULL_DEPTH_TEX)),
+    }
+}
+
+/// Whether a pass draws into the depth prepass: depth-tested and written surfaces whose every covered pixel is solid,
+/// or cut out the way `compile_depth_prepass_frag` repeats.
+fn in_depth_prepass(depth_cull: Option<(bool, bool, bool)>, blend: Blend, cut_out: bool, sh: &CompiledShader) -> bool {
+    depth_cull.is_some_and(|(test, write, _)| test && write)
+        && (cut_out || (blend == Blend::Opaque && !sh.frag_discards))
+        && !sh.frag_writes_depth
 }
 
 fn mip_map_info(levels: u32) -> f32 {
@@ -2466,14 +2504,7 @@ impl Renderer {
         self.bloom = sc.bloom;
         let scene_wants_full_depth = !sc.ortho
             && (self.ssao.enabled()
-                || sc.layers.iter().any(|l| match l {
-                    Layer::Image(im) => {
-                        material_uses_full_depth(&im.material)
-                            || im.effects.iter().any(|fx| fx.passes.iter().any(|ep| material_uses_full_depth(&ep.material)))
-                    }
-                    Layer::Text(tx) => tx.effects.iter().any(|fx| fx.passes.iter().any(|ep| material_uses_full_depth(&ep.material))),
-                    Layer::Particles(p) => p.material.as_ref().is_some_and(material_uses_full_depth),
-                }));
+                || sc.layers.iter().any(|l| layer_uses_full_depth(l, assets, &sc.user_props)));
         self.msaa_samples = if scene_wants_full_depth {
             self.msaa.resolve_samples(gpu.msaa_sample_counts & gpu.sampled_msaa_counts)
         } else {
@@ -3675,9 +3706,7 @@ impl Renderer {
             let depth_prepass_pipe = if self.build_depth_prepass
                 && !self.ortho
                 && !offscreen
-                && depth_cull.is_some_and(|(dt, dw, _)| dt && dw)
-                && (sp.mat.blend == Blend::Opaque || alpha_test_tc.is_some())
-                && !sh.frag_writes_depth
+                && in_depth_prepass(depth_cull, sp.mat.blend, alpha_test_tc.is_some(), &sh)
             {
                 let cull = depth_cull.is_some_and(|(_, _, c)| c);
                 let write_normals = self.depth_prepass_writes_normals;
@@ -6073,7 +6102,6 @@ impl Renderer {
                     }
                 }
                 d.cmd_end_rendering(cb);
-                depth_cleared = true;
                 prepass_ran = true;
 
                 gvk::depth_layout(d, cb, depth_img, vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
@@ -6221,7 +6249,8 @@ impl Renderer {
                     ssao_ran = true;
                 }
 
-                // Transition depth back to DEPTH_ATTACHMENT_OPTIMAL so forward passes reuse prepass depth (LOAD + Early-Z).
+                // The forward pass clears this depth and fills it again. Drawing against the prepass depth would hide what is
+                // behind blended edges, and what a mid-frame copy of the scene shows behind later models.
                 gvk::depth_layout(d, cb, depth_img, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL);
             }
 
@@ -7264,6 +7293,7 @@ fn write_field_slice(buf: &mut [u8], f: &UboField, vals: &[f32]) {
         world_normal_varying: None,
         tex_coord_varying: None,
         frag_writes_depth: false,
+        frag_discards: false,
     };
     tmp.write_f32(buf, &f.name, vals);
 }
@@ -8433,7 +8463,7 @@ fn check_mip_sizes(fmt: vk::Format, mips: &[tex::Mip]) -> R<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{builtin_render_target_ref, capture_old_layout, depth_linearize_params, mip_map_info, ortho_depth_linearize_params, reflection_blit_offsets, reflective_ortho_vp, screen_uniform, should_use_prelighting, ssao_extent_and_texel, ssao_proj_params, ORTHO_Z, SnapshotTracker, light_cookie, bone_slots, clear_stray_bones, ortho_depth, ortho_eye, layer_view, pass_transform, flat_view, is_tipped, turned_persp, turned_scene_camera, PerspView, ViewTurn, caster_push, skinned_caster_push, submesh_material, scene_model_budget, ModelBudget, tex_frame, BoneSlots, CasterPush, SkinnedCasterPush, SHADOW_IMAGE_FRAG, SHADOW_IMAGE_VERT, SHADOW_SKINNED_VERT, SKINNED_ATTRIBUTES, custom_view_proj_3d, proj_3d, event_to_parent, image_model, is_morph_slot, keep_full_texture_path, layer_brightness, layer_color, layer_local_persp, layer_writes, normal_matrix, particle_cursor_local, particle_is_lit, particle_lighting_view, particle_lit_combos, particle_mvp, particle_shader_name, pass0_blend, passthrough_blend, persp_front_face, persp_mvp_shaken, resolve_shape_quad_points, scene_auto_projection, add_light_combos, caster_bias, shadow_lights, shadow_scissor, shadow_views, ShadowView, shape_quad_verts, texture_uv_and_res, write_particle_static_uniforms, Align, FX_SLOTS, bloom_sizes, hdr_bloom_sizes, hdr_passes, hdr_threshold, front_face, model_view_proj, model_view_proj_3d, scene_camera, shake_offset, shake_offset_3d, anchor_offset, scene_insets, EffectFailed, PosTex, Scaling, image_rect, cover, edge_blits, strip_layout, frame_uv, is_render_target, mip_count, scene_scratch, PassDst, TexRef, rgba_mips, screen_footprint, Cursor, cursor_events, cursor_world, layer_local, parallax_offset, parallax_step, persp_mvp, place, pointer_uv, refit, retry_without_failing_effects, write_field_slice};
+    use super::{builtin_render_target_ref, capture_old_layout, in_depth_prepass, layer_uses_full_depth, CompiledShader, depth_linearize_params, mip_map_info, ortho_depth_linearize_params, reflection_blit_offsets, reflective_ortho_vp, screen_uniform, should_use_prelighting, ssao_extent_and_texel, ssao_proj_params, ORTHO_Z, SnapshotTracker, light_cookie, bone_slots, clear_stray_bones, ortho_depth, ortho_eye, layer_view, pass_transform, flat_view, is_tipped, turned_persp, turned_scene_camera, PerspView, ViewTurn, caster_push, skinned_caster_push, submesh_material, scene_model_budget, ModelBudget, tex_frame, BoneSlots, CasterPush, SkinnedCasterPush, SHADOW_IMAGE_FRAG, SHADOW_IMAGE_VERT, SHADOW_SKINNED_VERT, SKINNED_ATTRIBUTES, custom_view_proj_3d, proj_3d, event_to_parent, image_model, is_morph_slot, keep_full_texture_path, layer_brightness, layer_color, layer_local_persp, layer_writes, normal_matrix, particle_cursor_local, particle_is_lit, particle_lighting_view, particle_lit_combos, particle_mvp, particle_shader_name, pass0_blend, passthrough_blend, persp_front_face, persp_mvp_shaken, resolve_shape_quad_points, scene_auto_projection, add_light_combos, caster_bias, shadow_lights, shadow_scissor, shadow_views, ShadowView, shape_quad_verts, texture_uv_and_res, write_particle_static_uniforms, Align, FX_SLOTS, bloom_sizes, hdr_bloom_sizes, hdr_passes, hdr_threshold, front_face, model_view_proj, model_view_proj_3d, scene_camera, shake_offset, shake_offset_3d, anchor_offset, scene_insets, EffectFailed, PosTex, Scaling, image_rect, cover, edge_blits, strip_layout, frame_uv, is_render_target, mip_count, scene_scratch, PassDst, TexRef, rgba_mips, screen_footprint, Cursor, cursor_events, cursor_world, layer_local, parallax_offset, parallax_step, persp_mvp, place, pointer_uv, refit, retry_without_failing_effects, write_field_slice};
     use crate::particles;
     use crate::scene::{self, Assets, Blend, HdrBloom, Light, LightKind, ShadowQuality, SsaoQuality};
     use std::collections::BTreeMap;
@@ -9878,6 +9908,11 @@ mod tests {
             scene_model_budget(&[make_layer("models/multi.mdl", false)], &assets),
             ModelBudget { extra_submeshes: 1, skinned_caster: false }
         );
+        // soft blending on the second submesh alone also needs the depth buffer
+        let reads_depth = |path: &str| layer_uses_full_depth(&make_layer(path, false), &assets, &std::collections::HashMap::new());
+        std::fs::write(dir.join("a.json"), br#"{"passes":[{"shader":"generic4"}]}"#).unwrap();
+        std::fs::write(dir.join("b.json"), br#"{"passes":[{"shader":"generic4","combos":{"SOFTBLENDING":1}}]}"#).unwrap();
+        assert!(reads_depth("models/multi.mdl") && !reads_depth("models/static.mdl"));
         assert_eq!(
             scene_model_budget(&[make_layer("models/multi.mdl", true)], &assets),
             ModelBudget { extra_submeshes: 1, skinned_caster: true }
@@ -10586,6 +10621,35 @@ mod tests {
                 let reconstructed = ray * eye_depth;
                 assert!((reconstructed - v).length() < 1e-4, "flip={flip_x} v={v:?} got={reconstructed:?}");
             }
+        }
+    }
+
+    #[test]
+    fn only_solid_or_cut_out_surfaces_enter_the_depth_prepass() {
+        let sh = |frag_writes_depth, frag_discards| CompiledShader {
+            vert_spv: vec![],
+            frag_spv: vec![],
+            ubo_fields: vec![],
+            ubo_size: 0,
+            params: vec![],
+            default_textures: vec![],
+            attrs: vec![],
+            world_normal_varying: None,
+            tex_coord_varying: None,
+            frag_writes_depth,
+            frag_discards,
+        };
+        let plain = sh(false, false);
+        let solid = Some((true, true, true));
+        assert!(in_depth_prepass(solid, Blend::Opaque, false, &plain));
+        assert!(in_depth_prepass(solid, Blend::Translucent, true, &plain), "alphatocoverage is cut out");
+        assert!(in_depth_prepass(solid, Blend::Opaque, true, &sh(false, true)), "the prepass repeats the alpha test");
+        assert!(!in_depth_prepass(solid, Blend::Translucent, false, &plain));
+        assert!(!in_depth_prepass(solid, Blend::Additive, false, &plain));
+        assert!(!in_depth_prepass(solid, Blend::Opaque, false, &sh(false, true)), "its holes would count as solid");
+        assert!(!in_depth_prepass(solid, Blend::Opaque, false, &sh(true, false)));
+        for depth_cull in [None, Some((true, false, true)), Some((false, true, true))] {
+            assert!(!in_depth_prepass(depth_cull, Blend::Opaque, false, &plain), "{depth_cull:?}");
         }
     }
 

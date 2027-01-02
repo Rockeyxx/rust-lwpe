@@ -9,7 +9,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
-const CACHE_VER: u32 = 7;
+const CACHE_VER: u32 = 8;
 
 /// Texture bindings a pass has: `g_Texture0` to `g_Texture9`.
 const TEXTURE_SLOTS: u32 = 10;
@@ -141,6 +141,8 @@ pub struct CompiledShader {
     pub tex_coord_varying: Option<(u32, bool)>,
     /// True when the fragment stage writes `gl_FragDepth`.
     pub frag_writes_depth: bool,
+    /// True when the fragment stage can drop pixels (`discard`, or WE's `clip`).
+    pub frag_discards: bool,
 }
 
 impl CompiledShader {
@@ -1081,13 +1083,15 @@ fn compile_shader_sources(
     default_textures.extend(raw_atlas.map(|b| (b as usize, RAW_ATLAS.to_string())));
     default_textures.extend(ssao_slot.map(|b| (b as usize, SSAO_TEX.to_string())));
 
-    let vert_varying = |name: &str| {
+    // `compile_depth_prepass_frag` reads them as `narrow` or vec4; any other type would not match the vertex output
+    let vert_varying = |name: &str, narrow: &str| {
         v_decl.varyings.iter().find(|d| d.name == name)?;
-        varyings.iter().find(|v| v.name == name && v.count == 0).map(|v| (v.loc, v.ty == "vec4"))
+        varyings.iter().find(|v| v.name == name && v.count == 0 && (v.ty == narrow || v.ty == "vec4")).map(|v| (v.loc, v.ty == "vec4"))
     };
-    let world_normal_varying = vert_varying("v_WorldNormal");
-    let tex_coord_varying = vert_varying("v_TexCoord");
+    let world_normal_varying = vert_varying("v_WorldNormal", "vec3");
+    let tex_coord_varying = vert_varying("v_TexCoord", "vec2");
     let frag_writes_depth = f_pp.contains("gl_FragDepth");
+    let frag_discards = drops_pixels(&f_pp);
 
     let compiled = CompiledShader {
         vert_spv,
@@ -1100,6 +1104,7 @@ fn compile_shader_sources(
         world_normal_varying,
         tex_coord_varying,
         frag_writes_depth,
+        frag_discards,
     };
     save_cache(&key, &compiled);
     Ok(compiled)
@@ -1205,10 +1210,10 @@ fn expand_includes_seen(
                 let guard = include_guard_macro(&key);
                 stack.insert(key.clone());
                 let expanded = expand_includes_seen(a, effect_dir, &content, depth + 1, lights, seen, stack, budget, cond_depth);
-                let expanded = if key == "common_scene_ssao.h" {
-                    neutralize_ssao_glsl_y_flip(&expanded)
-                } else {
-                    expanded
+                let expanded = match key.as_str() {
+                    "common_scene_ssao.h" => neutralize_ssao_glsl_y_flip(&expanded),
+                    "common_softblending.h" => keep_vulkan_clip_depth(&expanded),
+                    _ => expanded,
                 };
                 stack.remove(&key);
                 out.push_str("#ifndef ");
@@ -1250,6 +1255,22 @@ fn neutralize_ssao_glsl_y_flip(src: &str) -> String {
         }
     }
     out
+}
+
+/// WE's `common_softblending.h` maps clip depth from OpenGL's -1..1 unless `HLSL` is set. Vulkan's is 0..1 already.
+fn keep_vulkan_clip_depth(src: &str) -> String {
+    src.replace("particleDepthSample = particleDepthSample * 0.5 + 0.5;", "")
+}
+
+/// Whether preprocessed fragment code can drop a pixel: a `discard`, or a call of WE's `clip`.
+fn drops_pixels(src: &str) -> bool {
+    let ident = |c: char| c.is_alphanumeric() || c == '_';
+    ["discard", "clip"].iter().any(|word| {
+        src.match_indices(word).any(|(i, _)| {
+            let after = &src[i + word.len()..];
+            !src[..i].ends_with(ident) && !after.starts_with(ident) && (*word == "discard" || after.trim_start().starts_with('('))
+        })
+    })
 }
 
 #[derive(Default)]
@@ -2294,6 +2315,7 @@ fn load_cache(key: &str) -> Option<CompiledShader> {
     let world_normal_varying = parse_var("world_normal_varying");
     let tex_coord_varying = parse_var("tex_coord_varying");
     let frag_writes_depth = meta.get("frag_writes_depth").and_then(Value::as_bool).unwrap_or(false);
+    let frag_discards = meta.get("frag_discards").and_then(Value::as_bool).unwrap_or(false);
     Some(CompiledShader {
         vert_spv,
         frag_spv,
@@ -2305,6 +2327,7 @@ fn load_cache(key: &str) -> Option<CompiledShader> {
         world_normal_varying,
         tex_coord_varying,
         frag_writes_depth,
+        frag_discards,
     })
 }
 
@@ -2330,6 +2353,7 @@ fn save_cache(key: &str, c: &CompiledShader) {
         "world_normal_varying": c.world_normal_varying.map(|(l, v4)| json!([l, v4])),
         "tex_coord_varying": c.tex_coord_varying.map(|(l, v4)| json!([l, v4])),
         "frag_writes_depth": c.frag_writes_depth,
+        "frag_discards": c.frag_discards,
     });
     if let Ok(s) = serde_json::to_vec(&meta) {
         let _ = std::fs::write(dir.join(format!("{key}.json")), s);
@@ -2929,6 +2953,20 @@ mod tests {
         assert_eq!(slot(&["g_Texture9", "g_Texture8"]), 7);
         let all: Vec<String> = (0..10).map(|i| format!("g_Texture{i}")).collect();
         assert!(slot(&all.iter().map(String::as_str).collect::<Vec<_>>()) >= TEXTURE_SLOTS);
+    }
+
+    #[test]
+    fn fragment_code_that_drops_pixels_is_found() {
+        assert!(drops_pixels("if (a < 0.5) discard;") && drops_pixels("clip (a - 0.5);") && drops_pixels("x;clip(a);"));
+        assert!(!drops_pixels("vec4 clipPos = ClipSpaceToScreenSpace(p); float clip; my_clip(a); discarded = 1;"));
+    }
+
+    #[test]
+    fn soft_blending_keeps_vulkan_clip_depth() {
+        let Some(a) = we_assets() else { return };
+        let src = expand_includes(&a, None, "#include \"common_softblending.h\"\n", 0, [0; 9]);
+        assert!(src.contains("float particleDepthSample = screenCoord.z / screenCoord.w;"));
+        assert!(!src.contains("particleDepthSample * 0.5"), "clip depth is 0..1 in Vulkan: {src}");
     }
 
     #[test]

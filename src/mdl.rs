@@ -27,10 +27,12 @@ pub struct Mesh {
 }
 
 /// Summary returned by [`inspect`] without decoding vertex or animation payloads.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MdlInfo {
     pub mesh_count: usize,
     pub has_skinned: bool,
+    /// Each mesh's first material.
+    pub materials: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -402,9 +404,13 @@ pub fn inspect(data: &[u8]) -> Result<MdlInfo, String> {
         return Err("mesh or material count exceeds file size".into());
     }
     let mut has_skinned = false;
+    let mut materials = vec![];
     for _ in 0..mesh_count {
-        for _ in 0..mat_count {
-            let _ = c.cstr()?;
+        for i in 0..mat_count {
+            let name = c.cstr()?;
+            if i == 0 {
+                materials.push(name.to_string());
+            }
         }
         if ver >= 4 {
             let flags = c.u32()?;
@@ -441,7 +447,7 @@ pub fn inspect(data: &[u8]) -> Result<MdlInfo, String> {
         c.skip(ibytes_len)?;
         skip_mesh_tail(&mut c, ver)?;
     }
-    Ok(MdlInfo { mesh_count, has_skinned })
+    Ok(MdlInfo { mesh_count, has_skinned, materials })
 }
 
 /// Drains every drawable mesh from `mdl`: non-empty indices, all within its vertex count.
@@ -1180,7 +1186,7 @@ mod tests {
             true,
         );
         let info = inspect(&raw).unwrap();
-        assert_eq!(info, MdlInfo { mesh_count: 3, has_skinned: true });
+        assert_eq!((info.mesh_count, info.has_skinned, info.materials.len()), (3, true, 3));
 
         let mut mdl = parse(&raw).unwrap();
         assert_eq!(mdl.meshes.len(), 3);
