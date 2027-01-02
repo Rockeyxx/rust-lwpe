@@ -1,11 +1,13 @@
 //! Scene renderer: WE GLSL material & effect passes, offscreen ping-pong/FBOs,
 //! `_rt_FullFrameBuffer` snapshots, and instanced sprite/trail/refract particles.
 
+mod volumetrics;
+
 use crate::audio::{AudioInputSettings, AudioMonitor};
 use crate::mdl;
 use crate::media::{self, MediaEvent, MediaInfo};
 use crate::particles::{self, Inst, ParticleEvent, Sim};
-use crate::scene::{self, Assets, Blend, Bloom, HdrBloom, Layer, Light, LightKind, Material, ModelMesh, ParticleChild, ParticleChildKind, Scene, ShadowQuality, SsaoQuality, Xform};
+use crate::scene::{self, Assets, Blend, Bloom, HdrBloom, Layer, Light, LightKind, Material, ModelMesh, ParticleChild, ParticleChildKind, Scene, ShadowQuality, SsaoQuality, VolumetricsQuality, Xform};
 use crate::script::{AnimPatch, LightPatch, MODEL_VERTEX_FLOATS, ModelLayer, ScriptPatch, ScriptRuntime, SoundCmd, SoundPatch, VideoCmd};
 use crate::shader::{self, CompiledShader, ShadowMaps, UboField, UniformTy};
 use crate::tex::{self, Format, TextureResolution};
@@ -1706,7 +1708,7 @@ pub struct Renderer {
     reflection_fb: Option<Texture>,
     reflection_fb_initialized: bool,
     depth_fb: Option<Texture>,
-    /// Single-sample readable `_rt_FullDepthBuffer` (`R32_SFLOAT`), shared by SSAO and future Volumetric Lighting (#154).
+    /// Single-sample readable `_rt_FullDepthBuffer` (`R32_SFLOAT`), shared by SSAO and volumetric lighting.
     full_depth_fb: Option<Texture>,
     /// Half-resolution (capped below Ultra) raw and blurred SSAO targets (`R16G16_SFLOAT`).
     ssao_raw_fb: Option<Texture>,
@@ -1718,6 +1720,7 @@ pub struct Renderer {
     normals_resolve: Option<FullscreenUtilPass>,
     ssao_pass: Option<FullscreenUtilPass>,
     ssao_blur_pass: Option<FullscreenUtilPass>,
+    volumes: Option<volumetrics::Volumes>,
     rect_quad: Option<RectQuad>,
     msaa_color_fb: Option<Texture>,
     shadow: Option<Shadows>,
@@ -1754,6 +1757,8 @@ pub struct Renderer {
     pub shadow_pcss: bool,
     /// WE's Ambient occlusion (SSAO) setting (`ssao` in `config.json`); `load` reads it.
     pub ssao: SsaoQuality,
+    /// WE's Volumetric lighting setting (`volumetrics` in `config.json`); `load` reads it.
+    pub volumetrics: VolumetricsQuality,
     /// WE's Reflections setting (`reflection` in `config.json`); `load` reads it.
     pub reflection: bool,
     pub audio_input: AudioInputSettings,
@@ -2026,6 +2031,7 @@ impl Renderer {
                 normals_resolve: None,
                 ssao_pass: None,
                 ssao_blur_pass: None,
+                volumes: None,
                 rect_quad: None,
                 msaa_color_fb: None,
                 shadow: None,
@@ -2058,6 +2064,7 @@ impl Renderer {
                 shadow_quality: ShadowQuality::default(),
                 shadow_pcss: false,
                 ssao: SsaoQuality::default(),
+                volumetrics: VolumetricsQuality::default(),
                 reflection: true,
                 audio_input: AudioInputSettings::default(),
                 recording: true,
@@ -2524,11 +2531,12 @@ impl Renderer {
         let script_layers = init_patch.as_ref().map_or(0, |p| p.model_layers.len());
         let d = &gpu.device;
         let model_budget = scene_model_budget(&sc.layers, assets);
+        let volumes = volumetrics::wanted(sc, self.volumetrics);
         let pass_est: usize = sc.layers.iter().map(|l| match l {
             Layer::Image(im) => 2 + im.effects.iter().map(|e| e.passes.len()).sum::<usize>(),
             Layer::Text(tx) => 2 + tx.effects.iter().map(|e| e.passes.len()).sum::<usize>(),
             Layer::Particles(p) => 2 + count_particle_nodes(&p.children),
-        }).sum::<usize>() + model_budget.extra_submeshes + 2 * script_layers + 24 + if sc.bloom.is_some() { HDR_LEVELS as usize + 1 } else { 0 };
+        }).sum::<usize>() + model_budget.extra_submeshes + 2 * script_layers + 24 + if volumes.is_empty() { 0 } else { volumes.len() + 3 } + if sc.bloom.is_some() { HDR_LEVELS as usize + 1 } else { 0 };
         let tex_est = (sc.layers.len() + model_budget.extra_submeshes + script_layers) * 4 + 32;
         unsafe {
             let sizes = [
@@ -2657,11 +2665,15 @@ impl Renderer {
         }
         let mut added = init_patch.iter().flat_map(|p| p.model_layers.iter().map(move |l| (p, l))).peekable();
         let mut pos = 0;
+        // where in scene.json's order each layer's draws start, to place the lights between them
+        let mut starts = vec![];
         for layer in &sc.layers {
             pos += sc.all_layers[pos..].iter().position(|m| m.id == layer.id()).unwrap_or(0);
             while let Some((p, l)) = added.next_if(|(_, l)| l.index <= pos) {
+                starts.push((l.index, self.draws.len()));
                 self.build_script_layer(gpu, sc, assets, &mut cache, &mut ubo_bytes, p, l);
             }
+            starts.push((pos, self.draws.len()));
             match layer {
                 Layer::Image(img) => {
                     let (r, skipped) = retry_without_failing_effects(&img.effects, |fx| {
@@ -2736,7 +2748,16 @@ impl Renderer {
         }
 
         for (p, l) in added {
+            starts.push((l.index, self.draws.len()));
             self.build_script_layer(gpu, sc, assets, &mut cache, &mut ubo_bytes, p, l);
+        }
+
+        if !volumes.is_empty() {
+            match self.build_volumes(gpu, sc, assets, &mut cache, &mut ubo_bytes, &volumes, &starts) {
+                Ok(v) => self.volumes = v,
+                Err(e) => self.notes.push(format!("volumetric lighting: {e}")),
+            }
+            self.forward_reads_full_depth |= self.volumes.is_some();
         }
 
         // Shared 3D depth prepass & SSAO fullscreen utility passes (zero allocations when unused).
@@ -2772,6 +2793,7 @@ impl Renderer {
             .into_iter()
             .flatten()
             .map(|p| p.ubo_size)
+            .chain(self.volumes.as_ref().map(volumetrics::Volumes::max_ubo))
             .max()
             .unwrap_or(0);
         let max_pass_ubo = self.draws.iter()
@@ -4235,6 +4257,9 @@ impl Renderer {
             self.normals_resolve = None;
             self.ssao_pass = None;
             self.ssao_blur_pass = None;
+            if let Some(v) = self.volumes.take() {
+                v.destroy(gpu);
+            }
             if self.ubo_buf != vk::Buffer::null() {
                 d.destroy_buffer(self.ubo_buf, None);
                 d.free_memory(self.ubo_mem, None);
@@ -4620,6 +4645,9 @@ impl Renderer {
                     rank[di] = r;
                 }
             }
+            if let Some(v) = &mut self.volumes {
+                v.reorder(order, &rank);
+            }
             let mut perm: Vec<usize> = (0..rank.len()).collect();
             perm.sort_by_key(|&i| rank[i]);
             let mut old: Vec<_> = self.draws.drain(..).map(Some).collect();
@@ -4932,6 +4960,9 @@ impl Renderer {
     }
 
     fn destroy_prepass_targets(&mut self, gpu: &Gpu) {
+        if let Some(v) = &mut self.volumes {
+            v.drop_targets(gpu);
+        }
         for t in [&mut self.full_depth_fb, &mut self.ssao_raw_fb, &mut self.ssao_fb, &mut self.ssao_normals_fb, &mut self.ssao_normals_msaa_fb] {
             if let Some(t) = t.take() {
                 destroy_tex(gpu, t);
@@ -4961,6 +4992,7 @@ impl Renderer {
             && (!want_full_depth || self.full_depth_fb.is_some())
             && (!want_ssao || (self.ssao_raw_fb.is_some() && self.ssao_fb.is_some()))
             && (!want_normals || self.ssao_normals_fb.is_some())
+            && self.volumes.as_ref().is_none_or(volumetrics::Volumes::has_targets)
             && (!want_normals_msaa || self.ssao_normals_msaa_fb.is_some())
             && (!scene_fb || self.scene_fb.is_some())
             && (!msaa || self.msaa_color_fb.is_some())
@@ -5070,9 +5102,12 @@ impl Renderer {
         }
         // last and optional: a GPU without room for them still draws the scene
         if let Err(e) = self.ensure_prepass_targets(gpu, full, extent, want_full_depth, want_ssao, want_normals, want_normals_msaa) {
-            eprintln!("rust-lwpe: no GPU memory for scene depth, drawing without it: {e}");
+            eprintln!("rust-lwpe: no GPU memory for ambient occlusion, soft blending or volumetric lighting, drawing without them: {e}");
             unsafe { gpu.device.device_wait_idle()? };
             self.destroy_prepass_targets(gpu);
+            if let Some(v) = self.volumes.take() {
+                v.destroy(gpu);
+            }
             self.needs_ssao = false;
             self.needs_full_depth = false;
             self.forward_reads_full_depth = false;
@@ -5103,6 +5138,9 @@ impl Renderer {
             if self.ssao_fb.is_none() {
                 self.ssao_fb = Some(Texture::target(gpu, vk::Format::R16G16_SFLOAT, ao_w, ao_h, 1)?);
             }
+        }
+        if let Some(v) = &mut self.volumes {
+            v.ensure_targets(gpu, extent)?;
         }
         if want_normals && self.ssao_normals_fb.is_none() {
             self.ssao_normals_fb = Some(Texture::target(gpu, vk::Format::R8G8_UNORM, extent.width, extent.height, 1)?);
@@ -5979,8 +6017,8 @@ impl Renderer {
             let par_vp: Vec<Mat4> = pars.iter().map(|s| view_proj * *s).collect();
             let anchors: Vec<Mat4> = (0..self.draws.len()).map(|di| self.anchor_shift(di)).collect();
             let mut shadow_proj = vec![];
+            let cam = shader::ShadowCam { eye: persp.eye, forward: view_forward, ortho: self.ortho };
             if self.shadow.is_some() || light_cookie(&self.lights).is_some() {
-                let cam = shader::ShadowCam { eye: persp.eye, forward: view_forward, ortho: self.ortho };
                 let proj = shader::shadow_projections(&self.lights, &cam, &self.shadow_maps);
                 if let Some(sh) = &self.shadow {
                     self.shadow_pass(d, cb, sh, &shadow_views(&self.lights, &proj, &self.shadow_maps), &anchors, time);
@@ -6258,6 +6296,25 @@ impl Renderer {
                 gvk::depth_layout(d, cb, depth_img, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL);
             }
 
+            if let Some(v) = &mut self.volumes {
+                let (vp, eye, forward) = if self.ortho { (ortho_depth() * view_proj, ortho_eye, Vec3::NEG_Z) } else { (persp.vp, persp.eye, view_forward) };
+                let depth = self.full_depth_fb.as_ref().filter(|_| prepass_ran).map_or(self.dummy.view, |t| t.view);
+                let shadow = self.shadow.as_ref().map(|s| (s.atlas.view, s.sampler));
+                let view = volumetrics::View { vp, eye, forward, depth_lin, cam };
+                v.prepare(d, self.ubo_ptr, &self.lights, &self.shadow_maps, &view, self.target_gen, depth, shadow, &self.texs, &self.samplers);
+            }
+            // Adds the glow of the lights that come before draw `di` to the scene. True when it drew.
+            let draw_glow = |di: usize, next: &mut usize, cleared: &mut bool, in_rp: &mut bool, dirty: &mut bool| {
+                let Some(lights) = self.volumes.as_ref().and_then(|v| v.reached(next, di)) else { return false };
+                let Some(v) = &self.volumes else { return false };
+                end_scene(d, in_rp);
+                v.draw_lights(d, cb, self.fx_layout, self.ubo_set, self.quad_ndc.0, lights);
+                begin_scene(d, cleared, in_rp, dirty);
+                v.combine(d, cb, self.fx_layout, self.ubo_set, self.quad_ndc.0);
+                true
+            };
+            let mut next_volume = 0;
+
             begin_scene(d, &mut scene_cleared, &mut in_scene_rp, &mut msaa_dirty);
             let mut mipmapped_tracker = SnapshotTracker::default();
             let mut reflection_tracker = SnapshotTracker::default();
@@ -6269,6 +6326,12 @@ impl Renderer {
             for (di, dr) in self.draws.iter_mut().enumerate() {
                 let raw_vp = par_vp.get(di).copied().unwrap_or(view_proj);
                 let draw_key = self.draw_id.get(di).copied().filter(|&id| id >= 0).unwrap_or(-(di as i64) - 1);
+                if matches!(dr, Draw::ImageLayer { world_visible: true, .. } | Draw::Particles { world_visible: true, .. })
+                    && draw_glow(di, &mut next_volume, &mut scene_cleared, &mut in_scene_rp, &mut msaa_dirty)
+                {
+                    mipmapped_tracker.on_scene_write(draw_key, false);
+                    reflection_tracker.on_scene_write(draw_key, false);
+                }
                 match dr {
                     Draw::ImageLayer { world_visible, perspective, manual_tex_frame, snapshot_before, passes, fx_hidden, .. } => {
                         if !*world_visible {
@@ -6824,6 +6887,7 @@ impl Renderer {
                 }
             }
 
+            draw_glow(usize::MAX, &mut next_volume, &mut scene_cleared, &mut in_scene_rp, &mut msaa_dirty);
             end_scene(d, &mut in_scene_rp);
             resolve_scene(d, &mut msaa_dirty, &mut scene_dst_layout);
             if let (Some(Bloom::Standard { strength, threshold, tint: [r, g, b] }), [q, e, bl]) = (self.bloom, &self.bloom_rts[..]) {
@@ -6940,6 +7004,13 @@ fn apply_light_patch(l: &mut Light, lp: &LightPatch, wvis: bool, wxf: Xform, ort
         l.near = lp.lightsourcesize.clamp(0.05, 1e6);
     }
     l.cascades = lp.cascades;
+    l.volume = scene::Volume {
+        cast: lp.castvolumetrics,
+        density: lp.density,
+        scattering: lp.volumetricsscattering,
+        exponent: lp.volumetricsexponent,
+        distance: lp.distance,
+    };
 }
 
 /// Apply an `AnimPatch` (`rate`/`blend`/`visible`/`additive`/`play`/`pause`/`stop`) to a puppet/model `AnimLayer`.
@@ -9305,6 +9376,7 @@ mod tests {
             near: 0.05,
             penumbra: 1.0,
             cascades: [300.0, 1000.0, 5000.0],
+            volume: scene::Volume::DEFAULT,
         }
     }
 
@@ -9975,9 +10047,9 @@ mod tests {
             ("DEPTHOFFSET".into(), 1),
         ];
         let mut lights = vec![
-            Light { id: 1, kind: LightKind::Point, color: [1.0; 3], intensity: 2.0, radius: 400.0, exponent: 2.0, cones: [20.0, 30.0], origin: [0.0; 3], axis: [0.0, 0.0, -1.0], up: [0.0, 1.0, 0.0], end: [0.0; 3], shadow: true, cookie: None, near: 1.0, penumbra: 1.0, cascades: [3.0, 10.0, 100.0] },
-            Light { id: 2, kind: LightKind::Spot, color: [1.0; 3], intensity: 1.0, radius: 500.0, exponent: 1.0, cones: [20.0, 35.0], origin: [10.0; 3], axis: [0.0, 0.0, -1.0], up: [0.0, 1.0, 0.0], end: [0.0; 3], shadow: true, cookie: Some("cookie/window".into()), near: 1.0, penumbra: 1.0, cascades: [3.0, 10.0, 100.0] },
-            Light { id: 3, kind: LightKind::Directional, color: [1.0; 3], intensity: 1.0, radius: 0.0, exponent: 1.0, cones: [20.0, 30.0], origin: [0.0; 3], axis: [0.0, -1.0, 0.0], up: [0.0, 0.0, 1.0], end: [0.0; 3], shadow: false, cookie: None, near: 1.0, penumbra: 1.0, cascades: [3.0, 10.0, 100.0] },
+            Light { id: 1, kind: LightKind::Point, color: [1.0; 3], intensity: 2.0, radius: 400.0, exponent: 2.0, cones: [20.0, 30.0], origin: [0.0; 3], axis: [0.0, 0.0, -1.0], up: [0.0, 1.0, 0.0], end: [0.0; 3], shadow: true, cookie: None, near: 1.0, penumbra: 1.0, cascades: [3.0, 10.0, 100.0], volume: scene::Volume::DEFAULT },
+            Light { id: 2, kind: LightKind::Spot, color: [1.0; 3], intensity: 1.0, radius: 500.0, exponent: 1.0, cones: [20.0, 35.0], origin: [10.0; 3], axis: [0.0, 0.0, -1.0], up: [0.0, 1.0, 0.0], end: [0.0; 3], shadow: true, cookie: Some("cookie/window".into()), near: 1.0, penumbra: 1.0, cascades: [3.0, 10.0, 100.0], volume: scene::Volume::DEFAULT },
+            Light { id: 3, kind: LightKind::Directional, color: [1.0; 3], intensity: 1.0, radius: 0.0, exponent: 1.0, cones: [20.0, 30.0], origin: [0.0; 3], axis: [0.0, -1.0, 0.0], up: [0.0, 0.0, 1.0], end: [0.0; 3], shadow: false, cookie: None, near: 1.0, penumbra: 1.0, cascades: [3.0, 10.0, 100.0], volume: scene::Volume::DEFAULT },
         ];
         let combos: BTreeMap<String, i32> = particle_lit_combos(&mat, &lights, &PLAIN, true).into_iter().collect();
         assert_eq!(combos.get("LIGHTING"), Some(&1));
@@ -10098,6 +10170,7 @@ mod tests {
             near: 1.0,
             penumbra: 1.0,
             cascades: [3.0, 10.0, 100.0],
+            volume: scene::Volume::DEFAULT,
         }];
         let mat = scene::Material {
             shader: "genericparticle".into(),
@@ -10450,6 +10523,7 @@ mod tests {
             near: 0.05,
             penumbra: 1.0,
             cascades: [3.0, 10.0, 100.0],
+            volume: scene::Volume::DEFAULT,
         };
         let lp = crate::script::LightPatch {
             id: 10,
@@ -10466,17 +10540,18 @@ mod tests {
             lightsourcesize: 1.5,
             controlpoint: [5.0, 0.0, 0.0],
             cascades: [5.0, 20.0, 200.0],
-            density: 1.0,
-            volumetricsscattering: 0.5,
-            volumetricsexponent: 2.0,
-            distance: 100.0,
-            castvolumetrics: false,
+            density: 3.0,
+            volumetricsscattering: 0.25,
+            volumetricsexponent: 1.5,
+            distance: 80.0,
+            castvolumetrics: true,
         };
         let wxf = Xform { origin: lp.origin, scale: [1.0; 3], angle: lp.angles[2], angles: lp.angles };
         super::apply_light_patch(&mut l, &lp, true, wxf, false);
         assert_eq!(l.color, [2.0, 4.0, 1.0]);
         assert_eq!((l.intensity, l.radius, l.exponent, l.cones, l.origin, l.near, l.cascades), (4.0, 250.0, 3.0, [15.0, 40.0], [1.0, 2.0, 3.0], 1.5, [5.0, 20.0, 200.0]));
         assert!(l.axis[0].abs() < 1e-5 && (l.axis[1] - 1.0).abs() < 1e-5);
+        assert_eq!(l.volume, scene::Volume { cast: true, density: 3.0, scattering: 0.25, exponent: 1.5, distance: 80.0 });
         assert!((l.end[0] - 1.0).abs() < 1e-4 && (l.end[1] - 7.0).abs() < 1e-4);
 
         // Parented light keeps parent world translation/rotation and hides when parent is invisible;

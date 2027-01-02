@@ -9,7 +9,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
-const CACHE_VER: u32 = 8;
+const CACHE_VER: u32 = 9;
 
 /// Texture bindings a pass has: `g_Texture0` to `g_Texture9`.
 const TEXTURE_SLOTS: u32 = 10;
@@ -539,6 +539,14 @@ pub fn point_shadow_face_rect(face: usize) -> [f32; 4] {
     [(face % 2) as f32 * 0.5, (face / 2) as f32 * 0.3333, 0.5, 0.3333]
 }
 
+/// The first atlas tile of light `i`, which has a shadow map: the order `shadow_tiles` counts in.
+pub fn shadow_tile(lights: &[Light], i: usize) -> usize {
+    let order = [LightKind::Spot, LightKind::Directional, LightKind::Point];
+    let rank = |k: LightKind| order.iter().position(|o| *o == k);
+    let before = lights.iter().enumerate().filter(|(j, l)| (rank(l.kind), *j) < (rank(lights[i].kind), i)).map(|(_, l)| l.clone());
+    shadow_tiles(&before.collect::<Vec<_>>())
+}
+
 /// How many tiles a scene's shadow atlas has: spot lights, three cascades per directional light, then point lights.
 pub fn shadow_tiles(lights: &[Light]) -> usize {
     lights.iter().filter(|l| l.shadow).map(|l| if l.kind == LightKind::Directional { 3 } else { 1 }).sum()
@@ -952,7 +960,10 @@ pub fn compile_stock_pass(
 ) -> Result<CompiledShader, String> {
     let stock = assets.stock().ok_or("the Wallpaper Engine assets folder is missing")?;
     let v_raw = read_shader(&stock, None, name, "vert")?;
-    let f_raw = read_shader(&stock, None, name, "frag")?;
+    let mut f_raw = read_shader(&stock, None, name, "frag")?;
+    if matches!(name, "volumetricsfront" | "volumetricsdirectional") {
+        f_raw = keep_vulkan_screen_uv(&f_raw);
+    }
     compile_shader_sources(&stock, None, name, &v_raw, &f_raw, combos, bound_slots, 0, 0, Variant { backbuffer_ms, prepass: None })
 }
 
@@ -1308,6 +1319,11 @@ fn neutralize_ssao_glsl_y_flip(src: &str) -> String {
 /// WE's `common_softblending.h` maps clip depth from OpenGL's -1..1 unless `HLSL` is set. Vulkan's is 0..1 already.
 fn keep_vulkan_clip_depth(src: &str) -> String {
     src.replace("particleDepthSample = particleDepthSample * 0.5 + 0.5;", "")
+}
+
+/// WE's volume shaders turn clip space into a texture position with y pointing up. In Vulkan both point down.
+fn keep_vulkan_screen_uv(src: &str) -> String {
+    src.replace("screenUVDepth.xy * vec2(0.5, -0.5)", "screenUVDepth.xy * vec2(0.5, 0.5)")
 }
 
 /// Whether preprocessed fragment code can drop a pixel: a `discard`, or a call of WE's `clip`.
@@ -1796,6 +1812,8 @@ const VK_GLSL_PREAMBLE: &str = "\
 #define texSample2DLod textureLod
 #define texSample3D texture
 #define texSample2DCompare lwpe_cmp
+#define texLoad2D(s, uv, res) texelFetch(s, ivec2((uv) * (res)), 0)
+#define HINT_LOOP
 #define DECLARE_SAMPLER2D_PARAMETER(name) sampler2D name
 #define MAKE_SAMPLER2D_ARGUMENT(name) name
 #define gl_VertexID gl_VertexIndex
@@ -1895,6 +1913,14 @@ fn emit_stage(
     }
     if !is_vert {
         out.push_str("layout(location = 0) out vec4 lwpe_FragColor;\n#define gl_FragColor lwpe_FragColor\n");
+        if !["float", "vec2", "vec3", "vec4", "void"].iter().any(|ty| pp.contains(&format!("{ty} clip("))) {
+            out.push_str(
+                "void clip(float x) { if (x < 0.0) discard; }\n\
+                 void clip(vec2 x) { if (any(lessThan(x, vec2(0.0)))) discard; }\n\
+                 void clip(vec3 x) { if (any(lessThan(x, vec3(0.0)))) discard; }\n\
+                 void clip(vec4 x) { if (any(lessThan(x, vec4(0.0)))) discard; }\n",
+            );
+        }
     }
     for (b, ty, name) in samplers {
         out.push_str(&format!("layout(set = 0, binding = {b}) uniform {ty} {name};\n"));
@@ -2607,6 +2633,7 @@ mod tests {
             near: 0.05,
             penumbra: 1.0,
             cascades: [3.0, 10.0, 100.0],
+            volume: crate::scene::Volume::DEFAULT,
         }
     }
 
@@ -2626,6 +2653,37 @@ mod tests {
     fn uvz(m: Mat4, p: Vec3) -> [f32; 3] {
         let n = m.project_point3(p);
         [n.x * 0.5 + 0.5, n.y * -0.5 + 0.5, n.z]
+    }
+
+    #[test]
+    fn shadow_tile_finds_each_light_in_the_atlas() {
+        let (spot, sun, point) = (light(LightKind::Spot, true), light(LightKind::Directional, true), light(LightKind::Point, true));
+        let lights = [point.clone(), sun, light(LightKind::Spot, false), cookie_light(false), spot, point];
+        assert_eq!(shadow_tiles(&lights), 6);
+        assert_eq!([4, 1, 0, 5].map(|i| shadow_tile(&lights, i)), [0, 1, 4, 5]);
+        // `projection_tiles` numbers the same atlas: the cookie without a shadow, the spot light, the sun's three
+        assert_eq!(projection_tiles(&lights), [None, Some(0), Some(1), Some(2), Some(3)]);
+    }
+
+    #[test]
+    fn clip_drops_pixels_unless_the_shader_has_its_own() {
+        let emit = |pp: &str| emit_stage(false, pp, &[], &[], &BTreeSet::new(), &[], &[], false);
+        let calls = "void main() { clip(0.5 - 1.0); clip(vec2(1.0)); gl_FragColor = vec4(1.0); }";
+        compile_glsl("frag", &emit(calls), "t").unwrap();
+        compile_glsl("frag", &emit(&format!("float clip(float x) {{ return x; }}\n{}", calls.replace("clip(vec2(1.0));", ""))), "t").unwrap();
+    }
+
+    #[test]
+    fn volume_shaders_read_the_screen_top_down() {
+        let line = "vec2 screenUV = screenUVDepth.xy * vec2(0.5, -0.5) + vec2(0.5, 0.5);";
+        assert_eq!(keep_vulkan_screen_uv(line), "vec2 screenUV = screenUVDepth.xy * vec2(0.5, 0.5) + vec2(0.5, 0.5);");
+        // the light's own clip space stays y-up, as `spot_shadow_matrix` is
+        let light = "uvs.xy = uvs.xy * vec2(0.525, -0.525) + CAST2(0.5);";
+        assert_eq!(keep_vulkan_screen_uv(light), light);
+        let Some(a) = we_assets() else { return };
+        for s in ["volumetricsfront", "volumetricsdirectional"] {
+            assert_ne!(keep_vulkan_screen_uv(&read_shader(&a, None, s, "frag").unwrap()), read_shader(&a, None, s, "frag").unwrap(), "{s}");
+        }
     }
 
     #[test]

@@ -976,6 +976,7 @@ pub struct Engine {
     pub shadow_quality: crate::scene::ShadowQuality,
     pub shadow_pcss: bool,
     pub ssao: crate::scene::SsaoQuality,
+    pub volumetrics: crate::scene::VolumetricsQuality,
     pub reflection: bool,
     pub audio_output_device: Option<String>,
     pub audio_input: crate::audio::AudioInputSettings,
@@ -1540,6 +1541,7 @@ impl Engine {
             shadow_quality: Default::default(),
             shadow_pcss: false,
             ssao: Default::default(),
+            volumetrics: Default::default(),
             reflection: true,
             audio_output_device: None,
             audio_input: Default::default(),
@@ -1612,6 +1614,7 @@ impl Engine {
             shadow_quality: Default::default(),
             shadow_pcss: false,
             ssao: Default::default(),
+            volumetrics: Default::default(),
             reflection: true,
             audio_output_device: None,
             audio_input: Default::default(),
@@ -2420,7 +2423,7 @@ impl Engine {
         let t0 = Instant::now();
         let exhausted = self.is_vram_paused();
         let out = self.out_size(gi);
-        let (fps, post_processing, texture_resolution, msaa, shadow_quality, shadow_pcss, ssao, reflection) = (self.fps, self.post_processing, self.texture_resolution, self.msaa, self.shadow_quality, self.shadow_pcss, self.ssao, self.reflection);
+        let (fps, post_processing, texture_resolution, msaa, shadow_quality, shadow_pcss, ssao, volumetrics, reflection) = (self.fps, self.post_processing, self.texture_resolution, self.msaa, self.shadow_quality, self.shadow_pcss, self.ssao, self.volumetrics, self.reflection);
         let audio_input = self.audio_input.clone();
         let props = self.wallpaper_props(dir);
         let muted = self.group_muted(&self.groups[gi]);
@@ -2452,6 +2455,7 @@ impl Engine {
                 w.renderer.shadow_quality = shadow_quality;
                 w.renderer.shadow_pcss = shadow_pcss;
                 w.renderer.ssao = ssao;
+                w.renderer.volumetrics = volumetrics;
                 w.renderer.reflection = reflection;
                 w.renderer.audio_input = audio_input;
                 w.renderer.set_audio_recording(recording_enabled);

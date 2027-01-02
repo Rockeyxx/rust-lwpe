@@ -2177,6 +2177,20 @@ impl App {
                 info_tip(ui, model::SSAO_WARN_TOOLTIP);
             });
             ui.horizontal(|ui| {
+                let l = ui.label("Volumetric lighting");
+                let cur = &mut self.settings.volumetrics;
+                egui::ComboBox::from_id_salt("volumetrics")
+                    .selected_text(model::VOLUMETRICS_QUALITY.iter().find(|s| s.0 == cur.as_str()).map_or("Medium", |s| s.1))
+                    .show_ui(ui, |ui| {
+                        for (v, n) in model::VOLUMETRICS_QUALITY {
+                            ui.selectable_value(cur, v.to_string(), n);
+                        }
+                    })
+                    .response
+                    .labelled_by(l.id);
+                info_tip(ui, "The glow of lights in the air, in scenes whose lights have it. Lower levels use less GPU time and memory.");
+            });
+            ui.horizontal(|ui| {
                 ui.checkbox(&mut self.settings.reflection, "Reflections");
                 info_tip(ui, "Draws screen-space and mirror reflections on scene materials that enable them. Turning this off skips reflection targets and uses no extra GPU memory.");
             });
@@ -3709,6 +3723,25 @@ esac
         }
         assert!(texts.iter().any(|(t, ..)| t == "Ambient occlusion (SSAO)"), "missing SSAO label");
         assert!(texts.iter().any(|(t, ..)| t == "Ultra"), "missing selected SSAO value");
+    }
+
+    #[test]
+    fn settings_window_shows_the_volumetric_lighting_level() {
+        let mut app = App::with_cli(PathBuf::from("/nonexistent/rust-lwpe"));
+        app.settings.volumetrics = "low".into();
+        app.settings.shadows = "disabled".into();
+        app.show_settings = true;
+        let ctx = egui::Context::default();
+        ctx.memory_mut(|m| m.set_everything_is_visible(true));
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, 4000.0));
+        let mut texts = vec![];
+        for _ in 0..3 {
+            let out = ctx.run(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ctx| app.settings_window(ctx));
+            texts = painted_texts(&out.shapes);
+        }
+        for want in ["Volumetric lighting", "Low"] {
+            assert!(texts.iter().any(|(t, ..)| t == want), "missing {want}");
+        }
     }
 
     /// Every painted text as `(text, its rect, the rect it is clipped to)`.
