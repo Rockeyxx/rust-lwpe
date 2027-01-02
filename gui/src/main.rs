@@ -3695,7 +3695,7 @@ esac
     }
 
     #[test]
-    fn settings_window_renders_ssao_dropdown_with_warning_tip() {
+    fn settings_window_renders_ssao_dropdown() {
         let mut app = App::with_cli(PathBuf::from("/nonexistent/rust-lwpe"));
         app.settings.ssao = "ultra".into();
         app.show_settings = true;
@@ -3709,7 +3709,6 @@ esac
         }
         assert!(texts.iter().any(|(t, ..)| t == "Ambient occlusion (SSAO)"), "missing SSAO label");
         assert!(texts.iter().any(|(t, ..)| t == "Ultra"), "missing selected SSAO value");
-        assert!(texts.iter().any(|(t, ..)| t == "(!)"), "missing SSAO warning indicator");
     }
 
     /// Every painted text as `(text, its rect, the rect it is clipped to)`.

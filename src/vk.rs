@@ -174,10 +174,8 @@ pub struct Gpu {
     pub max_aniso: f32,
     /// Swapchain images can be sampled, so bloom reads the scene from the screen image without a full-size copy.
     pub swap_sampled: bool,
-    /// Sample counts supported by both framebuffer color and depth attachments.
+    /// Sample counts that color and depth images support both as attachments and when shaders read them (the depth resolve).
     pub msaa_sample_counts: vk::SampleCountFlags,
-    /// Sample counts supported for sampling multisampled depth and color images (`sampler2DMS` depth/normal resolve).
-    pub sampled_msaa_counts: vk::SampleCountFlags,
     /// Whether `VK_EXT_memory_budget` was advertised and enabled on this device.
     pub memory_budget: bool,
     pub has_swapchain_colorspace: bool,
@@ -206,7 +204,7 @@ impl Gpu {
         } else {
             vk::PhysicalDeviceType::INTEGRATED_GPU
         };
-        let mut best: Option<(u8, vk::PhysicalDevice, u32, String, u64, f32, vk::SampleCountFlags, vk::SampleCountFlags, u32, u32)> = None;
+        let mut best: Option<(u8, vk::PhysicalDevice, u32, String, u64, f32, vk::SampleCountFlags, u32, u32)> = None;
         for pdev in unsafe { instance.enumerate_physical_devices()? } {
             let props = unsafe { instance.get_physical_device_properties(pdev) };
             if props.api_version < vk::API_VERSION_1_3 {
@@ -224,12 +222,14 @@ impl Gpu {
                 let name = props.device_name_as_c_str().unwrap_or_default().to_string_lossy().into_owned();
                 let ubo_align = props.limits.min_uniform_buffer_offset_alignment.max(16);
                 let aniso = unsafe { instance.get_physical_device_features(pdev) }.sampler_anisotropy == vk::TRUE;
-                let msaa_sample_counts = props.limits.framebuffer_color_sample_counts & props.limits.framebuffer_depth_sample_counts;
-                let sampled_msaa_counts = props.limits.sampled_image_depth_sample_counts & props.limits.sampled_image_color_sample_counts;
-                best = Some((score, pdev, qfi, name, ubo_align, if aniso { props.limits.max_sampler_anisotropy.min(16.0) } else { 1.0 }, msaa_sample_counts, sampled_msaa_counts, props.vendor_id, props.device_id));
+                let msaa_sample_counts = props.limits.framebuffer_color_sample_counts
+                    & props.limits.framebuffer_depth_sample_counts
+                    & props.limits.sampled_image_color_sample_counts
+                    & props.limits.sampled_image_depth_sample_counts;
+                best = Some((score, pdev, qfi, name, ubo_align, if aniso { props.limits.max_sampler_anisotropy.min(16.0) } else { 1.0 }, msaa_sample_counts, props.vendor_id, props.device_id));
             }
         }
-        let (_, pdev, qfi, name, ubo_align, max_aniso, msaa_sample_counts, sampled_msaa_counts, vendor_id, device_id) = best.ok_or("no Vulkan 1.3 GPU can present to this Wayland surface")?;
+        let (_, pdev, qfi, name, ubo_align, max_aniso, msaa_sample_counts, vendor_id, device_id) = best.ok_or("no Vulkan 1.3 GPU can present to this Wayland surface")?;
         let prio = [1.0];
         let qinfo = [vk::DeviceQueueCreateInfo::default().queue_family_index(qfi).queue_priorities(&prio)];
         let dev_exts = unsafe { instance.enumerate_device_extension_properties(pdev) }.unwrap_or_default();
@@ -264,7 +264,7 @@ impl Gpu {
         let swap_fn = khr::swapchain::Device::new(&instance, &device);
         let hdr_metadata_fn = has_hdr_metadata.then(|| ext::hdr_metadata::Device::new(&instance, &device));
         let swap_sampled = unsafe { surface_fn.get_physical_device_surface_capabilities(pdev, surface) }.is_ok_and(|c| c.supported_usage_flags.contains(vk::ImageUsageFlags::SAMPLED));
-        Ok((Gpu { _entry: entry, _instance: instance, pdev, device, queue, mem, pool, surface_fn, swap_fn, hdr_metadata_fn, wl_fn, name, ubo_align, max_aniso, swap_sampled, msaa_sample_counts, sampled_msaa_counts, memory_budget, has_swapchain_colorspace, vendor_id, device_id }, surface))
+        Ok((Gpu { _entry: entry, _instance: instance, pdev, device, queue, mem, pool, surface_fn, swap_fn, hdr_metadata_fn, wl_fn, name, ubo_align, max_aniso, swap_sampled, msaa_sample_counts, memory_budget, has_swapchain_colorspace, vendor_id, device_id }, surface))
     }
 
     /// Queries device-local VRAM usage and budget lazily without extra threads or subprocesses.
@@ -518,7 +518,6 @@ impl Texture {
     pub fn depth_msaa(gpu: &Gpu, width: u32, height: u32, sampled: bool, samples: vk::SampleCountFlags) -> R<Self> {
         let d = &gpu.device;
         let (width, height, format) = (width.max(1), height.max(1), vk::Format::D32_SFLOAT);
-        let sampled = sampled && (samples == vk::SampleCountFlags::TYPE_1 || gpu.sampled_msaa_counts.contains(samples));
         unsafe {
             let image = d.create_image(
                 &vk::ImageCreateInfo::default()

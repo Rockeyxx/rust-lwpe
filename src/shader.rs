@@ -935,8 +935,22 @@ void main() {
     gl_FragColor = vec4(texSample2DBackBuffer(g_Texture0, v_TexCoord, g_Texture0Resolution.xy).rg, 0.0, 1.0);
 }
 ";
-    let combos = [("BACKBUFFER_MS".to_string(), i32::from(msaa))];
-    compile_shader_sources(assets, None, "ssao_normals_resolve", VERT_SRC, FRAG_SRC, &combos, &[(0, 0)], 0, 0)
+    compile_shader_sources(assets, None, "ssao_normals_resolve", VERT_SRC, FRAG_SRC, &[], &[(0, 0)], 0, 0, msaa)
+}
+
+/// Compiles one of Wallpaper Engine's fullscreen shaders for a pass of the renderer's own. `backbuffer_ms`: its
+/// `sampler2DBackBuffer` reads a multisampled image.
+pub fn compile_stock_pass(
+    assets: &Assets,
+    name: &str,
+    combos: &[(String, i32)],
+    bound_slots: &[(usize, u32)],
+    backbuffer_ms: bool,
+) -> Result<CompiledShader, String> {
+    let stock = assets.stock().ok_or("the Wallpaper Engine assets folder is missing")?;
+    let v_raw = read_shader(&stock, None, name, "vert")?;
+    let f_raw = read_shader(&stock, None, name, "frag")?;
+    compile_shader_sources(&stock, None, name, &v_raw, &f_raw, combos, bound_slots, 0, 0, backbuffer_ms)
 }
 
 pub fn compile_shader(
@@ -950,7 +964,7 @@ pub fn compile_shader(
 ) -> Result<CompiledShader, String> {
     let v_raw = read_shader(assets, effect_dir, shader_name, "vert")?;
     let f_raw = read_shader(assets, effect_dir, shader_name, "frag")?;
-    compile_shader_sources(assets, effect_dir, shader_name, &v_raw, &f_raw, combos, bound_slots, tex0_fmt, tex1_fmt)
+    compile_shader_sources(assets, effect_dir, shader_name, &v_raw, &f_raw, combos, bound_slots, tex0_fmt, tex1_fmt, false)
 }
 
 /// Compile Wallpaper Engine's particle fragment shader (`genericparticle`, `genericropeparticle`,
@@ -975,7 +989,7 @@ pub fn compile_particle_shader(
         })
         .cloned()
         .collect();
-    compile_shader_sources(assets, None, shader_name, PARTICLE_INST_VERT, &f_raw, &sanitized, bound_slots, tex0_fmt, tex1_fmt)
+    compile_shader_sources(assets, None, shader_name, PARTICLE_INST_VERT, &f_raw, &sanitized, bound_slots, tex0_fmt, tex1_fmt, false)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -989,6 +1003,7 @@ fn compile_shader_sources(
     bound_slots: &[(usize, u32)],
     tex0_fmt: i32,
     tex1_fmt: i32,
+    backbuffer_ms: bool,
 ) -> Result<CompiledShader, String> {
     let count = |k: &str| combos.iter().find(|(n, _)| n.eq_ignore_ascii_case(k)).map_or(0, |&(_, v)| v.max(0) as usize);
     let lights = LIGHT_COMBOS.map(count);
@@ -1018,6 +1033,10 @@ fn compile_shader_sources(
     apply_meta_combos(&v_meta, &bound, &mut active);
     apply_meta_combos(&f_meta, &bound, &mut active);
     strip_zero_sampler_combos(&v_meta, &f_meta, &mut active);
+    // it follows the image that is bound: a material that set it would read a plain texture as a multisampled one
+    if backbuffer_ms || active.contains_key("BACKBUFFER_MS") {
+        active.insert("BACKBUFFER_MS".into(), i32::from(backbuffer_ms));
+    }
 
     let key = cache_hash(&v_exp, &f_exp, &active);
     if let Some(hit) = load_cache(&key) {
@@ -1040,7 +1059,6 @@ fn compile_shader_sources(
         .collect();
 
     let (ubo_fields, ubo_size) = build_ubo_layout(&v_decl.uniforms, &f_decl.uniforms);
-    let backbuffer_ms = active.get("BACKBUFFER_MS").copied().unwrap_or(0) != 0;
     let samplers = collect_samplers(&v_decl.samplers, &f_decl.samplers, backbuffer_ms);
     let raw_atlas = samplers.iter().find(|s| s.2 == RAW_ATLAS_SAMPLER).map(|s| s.0);
     if raw_atlas.is_some_and(|b| b >= TEXTURE_SLOTS) {
@@ -1052,7 +1070,7 @@ fn compile_shader_sources(
         eprintln!("rust-lwpe: {shader_name}: all {TEXTURE_SLOTS} texture slots used, falling back from PCSS to fixed shadow filter");
         let mut plain: Vec<_> = combos.iter().filter(|(k, _)| !k.eq_ignore_ascii_case(&pcss.0)).cloned().collect();
         plain.push(pcss);
-        return compile_shader_sources(assets, effect_dir, shader_name, v_raw, f_raw, &plain, bound_slots, tex0_fmt, tex1_fmt);
+        return compile_shader_sources(assets, effect_dir, shader_name, v_raw, f_raw, &plain, bound_slots, tex0_fmt, tex1_fmt, backbuffer_ms);
     }
     let ssao_slot = samplers.iter().find(|s| s.2 == SSAO_SAMPLER).map(|s| s.0);
     let attrs = collect_attrs(&v_decl.attrs);
@@ -3011,11 +3029,50 @@ mod tests {
     }
 
     #[test]
+    fn a_wallpaper_can_neither_replace_the_renderers_passes_nor_ask_for_a_multisampled_texture() {
+        let dir = std::env::temp_dir().join(format!("rust_lwpe_stock_pass_{}", std::process::id()));
+        let (own, stock) = (dir.join("wallpaper"), dir.join("assets"));
+        let vert = "attribute vec3 a_Position;\nvoid main() { gl_Position = vec4(a_Position, 1.0); }\n";
+        let frag = |uniform: &str| {
+            format!(
+                "// [COMBO] {{\"combo\":\"BACKBUFFER_MS\",\"default\":1}}\nuniform sampler2DBackBuffer g_Texture0;\nuniform vec2 {uniform};\n\
+                 void main() {{ gl_FragColor = texSample2DBackBuffer(g_Texture0, {uniform}, {uniform}); }}\n"
+            )
+        };
+        for (root, uniform) in [(&own, "g_Own"), (&stock, "g_Stock")] {
+            std::fs::create_dir_all(root.join("shaders")).unwrap();
+            std::fs::write(root.join("shaders/depthresolve.vert"), vert).unwrap();
+            std::fs::write(root.join("shaders/depthresolve.frag"), frag(uniform)).unwrap();
+        }
+        let a = Assets::open(&own, Some(stock)).unwrap();
+        let uniforms = |c: &CompiledShader| c.ubo_fields.iter().map(|f| f.name.clone()).collect::<Vec<_>>();
+        // a multisampled image in SPIR-V: OpTypeImage (25) with its MS operand set
+        let multisampled = |c: &CompiledShader| {
+            let words: Vec<u32> = c.frag_spv.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect();
+            let mut at = 5;
+            while let Some(&w) = words.get(at) {
+                if w & 0xffff == 25 {
+                    return words[at + 6] == 1;
+                }
+                at += (w >> 16).max(1) as usize;
+            }
+            panic!("no image type");
+        };
+        for ms in [false, true] {
+            let pass = compile_stock_pass(&a, "depthresolve", &[], &[(0, 0)], ms).unwrap();
+            assert_eq!((uniforms(&pass), multisampled(&pass)), (vec!["g_Stock".to_string()], ms));
+        }
+        let material = compile_shader(&a, None, "depthresolve", &[("BACKBUFFER_MS".into(), 1)], &[(0, 0)], 0, 0).unwrap();
+        assert_eq!((uniforms(&material), multisampled(&material)), (vec!["g_Own".to_string()], false));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn we_ssao_depthresolve_and_scenessao_shaders_compile_to_spirv() {
         let Some(a) = we_assets() else { return };
         // ssao.frag: Medium (2), High (3), Ultra (4), and Blur (SSAOBLUR=1).
         for q in [2, 3, 4] {
-            let c = compile_shader(&a, None, "ssao", &[("SSAOQUALITY".into(), q)], &[(0, 0)], 0, 0)
+            let c = compile_stock_pass(&a, "ssao", &[("SSAOQUALITY".into(), q)], &[(0, 0)], false)
                 .unwrap_or_else(|e| panic!("ssao SSAOQUALITY={q}: {e}"));
             assert!(!c.vert_spv.is_empty() && !c.frag_spv.is_empty());
             for u in ["g_RenderVar0", "g_RenderVar1", "g_Radius", "g_DepthLinearizeParams", "g_Texture0Resolution"] {
@@ -3027,12 +3084,11 @@ mod tests {
                 }
             }
         }
-        let blur = compile_shader(&a, None, "ssao", &[("SSAOBLUR".into(), 1)], &[(0, 0)], 0, 0).expect("ssao blur");
+        let blur = compile_stock_pass(&a, "ssao", &[("SSAOBLUR".into(), 1)], &[(0, 0)], false).expect("ssao blur");
         assert!(blur.ubo_fields.iter().any(|f| f.name == "g_Texture0Resolution"));
 
-        // depthresolve.frag: both single-sample (BACKBUFFER_MS=0) and MSAA (BACKBUFFER_MS=1).
-        for ms in [0, 1] {
-            let dr = compile_shader(&a, None, "depthresolve", &[("BACKBUFFER_MS".into(), ms)], &[(0, 0)], 0, 0)
+        for ms in [false, true] {
+            let dr = compile_stock_pass(&a, "depthresolve", &[], &[(0, 0)], ms)
                 .unwrap_or_else(|e| panic!("depthresolve ms={ms}: {e}"));
             assert!(!dr.vert_spv.is_empty() && !dr.frag_spv.is_empty());
             assert!(dr.ubo_fields.iter().any(|f| f.name == "g_Texture0Resolution"));

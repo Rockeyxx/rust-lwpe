@@ -27,6 +27,12 @@ impl Assets {
         Ok(Assets { pkg, scene_file, dir: dir.to_owned(), global })
     }
 
+    /// Wallpaper Engine's own files alone, for the renderer's passes: a wallpaper's file of the same name must not replace them.
+    pub fn stock(&self) -> Option<Self> {
+        let global = self.global.clone()?;
+        Some(Assets { pkg: None, scene_file: String::new(), dir: global.clone(), global: Some(global) })
+    }
+
     pub fn read(&self, path: &str) -> Option<Vec<u8>> {
         if path.contains("..") {
             return None; // stay inside the wallpaper and assets folders

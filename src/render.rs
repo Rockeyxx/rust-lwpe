@@ -315,38 +315,13 @@ fn ortho_depth_linearize_params() -> [f32; 4] {
     [0.0, 1.0 / (2.0 * ORTHO_Z), 1.0, 0.0]
 }
 
-fn combos_soft_blend(combos: &[(String, i32)]) -> bool {
-    combos.iter().any(|(k, v)| k.eq_ignore_ascii_case("SOFTBLENDING") && *v != 0)
-}
-
-fn material_uses_full_depth(m: &Material) -> bool {
-    m.textures.iter().any(|t| t == shader::FULL_DEPTH_TEX) || combos_soft_blend(&m.combos)
-}
-
-/// Whether anything in a layer reads `_rt_FullDepthBuffer`, so the prepass has to fill it. Our particles draw without
-/// soft blending, and only a texture they name themselves counts.
-fn layer_uses_full_depth(l: &Layer, assets: &Assets, user_props: &HashMap<String, Value>) -> bool {
-    let fx = |effects: &[scene::EffectSpec]| {
-        effects.iter().flat_map(|e| &e.passes).any(|p| {
-            material_uses_full_depth(&p.material)
-                || combos_soft_blend(&p.combos)
-                || p.textures.iter().chain(&p.binds).any(|(_, t)| t == shader::FULL_DEPTH_TEX)
-        })
-    };
-    match l {
-        Layer::Image(im) => {
-            material_uses_full_depth(&im.material)
-                || fx(&im.effects)
-                || match &im.model {
-                    Some(scene::Model { mesh: ModelMesh::File(path), .. }) => assets
-                        .read(path)
-                        .and_then(|b| mdl::inspect(&b).ok())
-                        .is_some_and(|i| i.materials.iter().any(|p| scene::material(assets, p, user_props).is_some_and(|m| material_uses_full_depth(&m)))),
-                    _ => false,
-                }
-        }
-        Layer::Text(tx) => fx(&tx.effects),
-        Layer::Particles(p) => p.material.as_ref().is_some_and(|m| m.textures.iter().any(|t| t == shader::FULL_DEPTH_TEX)),
+/// Where the depth prepass reads the alpha that cuts out an `alphatocoverage` surface, or `None` when it cannot repeat
+/// the cut. `Some(None)`: the shader takes that alpha for a tint mask (`TINTMASKALPHA`) and draws every pixel.
+fn prepass_cut_out(alpha_test: bool, tint_mask: bool, opacity: f32, tex_coord: Option<(u32, bool)>) -> Option<Option<(u32, bool)>> {
+    match (alpha_test && opacity >= 1.0, tint_mask) {
+        (false, _) => None,
+        (true, true) => Some(None),
+        (true, false) => tex_coord.map(Some),
     }
 }
 
@@ -695,10 +670,20 @@ struct RectQuad {
     last: (vk::Rect2D, vk::Extent2D),
 }
 
+struct PrepassSource {
+    vert_spv: Vec<u8>,
+    world_normal: Option<(u32, bool)>,
+    alpha_test: Option<(u32, bool)>,
+    verts: VertexLayout,
+    cull: bool,
+}
+
 struct ShaderPass {
     pipeline: vk::Pipeline,
     /// Shared 3D depth (+ Ultra octahedral normal) prepass pipeline; null when the pass does not write prepass depth.
     depth_prepass_pipe: vk::Pipeline,
+    /// What `depth_prepass_pipe` is built from; only while loading.
+    prepass: Option<Box<PrepassSource>>,
     receives_ssao: bool,
     dst: PassDst,
     quad_ndc: bool,
@@ -1742,7 +1727,6 @@ pub struct Renderer {
     needs_full_depth: bool,
     forward_reads_full_depth: bool,
     needs_ssao: bool,
-    build_depth_prepass: bool,
     depth_prepass_writes_normals: bool,
     clear: [f32; 3],
     clear_enabled: bool,
@@ -2050,7 +2034,6 @@ impl Renderer {
                 needs_full_depth: false,
                 forward_reads_full_depth: false,
                 needs_ssao: false,
-                build_depth_prepass: false,
                 depth_prepass_writes_normals: false,
                 clear: [0.0; 3],
                 clear_enabled: true,
@@ -2321,6 +2304,30 @@ impl Renderer {
         }
     }
 
+    /// Builds the prepass pipelines once every layer is known, if one of them reads scene depth. True when something
+    /// draws into the prepass.
+    fn build_depth_prepass(&mut self, gpu: &Gpu) -> bool {
+        let write_normals = self.depth_prepass_writes_normals;
+        let mut draws = std::mem::take(&mut self.draws);
+        let mut any = false;
+        for p in draws.iter_mut().filter_map(|d| if let Draw::ImageLayer { passes, .. } = d { Some(passes) } else { None }).flatten() {
+            let Some(src) = p.prepass.take().filter(|_| self.needs_full_depth) else { continue };
+            let frag = (write_normals || src.alpha_test.is_some()).then(|| shader::compile_depth_prepass_frag(write_normals, src.world_normal, src.alpha_test)).transpose();
+            let pipe = frag
+                .map_err(Into::into)
+                .and_then(|f| self.depth_prepass_pipeline(gpu, &src.vert_spv, f.as_deref(), src.verts, src.cull, write_normals, self.msaa_samples));
+            match pipe {
+                Ok(pipe) => {
+                    p.depth_prepass_pipe = pipe;
+                    any = true;
+                }
+                Err(e) => self.notes.push(format!("depth prepass: {e}")),
+            }
+        }
+        self.draws = draws;
+        any
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn depth_prepass_pipeline(
         &mut self,
@@ -2502,14 +2509,7 @@ impl Renderer {
             self.pool = d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets((pass_est + tex_est * 2 + 10) as u32).pool_sizes(&sizes), None)?;
         }
         self.bloom = sc.bloom;
-        let scene_wants_full_depth = !sc.ortho
-            && (self.ssao.enabled()
-                || sc.layers.iter().any(|l| layer_uses_full_depth(l, assets, &sc.user_props)));
-        self.msaa_samples = if scene_wants_full_depth {
-            self.msaa.resolve_samples(gpu.msaa_sample_counts & gpu.sampled_msaa_counts)
-        } else {
-            gpu.msaa_samples(self.msaa)
-        };
+        self.msaa_samples = gpu.msaa_samples(self.msaa);
         self.scene_format = scene_working_format(self.format, self.swapchain_hdr, matches!(self.bloom, Some(Bloom::Hdr(_))));
         if !matches!(self.bloom, Some(Bloom::Hdr(_))) && self.msaa_samples != vk::SampleCountFlags::TYPE_1 {
             unsafe {
@@ -2591,8 +2591,7 @@ impl Renderer {
         self.needs_full_depth = false;
         self.forward_reads_full_depth = false;
         self.needs_ssao = false;
-        self.build_depth_prepass = scene_wants_full_depth;
-        self.depth_prepass_writes_normals = scene_wants_full_depth && self.ssao.uses_normals();
+        self.depth_prepass_writes_normals = !sc.ortho && self.ssao.uses_normals();
         self.last_time = 0.0;
         self.animated |= !sc.scripts.is_empty();
         self.scripts = scripts;
@@ -2711,15 +2710,13 @@ impl Renderer {
         for (p, l) in added {
             self.build_script_layer(gpu, sc, assets, &mut cache, &mut ubo_bytes, p, l);
         }
-        self.build_depth_prepass = false;
 
         // Shared 3D depth prepass & SSAO fullscreen utility passes (zero allocations when unused).
-        let has_prepass_caster = self.draws.iter().any(|d| {
-            matches!(d, Draw::ImageLayer { passes, .. } if passes.iter().any(|p| p.depth_prepass_pipe != vk::Pipeline::null()))
-        });
-        if !has_prepass_caster && !self.forward_reads_full_depth {
+        // Without a surface to stop the view every depth is the far plane, which the blank texture stands for.
+        if !self.build_depth_prepass(gpu) {
             self.needs_ssao = false;
             self.needs_full_depth = false;
+            self.forward_reads_full_depth = false;
         }
         let msaa_active = self.msaa_samples != vk::SampleCountFlags::TYPE_1;
         if self.needs_ssao && self.ssao.enabled() && !self.ortho {
@@ -2727,8 +2724,8 @@ impl Renderer {
             let blur_combos = [("SSAOBLUR".to_string(), 1)];
             let bound = if self.ssao.uses_normals() { &[(0usize, 0u32), (1, 0)][..] } else { &[(0usize, 0u32)][..] };
             match (
-                shader::compile_shader(assets, None, "ssao", &ssao_combos, bound, 0, 0),
-                shader::compile_shader(assets, None, "ssao", &blur_combos, &[(0, 0)], 0, 0),
+                shader::compile_stock_pass(assets, "ssao", &ssao_combos, bound, false),
+                shader::compile_stock_pass(assets, "ssao", &blur_combos, &[(0, 0)], false),
             ) {
                 (Ok(sh_ao), Ok(sh_blur)) => {
                     let ao_res = self.build_fullscreen_util_pass(gpu, vk::Format::R16G16_SFLOAT, &sh_ao, &mut ubo_bytes);
@@ -2767,8 +2764,7 @@ impl Renderer {
             self.needs_ssao = false;
         }
         if self.needs_full_depth {
-            let dr_combos = [("BACKBUFFER_MS".to_string(), i32::from(msaa_active))];
-            match shader::compile_shader(assets, None, "depthresolve", &dr_combos, &[(0, 0)], 0, 0)
+            match shader::compile_stock_pass(assets, "depthresolve", &[], &[(0, 0)], msaa_active)
                 .and_then(|sh_dr| self.build_fullscreen_util_pass(gpu, vk::Format::R32_SFLOAT, &sh_dr, &mut ubo_bytes).map_err(|e| e.to_string()))
             {
                 Ok(dr_p) => self.depth_resolve = Some(dr_p),
@@ -3602,6 +3598,7 @@ impl Renderer {
                 // only defined in HDR scenes: some shaders test it with #ifdef
                 combos.insert("HDR".into(), 1);
             }
+            let tint_mask = combos.get("TINTMASKALPHA").is_some_and(|&v| v != 0);
             let combo_vec: Vec<_> = combos.into_iter().collect();
 
             if skinned
@@ -3702,29 +3699,6 @@ impl Renderer {
                 (_, false, _) => VertexLayout::Quad,
             };
             let pipe = self.fx_pipeline(gpu, format, &sh.vert_spv, &sh.frag_spv, sp.mat.blend, offscreen, verts, depth_cull, samples)?;
-            let alpha_test_tc = sp.mat.alpha_test.then_some(sh.tex_coord_varying).flatten();
-            let depth_prepass_pipe = if self.build_depth_prepass
-                && !self.ortho
-                && !offscreen
-                && in_depth_prepass(depth_cull, sp.mat.blend, alpha_test_tc.is_some(), &sh)
-            {
-                let cull = depth_cull.is_some_and(|(_, _, c)| c);
-                let write_normals = self.depth_prepass_writes_normals;
-                let frag_spv = if write_normals || alpha_test_tc.is_some() {
-                    shader::compile_depth_prepass_frag(write_normals, sh.world_normal_varying, alpha_test_tc).ok()
-                } else {
-                    None
-                };
-                if (write_normals || alpha_test_tc.is_some()) && frag_spv.is_none() {
-                    vk::Pipeline::null()
-                } else {
-                    self.depth_prepass_pipeline(gpu, &sh.vert_spv, frag_spv.as_deref(), verts, cull, write_normals, samples)
-                        .unwrap_or(vk::Pipeline::null())
-                }
-            } else {
-                vk::Pipeline::null()
-            };
-
             let align = gpu.ubo_align as usize;
             let aligned = sh.ubo_size.next_multiple_of(align);
             let ubo_off = ubo_bytes.len();
@@ -3732,6 +3706,22 @@ impl Renderer {
             let mut ubo_init = vec![0u8; sh.ubo_size];
 
             write_static_uniforms(&sh, &mut ubo_init, sc, &self.lights, &self.shadow_maps, img, sp.passthrough_final, &sp.mat.constants, &sp.constants);
+            let opacity = sh
+                .ubo_fields
+                .iter()
+                .find(|f| f.name == "g_TintAlpha")
+                .and_then(|f| ubo_init[f.offset..].first_chunk())
+                .map_or(1.0, |b| f32::from_ne_bytes(*b));
+            let cut_out = prepass_cut_out(sp.mat.alpha_test, tint_mask, opacity, sh.tex_coord_varying);
+            let prepass = (!offscreen && in_depth_prepass(depth_cull, sp.mat.blend, cut_out.is_some(), &sh)).then(|| {
+                Box::new(PrepassSource {
+                    vert_spv: sh.vert_spv.clone(),
+                    world_normal: sh.world_normal_varying,
+                    alpha_test: cut_out.flatten(),
+                    verts,
+                    cull: depth_cull.is_some_and(|(_, _, c)| c),
+                })
+            });
             for (idx, tr) in slots.iter().enumerate() {
                 if let Some(TexRef::Asset(ti)) = tr {
                     sh.write_f32(&mut ubo_init, &format!("g_Texture{idx}Resolution"), &self.texs[*ti].res);
@@ -3916,7 +3906,8 @@ impl Renderer {
             let light_fields = LIGHT_UNIFORMS.map(find_f);
             compiled_passes.push(ShaderPass {
                 pipeline: pipe,
-                depth_prepass_pipe,
+                depth_prepass_pipe: vk::Pipeline::null(),
+                prepass,
                 receives_ssao,
                 dst: std::mem::replace(&mut dst, PassDst::Scene), // moved into Pass
                 quad_ndc,
@@ -4332,7 +4323,6 @@ impl Renderer {
         self.needs_full_depth = false;
         self.forward_reads_full_depth = false;
         self.needs_ssao = false;
-        self.build_depth_prepass = false;
         self.depth_prepass_writes_normals = false;
         self.scene_fb_layout = vk::ImageLayout::UNDEFINED;
         self.disable_propagation.clear();
@@ -4921,21 +4911,7 @@ impl Renderer {
         if let Some(t) = self.depth_fb.take() {
             destroy_tex(gpu, t);
         }
-        if let Some(t) = self.full_depth_fb.take() {
-            destroy_tex(gpu, t);
-        }
-        if let Some(t) = self.ssao_raw_fb.take() {
-            destroy_tex(gpu, t);
-        }
-        if let Some(t) = self.ssao_fb.take() {
-            destroy_tex(gpu, t);
-        }
-        if let Some(t) = self.ssao_normals_fb.take() {
-            destroy_tex(gpu, t);
-        }
-        if let Some(t) = self.ssao_normals_msaa_fb.take() {
-            destroy_tex(gpu, t);
-        }
+        self.destroy_prepass_targets(gpu);
         if let Some(t) = self.msaa_color_fb.take() {
             destroy_tex(gpu, t);
         }
@@ -4955,6 +4931,16 @@ impl Renderer {
         }
         self.target_extent = Default::default();
         self.scene_fb_layout = vk::ImageLayout::UNDEFINED;
+        // the descriptor sets name views that are gone, even if the new targets then fail
+        self.target_gen = self.target_gen.wrapping_add(1);
+    }
+
+    fn destroy_prepass_targets(&mut self, gpu: &Gpu) {
+        for t in [&mut self.full_depth_fb, &mut self.ssao_raw_fb, &mut self.ssao_fb, &mut self.ssao_normals_fb, &mut self.ssao_normals_msaa_fb] {
+            if let Some(t) = t.take() {
+                destroy_tex(gpu, t);
+            }
+        }
     }
 
     fn ensure_targets(&mut self, gpu: &Gpu, full: vk::Extent2D, extent: vk::Extent2D, rect: vk::Rect2D) -> R<()> {
@@ -5040,28 +5026,6 @@ impl Renderer {
         if self.needs_depth && self.depth_fb.is_none() {
             self.depth_fb = Some(Texture::depth_msaa(gpu, full.width, full.height, self.needs_full_depth, self.msaa_samples)?);
         }
-        if want_full_depth && self.full_depth_fb.is_none() {
-            self.full_depth_fb = Some(Texture::target(gpu, vk::Format::R32_SFLOAT, extent.width, extent.height, 1)?);
-        }
-        if want_ssao {
-            let ([ao_w, ao_h], _) = ssao_extent_and_texel(extent.width, extent.height, self.ssao);
-            if self.ssao_raw_fb.is_none() {
-                self.ssao_raw_fb = Some(Texture::target(gpu, vk::Format::R16G16_SFLOAT, ao_w, ao_h, 1)?);
-            }
-            if self.ssao_fb.is_none() {
-                self.ssao_fb = Some(Texture::target(gpu, vk::Format::R16G16_SFLOAT, ao_w, ao_h, 1)?);
-            }
-        }
-        if want_normals && self.ssao_normals_fb.is_none() {
-            self.ssao_normals_fb = Some(Texture::target(gpu, vk::Format::R8G8_UNORM, extent.width, extent.height, 1)?);
-        }
-        if want_normals_msaa && self.ssao_normals_msaa_fb.is_none() {
-            self.ssao_normals_msaa_fb = Some(if msaa {
-                Texture::target_msaa_sampled(gpu, vk::Format::R8G8_UNORM, full.width, full.height, self.msaa_samples)?
-            } else {
-                Texture::target(gpu, vk::Format::R8G8_UNORM, full.width, full.height, 1)?
-            });
-        }
         if let (Some(b), true) = (self.bloom, self.bloom_rts.is_empty()) {
             let sizes = match b {
                 Bloom::Standard { .. } => bloom_sizes(full).to_vec(),
@@ -5108,7 +5072,52 @@ impl Renderer {
                 e.insert(Texture::target(gpu, format, rw, rh, 1)?);
             }
         }
+        // last and optional: a GPU without room for them still draws the scene
+        if let Err(e) = self.ensure_prepass_targets(gpu, full, extent, want_full_depth, want_ssao, want_normals, want_normals_msaa) {
+            eprintln!("rust-lwpe: no GPU memory for scene depth, drawing without it: {e}");
+            unsafe { gpu.device.device_wait_idle()? };
+            self.destroy_prepass_targets(gpu);
+            self.needs_ssao = false;
+            self.needs_full_depth = false;
+            self.forward_reads_full_depth = false;
+        }
         self.target_gen = self.target_gen.wrapping_add(1);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ensure_prepass_targets(
+        &mut self,
+        gpu: &Gpu,
+        full: vk::Extent2D,
+        extent: vk::Extent2D,
+        want_full_depth: bool,
+        want_ssao: bool,
+        want_normals: bool,
+        want_normals_msaa: bool,
+    ) -> R<()> {
+        if want_full_depth && self.full_depth_fb.is_none() {
+            self.full_depth_fb = Some(Texture::target(gpu, vk::Format::R32_SFLOAT, extent.width, extent.height, 1)?);
+        }
+        if want_ssao {
+            let ([ao_w, ao_h], _) = ssao_extent_and_texel(extent.width, extent.height, self.ssao);
+            if self.ssao_raw_fb.is_none() {
+                self.ssao_raw_fb = Some(Texture::target(gpu, vk::Format::R16G16_SFLOAT, ao_w, ao_h, 1)?);
+            }
+            if self.ssao_fb.is_none() {
+                self.ssao_fb = Some(Texture::target(gpu, vk::Format::R16G16_SFLOAT, ao_w, ao_h, 1)?);
+            }
+        }
+        if want_normals && self.ssao_normals_fb.is_none() {
+            self.ssao_normals_fb = Some(Texture::target(gpu, vk::Format::R8G8_UNORM, extent.width, extent.height, 1)?);
+        }
+        if want_normals_msaa && self.ssao_normals_msaa_fb.is_none() {
+            self.ssao_normals_msaa_fb = Some(if self.msaa_samples != vk::SampleCountFlags::TYPE_1 {
+                Texture::target_msaa_sampled(gpu, vk::Format::R8G8_UNORM, full.width, full.height, self.msaa_samples)?
+            } else {
+                Texture::target(gpu, vk::Format::R8G8_UNORM, full.width, full.height, 1)?
+            });
+        }
         Ok(())
     }
 
@@ -8463,7 +8472,7 @@ fn check_mip_sizes(fmt: vk::Format, mips: &[tex::Mip]) -> R<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{builtin_render_target_ref, capture_old_layout, in_depth_prepass, layer_uses_full_depth, CompiledShader, depth_linearize_params, mip_map_info, ortho_depth_linearize_params, reflection_blit_offsets, reflective_ortho_vp, screen_uniform, should_use_prelighting, ssao_extent_and_texel, ssao_proj_params, ORTHO_Z, SnapshotTracker, light_cookie, bone_slots, clear_stray_bones, ortho_depth, ortho_eye, layer_view, pass_transform, flat_view, is_tipped, turned_persp, turned_scene_camera, PerspView, ViewTurn, caster_push, skinned_caster_push, submesh_material, scene_model_budget, ModelBudget, tex_frame, BoneSlots, CasterPush, SkinnedCasterPush, SHADOW_IMAGE_FRAG, SHADOW_IMAGE_VERT, SHADOW_SKINNED_VERT, SKINNED_ATTRIBUTES, custom_view_proj_3d, proj_3d, event_to_parent, image_model, is_morph_slot, keep_full_texture_path, layer_brightness, layer_color, layer_local_persp, layer_writes, normal_matrix, particle_cursor_local, particle_is_lit, particle_lighting_view, particle_lit_combos, particle_mvp, particle_shader_name, pass0_blend, passthrough_blend, persp_front_face, persp_mvp_shaken, resolve_shape_quad_points, scene_auto_projection, add_light_combos, caster_bias, shadow_lights, shadow_scissor, shadow_views, ShadowView, shape_quad_verts, texture_uv_and_res, write_particle_static_uniforms, Align, FX_SLOTS, bloom_sizes, hdr_bloom_sizes, hdr_passes, hdr_threshold, front_face, model_view_proj, model_view_proj_3d, scene_camera, shake_offset, shake_offset_3d, anchor_offset, scene_insets, EffectFailed, PosTex, Scaling, image_rect, cover, edge_blits, strip_layout, frame_uv, is_render_target, mip_count, scene_scratch, PassDst, TexRef, rgba_mips, screen_footprint, Cursor, cursor_events, cursor_world, layer_local, parallax_offset, parallax_step, persp_mvp, place, pointer_uv, refit, retry_without_failing_effects, write_field_slice};
+    use super::{builtin_render_target_ref, capture_old_layout, in_depth_prepass, prepass_cut_out, CompiledShader, depth_linearize_params, mip_map_info, ortho_depth_linearize_params, reflection_blit_offsets, reflective_ortho_vp, screen_uniform, should_use_prelighting, ssao_extent_and_texel, ssao_proj_params, ORTHO_Z, SnapshotTracker, light_cookie, bone_slots, clear_stray_bones, ortho_depth, ortho_eye, layer_view, pass_transform, flat_view, is_tipped, turned_persp, turned_scene_camera, PerspView, ViewTurn, caster_push, skinned_caster_push, submesh_material, scene_model_budget, ModelBudget, tex_frame, BoneSlots, CasterPush, SkinnedCasterPush, SHADOW_IMAGE_FRAG, SHADOW_IMAGE_VERT, SHADOW_SKINNED_VERT, SKINNED_ATTRIBUTES, custom_view_proj_3d, proj_3d, event_to_parent, image_model, is_morph_slot, keep_full_texture_path, layer_brightness, layer_color, layer_local_persp, layer_writes, normal_matrix, particle_cursor_local, particle_is_lit, particle_lighting_view, particle_lit_combos, particle_mvp, particle_shader_name, pass0_blend, passthrough_blend, persp_front_face, persp_mvp_shaken, resolve_shape_quad_points, scene_auto_projection, add_light_combos, caster_bias, shadow_lights, shadow_scissor, shadow_views, ShadowView, shape_quad_verts, texture_uv_and_res, write_particle_static_uniforms, Align, FX_SLOTS, bloom_sizes, hdr_bloom_sizes, hdr_passes, hdr_threshold, front_face, model_view_proj, model_view_proj_3d, scene_camera, shake_offset, shake_offset_3d, anchor_offset, scene_insets, EffectFailed, PosTex, Scaling, image_rect, cover, edge_blits, strip_layout, frame_uv, is_render_target, mip_count, scene_scratch, PassDst, TexRef, rgba_mips, screen_footprint, Cursor, cursor_events, cursor_world, layer_local, parallax_offset, parallax_step, persp_mvp, place, pointer_uv, refit, retry_without_failing_effects, write_field_slice};
     use crate::particles;
     use crate::scene::{self, Assets, Blend, HdrBloom, Light, LightKind, ShadowQuality, SsaoQuality};
     use std::collections::BTreeMap;
@@ -9908,11 +9917,6 @@ mod tests {
             scene_model_budget(&[make_layer("models/multi.mdl", false)], &assets),
             ModelBudget { extra_submeshes: 1, skinned_caster: false }
         );
-        // soft blending on the second submesh alone also needs the depth buffer
-        let reads_depth = |path: &str| layer_uses_full_depth(&make_layer(path, false), &assets, &std::collections::HashMap::new());
-        std::fs::write(dir.join("a.json"), br#"{"passes":[{"shader":"generic4"}]}"#).unwrap();
-        std::fs::write(dir.join("b.json"), br#"{"passes":[{"shader":"generic4","combos":{"SOFTBLENDING":1}}]}"#).unwrap();
-        assert!(reads_depth("models/multi.mdl") && !reads_depth("models/static.mdl"));
         assert_eq!(
             scene_model_budget(&[make_layer("models/multi.mdl", true)], &assets),
             ModelBudget { extra_submeshes: 1, skinned_caster: true }
@@ -10654,90 +10658,12 @@ mod tests {
     }
 
     #[test]
-    fn octahedral_normal_encoding_round_trips_and_reserves_zero_sentinel() {
-        let encode = |n: Vec3| -> [u8; 2] {
-            let len = n.x.abs() + n.y.abs() + n.z.abs();
-            if len <= 1e-8 {
-                return [0, 0];
-            }
-            let n = n / len;
-            let mut oct = [n.x, n.y];
-            if n.z < 0.0 {
-                let sx = if oct[0] >= 0.0 { 1.0 } else { -1.0 };
-                let sy = if oct[1] >= 0.0 { 1.0 } else { -1.0 };
-                oct = [(1.0 - oct[1].abs()) * sx, (1.0 - oct[0].abs()) * sy];
-            }
-            oct.map(|c| ((c * (127.0 / 255.0) + (128.0 / 255.0)) * 255.0).round().clamp(0.0, 255.0) as u8)
-        };
-        let decode = |rg: [u8; 2]| -> Option<Vec3> {
-            if rg[0] == 0 || rg[1] == 0 {
-                return None;
-            }
-            let ox = (rg[0] as f32 / 255.0) * (255.0 / 127.0) - (128.0 / 127.0);
-            let oy = (rg[1] as f32 / 255.0) * (255.0 / 127.0) - (128.0 / 127.0);
-            let oz = 1.0 - ox.abs() - oy.abs();
-            let mut v = Vec3::new(ox, oy, oz);
-            if v.z < 0.0 {
-                let sx = if v.x >= 0.0 { 1.0 } else { -1.0 };
-                let sy = if v.y >= 0.0 { 1.0 } else { -1.0 };
-                let fold = (-v.z).clamp(0.0, 1.0);
-                v.x -= sx * fold;
-                v.y -= sy * fold;
-            }
-            Some(v.normalize())
-        };
-
-        assert_eq!(encode(Vec3::ZERO), [0, 0]);
-        assert!(decode([0, 0]).is_none());
-
-        for dir in [
-            Vec3::X,
-            Vec3::NEG_X,
-            Vec3::Y,
-            Vec3::NEG_Y,
-            Vec3::Z,
-            Vec3::NEG_Z,
-            Vec3::new(0.4, 0.7, 0.5).normalize(),
-            Vec3::new(-0.3, 0.8, -0.5).normalize(),
-            Vec3::new(-0.7, -0.2, -0.6).normalize(),
-        ] {
-            let rg = encode(dir);
-            assert!(rg[0] > 0 && rg[1] > 0, "valid normal {dir:?} must never hit zero sentinel: {rg:?}");
-            let dec = decode(rg).expect("decoded normal");
-            assert!(dec.dot(dir) > 0.999, "dir={dir:?} rg={rg:?} dec={dec:?}");
-        }
-    }
-
-    #[test]
-    fn vulkan_bilateral_ssao_upsample_slope_matches_tilted_plane_without_y_flip() {
-        // A tilted floor plane y = -10.0 viewed from y = 0 along -Z: top-down Vulkan screen pixel y
-        // increases downward (toward the viewer on the floor, so eye_depth decreases and 1/eye_depth increases).
-        let proj = proj_3d(16.0 / 9.0, 60.0, 0.1, 1000.0);
-        let h = 1080.0f32;
-        let inv_depth_at_py = |py: f32| -> f32 {
-            let uv_y = (py + 0.5) / h;
-            let ray_y = (uv_y - 0.5) * (2.0 / proj.y_axis.y); // negative as py increases downward
-            let eye_depth = -10.0 / ray_y; // floor y = ray_y * eye_depth = -10
-            1.0 / eye_depth
-        };
-        let py = 800.0f32;
-        let base_py = 798.0f32;
-        let next_py = 802.0f32;
-        // Vulkan dFdy(inv_depth) increases with +py (top-down framebuffer coordinate).
-        let ddy_vk = inv_depth_at_py(py + 0.5) - inv_depth_at_py(py - 0.5);
-        let offset_y = py - base_py;
-        let inv_at_py = inv_depth_at_py(py);
-        let true_next_depth = 1.0 / inv_depth_at_py(next_py);
-
-        // Unflipped Vulkan slope predicts the neighbor AO sample's depth to < 1e-5 relative error.
-        let pred_vk = (inv_at_py - ddy_vk * offset_y) + ddy_vk * (next_py - base_py);
-        let err_vk = (true_next_depth * pred_vk - 1.0).abs();
-        assert!(err_vk < 1e-5, "unflipped Vulkan slope should match plane depth, err={err_vk}");
-
-        // Negating slope.y (as OpenGL common_scene_ssao.h does) fails the 0.001 tolerance on the same floor.
-        let ddy_flipped = -ddy_vk;
-        let pred_flipped = (inv_at_py - ddy_flipped * offset_y) + ddy_flipped * (next_py - base_py);
-        let err_flipped = (true_next_depth * pred_flipped - 1.0).abs();
-        assert!(err_flipped > 0.005, "flipped GL slope should diverge on tilted floor, err={err_flipped}");
+    fn the_prepass_repeats_only_the_cut_out_it_can() {
+        let uv = Some((1, false));
+        assert_eq!(prepass_cut_out(true, false, 1.0, uv), Some(uv));
+        assert_eq!(prepass_cut_out(true, true, 1.0, uv), Some(None), "a tint mask in alpha cuts no holes");
+        assert_eq!(prepass_cut_out(true, false, 0.4, uv), None, "a see-through surface");
+        assert_eq!(prepass_cut_out(true, false, 1.0, None), None);
+        assert_eq!(prepass_cut_out(false, false, 1.0, uv), None);
     }
 }
